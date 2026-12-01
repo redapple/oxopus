@@ -43,7 +43,12 @@ pub struct Plans {
 
 impl Plans {
     fn get(&self, key: (usize, usize, usize)) -> &[Tw] {
-        &self.stages.iter().find(|(k, _)| *k == key).expect("fft plan").1
+        &self
+            .stages
+            .iter()
+            .find(|(k, _)| *k == key)
+            .expect("fft plan")
+            .1
     }
 }
 
@@ -53,10 +58,16 @@ pub fn plans() -> &'static Plans {
         let mut stages = Vec::new();
         // (radix, fstride (already shifted), m) for nfft = 480, 240, 120, 60.
         let list: &[(usize, usize, usize)] = &[
-            (4, 15, 8), (3, 5, 32), (5, 1, 96),
-            (4, 30, 4), (3, 10, 16), (5, 2, 48),
-            (3, 20, 8), (5, 4, 24),
-            (3, 40, 4), (5, 8, 12),
+            (4, 15, 8),
+            (3, 5, 32),
+            (5, 1, 96),
+            (4, 30, 4),
+            (3, 10, 16),
+            (5, 2, 48),
+            (3, 20, 8),
+            (5, 4, 24),
+            (3, 40, 4),
+            (5, 8, 12),
         ];
         for &(p, fstride, m) in list {
             let tws = (1..p).map(|k| Tw::new(m, k * fstride)).collect();
@@ -68,7 +79,9 @@ pub fn plans() -> &'static Plans {
 
 pub fn available() -> bool {
     static A: OnceLock<bool> = OnceLock::new();
-    *A.get_or_init(|| std::arch::is_x86_feature_detected!("avx2") && std::env::var_os("CELTDEC_NO_SIMD").is_none())
+    *A.get_or_init(|| {
+        std::arch::is_x86_feature_detected!("avx2") && std::env::var_os("CELTDEC_NO_SIMD").is_none()
+    })
 }
 
 #[inline(always)]
@@ -87,7 +100,10 @@ unsafe fn swap(v: __m256) -> __m256 {
 /// Negates the imaginary lanes.
 #[inline(always)]
 unsafe fn negodd(v: __m256) -> __m256 {
-    _mm256_xor_ps(v, _mm256_setr_ps(0.0, -0.0, 0.0, -0.0, 0.0, -0.0, 0.0, -0.0))
+    _mm256_xor_ps(
+        v,
+        _mm256_setr_ps(0.0, -0.0, 0.0, -0.0, 0.0, -0.0, 0.0, -0.0),
+    )
 }
 /// a * b for 4 complexes, b given as duplicated re/im (same ops as C_MUL).
 #[inline(always)]
@@ -96,7 +112,10 @@ unsafe fn cmul(a: __m256, br: __m256, bi: __m256) -> __m256 {
 }
 #[inline(always)]
 unsafe fn twl(t: &Tw, j: usize) -> (__m256, __m256) {
-    (_mm256_loadu_ps(t.re.as_ptr().add(2 * j)), _mm256_loadu_ps(t.im.as_ptr().add(2 * j)))
+    (
+        _mm256_loadu_ps(t.re.as_ptr().add(2 * j)),
+        _mm256_loadu_ps(t.im.as_ptr().add(2 * j)),
+    )
 }
 
 /// Per 128-bit lane: [a0 a1 b0 b1].
@@ -244,12 +263,18 @@ pub unsafe fn bfly5(f: &mut [Cpx], fstride: usize, m: usize, n: usize, mm: usize
             let s8 = _mm256_add_ps(s2, s3);
             let s9 = _mm256_sub_ps(s2, s3);
             st(o, _mm256_add_ps(s0, _mm256_add_ps(s7, s8)));
-            let s5 = _mm256_add_ps(s0, _mm256_add_ps(_mm256_mul_ps(s7, yar), _mm256_mul_ps(s8, ybr)));
+            let s5 = _mm256_add_ps(
+                s0,
+                _mm256_add_ps(_mm256_mul_ps(s7, yar), _mm256_mul_ps(s8, ybr)),
+            );
             let t = _mm256_add_ps(_mm256_mul_ps(s10, yai), _mm256_mul_ps(s9, ybi));
             let s6 = negodd(swap(t));
             st(o.add(m), _mm256_sub_ps(s5, s6));
             st(o.add(4 * m), _mm256_add_ps(s5, s6));
-            let s11 = _mm256_add_ps(s0, _mm256_add_ps(_mm256_mul_ps(s7, ybr), _mm256_mul_ps(s8, yar)));
+            let s11 = _mm256_add_ps(
+                s0,
+                _mm256_add_ps(_mm256_mul_ps(s7, ybr), _mm256_mul_ps(s8, yar)),
+            );
             let uu = _mm256_sub_ps(_mm256_mul_ps(s9, yai), _mm256_mul_ps(s10, ybi));
             let s12 = negodd(swap(uu));
             st(o.add(2 * m), _mm256_add_ps(s11, s12));
@@ -288,7 +313,16 @@ unsafe fn reverse8(v: __m256) -> __m256 {
 /// MDCT pre-rotation with bit-reversed stores; returns how many of the n4
 /// iterations were done (the caller finishes the rest in scalar code).
 #[target_feature(enable = "avx2")]
-pub unsafe fn mdct_pre_rotate(input: &[f32], in_off: usize, stride: usize, trig: &[f32], bitrev: &[i16], yp: &mut [f32], n2: usize, n4: usize) -> usize {
+pub unsafe fn mdct_pre_rotate(
+    input: &[f32],
+    in_off: usize,
+    stride: usize,
+    trig: &[f32],
+    bitrev: &[i16],
+    yp: &mut [f32],
+    n2: usize,
+    n4: usize,
+) -> usize {
     let inp = input.as_ptr().add(in_off);
     let y = yp.as_mut_ptr();
     let s = stride as i32;
@@ -379,8 +413,14 @@ pub unsafe fn rot_forward(x: &mut [f32], len: usize, stride: usize, c: f32, s: f
     while i + 8 <= len - stride {
         let a = _mm256_loadu_ps(p.add(i));
         let b = _mm256_loadu_ps(p.add(i + stride));
-        _mm256_storeu_ps(p.add(i + stride), _mm256_add_ps(_mm256_mul_ps(vc, b), _mm256_mul_ps(vs, a)));
-        _mm256_storeu_ps(p.add(i), _mm256_add_ps(_mm256_mul_ps(vc, a), _mm256_mul_ps(vms, b)));
+        _mm256_storeu_ps(
+            p.add(i + stride),
+            _mm256_add_ps(_mm256_mul_ps(vc, b), _mm256_mul_ps(vs, a)),
+        );
+        _mm256_storeu_ps(
+            p.add(i),
+            _mm256_add_ps(_mm256_mul_ps(vc, a), _mm256_mul_ps(vms, b)),
+        );
         i += 8;
     }
     i
@@ -397,8 +437,14 @@ pub unsafe fn rot_backward(x: &mut [f32], top: usize, stride: usize, c: f32, s: 
         let lo = (hi - 7) as usize;
         let a = _mm256_loadu_ps(p.add(lo));
         let b = _mm256_loadu_ps(p.add(lo + stride));
-        _mm256_storeu_ps(p.add(lo + stride), _mm256_add_ps(_mm256_mul_ps(vc, b), _mm256_mul_ps(vs, a)));
-        _mm256_storeu_ps(p.add(lo), _mm256_add_ps(_mm256_mul_ps(vc, a), _mm256_mul_ps(vms, b)));
+        _mm256_storeu_ps(
+            p.add(lo + stride),
+            _mm256_add_ps(_mm256_mul_ps(vc, b), _mm256_mul_ps(vs, a)),
+        );
+        _mm256_storeu_ps(
+            p.add(lo),
+            _mm256_add_ps(_mm256_mul_ps(vc, a), _mm256_mul_ps(vms, b)),
+        );
         hi -= 8;
     }
     hi
@@ -407,9 +453,21 @@ pub unsafe fn rot_backward(x: &mut [f32], top: usize, stride: usize, c: f32, s: 
 /// `comb_filter_const` over `buf[o..o + n]` in place (period t >= 15, so the
 /// 8 outputs of a block only read samples that are already final).
 #[target_feature(enable = "avx2")]
-pub unsafe fn comb_const(buf: &mut [f32], o: usize, n: usize, t: usize, g10: f32, g11: f32, g12: f32) -> usize {
+pub unsafe fn comb_const(
+    buf: &mut [f32],
+    o: usize,
+    n: usize,
+    t: usize,
+    g10: f32,
+    g11: f32,
+    g12: f32,
+) -> usize {
     let p = buf.as_mut_ptr();
-    let (a0, a1, a2) = (_mm256_set1_ps(g10), _mm256_set1_ps(g11), _mm256_set1_ps(g12));
+    let (a0, a1, a2) = (
+        _mm256_set1_ps(g10),
+        _mm256_set1_ps(g11),
+        _mm256_set1_ps(g12),
+    );
     let mut k = 0;
     while k + 8 <= n {
         let q = p.add(o + k - t);
@@ -430,7 +488,15 @@ pub unsafe fn comb_const(buf: &mut [f32], o: usize, n: usize, t: usize, g10: f32
 /// Cross-faded part of `comb_filter` (first `overlap` samples).
 #[target_feature(enable = "avx2")]
 #[allow(clippy::too_many_arguments)]
-pub unsafe fn comb_overlap(buf: &mut [f32], off: usize, overlap: usize, t0: usize, t1: usize, g: [f32; 6], window: &[f32]) -> usize {
+pub unsafe fn comb_overlap(
+    buf: &mut [f32],
+    off: usize,
+    overlap: usize,
+    t0: usize,
+    t1: usize,
+    g: [f32; 6],
+    window: &[f32],
+) -> usize {
     let p = buf.as_mut_ptr();
     let one = _mm256_set1_ps(1.0);
     let [g00, g01, g02, g10, g11, g12] = g.map(|v| _mm256_set1_ps(v));
@@ -443,14 +509,79 @@ pub unsafe fn comb_overlap(buf: &mut [f32], off: usize, overlap: usize, t0: usiz
         let q0 = b.sub(t0);
         let q1 = b.sub(t1);
         let mut y = _mm256_loadu_ps(b);
-        y = _mm256_add_ps(y, _mm256_mul_ps(_mm256_mul_ps(nf, g00), _mm256_loadu_ps(q0)));
-        y = _mm256_add_ps(y, _mm256_mul_ps(_mm256_mul_ps(nf, g01), _mm256_add_ps(_mm256_loadu_ps(q0.add(1)), _mm256_loadu_ps(q0.sub(1)))));
-        y = _mm256_add_ps(y, _mm256_mul_ps(_mm256_mul_ps(nf, g02), _mm256_add_ps(_mm256_loadu_ps(q0.add(2)), _mm256_loadu_ps(q0.sub(2)))));
+        y = _mm256_add_ps(
+            y,
+            _mm256_mul_ps(_mm256_mul_ps(nf, g00), _mm256_loadu_ps(q0)),
+        );
+        y = _mm256_add_ps(
+            y,
+            _mm256_mul_ps(
+                _mm256_mul_ps(nf, g01),
+                _mm256_add_ps(_mm256_loadu_ps(q0.add(1)), _mm256_loadu_ps(q0.sub(1))),
+            ),
+        );
+        y = _mm256_add_ps(
+            y,
+            _mm256_mul_ps(
+                _mm256_mul_ps(nf, g02),
+                _mm256_add_ps(_mm256_loadu_ps(q0.add(2)), _mm256_loadu_ps(q0.sub(2))),
+            ),
+        );
         y = _mm256_add_ps(y, _mm256_mul_ps(_mm256_mul_ps(f, g10), _mm256_loadu_ps(q1)));
-        y = _mm256_add_ps(y, _mm256_mul_ps(_mm256_mul_ps(f, g11), _mm256_add_ps(_mm256_loadu_ps(q1.add(1)), _mm256_loadu_ps(q1.sub(1)))));
-        y = _mm256_add_ps(y, _mm256_mul_ps(_mm256_mul_ps(f, g12), _mm256_add_ps(_mm256_loadu_ps(q1.add(2)), _mm256_loadu_ps(q1.sub(2)))));
+        y = _mm256_add_ps(
+            y,
+            _mm256_mul_ps(
+                _mm256_mul_ps(f, g11),
+                _mm256_add_ps(_mm256_loadu_ps(q1.add(1)), _mm256_loadu_ps(q1.sub(1))),
+            ),
+        );
+        y = _mm256_add_ps(
+            y,
+            _mm256_mul_ps(
+                _mm256_mul_ps(f, g12),
+                _mm256_add_ps(_mm256_loadu_ps(q1.add(2)), _mm256_loadu_ps(q1.sub(2))),
+            ),
+        );
         _mm256_storeu_ps(b, y);
         i += 8;
     }
     i
+}
+
+/// 4-lane variants of the rotation passes for 4 <= stride < 8.
+#[target_feature(enable = "avx2")]
+pub unsafe fn rot_forward4(x: &mut [f32], len: usize, stride: usize, c: f32, s: f32) -> usize {
+    let p = x.as_mut_ptr();
+    let (vc, vs, vms) = (_mm_set1_ps(c), _mm_set1_ps(s), _mm_set1_ps(-s));
+    let mut i = 0;
+    while i + 4 <= len - stride {
+        let a = _mm_loadu_ps(p.add(i));
+        let b = _mm_loadu_ps(p.add(i + stride));
+        _mm_storeu_ps(
+            p.add(i + stride),
+            _mm_add_ps(_mm_mul_ps(vc, b), _mm_mul_ps(vs, a)),
+        );
+        _mm_storeu_ps(p.add(i), _mm_add_ps(_mm_mul_ps(vc, a), _mm_mul_ps(vms, b)));
+        i += 4;
+    }
+    i
+}
+
+#[target_feature(enable = "avx2")]
+pub unsafe fn rot_backward4(x: &mut [f32], top: usize, stride: usize, c: f32, s: f32) -> isize {
+    let p = x.as_mut_ptr();
+    let (vc, vs, vms) = (_mm_set1_ps(c), _mm_set1_ps(s), _mm_set1_ps(-s));
+    let mut hi = top as isize;
+    while hi - 3 >= 0 {
+        let lo = (hi - 3) as usize;
+        let a = _mm_loadu_ps(p.add(lo));
+        let b = _mm_loadu_ps(p.add(lo + stride));
+        _mm_storeu_ps(
+            p.add(lo + stride),
+            _mm_add_ps(_mm_mul_ps(vc, b), _mm_mul_ps(vs, a)),
+        );
+        _mm_storeu_ps(p.add(lo), _mm_add_ps(_mm_mul_ps(vc, a), _mm_mul_ps(vms, b)));
+        hi -= 4;
+    }
+    hi
 }

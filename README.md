@@ -18,25 +18,43 @@ Out of scope: SILK, hybrid, packet-loss concealment, multistream.
       codes 0–3) and on 24k random packets. `unsafe` is confined to `bands.rs`
       (which keeps libopus's buffer aliasing on purpose) and one f32-to-complex
       slice cast in `mdct.rs`.
-- [ ] Milestone 3: AVX2 inverse MDCT and band scaling; benchmarks.
+- [x] Milestone 3: AVX2 (runtime-detected, still bit-exact): 1.3× faster than
+      libopus pure C, slightly faster than libopus with the redapple AVX2
+      series, ~5% behind FFmpeg's decoder.
 
 ## Speed (decode only, 400 s of 64 kbps stereo music, one core)
 
-| decoder | time | × realtime |
-|---|---|---|
-| FFmpeg native (libavcodec, current master) | ~400 ms | ~995× |
-| libopus + redapple AVX2 series | ~420–445 ms | ~900–950× |
-| libopus pure C | ~525–555 ms | ~720–760× |
-| **celtdec (scalar port)** | ~545–585 ms | ~685–735× |
+Best of 10, interleaved runs, Xeon @ 2.3 GHz (shared machine, ±3%):
+
+| decoder | time | × realtime | bit-exact with libopus |
+|---|---|---|---|
+| FFmpeg native (libavcodec master) | ~381 ms | ~1050× | no (≈53 dB SNR) |
+| **celtdec, AVX2** | ~398–403 ms | ~1000× | **yes** |
+| libopus + redapple AVX2 series | ~416–418 ms | ~960× | yes (vs its own scalar) |
+| celtdec, scalar (`CELTDEC_NO_SIMD=1`) | ~501 ms | ~800× | yes |
+| libopus pure C | ~519–527 ms | ~765× | reference |
+
+All SIMD in celtdec keeps output bit-identical: each vector lane performs the
+same float operations, in the same order, as the scalar code (no FMA).
+Vectorised: FFT butterflies, IMDCT rotations and TDAC mirror, comb
+postfilter, spreading rotations with stride ≥ 4, band scaling.
+
+What remains is mostly serial by construction: CWRS pulse decoding
+(each dimension depends on the previous one), the stride-1 spreading
+rotation and the de-emphasis IIR. Together they are ~40% of the cycles.
+A non-bit-exact "fast mode" that evaluates the two float recurrences as
+blocked parallel scans was tried; it gained ~1% (out-of-order execution
+already hides most of their latency) and was dropped.
 
 Measured with `tools/bench_ffmpeg.c`, `tools/bench_libopus.c` and
-`cargo run --release --bin bench`. Noisy shared machine: treat as ±5%.
+`cargo run --release --bin bench`.
 
 ## Layout
 
 - `range.rs`: range decoder; `celt.rs`: frame prefix; `rate.rs`: allocation;
   `vq.rs`: PVQ/CWRS; `bands.rs`: band decoding; `mdct.rs`: kiss FFT + IMDCT;
-  `decoder.rs`: frame loop, postfilter, de-emphasis.
+  `decoder.rs`: frame loop, postfilter, de-emphasis; `fft_avx2.rs`: AVX2 kernels
+  (runtime-detected; `CELTDEC_NO_SIMD=1` forces the scalar path).
 - `modes.rs`, `pvq_table.rs`: tables generated from libopus sources.
 - Frames of ≤ 1 byte (lost packets) decode as silence; libopus would run PLC.
 

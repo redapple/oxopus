@@ -4,14 +4,22 @@ use crate::mathops::{celt_cos_norm, celt_rsqrt};
 use crate::pvq_table::{PVQ_U_DATA, PVQ_U_ROW};
 use crate::range::RangeDecoder;
 
-#[inline]
-fn row(n: usize) -> &'static [u32] {
-    &PVQ_U_DATA[PVQ_U_ROW[n]..]
+/// Row n of the U(n, k) table. Callers only use (n, k) pairs reachable from
+/// valid CELT band sizes and pulse counts, which libopus also relies on.
+#[inline(always)]
+fn row(n: usize) -> *const u32 {
+    debug_assert!(n < PVQ_U_ROW.len());
+    unsafe { PVQ_U_DATA.as_ptr().add(*PVQ_U_ROW.get_unchecked(n)) }
+}
+
+#[inline(always)]
+fn at(r: *const u32, k: usize) -> u32 {
+    unsafe { *r.add(k) }
 }
 
 #[inline]
 fn pvq_u(n: usize, k: usize) -> u32 {
-    row(n.min(k))[n.max(k)]
+    at(row(n.min(k)), n.max(k))
 }
 
 #[inline]
@@ -21,62 +29,58 @@ fn pvq_v(n: usize, k: usize) -> u32 {
 
 /// Decodes a PVQ codeword index into `y` and returns sum(y^2) as float.
 fn cwrsi(mut n: usize, mut k: usize, mut i: u32, y: &mut [i32]) -> f32 {
-    let mut yy = 0f32;
+    // Integer sum of squares: exact, and equal to libopus's float sum since
+    // it stays far below 2^24.
+    let mut yy = 0i32;
     let mut out = 0usize;
     while n > 2 {
         if k >= n {
             let r = row(n);
-            let mut p = r[k + 1];
+            let mut p = at(r, k + 1);
             let s: i32 = -((i >= p) as i32);
             i -= p & s as u32;
             let k0 = k;
-            let q = r[n];
+            let q = at(r, n);
             if q > i {
                 k = n;
                 loop {
                     k -= 1;
-                    p = row(k)[n];
+                    p = at(row(k), n);
                     if p <= i {
                         break;
                     }
                 }
             } else {
-                p = r[k];
+                p = at(r, k);
                 while p > i {
                     k -= 1;
-                    p = r[k];
+                    p = at(r, k);
                 }
             }
             i -= p;
             let val = (k0 as i32 - k as i32 + s) ^ s;
             y[out] = val;
             out += 1;
-            yy += (val as f32) * (val as f32);
+            yy += val * val;
         } else {
-            let p = row(k)[n];
-            let q = row(k + 1)[n];
-            if p <= i && i < q {
-                i -= p;
-                y[out] = 0;
-                out += 1;
-            } else {
-                let s: i32 = -((i >= q) as i32);
-                i -= q & s as u32;
-                let k0 = k;
-                let mut p;
-                loop {
-                    k -= 1;
-                    p = row(k)[n];
-                    if p <= i {
-                        break;
-                    }
-                }
-                i -= p;
-                let val = (k0 as i32 - k as i32 + s) ^ s;
-                y[out] = val;
-                out += 1;
-                yy += (val as f32) * (val as f32);
+            // Unified form of libopus's three cases (no pulse / positive /
+            // negative): after removing the sign offset, the magnitude is
+            // found by searching down from k (a zero gives kk == k).
+            let q = at(row(k + 1), n);
+            let s: i32 = -((i >= q) as i32);
+            i -= q & s as u32;
+            let mut kk = k;
+            let mut p = at(row(kk), n);
+            while p > i {
+                kk -= 1;
+                p = at(row(kk), n);
             }
+            i -= p;
+            let val = (k as i32 - kk as i32 + s) ^ s;
+            k = kk;
+            y[out] = val;
+            out += 1;
+            yy += val * val;
         }
         n -= 1;
     }
@@ -92,13 +96,13 @@ fn cwrsi(mut n: usize, mut k: usize, mut i: u32, y: &mut [i32]) -> f32 {
     let val = (k0 - kk + s) ^ s;
     y[out] = val;
     out += 1;
-    yy += (val as f32) * (val as f32);
+    yy += val * val;
     // n == 1
     let s = -(i as i32);
     let val = (kk + s) ^ s;
     y[out] = val;
-    yy += (val as f32) * (val as f32);
-    yy
+    yy += val * val;
+    yy as f32
 }
 
 fn decode_pulses(y: &mut [i32], n: usize, k: usize, dec: &mut RangeDecoder) -> f32 {
@@ -114,8 +118,14 @@ fn exp_rotation1(x: &mut [f32], len: usize, stride: usize, c: f32, s: f32) {
     #[allow(unused_mut)]
     let mut start = 0usize;
     #[cfg(target_arch = "x86_64")]
-    if stride >= 8 && crate::fft_avx2::available() {
-        start = unsafe { crate::fft_avx2::rot_forward(x, len, stride, c, s) };
+    if stride >= 4 && crate::fft_avx2::available() {
+        start = unsafe {
+            if stride >= 8 {
+                crate::fft_avx2::rot_forward(x, len, stride, c, s)
+            } else {
+                crate::fft_avx2::rot_forward4(x, len, stride, c, s)
+            }
+        };
     }
     for i in start..len - stride {
         let x1 = x[i];
@@ -129,8 +139,14 @@ fn exp_rotation1(x: &mut [f32], len: usize, stride: usize, c: f32, s: f32) {
     #[allow(unused_mut)]
     let mut top = (len - 2 * stride - 1) as isize;
     #[cfg(target_arch = "x86_64")]
-    if stride >= 8 && crate::fft_avx2::available() {
-        top = unsafe { crate::fft_avx2::rot_backward(x, top as usize, stride, c, s) };
+    if stride >= 4 && crate::fft_avx2::available() {
+        top = unsafe {
+            if stride >= 8 {
+                crate::fft_avx2::rot_backward(x, top as usize, stride, c, s)
+            } else {
+                crate::fft_avx2::rot_backward4(x, top as usize, stride, c, s)
+            }
+        };
     }
     if top < 0 {
         return;
@@ -143,6 +159,31 @@ fn exp_rotation1(x: &mut [f32], len: usize, stride: usize, c: f32, s: f32) {
     }
 }
 
+/// (cos, sin) of the spreading angle for a band of `len` with `fk` =
+/// factor * K. Pure function of two small ints, memoised in a small
+/// direct-mapped cache (values are computed exactly as in libopus).
+fn rotation_coefs(len: i32, fk: i32) -> (f32, f32) {
+    use std::cell::RefCell;
+    thread_local! {
+        static CACHE: RefCell<[(u32, f32, f32); 1024]> = const { RefCell::new([(u32::MAX, 0.0, 0.0); 1024]) };
+    }
+    let key = ((len as u32) << 16) | fk as u32;
+    let slot = ((key.wrapping_mul(0x9E37_79B1)) >> 22) as usize;
+    CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        let e = c[slot];
+        if e.0 == key {
+            return (e.1, e.2);
+        }
+        let gain = (1.0f32 * len as f32) / (len + fk) as f32;
+        let theta = 0.5f32 * (gain * gain);
+        let co = celt_cos_norm(theta);
+        let si = celt_cos_norm(1.0f32 - theta);
+        c[slot] = (key, co, si);
+        (co, si)
+    })
+}
+
 /// Spreading rotation (`exp_rotation`), decoder direction only needs dir = -1.
 pub fn exp_rotation(x: &mut [f32], len: usize, dir: i32, stride: usize, k: usize, spread: usize) {
     const SPREAD_FACTOR: [i32; 3] = [15, 10, 5];
@@ -150,10 +191,7 @@ pub fn exp_rotation(x: &mut [f32], len: usize, dir: i32, stride: usize, k: usize
         return;
     }
     let factor = SPREAD_FACTOR[spread - 1];
-    let gain = (1.0f32 * len as f32) / (len as i32 + factor * k as i32) as f32;
-    let theta = 0.5f32 * (gain * gain);
-    let c = celt_cos_norm(theta);
-    let s = celt_cos_norm(1.0f32 - theta);
+    let (c, s) = rotation_coefs(len as i32, factor * k as i32);
     let mut stride2 = 0usize;
     if len >= 8 * stride {
         stride2 = 1;

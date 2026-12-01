@@ -253,7 +253,11 @@ fn fft_impl(st: &FftState, fout: &mut [Cpx]) {
     #[cfg(not(target_arch = "x86_64"))]
     let simd = false;
     for i in (0..l).rev() {
-        let m2 = if i != 0 { st.factors[2 * i - 1] as usize } else { 1 };
+        let m2 = if i != 0 {
+            st.factors[2 * i - 1] as usize
+        } else {
+            1
+        };
         let fs = fstride[i] << shift;
         if simd {
             #[cfg(target_arch = "x86_64")]
@@ -308,7 +312,9 @@ pub fn mdct_backward(input: &[f32], in_off: usize, out: &mut [f32], shift: usize
         let mut start = 0usize;
         #[cfg(target_arch = "x86_64")]
         if crate::fft_avx2::available() {
-            start = unsafe { crate::fft_avx2::mdct_pre_rotate(input, in_off, stride, trig, st.bitrev, yp, n2, n4) };
+            start = unsafe {
+                crate::fft_avx2::mdct_pre_rotate(input, in_off, stride, trig, st.bitrev, yp, n2, n4)
+            };
         }
         let mut xp1 = in_off + 2 * stride * start;
         let mut xp2 = in_off + stride * (n2 - 1) - 2 * stride * start;

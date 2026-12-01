@@ -96,7 +96,8 @@ impl CeltDecoder {
             }
             let base = out.len();
             // SAFETY: decode_frame writes all 2*n samples before we extend the length.
-            let spare = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().add(base), 2 * n) };
+            let spare =
+                unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().add(base), 2 * n) };
             self.decode_frame(fr, toc.lm(), c, toc.end_band, spare)?;
             unsafe { out.set_len(base + 2 * n) };
             total += n;
@@ -443,7 +444,17 @@ fn comb_filter(
     let mut i = 0usize;
     #[cfg(target_arch = "x86_64")]
     if crate::fft_avx2::available() && overlap > 0 {
-        i = unsafe { crate::fft_avx2::comb_overlap(buf, off, overlap, t0, t1, [g00, g01, g02, g10, g11, g12], &WINDOW) };
+        i = unsafe {
+            crate::fft_avx2::comb_overlap(
+                buf,
+                off,
+                overlap,
+                t0,
+                t1,
+                [g00, g01, g02, g10, g11, g12],
+                &WINDOW,
+            )
+        };
         // Rolling taps restart from the buffer (all positions read are final).
         x1 = x(buf, i as isize - t1i + 1);
         x2 = x(buf, i as isize - t1i);

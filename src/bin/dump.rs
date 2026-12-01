@@ -45,11 +45,11 @@ fn main() {
                 p.intra as i32
             )
             .unwrap();
-            for q in &p.coarse_q {
+            for q in &p.coarse_q[..p.n_coarse] {
                 write!(o, " {q}").unwrap();
             }
             write!(o, " tf=").unwrap();
-            for t in &p.tf_res {
+            for t in &p.tf_res[..toc.end_band] {
                 write!(o, "{t},").unwrap();
             }
             writeln!(o, " spread={} tell={}", p.spread, p.tell).unwrap();

@@ -4,7 +4,7 @@
 use crate::range::RangeDecoder;
 use crate::tables::*;
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub struct FramePrefix {
     pub silence: bool,
     pub pf_pitch: i32,
@@ -14,7 +14,9 @@ pub struct FramePrefix {
     pub transient: bool,
     pub intra: bool,
     /// Coarse energy deltas, band-major then channel (`qi` per band per channel).
-    pub coarse_q: Vec<i32>,
+    /// Coarse energy deltas, band-major then channel (`n_coarse` valid).
+    pub coarse_q: [i32; 2 * NB_EBANDS],
+    pub n_coarse: usize,
     pub tf_res: [i32; NB_EBANDS],
     pub spread: usize,
     pub tell: i32,
@@ -30,7 +32,8 @@ fn unquant_coarse_energy(
     intra: bool,
     channels: usize,
     lm: usize,
-    q_out: &mut Vec<i32>,
+    q_out: &mut [i32; 2 * NB_EBANDS],
+    n_out: &mut usize,
 ) {
     let model = &E_PROB_MODEL[lm][intra as usize];
     let (coef, beta) = if intra {
@@ -54,7 +57,8 @@ fn unquant_coarse_energy(
             } else {
                 -1
             };
-            q_out.push(qi);
+            q_out[*n_out] = qi;
+            *n_out += 1;
             let q = qi as f32;
             let e = &mut old_e[i + c * NB_EBANDS];
             *e = e.max(-9.0);
@@ -113,7 +117,19 @@ pub fn decode_prefix(
 ) -> FramePrefix {
     let start = 0;
     let total_bits = dec.storage() as i32 * 8;
-    let mut f = FramePrefix::default();
+    let mut f = FramePrefix {
+        silence: false,
+        pf_pitch: 0,
+        pf_gain: 0,
+        pf_tapset: 0,
+        transient: false,
+        intra: false,
+        coarse_q: [0; 2 * NB_EBANDS],
+        n_coarse: 0,
+        tf_res: [0; NB_EBANDS],
+        spread: 0,
+        tell: 0,
+    };
     let mut tell = dec.tell();
     f.silence = if tell >= total_bits {
         true
@@ -160,6 +176,7 @@ pub fn decode_prefix(
         channels,
         lm,
         &mut f.coarse_q,
+        &mut f.n_coarse,
     );
     tf_decode(dec, start, end, f.transient, lm, &mut f.tf_res);
     f.spread = 2;

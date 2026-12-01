@@ -36,11 +36,11 @@ fn main() {
                 f.intra as i32
             )
             .unwrap();
-            for q in &f.coarse_q {
+            for q in &f.coarse_q[..f.n_coarse] {
                 write!(o, " {q}").unwrap();
             }
             write!(o, " tf=").unwrap();
-            for t in &f.tf_res {
+            for t in &f.tf_res[..toc.end_band] {
                 write!(o, "{t},").unwrap();
             }
             writeln!(o, " spread={} tell={}", f.spread, f.tell).unwrap();

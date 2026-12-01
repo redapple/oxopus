@@ -327,7 +327,13 @@ unsafe fn haar1(x: *mut f32, n0: i32, stride: i32) {
     }
 }
 
-unsafe fn deinterleave_hadamard(tmp: &mut [f32; 176], x: *mut f32, n0: usize, stride: usize, hadamard: bool) {
+unsafe fn deinterleave_hadamard(
+    tmp: &mut [f32; 176],
+    x: *mut f32,
+    n0: usize,
+    stride: usize,
+    hadamard: bool,
+) {
     let n = n0 * stride;
     if hadamard {
         let ordery = &ORDERY_TABLE[stride - 2..];
@@ -346,7 +352,13 @@ unsafe fn deinterleave_hadamard(tmp: &mut [f32; 176], x: *mut f32, n0: usize, st
     ptr::copy_nonoverlapping(tmp.as_ptr(), x, n);
 }
 
-unsafe fn interleave_hadamard(tmp: &mut [f32; 176], x: *mut f32, n0: usize, stride: usize, hadamard: bool) {
+unsafe fn interleave_hadamard(
+    tmp: &mut [f32; 176],
+    x: *mut f32,
+    n0: usize,
+    stride: usize,
+    hadamard: bool,
+) {
     let n = n0 * stride;
     if hadamard {
         let ordery = &ORDERY_TABLE[stride - 2..];
@@ -919,8 +931,9 @@ pub fn denormalise_bands(
         let j1 = m * EBANDS[i + 1] as usize;
         let lg = band_log_e[i] + EMEANS[i];
         let g = celt_exp2(if 32.0f32 < lg { 32.0 } else { lg });
-        for j in j0..j1 {
-            freq[j] = x[j] * g;
+        let (xs, fs) = (&x[j0..j1], &mut freq[j0..j1]);
+        for (f, v) in fs.iter_mut().zip(xs) {
+            *f = *v * g;
         }
     }
     for v in freq[bound..n].iter_mut() {
