@@ -46,6 +46,17 @@ A non-bit-exact "fast mode" that evaluates the two float recurrences as
 blocked parallel scans was tried; it gained ~1% (out-of-order execution
 already hides most of their latency) and was dropped.
 
+CWRS pulse decoding was also tried in a branch-free form (the codebook-size
+table is monotonic, so each magnitude search becomes an AVX2 compare +
+popcount over a transposed column or the contiguous row). Pulse vectors were
+identical to the scalar walk on every (n, k) CELT can request, but decoding
+was 1–3% slower in all three variants (full, zero-test + count, count only
+when pulses ≥ dimensions): on music at 64 kbps vectors are short and dense
+(n ≈ 14.5, k ≈ 8.9, 36% non-zero), so the extra compare/movemask/popcount
+latency on the per-dimension dependency chain costs more than the branch
+mispredictions it removes. Zero-run skipping was ruled out for the same
+reason (runs average under two dimensions).
+
 Measured with `tools/bench_ffmpeg.c`, `tools/bench_libopus.c` and
 `cargo run --release --bin bench`.
 
