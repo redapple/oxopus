@@ -317,7 +317,8 @@ pub fn mdct_backward(input: &[f32], in_off: usize, out: &mut [f32], shift: usize
             };
         }
         let mut xp1 = in_off + 2 * stride * start;
-        let mut xp2 = in_off + stride * (n2 - 1) - 2 * stride * start;
+        // Wraps (unused) when the SIMD path did every iteration.
+        let mut xp2 = (in_off + stride * (n2 - 1)).wrapping_sub(2 * stride * start);
         for i in start..n4 {
             let rev = st.bitrev[i] as usize;
             let x1 = input[xp1];
