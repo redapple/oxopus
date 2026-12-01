@@ -1,7 +1,7 @@
 # celtdec
 
 A contained, CELT-only Opus decoder in Rust, written as an exercise in building
-a decoder faster than FFmpeg's native one for offline music decoding.
+a decoder as fast as FFmpeg's native one for offline music decoding.
 
 Scope: CELT-only packets (TOC configs 16–31), mono or stereo, all frame sizes.
 Out of scope: SILK, hybrid, packet-loss concealment, multistream.
@@ -22,15 +22,30 @@ Out of scope: SILK, hybrid, packet-loss concealment, multistream.
       libopus pure C, slightly faster than libopus with the redapple AVX2
       series, ~5% behind FFmpeg's decoder.
 
-## Speed (decode only, 400 s of 64 kbps stereo music, one core)
+## Speed (decode only, one core, Xeon @ 2.3 GHz, shared machine ±3%)
 
-Best of 10, interleaved runs, Xeon @ 2.3 GHz (shared machine, ±3%):
+**11 full tracks, ~56 min of music** (rock, electronic, pop, hip-hop),
+encoded with libopus at complexity 10; total decode time, best of 3 per track:
+
+| decoder | 64 kbps | 128 kbps | bit-exact with libopus |
+|---|---|---|---|
+| celtdec, AVX2, fast mode (`set_fast(true)`) | 3374 ms | 4931 ms | no (139–142 dB SNR, ≤ 1 LSB at 16 bit on 0.02–0.08% of samples) |
+| FFmpeg native (libavcodec master) | 3418 ms | 4953 ms | no (≈53 dB SNR) |
+| celtdec, AVX2 (default) | 3615 ms | 5178 ms | **yes, all 22 decodes** |
+| libopus pure C | 4620 ms | 6214 ms | reference |
+
+Fast mode and FFmpeg are on par (within measurement noise; each wins on
+about half the tracks). Exact mode is 4–5% behind FFmpeg and 1.2–1.3×
+faster than libopus pure C.
+
+**One 40 s mix looped to 400 s, 64 kbps** (best of 10, interleaved). This
+single input flatters fast mode; prefer the table above:
 
 | decoder | time | × realtime | bit-exact with libopus |
 |---|---|---|---|
-| **celtdec, AVX2, fast mode (`set_fast(true)`)** | **~371 ms** | **~1080×** | no (≈140 dB SNR, ≤ 1 LSB at 16 bit) |
-| FFmpeg native (libavcodec master) | ~381 ms | ~1050× | no (≈53 dB SNR) |
-| **celtdec, AVX2 (default)** | ~398–403 ms | ~1000× | **yes** |
+| celtdec, AVX2, fast mode | ~371 ms | ~1080× | no |
+| FFmpeg native | ~381 ms | ~1050× | no |
+| celtdec, AVX2 (default) | ~398–403 ms | ~1000× | yes |
 | libopus + redapple AVX2 series | ~416–418 ms | ~960× | yes (vs its own scalar) |
 | celtdec, scalar (`CELTDEC_NO_SIMD=1`) | ~501 ms | ~800× | yes |
 | libopus pure C | ~519–527 ms | ~765× | reference |
@@ -49,7 +64,7 @@ and gained only ~1%; FMA (below) is what pays off.
 **Fast mode** (`CeltDecoder::set_fast(true)`, needs AVX2 + FMA) drops
 bit-exactness the way FFmpeg does: the spreading rotation and de-emphasis
 recurrences use fused multiply-adds, halving their per-step latency. That is
-~10% faster than exact mode and faster than FFmpeg, at ~140 dB SNR against
+5–10% faster than exact mode and on par with FFmpeg, at ~140 dB SNR against
 libopus (FFmpeg's decoder: ~53 dB). `cargo test` checks it stays > 120 dB.
 
 CWRS pulse decoding was also tried in a branch-free form (the codebook-size
