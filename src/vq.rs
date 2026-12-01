@@ -34,6 +34,11 @@ fn cwrsi(mut n: usize, mut k: usize, mut i: u32, y: &mut [i32]) -> f32 {
     let mut yy = 0i32;
     let mut out = 0usize;
     while n > 2 {
+        if k == 0 {
+            // Only zeros remain (the index is necessarily 0 here).
+            y[out..out + n].fill(0);
+            return yy as f32;
+        }
         if k >= n {
             let r = row(n);
             let mut p = at(r, k + 1);
