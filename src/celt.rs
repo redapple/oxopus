@@ -15,7 +15,7 @@ pub struct FramePrefix {
     pub intra: bool,
     /// Coarse energy deltas, band-major then channel (`qi` per band per channel).
     pub coarse_q: Vec<i32>,
-    pub tf_res: Vec<i32>,
+    pub tf_res: [i32; NB_EBANDS],
     pub spread: usize,
     pub tell: i32,
 }
@@ -161,9 +161,7 @@ pub fn decode_prefix(
         lm,
         &mut f.coarse_q,
     );
-    f.tf_res = vec![0; NB_EBANDS];
     tf_decode(dec, start, end, f.transient, lm, &mut f.tf_res);
-    f.tf_res.truncate(end);
     f.spread = 2;
     if dec.tell() + 4 <= total_bits {
         f.spread = dec.icdf(&SPREAD_ICDF, 5);

@@ -165,6 +165,7 @@ pub fn exp_rotation(x: &mut [f32], len: usize, dir: i32, stride: usize, k: usize
 
 /// Decodes K pulses into `x` (length n), normalised to `gain`; returns the
 /// collapse mask over `b` blocks (`alg_unquant`).
+#[allow(clippy::too_many_arguments)]
 pub fn alg_unquant(
     x: &mut [f32],
     n: usize,
@@ -173,9 +174,9 @@ pub fn alg_unquant(
     b: usize,
     dec: &mut RangeDecoder,
     gain: f32,
+    iy: &mut [i32; 176],
 ) -> u32 {
     debug_assert!(k > 0 && n > 1);
-    let mut iy = [0i32; 176];
     let iy = &mut iy[..n];
     let ryy = decode_pulses(iy, n, k, dec);
     let g = celt_rsqrt(ryy) * gain;

@@ -26,6 +26,8 @@ struct Ctx<'a, 'b> {
     remaining_bits: i32,
     seed: u32,
     disable_inv: bool,
+    iy: [i32; 176],
+    tmp: [f32; 176],
 }
 
 struct Split {
@@ -280,6 +282,7 @@ unsafe fn quant_partition(
                 bb as usize,
                 ctx.dec,
                 gain,
+                &mut ctx.iy,
             );
         } else {
             let cm_mask = ((1u64 << bb) - 1) as u32;
@@ -324,9 +327,8 @@ unsafe fn haar1(x: *mut f32, n0: i32, stride: i32) {
     }
 }
 
-unsafe fn deinterleave_hadamard(x: *mut f32, n0: usize, stride: usize, hadamard: bool) {
+unsafe fn deinterleave_hadamard(tmp: &mut [f32; 176], x: *mut f32, n0: usize, stride: usize, hadamard: bool) {
     let n = n0 * stride;
-    let mut tmp = [0f32; 176];
     if hadamard {
         let ordery = &ORDERY_TABLE[stride - 2..];
         for i in 0..stride {
@@ -344,9 +346,8 @@ unsafe fn deinterleave_hadamard(x: *mut f32, n0: usize, stride: usize, hadamard:
     ptr::copy_nonoverlapping(tmp.as_ptr(), x, n);
 }
 
-unsafe fn interleave_hadamard(x: *mut f32, n0: usize, stride: usize, hadamard: bool) {
+unsafe fn interleave_hadamard(tmp: &mut [f32; 176], x: *mut f32, n0: usize, stride: usize, hadamard: bool) {
     let n = n0 * stride;
-    let mut tmp = [0f32; 176];
     if hadamard {
         let ordery = &ORDERY_TABLE[stride - 2..];
         for i in 0..stride {
@@ -426,6 +427,7 @@ unsafe fn quant_band(
     let n_b0 = n_b;
     if b0 > 1 && !lowband.is_null() {
         deinterleave_hadamard(
+            &mut ctx.tmp,
             lowband,
             (n_b >> recombine) as usize,
             (b0 << recombine) as usize,
@@ -435,6 +437,7 @@ unsafe fn quant_band(
     let mut cm = quant_partition(ctx, x, n, b, bb, lowband, lm, gain, fill);
     if b0 > 1 {
         interleave_hadamard(
+            &mut ctx.tmp,
             x,
             (n_b >> recombine) as usize,
             (b0 << recombine) as usize,
@@ -653,13 +656,13 @@ pub fn quant_all_bands(
     coded_bands: usize,
     seed: &mut u32,
     disable_inv: bool,
+    norm_buf: &mut [f32],
 ) {
     let m = 1i32 << lm;
     let nn = (m * eb(NB_EBANDS)) as usize;
     let bb = if short_blocks { m } else { 1 };
     let norm_offset = m * eb(start);
     let norm_len = (m * eb(NB_EBANDS - 1) - norm_offset) as usize;
-    let mut norm_buf = vec![0f32; c * norm_len];
     let mut ctx = Ctx {
         dec,
         i: 0,
@@ -669,6 +672,8 @@ pub fn quant_all_bands(
         remaining_bits: 0,
         seed: *seed,
         disable_inv,
+        iy: [0; 176],
+        tmp: [0.0; 176],
     };
     unsafe {
         let x_ = x.as_mut_ptr();

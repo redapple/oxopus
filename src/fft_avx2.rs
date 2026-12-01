@@ -1,0 +1,369 @@
+//! AVX2 kiss-FFT butterflies, bit-identical to the scalar ones in `mdct.rs`.
+//!
+//! Each vector lane performs exactly the float operations of the scalar code
+//! for one element (same operands, same order, no FMA), so results match bit
+//! for bit. Complex numbers stay interleaved (re, im); a complex multiply uses
+//! duplicated twiddles and `addsub`, which computes the same two products and
+//! the same add/sub per component as `C_MUL`.
+
+#![allow(clippy::missing_safety_doc)]
+
+use std::arch::x86_64::*;
+use std::sync::OnceLock;
+
+use crate::mdct::Cpx;
+use crate::modes::{TWIDDLE_IM, TWIDDLE_RE};
+
+/// Duplicated twiddles for one (stage, power) pair: re/im repeated for both
+/// lanes of a complex, `2 * m` floats each.
+#[derive(Default)]
+pub struct Tw {
+    re: Vec<f32>,
+    im: Vec<f32>,
+}
+
+impl Tw {
+    fn new(m: usize, step: usize) -> Tw {
+        let mut re = Vec::with_capacity(2 * m);
+        let mut im = Vec::with_capacity(2 * m);
+        for j in 0..m {
+            let k = j * step;
+            re.extend_from_slice(&[TWIDDLE_RE[k], TWIDDLE_RE[k]]);
+            im.extend_from_slice(&[TWIDDLE_IM[k], TWIDDLE_IM[k]]);
+        }
+        Tw { re, im }
+    }
+}
+
+/// Twiddle tables for every (fstride, m) radix-3/4/5 stage used by the four
+/// CELT FFT sizes, keyed by (radix, fstride, m).
+pub struct Plans {
+    stages: Vec<((usize, usize, usize), Vec<Tw>)>,
+}
+
+impl Plans {
+    fn get(&self, key: (usize, usize, usize)) -> &[Tw] {
+        &self.stages.iter().find(|(k, _)| *k == key).expect("fft plan").1
+    }
+}
+
+pub fn plans() -> &'static Plans {
+    static P: OnceLock<Plans> = OnceLock::new();
+    P.get_or_init(|| {
+        let mut stages = Vec::new();
+        // (radix, fstride (already shifted), m) for nfft = 480, 240, 120, 60.
+        let list: &[(usize, usize, usize)] = &[
+            (4, 15, 8), (3, 5, 32), (5, 1, 96),
+            (4, 30, 4), (3, 10, 16), (5, 2, 48),
+            (3, 20, 8), (5, 4, 24),
+            (3, 40, 4), (5, 8, 12),
+        ];
+        for &(p, fstride, m) in list {
+            let tws = (1..p).map(|k| Tw::new(m, k * fstride)).collect();
+            stages.push(((p, fstride, m), tws));
+        }
+        Plans { stages }
+    })
+}
+
+pub fn available() -> bool {
+    static A: OnceLock<bool> = OnceLock::new();
+    *A.get_or_init(|| std::arch::is_x86_feature_detected!("avx2") && std::env::var_os("CELTDEC_NO_SIMD").is_none())
+}
+
+#[inline(always)]
+unsafe fn ld(p: *const Cpx) -> __m256 {
+    _mm256_loadu_ps(p as *const f32)
+}
+#[inline(always)]
+unsafe fn st(p: *mut Cpx, v: __m256) {
+    _mm256_storeu_ps(p as *mut f32, v)
+}
+/// (r, i) -> (i, r) per complex.
+#[inline(always)]
+unsafe fn swap(v: __m256) -> __m256 {
+    _mm256_permute_ps(v, 0b10_11_00_01)
+}
+/// Negates the imaginary lanes.
+#[inline(always)]
+unsafe fn negodd(v: __m256) -> __m256 {
+    _mm256_xor_ps(v, _mm256_setr_ps(0.0, -0.0, 0.0, -0.0, 0.0, -0.0, 0.0, -0.0))
+}
+/// a * b for 4 complexes, b given as duplicated re/im (same ops as C_MUL).
+#[inline(always)]
+unsafe fn cmul(a: __m256, br: __m256, bi: __m256) -> __m256 {
+    _mm256_addsub_ps(_mm256_mul_ps(a, br), _mm256_mul_ps(swap(a), bi))
+}
+#[inline(always)]
+unsafe fn twl(t: &Tw, j: usize) -> (__m256, __m256) {
+    (_mm256_loadu_ps(t.re.as_ptr().add(2 * j)), _mm256_loadu_ps(t.im.as_ptr().add(2 * j)))
+}
+
+/// Per 128-bit lane: [a0 a1 b0 b1].
+#[inline(always)]
+unsafe fn movelh(a: __m256, b: __m256) -> __m256 {
+    _mm256_shuffle_ps(a, b, 0x44)
+}
+/// Per 128-bit lane: [a2 a3 a2 a3].
+#[inline(always)]
+unsafe fn movehl(a: __m256) -> __m256 {
+    _mm256_shuffle_ps(a, a, 0xEE)
+}
+
+/// Radix-4, m == 1: one group of 4 complexes per 256-bit register, two groups per step.
+#[target_feature(enable = "avx2")]
+pub unsafe fn bfly4_m1(f: &mut [Cpx], n: usize) -> usize {
+    let p = f.as_mut_ptr();
+    let mut g = 0;
+    while g + 2 <= n {
+        let g0 = ld(p.add(4 * g));
+        let g1 = ld(p.add(4 * g + 4));
+        let lo = _mm256_permute2f128_ps(g0, g1, 0x20); // [F0 F1 | F0' F1']
+        let hi = _mm256_permute2f128_ps(g0, g1, 0x31); // [F2 F3 | F2' F3']
+        let a = _mm256_add_ps(lo, hi); // [F0+F2, F1+F3]
+        let b = _mm256_sub_ps(lo, hi); // [s0, s1b]
+        let ax = movelh(a, a);
+        let as_ = movehl(a);
+        let pp = _mm256_add_ps(ax, as_);
+        let mm = _mm256_sub_ps(ax, as_);
+        let bx = movelh(b, b);
+        let bs = swap(movehl(b));
+        let f1 = _mm256_add_ps(bx, negodd(bs));
+        let f3 = _mm256_addsub_ps(bx, bs);
+        let outlo = movelh(pp, f1);
+        let outhi = movelh(mm, f3);
+        st(p.add(4 * g), _mm256_permute2f128_ps(outlo, outhi, 0x20));
+        st(p.add(4 * g + 4), _mm256_permute2f128_ps(outlo, outhi, 0x31));
+        g += 2;
+    }
+    g
+}
+
+/// Radix-2 with m == 4: a = F[0..4], b = F[4..8].
+#[target_feature(enable = "avx2")]
+pub unsafe fn bfly2(f: &mut [Cpx], n: usize) {
+    let p = f.as_mut_ptr();
+    let tw = _mm256_set1_ps(0.7071067812f32);
+    for g in 0..n {
+        let a = ld(p.add(8 * g));
+        let b = ld(p.add(8 * g + 4));
+        let s = swap(b);
+        let q = _mm256_mul_ps(_mm256_add_ps(b, negodd(s)), tw);
+        let r = _mm256_mul_ps(negodd(_mm256_addsub_ps(s, b)), tw);
+        let ns = negodd(s);
+        let mut t = _mm256_blend_ps(b, q, 0b0000_1100);
+        t = _mm256_blend_ps(t, ns, 0b0011_0000);
+        t = _mm256_blend_ps(t, r, 0b1100_0000);
+        st(p.add(8 * g + 4), _mm256_sub_ps(a, t));
+        st(p.add(8 * g), _mm256_add_ps(a, t));
+    }
+}
+
+#[target_feature(enable = "avx2")]
+pub unsafe fn bfly4(f: &mut [Cpx], fstride: usize, m: usize, n: usize, mm: usize) {
+    let tws = plans().get((4, fstride, m));
+    let p = f.as_mut_ptr();
+    for i in 0..n {
+        let base = p.add(i * mm);
+        let mut j = 0;
+        while j < m {
+            let o = base.add(j);
+            let (r1, i1) = twl(&tws[0], j);
+            let (r2, i2) = twl(&tws[1], j);
+            let (r3, i3) = twl(&tws[2], j);
+            let f0 = ld(o);
+            let s0 = cmul(ld(o.add(m)), r1, i1);
+            let s1 = cmul(ld(o.add(2 * m)), r2, i2);
+            let s2 = cmul(ld(o.add(3 * m)), r3, i3);
+            let s5 = _mm256_sub_ps(f0, s1);
+            let f0 = _mm256_add_ps(f0, s1);
+            let s3 = _mm256_add_ps(s0, s2);
+            let s4 = _mm256_sub_ps(s0, s2);
+            st(o.add(2 * m), _mm256_sub_ps(f0, s3));
+            st(o, _mm256_add_ps(f0, s3));
+            let s4s = swap(s4);
+            st(o.add(m), _mm256_add_ps(s5, negodd(s4s)));
+            st(o.add(3 * m), _mm256_addsub_ps(s5, s4s));
+            j += 4;
+        }
+    }
+}
+
+#[target_feature(enable = "avx2")]
+pub unsafe fn bfly3(f: &mut [Cpx], fstride: usize, m: usize, n: usize, mm: usize) {
+    let tws = plans().get((3, fstride, m));
+    let epi3 = _mm256_set1_ps(TWIDDLE_IM[fstride * m]);
+    let half = _mm256_set1_ps(0.5f32);
+    let p = f.as_mut_ptr();
+    for i in 0..n {
+        let base = p.add(i * mm);
+        let mut j = 0;
+        while j < m {
+            let o = base.add(j);
+            let (r1, i1) = twl(&tws[0], j);
+            let (r2, i2) = twl(&tws[1], j);
+            let f0 = ld(o);
+            let s1 = cmul(ld(o.add(m)), r1, i1);
+            let s2 = cmul(ld(o.add(2 * m)), r2, i2);
+            let s3 = _mm256_add_ps(s1, s2);
+            let s0 = _mm256_mul_ps(_mm256_sub_ps(s1, s2), epi3);
+            let fm = _mm256_sub_ps(f0, _mm256_mul_ps(s3, half));
+            st(o, _mm256_add_ps(f0, s3));
+            let s0s = swap(s0);
+            st(o.add(2 * m), _mm256_add_ps(fm, negodd(s0s)));
+            st(o.add(m), _mm256_addsub_ps(fm, s0s));
+            j += 4;
+        }
+    }
+}
+
+#[target_feature(enable = "avx2")]
+pub unsafe fn bfly5(f: &mut [Cpx], fstride: usize, m: usize, n: usize, mm: usize) {
+    let tws = plans().get((5, fstride, m));
+    let yar = _mm256_set1_ps(TWIDDLE_RE[fstride * m]);
+    let yai = _mm256_set1_ps(TWIDDLE_IM[fstride * m]);
+    let ybr = _mm256_set1_ps(TWIDDLE_RE[fstride * 2 * m]);
+    let ybi = _mm256_set1_ps(TWIDDLE_IM[fstride * 2 * m]);
+    let p = f.as_mut_ptr();
+    for i in 0..n {
+        let base = p.add(i * mm);
+        let mut u = 0;
+        while u < m {
+            let o = base.add(u);
+            let (r1, i1) = twl(&tws[0], u);
+            let (r2, i2) = twl(&tws[1], u);
+            let (r3, i3) = twl(&tws[2], u);
+            let (r4, i4) = twl(&tws[3], u);
+            let s0 = ld(o);
+            let s1 = cmul(ld(o.add(m)), r1, i1);
+            let s2 = cmul(ld(o.add(2 * m)), r2, i2);
+            let s3 = cmul(ld(o.add(3 * m)), r3, i3);
+            let s4 = cmul(ld(o.add(4 * m)), r4, i4);
+            let s7 = _mm256_add_ps(s1, s4);
+            let s10 = _mm256_sub_ps(s1, s4);
+            let s8 = _mm256_add_ps(s2, s3);
+            let s9 = _mm256_sub_ps(s2, s3);
+            st(o, _mm256_add_ps(s0, _mm256_add_ps(s7, s8)));
+            let s5 = _mm256_add_ps(s0, _mm256_add_ps(_mm256_mul_ps(s7, yar), _mm256_mul_ps(s8, ybr)));
+            let t = _mm256_add_ps(_mm256_mul_ps(s10, yai), _mm256_mul_ps(s9, ybi));
+            let s6 = negodd(swap(t));
+            st(o.add(m), _mm256_sub_ps(s5, s6));
+            st(o.add(4 * m), _mm256_add_ps(s5, s6));
+            let s11 = _mm256_add_ps(s0, _mm256_add_ps(_mm256_mul_ps(s7, ybr), _mm256_mul_ps(s8, yar)));
+            let uu = _mm256_sub_ps(_mm256_mul_ps(s9, yai), _mm256_mul_ps(s10, ybi));
+            let s12 = negodd(swap(uu));
+            st(o.add(2 * m), _mm256_add_ps(s11, s12));
+            st(o.add(3 * m), _mm256_sub_ps(s11, s12));
+            u += 4;
+        }
+    }
+}
+
+/// Deinterleaves 8 (even, odd) pairs starting at `p` into (evens, odds),
+/// lanes in ascending pair order.
+#[inline(always)]
+unsafe fn deint(p: *const f32) -> (__m256, __m256) {
+    let a = _mm256_loadu_ps(p);
+    let b = _mm256_loadu_ps(p.add(8));
+    let e = _mm256_shuffle_ps(a, b, 0x88);
+    let o = _mm256_shuffle_ps(a, b, 0xDD);
+    let fix = |v: __m256| _mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(v), 0xD8));
+    (fix(e), fix(o))
+}
+
+/// Inverse of `deint`: interleaves (evens, odds) into 16 floats at `p`.
+#[inline(always)]
+unsafe fn interleave_store(p: *mut f32, e: __m256, o: __m256) {
+    let lo = _mm256_unpacklo_ps(e, o); // pairs 0,1 | 4,5
+    let hi = _mm256_unpackhi_ps(e, o); // pairs 2,3 | 6,7
+    _mm256_storeu_ps(p, _mm256_permute2f128_ps(lo, hi, 0x20));
+    _mm256_storeu_ps(p.add(8), _mm256_permute2f128_ps(lo, hi, 0x31));
+}
+
+#[inline(always)]
+unsafe fn reverse8(v: __m256) -> __m256 {
+    _mm256_permutevar8x32_ps(v, _mm256_setr_epi32(7, 6, 5, 4, 3, 2, 1, 0))
+}
+
+/// MDCT pre-rotation with bit-reversed stores; returns how many of the n4
+/// iterations were done (the caller finishes the rest in scalar code).
+#[target_feature(enable = "avx2")]
+pub unsafe fn mdct_pre_rotate(input: &[f32], in_off: usize, stride: usize, trig: &[f32], bitrev: &[i16], yp: &mut [f32], n2: usize, n4: usize) -> usize {
+    let inp = input.as_ptr().add(in_off);
+    let y = yp.as_mut_ptr();
+    let s = stride as i32;
+    let step1 = _mm256_setr_epi32(0, 2 * s, 4 * s, 6 * s, 8 * s, 10 * s, 12 * s, 14 * s);
+    let mut i = 0;
+    while i + 8 <= n4 {
+        let b1 = (2 * stride * i) as i32;
+        let b2 = (stride * (n2 - 1)) as i32 - b1;
+        let x1 = _mm256_i32gather_ps::<4>(inp, _mm256_add_epi32(_mm256_set1_epi32(b1), step1));
+        let x2 = _mm256_i32gather_ps::<4>(inp, _mm256_sub_epi32(_mm256_set1_epi32(b2), step1));
+        let (t0, t1) = deint(trig.as_ptr().add(2 * i));
+        let yr = _mm256_add_ps(_mm256_mul_ps(x2, t1), _mm256_mul_ps(x1, t0));
+        let yi = _mm256_sub_ps(_mm256_mul_ps(x1, t1), _mm256_mul_ps(x2, t0));
+        let lo = _mm256_unpacklo_ps(yi, yr);
+        let hi = _mm256_unpackhi_ps(yi, yr);
+        let q = [
+            _mm256_castps256_ps128(lo),
+            _mm256_castps256_ps128(hi),
+            _mm256_extractf128_ps(lo, 1),
+            _mm256_extractf128_ps(hi, 1),
+        ];
+        for (k, v) in q.iter().enumerate() {
+            let r0 = bitrev[i + 2 * k] as usize;
+            let r1 = bitrev[i + 2 * k + 1] as usize;
+            _mm_storel_pd(y.add(2 * r0) as *mut f64, _mm_castps_pd(*v));
+            _mm_storeh_pd(y.add(2 * r1) as *mut f64, _mm_castps_pd(*v));
+        }
+        i += 8;
+    }
+    i
+}
+
+/// MDCT post-rotation from both ends; returns iterations done.
+#[target_feature(enable = "avx2")]
+pub unsafe fn mdct_post_rotate(yp: &mut [f32], trig: &[f32], n2: usize, n4: usize) -> usize {
+    let y = yp.as_mut_ptr();
+    let t = trig.as_ptr();
+    let iters = (n4 + 1) >> 1;
+    let mut i = 0;
+    // Front and back blocks stay disjoint while i + 8 <= n4 / 2.
+    let _ = iters;
+    while i + 8 <= n4 / 2 {
+        let f = y.add(2 * i);
+        let b = y.add(n2 - 16 - 2 * i);
+        let (im0, re0) = deint(f);
+        let (t0, t1) = deint(t.add(2 * i));
+        let (im1, re1) = deint(b);
+        let (u0, u1) = deint(t.add(n2 - 16 - 2 * i));
+        let yr0 = _mm256_add_ps(_mm256_mul_ps(re0, t1), _mm256_mul_ps(im0, t0));
+        let yi0 = _mm256_sub_ps(_mm256_mul_ps(re0, t0), _mm256_mul_ps(im0, t1));
+        let yr1 = _mm256_add_ps(_mm256_mul_ps(re1, u1), _mm256_mul_ps(im1, u0));
+        let yi1 = _mm256_sub_ps(_mm256_mul_ps(re1, u0), _mm256_mul_ps(im1, u1));
+        interleave_store(f, yr0, reverse8(yi1));
+        interleave_store(b, yr1, reverse8(yi0));
+        i += 8;
+    }
+    i
+}
+
+/// TDAC mirror over the first `overlap` samples; returns iterations done.
+#[target_feature(enable = "avx2")]
+pub unsafe fn mdct_mirror(out: &mut [f32], window: &[f32], overlap: usize) -> usize {
+    let o = out.as_mut_ptr();
+    let w = window.as_ptr();
+    let mut i = 0;
+    while i + 8 <= overlap / 2 {
+        let x2 = _mm256_loadu_ps(o.add(i));
+        let x1 = reverse8(_mm256_loadu_ps(o.add(overlap - 8 - i)));
+        let wp1 = _mm256_loadu_ps(w.add(i));
+        let wp2 = reverse8(_mm256_loadu_ps(w.add(overlap - 8 - i)));
+        let a = _mm256_sub_ps(_mm256_mul_ps(x2, wp2), _mm256_mul_ps(x1, wp1));
+        let b = _mm256_add_ps(_mm256_mul_ps(x2, wp1), _mm256_mul_ps(x1, wp2));
+        _mm256_storeu_ps(o.add(i), a);
+        _mm256_storeu_ps(o.add(overlap - 8 - i), reverse8(b));
+        i += 8;
+    }
+    i
+}

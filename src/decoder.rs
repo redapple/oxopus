@@ -28,6 +28,11 @@ pub struct CeltDecoder {
     pf_tapset: usize,
     pf_tapset_old: usize,
     disable_inv: bool,
+    // Per-frame scratch, kept to avoid allocation (contents need no reset:
+    // libopus leaves these buffers uninitialised too).
+    x: Vec<f32>,
+    freq: Vec<f32>,
+    norm: Vec<f32>,
 }
 
 #[derive(Debug)]
@@ -60,6 +65,9 @@ impl CeltDecoder {
             pf_tapset: 0,
             pf_tapset_old: 0,
             disable_inv: false,
+            x: vec![0.0; 2 * 960],
+            freq: vec![0.0; 960],
+            norm: vec![0.0; 2 * 8 * 78],
         }
     }
 
@@ -79,14 +87,18 @@ impl CeltDecoder {
         let mut total = 0;
         for fr in frames {
             let n = toc.frame_size;
-            let base = out.len();
-            out.resize(base + 2 * n, 0.0);
+            out.reserve(2 * n);
             if fr.len() <= 1 {
                 // Lost frame: libopus would run PLC; we output silence.
+                out.resize(out.len() + 2 * n, 0.0);
                 total += n;
                 continue;
             }
-            self.decode_frame(fr, toc.lm(), c, toc.end_band, &mut out[base..])?;
+            let base = out.len();
+            // SAFETY: decode_frame writes all 2*n samples before we extend the length.
+            let spare = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().add(base), 2 * n) };
+            self.decode_frame(fr, toc.lm(), c, toc.end_band, spare)?;
+            unsafe { out.set_len(base + 2 * n) };
             total += n;
         }
         Ok(total)
@@ -181,7 +193,8 @@ impl CeltDecoder {
         }
 
         let nn = m * EBANDS[NB_EBANDS] as usize;
-        let mut x = vec![0f32; c * nn];
+        let mut x = std::mem::take(&mut self.x);
+        let mut norm = std::mem::take(&mut self.norm);
         let mut collapse_masks = [0u8; 2 * NB_EBANDS];
         quant_all_bands(
             start,
@@ -202,7 +215,9 @@ impl CeltDecoder {
             alloc.coded_bands,
             &mut self.rng,
             self.disable_inv,
+            &mut norm,
         );
+        self.norm = norm;
         let anti_collapse_on = anti_collapse_rsv > 0 && dec.bits(1) != 0;
 
         // unquant_energy_finalise
@@ -253,7 +268,7 @@ impl CeltDecoder {
         } else {
             (1, n, 3 - lm)
         };
-        let mut freq = vec![0f32; n];
+        let mut freq = std::mem::take(&mut self.freq);
         if c == 1 {
             // Mono stream to two channels: both IMDCTs read the same spectrum.
             denormalise_bands(&x, &mut freq, &self.old_band_e, start, end, m, silence);
@@ -290,6 +305,9 @@ impl CeltDecoder {
                 }
             }
         }
+
+        self.freq = freq;
+        self.x = x;
 
         // Postfilter
         for ch in 0..cc {

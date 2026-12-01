@@ -248,18 +248,39 @@ fn fft_impl(st: &FftState, fout: &mut [Cpx]) {
         }
     }
     m = st.factors[2 * l - 1] as usize;
+    #[cfg(target_arch = "x86_64")]
+    let simd = crate::fft_avx2::available();
+    #[cfg(not(target_arch = "x86_64"))]
+    let simd = false;
     for i in (0..l).rev() {
-        let m2 = if i != 0 {
-            st.factors[2 * i - 1] as usize
+        let m2 = if i != 0 { st.factors[2 * i - 1] as usize } else { 1 };
+        let fs = fstride[i] << shift;
+        if simd {
+            #[cfg(target_arch = "x86_64")]
+            unsafe {
+                use crate::fft_avx2 as v;
+                match st.factors[2 * i] {
+                    2 => v::bfly2(fout, fstride[i]),
+                    4 if m == 1 => {
+                        let done = v::bfly4_m1(fout, fstride[i]);
+                        if done < fstride[i] {
+                            bfly4(&mut fout[4 * done..], fs, 1, fstride[i] - done, m2);
+                        }
+                    }
+                    4 => v::bfly4(fout, fs, m, fstride[i], m2),
+                    3 => v::bfly3(fout, fs, m, fstride[i], m2),
+                    5 => v::bfly5(fout, fs, m, fstride[i], m2),
+                    _ => unreachable!(),
+                }
+            }
         } else {
-            1
-        };
-        match st.factors[2 * i] {
-            2 => bfly2(fout, fstride[i]),
-            4 => bfly4(fout, fstride[i] << shift, m, fstride[i], m2),
-            3 => bfly3(fout, fstride[i] << shift, m, fstride[i], m2),
-            5 => bfly5(fout, fstride[i] << shift, m, fstride[i], m2),
-            _ => unreachable!(),
+            match st.factors[2 * i] {
+                2 => bfly2(fout, fstride[i]),
+                4 => bfly4(fout, fs, m, fstride[i], m2),
+                3 => bfly3(fout, fs, m, fstride[i], m2),
+                5 => bfly5(fout, fs, m, fstride[i], m2),
+                _ => unreachable!(),
+            }
         }
         m = m2;
     }
@@ -283,9 +304,15 @@ pub fn mdct_backward(input: &[f32], in_off: usize, out: &mut [f32], shift: usize
     let half = overlap >> 1;
     {
         let yp = &mut out[half..half + n2];
-        let mut xp1 = in_off;
-        let mut xp2 = in_off + stride * (n2 - 1);
-        for i in 0..n4 {
+        #[allow(unused_mut)]
+        let mut start = 0usize;
+        #[cfg(target_arch = "x86_64")]
+        if crate::fft_avx2::available() {
+            start = unsafe { crate::fft_avx2::mdct_pre_rotate(input, in_off, stride, trig, st.bitrev, yp, n2, n4) };
+        }
+        let mut xp1 = in_off + 2 * stride * start;
+        let mut xp2 = in_off + stride * (n2 - 1) - 2 * stride * start;
+        for i in start..n4 {
             let rev = st.bitrev[i] as usize;
             let x1 = input[xp1];
             let x2 = input[xp2];
@@ -305,9 +332,15 @@ pub fn mdct_backward(input: &[f32], in_off: usize, out: &mut [f32], shift: usize
     }
     {
         let yp = &mut out[half..half + n2];
-        let mut p0 = 0usize;
-        let mut p1 = n2 - 2;
-        for i in 0..(n4 + 1) >> 1 {
+        #[allow(unused_mut)]
+        let mut start = 0usize;
+        #[cfg(target_arch = "x86_64")]
+        if crate::fft_avx2::available() {
+            start = unsafe { crate::fft_avx2::mdct_post_rotate(yp, trig, n2, n4) };
+        }
+        let mut p0 = 2 * start;
+        let mut p1 = n2 - 2 - 2 * start;
+        for i in start..(n4 + 1) >> 1 {
             let re = yp[p0 + 1];
             let im = yp[p0];
             let t0 = trig[2 * i];
@@ -329,9 +362,15 @@ pub fn mdct_backward(input: &[f32], in_off: usize, out: &mut [f32], shift: usize
         }
     }
     {
-        let mut xp1 = overlap - 1;
-        let mut yp1 = 0usize;
-        for i in 0..overlap / 2 {
+        #[allow(unused_mut)]
+        let mut start = 0usize;
+        #[cfg(target_arch = "x86_64")]
+        if crate::fft_avx2::available() {
+            start = unsafe { crate::fft_avx2::mdct_mirror(out, &WINDOW, overlap) };
+        }
+        let mut xp1 = overlap - 1 - start;
+        let mut yp1 = start;
+        for i in start..overlap / 2 {
             let wp1 = WINDOW[i];
             let wp2 = WINDOW[overlap - 1 - i];
             let x1 = out[xp1];
