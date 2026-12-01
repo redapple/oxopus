@@ -28,8 +28,9 @@ Best of 10, interleaved runs, Xeon @ 2.3 GHz (shared machine, ±3%):
 
 | decoder | time | × realtime | bit-exact with libopus |
 |---|---|---|---|
+| **celtdec, AVX2, fast mode (`set_fast(true)`)** | **~371 ms** | **~1080×** | no (≈140 dB SNR, ≤ 1 LSB at 16 bit) |
 | FFmpeg native (libavcodec master) | ~381 ms | ~1050× | no (≈53 dB SNR) |
-| **celtdec, AVX2** | ~398–403 ms | ~1000× | **yes** |
+| **celtdec, AVX2 (default)** | ~398–403 ms | ~1000× | **yes** |
 | libopus + redapple AVX2 series | ~416–418 ms | ~960× | yes (vs its own scalar) |
 | celtdec, scalar (`CELTDEC_NO_SIMD=1`) | ~501 ms | ~800× | yes |
 | libopus pure C | ~519–527 ms | ~765× | reference |
@@ -42,9 +43,14 @@ postfilter, spreading rotations with stride ≥ 4, band scaling.
 What remains is mostly serial by construction: CWRS pulse decoding
 (each dimension depends on the previous one), the stride-1 spreading
 rotation and the de-emphasis IIR. Together they are ~40% of the cycles.
-A non-bit-exact "fast mode" that evaluates the two float recurrences as
-blocked parallel scans was tried; it gained ~1% (out-of-order execution
-already hides most of their latency) and was dropped.
+Evaluating those two recurrences as blocked parallel scans was tried first
+and gained only ~1%; FMA (below) is what pays off.
+
+**Fast mode** (`CeltDecoder::set_fast(true)`, needs AVX2 + FMA) drops
+bit-exactness the way FFmpeg does: the spreading rotation and de-emphasis
+recurrences use fused multiply-adds, halving their per-step latency. That is
+~10% faster than exact mode and faster than FFmpeg, at ~140 dB SNR against
+libopus (FFmpeg's decoder: ~53 dB). `cargo test` checks it stays > 120 dB.
 
 CWRS pulse decoding was also tried in a branch-free form (the codebook-size
 table is monotonic, so each magnitude search becomes an AVX2 compare +

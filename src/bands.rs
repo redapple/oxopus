@@ -28,6 +28,7 @@ struct Ctx<'a, 'b> {
     disable_inv: bool,
     iy: [i32; 176],
     tmp: [f32; 176],
+    fast: bool,
 }
 
 struct Split {
@@ -283,6 +284,7 @@ unsafe fn quant_partition(
                 ctx.dec,
                 gain,
                 &mut ctx.iy,
+                ctx.fast,
             );
         } else {
             let cm_mask = ((1u64 << bb) - 1) as u32;
@@ -669,6 +671,7 @@ pub fn quant_all_bands(
     seed: &mut u32,
     disable_inv: bool,
     norm_buf: &mut [f32],
+    fast: bool,
 ) {
     let m = 1i32 << lm;
     let nn = (m * eb(NB_EBANDS)) as usize;
@@ -686,6 +689,7 @@ pub fn quant_all_bands(
         disable_inv,
         iy: [0; 176],
         tmp: [0.0; 176],
+        fast,
     };
     unsafe {
         let x_ = x.as_mut_ptr();

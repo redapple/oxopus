@@ -21,6 +21,7 @@ fn main() {
         ogg::parse(&data).expect("ogg").packets
     };
     let mut dec = CeltDecoder::new();
+    dec.set_fast(args.iter().any(|a| a == "--fast"));
     let mut pcm = Vec::with_capacity(packets.len() * 1920);
     for p in &packets {
         let before = pcm.len();

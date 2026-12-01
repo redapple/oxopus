@@ -585,3 +585,61 @@ pub unsafe fn rot_backward4(x: &mut [f32], top: usize, stride: usize, c: f32, s:
     }
     hi
 }
+
+// ---------------------------------------------------------------------------
+// Fast mode (not bit-exact): FMA on the two serial recurrences, which halves
+// their per-step latency (one fused multiply-add instead of mul + add).
+
+pub fn fma_available() -> bool {
+    static A: OnceLock<bool> = OnceLock::new();
+    *A.get_or_init(|| available() && std::arch::is_x86_feature_detected!("fma"))
+}
+
+/// Stride-1 `exp_rotation1` with the recurrence variable fused.
+#[target_feature(enable = "avx2,fma")]
+pub unsafe fn rot1_fma(x: &mut [f32], len: usize, c: f32, s: f32) {
+    let ms = -s;
+    let p = x.as_mut_ptr();
+    // Forward: chain through x[i+1] = c*x[i+1] + s*x[i].
+    let mut x1 = *p;
+    for i in 0..len - 1 {
+        let x2 = *p.add(i + 1);
+        let y = s.mul_add(x1, c * x2);
+        *p.add(i) = c.mul_add(x1, ms * x2);
+        x1 = y;
+    }
+    *p.add(len - 1) = x1;
+    if len < 3 {
+        return;
+    }
+    // Backward: chain through x[i] = c*x[i] - s*x[i+1].
+    let mut x2 = *p.add(len - 2);
+    for i in (0..=len - 3).rev() {
+        let x1 = *p.add(i);
+        *p.add(i + 1) = c.mul_add(x2, s * x1);
+        x2 = ms.mul_add(x2, c * x1);
+    }
+    *p = x2;
+}
+
+/// Stereo de-emphasis with t_j = fma(coef, t_{j-1}, x_j + tiny).
+#[target_feature(enable = "avx2,fma")]
+pub unsafe fn deemph_fma(
+    x0: &[f32],
+    x1: &[f32],
+    pcm: &mut [f32],
+    coef: f32,
+    mem: [f32; 2],
+) -> [f32; 2] {
+    let n = x0.len();
+    // mem holds coef * t_prev; recover t_prev for the fused form.
+    let (mut t0, mut t1) = (mem[0] / coef, mem[1] / coef);
+    let scale = 1.0f32 / 32768.0;
+    for j in 0..n {
+        t0 = coef.mul_add(t0, *x0.get_unchecked(j) + 1e-30f32);
+        t1 = coef.mul_add(t1, *x1.get_unchecked(j) + 1e-30f32);
+        *pcm.get_unchecked_mut(2 * j) = scale * t0;
+        *pcm.get_unchecked_mut(2 * j + 1) = scale * t1;
+    }
+    [coef * t0, coef * t1]
+}

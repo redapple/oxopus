@@ -11,6 +11,7 @@ fn main() {
     let mut samples = 0;
     for _ in 0..reps {
         let mut dec = CeltDecoder::new();
+        dec.set_fast(std::env::var_os("CELTDEC_FAST").is_some());
         pcm.clear();
         let t = Instant::now();
         for p in &pk {

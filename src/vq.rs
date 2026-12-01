@@ -185,7 +185,16 @@ fn rotation_coefs(len: i32, fk: i32) -> (f32, f32) {
 }
 
 /// Spreading rotation (`exp_rotation`), decoder direction only needs dir = -1.
-pub fn exp_rotation(x: &mut [f32], len: usize, dir: i32, stride: usize, k: usize, spread: usize) {
+#[allow(clippy::too_many_arguments)]
+pub fn exp_rotation(
+    x: &mut [f32],
+    len: usize,
+    dir: i32,
+    stride: usize,
+    k: usize,
+    spread: usize,
+    fast: bool,
+) {
     const SPREAD_FACTOR: [i32; 3] = [15, 10, 5];
     if 2 * k >= len || spread == 0 {
         return;
@@ -205,6 +214,11 @@ pub fn exp_rotation(x: &mut [f32], len: usize, dir: i32, stride: usize, k: usize
         if dir < 0 {
             if stride2 != 0 {
                 exp_rotation1(xs, l, stride2, s, c);
+            }
+            #[cfg(target_arch = "x86_64")]
+            if fast && l >= 2 && crate::fft_avx2::fma_available() {
+                unsafe { crate::fft_avx2::rot1_fma(xs, l, c, s) };
+                continue;
             }
             exp_rotation1(xs, l, 1, c, s);
         } else {
@@ -228,6 +242,7 @@ pub fn alg_unquant(
     dec: &mut RangeDecoder,
     gain: f32,
     iy: &mut [i32; 176],
+    fast: bool,
 ) -> u32 {
     debug_assert!(k > 0 && n > 1);
     let iy = &mut iy[..n];
@@ -236,7 +251,7 @@ pub fn alg_unquant(
     for i in 0..n {
         x[i] = iy[i] as f32 * g;
     }
-    exp_rotation(x, n, -1, b, k, spread);
+    exp_rotation(x, n, -1, b, k, spread, fast);
     if b <= 1 {
         return 1;
     }

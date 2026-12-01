@@ -30,6 +30,7 @@ pub struct CeltDecoder {
     disable_inv: bool,
     // Per-frame scratch, kept to avoid allocation (contents need no reset:
     // libopus leaves these buffers uninitialised too).
+    fast: bool,
     x: Vec<f32>,
     freq: Vec<f32>,
     norm: Vec<f32>,
@@ -65,10 +66,18 @@ impl CeltDecoder {
             pf_tapset: 0,
             pf_tapset_old: 0,
             disable_inv: false,
+            fast: false,
             x: vec![0.0; 2 * 960],
             freq: vec![0.0; 960],
             norm: vec![0.0; 2 * 8 * 78],
         }
+    }
+
+    /// Fast mode: fused multiply-add on the two serial recurrences (spreading
+    /// rotation and de-emphasis), like FFmpeg. Output is no longer bit-exact
+    /// with libopus. Needs AVX2 + FMA; ignored otherwise.
+    pub fn set_fast(&mut self, on: bool) {
+        self.fast = on;
     }
 
     /// Final range coder state of the last frame (`OPUS_GET_FINAL_RANGE`).
@@ -217,6 +226,7 @@ impl CeltDecoder {
             &mut self.rng,
             self.disable_inv,
             &mut norm,
+            self.fast,
         );
         self.norm = norm;
         let anti_collapse_on = anti_collapse_rsv > 0 && dec.bits(1) != 0;
@@ -383,6 +393,16 @@ impl CeltDecoder {
             &self.decode_mem[0][out_off..out_off + n],
             &self.decode_mem[1][out_off..out_off + n],
         );
+        #[cfg(target_arch = "x86_64")]
+        if self.fast && crate::fft_avx2::fma_available() {
+            self.preemph_mem = unsafe {
+                crate::fft_avx2::deemph_fma(x0, x1, &mut pcm[..2 * n], coef0, self.preemph_mem)
+            };
+            if dec.tell() > 8 * len {
+                return Err(DecodeError::Corrupt);
+            }
+            return Ok(());
+        }
         let (mut m0, mut m1) = (self.preemph_mem[0], self.preemph_mem[1]);
         for j in 0..n {
             let t0 = x0[j] + 1e-30f32 + m0;
