@@ -17,5 +17,7 @@ pub mod packet;
 pub mod pvq_table;
 pub mod range;
 pub mod rate;
+pub mod silk;
+pub mod silk_tables;
 pub mod tables;
 pub mod vq;

@@ -23,7 +23,7 @@ fn main() {
     let mut dec = CeltDecoder::new();
     dec.set_fast(args.iter().any(|a| a == "--fast"));
     let mut pcm = Vec::with_capacity(packets.len() * 1920);
-    for p in &packets {
+    for (idx, p) in packets.iter().enumerate() {
         let before = pcm.len();
         if let Err(e) = dec.decode_packet(p, &mut pcm) {
             // Match the harness: a failed packet becomes silence.
@@ -32,7 +32,7 @@ fn main() {
                 pcm.resize(before + 2 * toc.frame_size * frames.len(), 0.0);
             }
             if std::env::var_os("VERBOSE").is_some() {
-                eprintln!("decode error: {e:?}");
+                eprintln!("pkt {idx}: decode error: {e:?}");
             }
         }
     }

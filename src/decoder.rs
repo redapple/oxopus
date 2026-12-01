@@ -8,6 +8,7 @@ use crate::modes::{PREEMPH, WINDOW};
 use crate::packet::{self, Mode};
 use crate::range::RangeDecoder;
 use crate::rate::{compute_allocation, init_caps};
+use crate::silk::SilkDecoder;
 use crate::tables::*;
 
 const DECODE_BUFFER_SIZE: usize = 2048;
@@ -34,11 +35,17 @@ pub struct CeltDecoder {
     x: Vec<f32>,
     freq: Vec<f32>,
     norm: Vec<f32>,
+    // SILK-only (mono) support, allocated on first use.
+    silk: Option<Box<SilkDecoder>>,
+    prev_mode: Option<Mode>,
+    prev_redundancy: bool,
+    prev_mode_was_silk: bool,
 }
 
 #[derive(Debug)]
 pub enum DecodeError {
     NotCelt(u8),
+    Unsupported(&'static str),
     Packet(String),
     Corrupt,
 }
@@ -70,6 +77,10 @@ impl CeltDecoder {
             x: vec![0.0; 2 * 960],
             freq: vec![0.0; 960],
             norm: vec![0.0; 2 * 8 * 78],
+            silk: None,
+            prev_mode: None,
+            prev_redundancy: false,
+            prev_mode_was_silk: false,
         }
     }
 
@@ -89,9 +100,16 @@ impl CeltDecoder {
     /// to `out`. Returns the number of samples per channel.
     pub fn decode_packet(&mut self, pkt: &[u8], out: &mut Vec<f32>) -> Result<usize, DecodeError> {
         let (toc, frames) = packet::split(pkt).map_err(DecodeError::Packet)?;
+        if toc.mode == Mode::Silk {
+            return self.decode_silk_packet(&toc, &frames, out);
+        }
         if toc.mode != Mode::Celt {
             return Err(DecodeError::NotCelt(toc.config));
         }
+        if self.prev_mode == Some(Mode::Silk) {
+            return Err(DecodeError::Unsupported("SILK -> CELT transition"));
+        }
+        self.prev_mode = Some(Mode::Celt);
         let c = if toc.stereo { 2 } else { 1 };
         let mut total = 0;
         for fr in frames {
@@ -112,6 +130,121 @@ impl CeltDecoder {
             total += n;
         }
         Ok(total)
+    }
+
+    /// SILK-only, mono packets (TOC configs 0-11).
+    fn decode_silk_packet(
+        &mut self,
+        toc: &packet::Toc,
+        frames: &[&[u8]],
+        out: &mut Vec<f32>,
+    ) -> Result<usize, DecodeError> {
+        if toc.stereo {
+            return Err(DecodeError::Unsupported("stereo SILK"));
+        }
+        if self.prev_mode == Some(Mode::Celt) {
+            return Err(DecodeError::Unsupported("CELT -> SILK transition"));
+        }
+        self.prev_mode = Some(Mode::Silk);
+        let fs_khz = [8, 12, 16][(toc.config >> 2) as usize];
+        let payload_ms = toc.frame_size / 48;
+        let end_band = if fs_khz == 8 { 13 } else { 17 };
+        let mut silk = self.silk.take().unwrap_or_else(|| Box::new(SilkDecoder::new()));
+        let mut total = 0;
+        let mut result = Ok(());
+        for fr in frames {
+            if fr.len() <= 1 {
+                // Lost/DTX frame: libopus would run PLC; we output silence.
+                out.resize(out.len() + 2 * toc.frame_size, 0.0);
+                total += toc.frame_size;
+                continue;
+            }
+            let base = out.len();
+            match silk.decode_frame_payload(fr, fs_khz, payload_ms, out) {
+                Err(e) => {
+                    out.truncate(base);
+                    result = Err(match e {
+                        crate::silk::SilkError::Unsupported(m) => DecodeError::Unsupported(m),
+                        crate::silk::SilkError::Corrupt => DecodeError::Corrupt,
+                    });
+                    break;
+                }
+                Ok(red) => {
+                    let n = toc.frame_size;
+                    let mut redundancy = false;
+                    let mut celt_to_silk = false;
+                    if let Some(r) = red {
+                        redundancy = true;
+                        celt_to_silk = r.celt_to_silk;
+                        self.apply_redundancy(&fr[r.offset..], end_band, celt_to_silk, &mut out[base..base + 2 * n]);
+                    }
+                    self.prev_redundancy = redundancy && !celt_to_silk;
+                    self.prev_mode_was_silk = true;
+                }
+            }
+            total += toc.frame_size;
+        }
+        self.silk = Some(silk);
+        result?;
+        Ok(total)
+    }
+
+    /// Mixes the 5 ms CELT redundancy frame into a SILK frame of interleaved
+    /// stereo `pcm`, like opus_decode_frame() does around the SILK output.
+    fn apply_redundancy(&mut self, data: &[u8], end_band: usize, celt_to_silk: bool, pcm: &mut [f32]) {
+        const F5: usize = 240;
+        const F2_5: usize = 120;
+        let n = pcm.len() / 2;
+        let mut red = [0.0f32; 2 * F5];
+        if celt_to_silk {
+            // libopus decodes it always but only uses the audio when the
+            // previous frame was not plain SILK (stream start) or itself
+            // carried a SILK->CELT redundancy frame.
+            if self.prev_mode_was_silk && !self.prev_redundancy {
+                return;
+            }
+            if self.decode_frame(data, 1, 1, end_band, &mut red).is_err() {
+                return;
+            }
+            pcm[..2 * F2_5].copy_from_slice(&red[..2 * F2_5]);
+            for i in 0..F2_5 {
+                let w = WINDOW[i] * WINDOW[i];
+                for c in 0..2 {
+                    let k = 2 * (F2_5 + i) + c;
+                    pcm[k] = w * pcm[k] + (1.0 - w) * red[k];
+                }
+            }
+        } else {
+            self.reset_state();
+            if self.decode_frame(data, 1, 1, end_band, &mut red).is_err() {
+                return;
+            }
+            for i in 0..F2_5 {
+                let w = WINDOW[i] * WINDOW[i];
+                for c in 0..2 {
+                    let k = 2 * (n - F2_5 + i) + c;
+                    pcm[k] = w * red[2 * (F2_5 + i) + c] + (1.0 - w) * pcm[k];
+                }
+            }
+        }
+    }
+
+    /// OPUS_RESET_STATE for the CELT decoder.
+    fn reset_state(&mut self) {
+        for m in &mut self.decode_mem {
+            m.fill(0.0);
+        }
+        self.old_band_e = [0.0; 2 * NB_EBANDS];
+        self.old_log_e = [-28.0; 2 * NB_EBANDS];
+        self.old_log_e2 = [-28.0; 2 * NB_EBANDS];
+        self.preemph_mem = [0.0; 2];
+        self.rng = 0;
+        self.pf_period = 0;
+        self.pf_period_old = 0;
+        self.pf_gain = 0.0;
+        self.pf_gain_old = 0.0;
+        self.pf_tapset = 0;
+        self.pf_tapset_old = 0;
     }
 
     fn decode_frame(

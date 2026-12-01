@@ -5,7 +5,19 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let reps: usize = args.get(2).map(|s| s.parse().unwrap()).unwrap_or(20);
     let data = std::fs::read(&args[1]).unwrap();
-    let pk = ogg::parse(&data).unwrap().packets;
+    let pk: Vec<Vec<u8>> = if args[1].ends_with(".pkts") {
+        // Length-prefixed raw packets (tools/ogg2pkts.py).
+        let mut v = Vec::new();
+        let mut p = 0;
+        while p + 4 <= data.len() {
+            let n = u32::from_le_bytes(data[p..p + 4].try_into().unwrap()) as usize;
+            v.push(data[p + 4..p + 4 + n].to_vec());
+            p += 4 + n;
+        }
+        v
+    } else {
+        ogg::parse(&data).unwrap().packets
+    };
     let mut pcm = Vec::with_capacity(pk.len() * 2 * 960);
     let mut best = f64::MAX;
     let mut samples = 0;

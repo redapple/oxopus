@@ -41,6 +41,46 @@ fn wideband_160k_60ms_code3() {
     check("wb160_60ms.opus", 385920, 0x697c15b8549a515a);
 }
 
+/// Length-prefixed raw packets (u32le length + payload), see tools/ogg2pkts.py.
+fn check_pkts(name: &str, samples: usize, expect: u64) {
+    let data = std::fs::read(format!("{}/tests/data/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let mut dec = CeltDecoder::new();
+    let mut pcm = Vec::new();
+    let mut p = 0;
+    while p + 4 <= data.len() {
+        let n = u32::from_le_bytes(data[p..p + 4].try_into().unwrap()) as usize;
+        dec.decode_packet(&data[p + 4..p + 4 + n], &mut pcm).unwrap();
+        p += 4 + n;
+    }
+    assert_eq!(pcm.len(), samples, "{name}: length");
+    assert_eq!(fnv1a(&pcm), expect, "{name}: output differs from libopus");
+}
+
+/// SILK-only, mono, WB 20 ms, 24 kbps speech (excerpt of a 22.05 kHz recording).
+#[test]
+fn silk_wb_20ms_speech() {
+    check_pkts("silk_wb20_speech.pkts", 480000, 0xd795c3a17b2d07c9);
+}
+
+/// SILK-only NB, 60 ms frames (three 20 ms SILK frames per packet).
+#[test]
+fn silk_nb_60ms_speech() {
+    check_pkts("silk_nb60_speech.pkts", 460800, 0xc4d5514feeb9bfd);
+}
+
+/// SILK-only MB, 10 ms frames (12 kHz internal rate, 120-sample frames).
+#[test]
+fn silk_mb_10ms() {
+    check_pkts("silk_mb10_music.pkts", 384000, 0x46f6b1ebd4dffa55);
+}
+
+/// SILK with in-band FEC (LBRR) and a bandwidth switch, which makes the
+/// encoder attach 5 ms CELT redundancy frames to the packets around it.
+#[test]
+fn silk_fec_and_redundancy() {
+    check_pkts("silk_fec_bwswitch.pkts", 115200, 0x371ea8a4158439ad);
+}
+
 /// Fast mode is not bit-exact, but must stay within a few ulp of libopus:
 /// check it against exact mode (which is libopus-identical) at > 120 dB SNR.
 #[test]

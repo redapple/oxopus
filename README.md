@@ -81,6 +81,27 @@ reason (runs average under two dimensions).
 Measured with `tools/bench_ffmpeg.c`, `tools/bench_libopus.c` and
 `cargo run --release --bin bench`.
 
+## SILK (mono, SILK-only)
+
+`src/silk.rs` is a bit-exact port of the libopus SILK decoder (fixed-point, so
+exactness is straightforward): NB/MB/WB, 10/20/40/60 ms frames, LBRR parsed and
+skipped, and the 5 ms CELT redundancy frames encoders emit around SILK
+bandwidth switches. Output is resampled to 48 kHz exactly as libopus does.
+
+Verified bit-identical to plain-C libopus on 252 generated streams (6 sources x
+NB/MB/WB x bitrates x frame sizes, plus FEC/DTX variants), on the "I Have a
+Dream" speech at several configs, and on ~120k fuzzed packets. Regression
+streams live in `tests/data/silk_*.pkts`.
+
+Speed on 987 s of speech (one core, best of 5): WB 20 ms 613 ms (1611x
+realtime), MB 20 ms 476 ms, NB 60 ms 373 ms; plain-C libopus takes 684 / 502 /
+389 ms. The resampler FIR uses SSE2 `pmaddwd` and the LPC synthesis is unrolled
+per order; both stay exact.
+
+Not implemented: PLC/CNG (frames of 1 byte or less decode to silence where
+libopus conceals), stereo SILK, hybrid, CELT<->SILK mode switches (these
+return `Unsupported`).
+
 ## Layout
 
 - `range.rs`: range decoder; `celt.rs`: frame prefix; `rate.rs`: allocation;
