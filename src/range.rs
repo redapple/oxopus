@@ -87,6 +87,12 @@ impl<'a> RangeDecoder<'a> {
         }
     }
 
+    /// Final range, used as the noise seed of the next frame.
+    #[inline]
+    pub fn rng(&self) -> u32 {
+        self.rng
+    }
+
     /// Number of whole bits consumed so far (`ec_tell`).
     #[inline]
     pub fn tell(&self) -> i32 {
@@ -131,7 +137,11 @@ impl<'a> RangeDecoder<'a> {
     pub fn update(&mut self, fl: u32, fh: u32, ft: u32) {
         let s = self.ext.wrapping_mul(ft - fh);
         self.val = self.val.wrapping_sub(s);
-        self.rng = if fl > 0 { self.ext.wrapping_mul(fh - fl) } else { self.rng - s };
+        self.rng = if fl > 0 {
+            self.ext.wrapping_mul(fh - fl)
+        } else {
+            self.rng - s
+        };
         self.normalize();
     }
 

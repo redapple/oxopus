@@ -1,0 +1,461 @@
+//! CELT frame decoder (`celt_decode_with_ec`, float build, no PLC) and the
+//! Opus-level wrapper for CELT-only streams.
+
+use crate::bands::{anti_collapse, denormalise_bands, quant_all_bands};
+use crate::celt::decode_prefix;
+use crate::mdct::mdct_backward;
+use crate::modes::{PREEMPH, WINDOW};
+use crate::packet::{self, Mode};
+use crate::range::RangeDecoder;
+use crate::rate::{compute_allocation, init_caps};
+use crate::tables::*;
+
+const DECODE_BUFFER_SIZE: usize = 2048;
+const COMBFILTER_MINPERIOD: i32 = 15;
+const MEM: usize = DECODE_BUFFER_SIZE + OVERLAP;
+
+pub struct CeltDecoder {
+    decode_mem: [Vec<f32>; 2],
+    old_band_e: [f32; 2 * NB_EBANDS],
+    old_log_e: [f32; 2 * NB_EBANDS],
+    old_log_e2: [f32; 2 * NB_EBANDS],
+    preemph_mem: [f32; 2],
+    rng: u32,
+    pf_period: i32,
+    pf_period_old: i32,
+    pf_gain: f32,
+    pf_gain_old: f32,
+    pf_tapset: usize,
+    pf_tapset_old: usize,
+    disable_inv: bool,
+}
+
+#[derive(Debug)]
+pub enum DecodeError {
+    NotCelt(u8),
+    Packet(String),
+    Corrupt,
+}
+
+impl Default for CeltDecoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CeltDecoder {
+    /// A stereo-output decoder (CC = 2), matching `opus_decoder_create(48000, 2)`.
+    pub fn new() -> Self {
+        CeltDecoder {
+            decode_mem: [vec![0.0; MEM], vec![0.0; MEM]],
+            old_band_e: [0.0; 2 * NB_EBANDS],
+            old_log_e: [-28.0; 2 * NB_EBANDS],
+            old_log_e2: [-28.0; 2 * NB_EBANDS],
+            preemph_mem: [0.0; 2],
+            rng: 0,
+            pf_period: 0,
+            pf_period_old: 0,
+            pf_gain: 0.0,
+            pf_gain_old: 0.0,
+            pf_tapset: 0,
+            pf_tapset_old: 0,
+            disable_inv: false,
+        }
+    }
+
+    /// Final range coder state of the last frame (`OPUS_GET_FINAL_RANGE`).
+    pub fn final_range(&self) -> u32 {
+        self.rng
+    }
+
+    /// Decodes one Opus packet into interleaved stereo f32 samples appended
+    /// to `out`. Returns the number of samples per channel.
+    pub fn decode_packet(&mut self, pkt: &[u8], out: &mut Vec<f32>) -> Result<usize, DecodeError> {
+        let (toc, frames) = packet::split(pkt).map_err(DecodeError::Packet)?;
+        if toc.mode != Mode::Celt {
+            return Err(DecodeError::NotCelt(toc.config));
+        }
+        let c = if toc.stereo { 2 } else { 1 };
+        let mut total = 0;
+        for fr in frames {
+            let n = toc.frame_size;
+            let base = out.len();
+            out.resize(base + 2 * n, 0.0);
+            if fr.len() <= 1 {
+                // Lost frame: libopus would run PLC; we output silence.
+                total += n;
+                continue;
+            }
+            self.decode_frame(fr, toc.lm(), c, toc.end_band, &mut out[base..])?;
+            total += n;
+        }
+        Ok(total)
+    }
+
+    fn decode_frame(
+        &mut self,
+        data: &[u8],
+        lm: usize,
+        c: usize,
+        end: usize,
+        pcm: &mut [f32],
+    ) -> Result<(), DecodeError> {
+        let cc = 2usize;
+        let start = 0usize;
+        let m = 1usize << lm;
+        let n = m * SHORT_MDCT_SIZE;
+        let len = data.len() as i32;
+        let mut dec = RangeDecoder::new(data);
+
+        let pre = decode_prefix(&mut dec, lm, c, end, &mut self.old_band_e);
+        let silence = pre.silence;
+        let is_transient = pre.transient;
+        let short_blocks = is_transient;
+        let postfilter_pitch = pre.pf_pitch;
+        let postfilter_gain = 0.09375f32 * pre.pf_gain as f32;
+        let postfilter_tapset = pre.pf_tapset;
+
+        let mut cap = [0i32; NB_EBANDS];
+        init_caps(&mut cap, lm, c);
+        let mut offsets = [0i32; NB_EBANDS];
+        let mut dynalloc_logp = 6i32;
+        let mut total_bits = (len * 8) << BITRES;
+        let mut tell = dec.tell_frac() as i32;
+        for i in start..end {
+            let width = ((c as i32) * (EBANDS[i + 1] - EBANDS[i]) as i32) << lm;
+            let quanta = (width << BITRES).min((6 << BITRES).max(width));
+            let mut loop_logp = dynalloc_logp;
+            let mut boost = 0;
+            while tell + (loop_logp << BITRES) < total_bits && boost < cap[i] {
+                let flag = dec.bit_logp(loop_logp as u32);
+                tell = dec.tell_frac() as i32;
+                if !flag {
+                    break;
+                }
+                boost += quanta;
+                total_bits -= quanta;
+                loop_logp = 1;
+            }
+            offsets[i] = boost;
+            if boost > 0 {
+                dynalloc_logp = 2.max(dynalloc_logp - 1);
+            }
+        }
+        let alloc_trim = if tell + (6 << BITRES) <= total_bits {
+            dec.icdf(&TRIM_ICDF, 7) as i32
+        } else {
+            5
+        };
+        let mut bits = ((len * 8) << BITRES) - dec.tell_frac() as i32 - 1;
+        let anti_collapse_rsv = if is_transient && lm >= 2 && bits >= ((lm as i32 + 2) << BITRES) {
+            1 << BITRES
+        } else {
+            0
+        };
+        bits -= anti_collapse_rsv;
+        let alloc = compute_allocation(
+            start, end, &offsets, &cap, alloc_trim, bits, c, lm, &mut dec,
+        );
+
+        // unquant_fine_energy
+        for i in start..end {
+            let extra = alloc.fine_quant[i];
+            if extra <= 0 {
+                continue;
+            }
+            if dec.tell() + c as i32 * extra > dec.storage() as i32 * 8 {
+                continue;
+            }
+            for ch in 0..c {
+                let q2 = dec.bits(extra as u32);
+                let mut offset =
+                    (q2 as f32 + 0.5f32) * (1i32 << (14 - extra)) as f32 * (1.0f32 / 16384.0)
+                        - 0.5f32;
+                offset *= (1i32 << 14) as f32 * (1.0f32 / 16384.0);
+                self.old_band_e[i + ch * NB_EBANDS] += offset;
+            }
+        }
+
+        for ch in 0..cc {
+            self.decode_mem[ch].copy_within(n.., 0);
+        }
+
+        let nn = m * EBANDS[NB_EBANDS] as usize;
+        let mut x = vec![0f32; c * nn];
+        let mut collapse_masks = [0u8; 2 * NB_EBANDS];
+        quant_all_bands(
+            start,
+            end,
+            &mut x,
+            c,
+            &mut collapse_masks,
+            &alloc.pulses,
+            short_blocks,
+            pre.spread,
+            alloc.dual_stereo,
+            alloc.intensity,
+            &pre.tf_res,
+            len * (8 << BITRES) - anti_collapse_rsv,
+            alloc.balance,
+            &mut dec,
+            lm,
+            alloc.coded_bands,
+            &mut self.rng,
+            self.disable_inv,
+        );
+        let anti_collapse_on = anti_collapse_rsv > 0 && dec.bits(1) != 0;
+
+        // unquant_energy_finalise
+        let mut bits_left = len * 8 - dec.tell();
+        for prio in 0..2 {
+            let mut i = start;
+            while i < end && bits_left >= c as i32 {
+                if alloc.fine_quant[i] >= MAX_FINE_BITS || alloc.fine_priority[i] != prio {
+                    i += 1;
+                    continue;
+                }
+                for ch in 0..c {
+                    let q2 = dec.bits(1);
+                    let offset = (q2 as f32 - 0.5f32)
+                        * (1i32 << (14 - alloc.fine_quant[i] - 1)) as f32
+                        * (1.0f32 / 16384.0);
+                    self.old_band_e[i + ch * NB_EBANDS] += offset;
+                    bits_left -= 1;
+                }
+                i += 1;
+            }
+        }
+
+        if anti_collapse_on {
+            anti_collapse(
+                &mut x,
+                &collapse_masks,
+                lm,
+                c,
+                nn,
+                start,
+                end,
+                &self.old_band_e,
+                &self.old_log_e,
+                &self.old_log_e2,
+                &alloc.pulses,
+                self.rng,
+            );
+        }
+        if silence {
+            self.old_band_e = [-28.0; 2 * NB_EBANDS];
+        }
+
+        // celt_synthesis
+        let out_off = DECODE_BUFFER_SIZE - n;
+        let (bcount, nb, shift) = if is_transient {
+            (m, SHORT_MDCT_SIZE, 3)
+        } else {
+            (1, n, 3 - lm)
+        };
+        let mut freq = vec![0f32; n];
+        if c == 1 {
+            // Mono stream to two channels: both IMDCTs read the same spectrum.
+            denormalise_bands(&x, &mut freq, &self.old_band_e, start, end, m, silence);
+            for ch in 0..cc {
+                for b in 0..bcount {
+                    mdct_backward(
+                        &freq,
+                        b,
+                        &mut self.decode_mem[ch][out_off + nb * b..],
+                        shift,
+                        bcount,
+                    );
+                }
+            }
+        } else {
+            for ch in 0..cc {
+                denormalise_bands(
+                    &x[ch * nn..],
+                    &mut freq,
+                    &self.old_band_e[ch * NB_EBANDS..],
+                    start,
+                    end,
+                    m,
+                    silence,
+                );
+                for b in 0..bcount {
+                    mdct_backward(
+                        &freq,
+                        b,
+                        &mut self.decode_mem[ch][out_off + nb * b..],
+                        shift,
+                        bcount,
+                    );
+                }
+            }
+        }
+
+        // Postfilter
+        for ch in 0..cc {
+            self.pf_period = self.pf_period.max(COMBFILTER_MINPERIOD);
+            self.pf_period_old = self.pf_period_old.max(COMBFILTER_MINPERIOD);
+            let buf = &mut self.decode_mem[ch];
+            comb_filter(
+                buf,
+                out_off,
+                self.pf_period_old,
+                self.pf_period,
+                SHORT_MDCT_SIZE,
+                self.pf_gain_old,
+                self.pf_gain,
+                self.pf_tapset_old,
+                self.pf_tapset,
+            );
+            if lm != 0 {
+                comb_filter(
+                    buf,
+                    out_off + SHORT_MDCT_SIZE,
+                    self.pf_period,
+                    postfilter_pitch,
+                    n - SHORT_MDCT_SIZE,
+                    self.pf_gain,
+                    postfilter_gain,
+                    self.pf_tapset,
+                    postfilter_tapset,
+                );
+            }
+        }
+        self.pf_period_old = self.pf_period;
+        self.pf_gain_old = self.pf_gain;
+        self.pf_tapset_old = self.pf_tapset;
+        self.pf_period = postfilter_pitch;
+        self.pf_gain = postfilter_gain;
+        self.pf_tapset = postfilter_tapset;
+        if lm != 0 {
+            self.pf_period_old = self.pf_period;
+            self.pf_gain_old = self.pf_gain;
+            self.pf_tapset_old = self.pf_tapset;
+        }
+
+        if c == 1 {
+            let (a, b) = self.old_band_e.split_at_mut(NB_EBANDS);
+            b.copy_from_slice(a);
+        }
+        if !is_transient {
+            self.old_log_e2 = self.old_log_e;
+            self.old_log_e = self.old_band_e;
+        } else {
+            for i in 0..2 * NB_EBANDS {
+                self.old_log_e[i] = if self.old_log_e[i] < self.old_band_e[i] {
+                    self.old_log_e[i]
+                } else {
+                    self.old_band_e[i]
+                };
+            }
+        }
+        for ch in 0..2 {
+            for i in end..NB_EBANDS {
+                self.old_band_e[ch * NB_EBANDS + i] = 0.0;
+                self.old_log_e[ch * NB_EBANDS + i] = -28.0;
+                self.old_log_e2[ch * NB_EBANDS + i] = -28.0;
+            }
+        }
+        self.rng = dec.rng();
+
+        // deemphasis_stereo_simple
+        let coef0 = PREEMPH;
+        let (x0, x1) = (
+            &self.decode_mem[0][out_off..out_off + n],
+            &self.decode_mem[1][out_off..out_off + n],
+        );
+        let (mut m0, mut m1) = (self.preemph_mem[0], self.preemph_mem[1]);
+        for j in 0..n {
+            let t0 = x0[j] + 1e-30f32 + m0;
+            let t1 = x1[j] + 1e-30f32 + m1;
+            m0 = coef0 * t0;
+            m1 = coef0 * t1;
+            pcm[2 * j] = (1.0f32 / 32768.0) * t0;
+            pcm[2 * j + 1] = (1.0f32 / 32768.0) * t1;
+        }
+        self.preemph_mem = [m0, m1];
+
+        if dec.tell() > 8 * len {
+            return Err(DecodeError::Corrupt);
+        }
+        Ok(())
+    }
+}
+
+/// In-place comb filter on `buf[off..off + n]`, reading history before `off`.
+#[allow(clippy::too_many_arguments)]
+fn comb_filter(
+    buf: &mut [f32],
+    off: usize,
+    t0: i32,
+    t1: i32,
+    n: usize,
+    g0: f32,
+    g1: f32,
+    tapset0: usize,
+    tapset1: usize,
+) {
+    const GAINS: [[f32; 3]; 3] = [
+        [0.3066406250, 0.2170410156, 0.1296386719],
+        [0.4638671875, 0.2680664062, 0.0],
+        [0.7998046875, 0.1000976562, 0.0],
+    ];
+    if g0 == 0.0 && g1 == 0.0 {
+        return;
+    }
+    let t0 = t0.max(COMBFILTER_MINPERIOD) as usize;
+    let t1 = t1.max(COMBFILTER_MINPERIOD) as usize;
+    let g00 = g0 * GAINS[tapset0][0];
+    let g01 = g0 * GAINS[tapset0][1];
+    let g02 = g0 * GAINS[tapset0][2];
+    let g10 = g1 * GAINS[tapset1][0];
+    let g11 = g1 * GAINS[tapset1][1];
+    let g12 = g1 * GAINS[tapset1][2];
+    let x = |b: &[f32], i: isize| b[(off as isize + i) as usize];
+    let mut x1 = x(buf, -(t1 as isize) + 1);
+    let mut x2 = x(buf, -(t1 as isize));
+    let mut x3 = x(buf, -(t1 as isize) - 1);
+    let mut x4 = x(buf, -(t1 as isize) - 2);
+    let mut overlap = OVERLAP;
+    if g0 == g1 && t0 == t1 && tapset0 == tapset1 {
+        overlap = 0;
+    }
+    let (t0i, t1i) = (t0 as isize, t1 as isize);
+    let mut i = 0usize;
+    while i < overlap {
+        let ii = i as isize;
+        let x0 = x(buf, ii - t1i + 2);
+        let f = WINDOW[i] * WINDOW[i];
+        let y = x(buf, ii)
+            + ((1.0f32 - f) * g00) * x(buf, ii - t0i)
+            + ((1.0f32 - f) * g01) * (x(buf, ii - t0i + 1) + x(buf, ii - t0i - 1))
+            + ((1.0f32 - f) * g02) * (x(buf, ii - t0i + 2) + x(buf, ii - t0i - 2))
+            + (f * g10) * x2
+            + (f * g11) * (x1 + x3)
+            + (f * g12) * (x0 + x4);
+        buf[off + i] = y;
+        x4 = x3;
+        x3 = x2;
+        x2 = x1;
+        x1 = x0;
+        i += 1;
+    }
+    if g1 == 0.0 {
+        return;
+    }
+    // comb_filter_const on the remainder, re-reading history from the buffer.
+    let o = off + i;
+    let t = t1;
+    let mut x4 = buf[o - t - 2];
+    let mut x3 = buf[o - t - 1];
+    let mut x2 = buf[o - t];
+    let mut x1 = buf[o - t + 1];
+    for k in 0..n - i {
+        let x0 = buf[o + k - t + 2];
+        buf[o + k] = buf[o + k] + g10 * x2 + g11 * (x1 + x3) + g12 * (x0 + x4);
+        x4 = x3;
+        x3 = x2;
+        x2 = x1;
+        x1 = x0;
+    }
+}

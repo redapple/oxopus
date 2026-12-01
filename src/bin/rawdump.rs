@@ -10,18 +10,39 @@ fn main() {
         let n = u32::from_le_bytes(data[p..p + 4].try_into().unwrap()) as usize;
         let pkt = &data[p + 4..p + 4 + n];
         p += 4 + n;
-        let Ok((toc, frames)) = packet::split(pkt) else { continue };
+        let Ok((toc, frames)) = packet::split(pkt) else {
+            continue;
+        };
         let c = if toc.stereo { 2 } else { 1 };
         for fr in frames {
             // libopus treats frames of <= 1 byte as lost (runs PLC instead).
-            if fr.len() <= 1 { continue; }
+            if fr.len() <= 1 {
+                continue;
+            }
             let mut dec = RangeDecoder::new(fr);
             let f = celt::decode_prefix(&mut dec, toc.lm(), c, toc.end_band, &mut old_e);
-            write!(o, "F len={} LM={} C={} end={} sil={} pf={},{},{} tr={} intra={} q=", fr.len(), toc.lm(), c,
-                toc.end_band, f.silence as i32, f.pf_pitch, f.pf_gain, f.pf_tapset, f.transient as i32, f.intra as i32).unwrap();
-            for q in &f.coarse_q { write!(o, " {q}").unwrap(); }
+            write!(
+                o,
+                "F len={} LM={} C={} end={} sil={} pf={},{},{} tr={} intra={} q=",
+                fr.len(),
+                toc.lm(),
+                c,
+                toc.end_band,
+                f.silence as i32,
+                f.pf_pitch,
+                f.pf_gain,
+                f.pf_tapset,
+                f.transient as i32,
+                f.intra as i32
+            )
+            .unwrap();
+            for q in &f.coarse_q {
+                write!(o, " {q}").unwrap();
+            }
             write!(o, " tf=").unwrap();
-            for t in &f.tf_res { write!(o, "{t},").unwrap(); }
+            for t in &f.tf_res {
+                write!(o, "{t},").unwrap();
+            }
             writeln!(o, " spread={} tell={}", f.spread, f.tell).unwrap();
         }
     }

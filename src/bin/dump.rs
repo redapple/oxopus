@@ -20,7 +20,12 @@ fn main() {
     let mut o = std::io::BufWriter::new(stdout.lock());
     for pkt in &ogg.packets {
         let (toc, frames) = packet::split(pkt).expect("packet");
-        assert_eq!(toc.mode, packet::Mode::Celt, "non-CELT packet: config {}", toc.config);
+        assert_eq!(
+            toc.mode,
+            packet::Mode::Celt,
+            "non-CELT packet: config {}",
+            toc.config
+        );
         let c = if toc.stereo { 2 } else { 1 };
         for fr in frames {
             let mut dec = RangeDecoder::new(fr);
@@ -28,8 +33,16 @@ fn main() {
             write!(
                 o,
                 "F len={} LM={} C={} end={} sil={} pf={},{},{} tr={} intra={} q=",
-                fr.len(), toc.lm(), c, toc.end_band, p.silence as i32, p.pf_pitch, p.pf_gain,
-                p.pf_tapset, p.transient as i32, p.intra as i32
+                fr.len(),
+                toc.lm(),
+                c,
+                toc.end_band,
+                p.silence as i32,
+                p.pf_pitch,
+                p.pf_gain,
+                p.pf_tapset,
+                p.transient as i32,
+                p.intra as i32
             )
             .unwrap();
             for q in &p.coarse_q {
