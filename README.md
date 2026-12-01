@@ -15,8 +15,9 @@ Out of scope: SILK, hybrid, packet-loss concealment, multistream.
 - [x] Milestone 2: full scalar CELT decode. **Bit-exact** with libopus built as
       pure C (`-DOPUS_DISABLE_INTRINSICS=ON`, no `FLOAT_APPROX`) on real music
       (64–510 kbps, 2.5–60 ms frames, NB/WB/SWB/FB, mono and stereo, packet
-      codes 0–3) and on 24k random packets. No `unsafe` outside `bands.rs`,
-      which keeps libopus's buffer aliasing on purpose.
+      codes 0–3) and on 24k random packets. `unsafe` is confined to `bands.rs`
+      (which keeps libopus's buffer aliasing on purpose) and one f32-to-complex
+      slice cast in `mdct.rs`.
 - [ ] Milestone 3: AVX2 inverse MDCT and band scaling; benchmarks.
 
 ## Speed (decode only, 400 s of 64 kbps stereo music, one core)
