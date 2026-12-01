@@ -439,7 +439,17 @@ fn comb_filter(
         overlap = 0;
     }
     let (t0i, t1i) = (t0 as isize, t1 as isize);
+    #[allow(unused_mut)]
     let mut i = 0usize;
+    #[cfg(target_arch = "x86_64")]
+    if crate::fft_avx2::available() && overlap > 0 {
+        i = unsafe { crate::fft_avx2::comb_overlap(buf, off, overlap, t0, t1, [g00, g01, g02, g10, g11, g12], &WINDOW) };
+        // Rolling taps restart from the buffer (all positions read are final).
+        x1 = x(buf, i as isize - t1i + 1);
+        x2 = x(buf, i as isize - t1i);
+        x3 = x(buf, i as isize - t1i - 1);
+        x4 = x(buf, i as isize - t1i - 2);
+    }
     while i < overlap {
         let ii = i as isize;
         let x0 = x(buf, ii - t1i + 2);
@@ -468,7 +478,17 @@ fn comb_filter(
     let mut x3 = buf[o - t - 1];
     let mut x2 = buf[o - t];
     let mut x1 = buf[o - t + 1];
-    for k in 0..n - i {
+    #[allow(unused_mut)]
+    let mut k0 = 0usize;
+    #[cfg(target_arch = "x86_64")]
+    if crate::fft_avx2::available() {
+        k0 = unsafe { crate::fft_avx2::comb_const(buf, o, n - i, t, g10, g11, g12) };
+        x4 = buf[o + k0 - t - 2];
+        x3 = buf[o + k0 - t - 1];
+        x2 = buf[o + k0 - t];
+        x1 = buf[o + k0 - t + 1];
+    }
+    for k in k0..n - i {
         let x0 = buf[o + k - t + 2];
         buf[o + k] = buf[o + k] + g10 * x2 + g11 * (x1 + x3) + g12 * (x0 + x4);
         x4 = x3;

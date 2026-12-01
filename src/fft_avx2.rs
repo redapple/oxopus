@@ -367,3 +367,90 @@ pub unsafe fn mdct_mirror(out: &mut [f32], window: &[f32], overlap: usize) -> us
     }
     i
 }
+
+/// One pass of `exp_rotation1` with `stride >= 8`, 8 independent lanes at a
+/// time (lanes within one stride never depend on each other). Same float ops
+/// per element as the scalar loop. Returns the number of forward steps done.
+#[target_feature(enable = "avx2")]
+pub unsafe fn rot_forward(x: &mut [f32], len: usize, stride: usize, c: f32, s: f32) -> usize {
+    let p = x.as_mut_ptr();
+    let (vc, vs, vms) = (_mm256_set1_ps(c), _mm256_set1_ps(s), _mm256_set1_ps(-s));
+    let mut i = 0;
+    while i + 8 <= len - stride {
+        let a = _mm256_loadu_ps(p.add(i));
+        let b = _mm256_loadu_ps(p.add(i + stride));
+        _mm256_storeu_ps(p.add(i + stride), _mm256_add_ps(_mm256_mul_ps(vc, b), _mm256_mul_ps(vs, a)));
+        _mm256_storeu_ps(p.add(i), _mm256_add_ps(_mm256_mul_ps(vc, a), _mm256_mul_ps(vms, b)));
+        i += 8;
+    }
+    i
+}
+
+/// Backward pass counterpart: processes steps from `top` downwards in blocks
+/// of 8; returns the index below which the scalar loop must continue.
+#[target_feature(enable = "avx2")]
+pub unsafe fn rot_backward(x: &mut [f32], top: usize, stride: usize, c: f32, s: f32) -> isize {
+    let p = x.as_mut_ptr();
+    let (vc, vs, vms) = (_mm256_set1_ps(c), _mm256_set1_ps(s), _mm256_set1_ps(-s));
+    let mut hi = top as isize; // next step index to process (inclusive)
+    while hi - 7 >= 0 {
+        let lo = (hi - 7) as usize;
+        let a = _mm256_loadu_ps(p.add(lo));
+        let b = _mm256_loadu_ps(p.add(lo + stride));
+        _mm256_storeu_ps(p.add(lo + stride), _mm256_add_ps(_mm256_mul_ps(vc, b), _mm256_mul_ps(vs, a)));
+        _mm256_storeu_ps(p.add(lo), _mm256_add_ps(_mm256_mul_ps(vc, a), _mm256_mul_ps(vms, b)));
+        hi -= 8;
+    }
+    hi
+}
+
+/// `comb_filter_const` over `buf[o..o + n]` in place (period t >= 15, so the
+/// 8 outputs of a block only read samples that are already final).
+#[target_feature(enable = "avx2")]
+pub unsafe fn comb_const(buf: &mut [f32], o: usize, n: usize, t: usize, g10: f32, g11: f32, g12: f32) -> usize {
+    let p = buf.as_mut_ptr();
+    let (a0, a1, a2) = (_mm256_set1_ps(g10), _mm256_set1_ps(g11), _mm256_set1_ps(g12));
+    let mut k = 0;
+    while k + 8 <= n {
+        let q = p.add(o + k - t);
+        let x0 = _mm256_loadu_ps(q.add(2));
+        let x1 = _mm256_loadu_ps(q.add(1));
+        let x2 = _mm256_loadu_ps(q);
+        let x3 = _mm256_loadu_ps(q.sub(1));
+        let x4 = _mm256_loadu_ps(q.sub(2));
+        let mut y = _mm256_add_ps(_mm256_loadu_ps(p.add(o + k)), _mm256_mul_ps(a0, x2));
+        y = _mm256_add_ps(y, _mm256_mul_ps(a1, _mm256_add_ps(x1, x3)));
+        y = _mm256_add_ps(y, _mm256_mul_ps(a2, _mm256_add_ps(x0, x4)));
+        _mm256_storeu_ps(p.add(o + k), y);
+        k += 8;
+    }
+    k
+}
+
+/// Cross-faded part of `comb_filter` (first `overlap` samples).
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn comb_overlap(buf: &mut [f32], off: usize, overlap: usize, t0: usize, t1: usize, g: [f32; 6], window: &[f32]) -> usize {
+    let p = buf.as_mut_ptr();
+    let one = _mm256_set1_ps(1.0);
+    let [g00, g01, g02, g10, g11, g12] = g.map(|v| _mm256_set1_ps(v));
+    let mut i = 0;
+    while i + 8 <= overlap {
+        let w = _mm256_loadu_ps(window.as_ptr().add(i));
+        let f = _mm256_mul_ps(w, w);
+        let nf = _mm256_sub_ps(one, f);
+        let b = p.add(off + i);
+        let q0 = b.sub(t0);
+        let q1 = b.sub(t1);
+        let mut y = _mm256_loadu_ps(b);
+        y = _mm256_add_ps(y, _mm256_mul_ps(_mm256_mul_ps(nf, g00), _mm256_loadu_ps(q0)));
+        y = _mm256_add_ps(y, _mm256_mul_ps(_mm256_mul_ps(nf, g01), _mm256_add_ps(_mm256_loadu_ps(q0.add(1)), _mm256_loadu_ps(q0.sub(1)))));
+        y = _mm256_add_ps(y, _mm256_mul_ps(_mm256_mul_ps(nf, g02), _mm256_add_ps(_mm256_loadu_ps(q0.add(2)), _mm256_loadu_ps(q0.sub(2)))));
+        y = _mm256_add_ps(y, _mm256_mul_ps(_mm256_mul_ps(f, g10), _mm256_loadu_ps(q1)));
+        y = _mm256_add_ps(y, _mm256_mul_ps(_mm256_mul_ps(f, g11), _mm256_add_ps(_mm256_loadu_ps(q1.add(1)), _mm256_loadu_ps(q1.sub(1)))));
+        y = _mm256_add_ps(y, _mm256_mul_ps(_mm256_mul_ps(f, g12), _mm256_add_ps(_mm256_loadu_ps(q1.add(2)), _mm256_loadu_ps(q1.sub(2)))));
+        _mm256_storeu_ps(b, y);
+        i += 8;
+    }
+    i
+}

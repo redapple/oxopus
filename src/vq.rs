@@ -111,7 +111,13 @@ fn exp_rotation1(x: &mut [f32], len: usize, stride: usize, c: f32, s: f32) {
     if len <= stride {
         return;
     }
-    for i in 0..len - stride {
+    #[allow(unused_mut)]
+    let mut start = 0usize;
+    #[cfg(target_arch = "x86_64")]
+    if stride >= 8 && crate::fft_avx2::available() {
+        start = unsafe { crate::fft_avx2::rot_forward(x, len, stride, c, s) };
+    }
+    for i in start..len - stride {
         let x1 = x[i];
         let x2 = x[i + stride];
         x[i + stride] = c * x2 + s * x1;
@@ -120,7 +126,16 @@ fn exp_rotation1(x: &mut [f32], len: usize, stride: usize, c: f32, s: f32) {
     if len < 2 * stride + 1 {
         return;
     }
-    for i in (0..=len - 2 * stride - 1).rev() {
+    #[allow(unused_mut)]
+    let mut top = (len - 2 * stride - 1) as isize;
+    #[cfg(target_arch = "x86_64")]
+    if stride >= 8 && crate::fft_avx2::available() {
+        top = unsafe { crate::fft_avx2::rot_backward(x, top as usize, stride, c, s) };
+    }
+    if top < 0 {
+        return;
+    }
+    for i in (0..=top as usize).rev() {
         let x1 = x[i];
         let x2 = x[i + stride];
         x[i + stride] = c * x2 + s * x1;
