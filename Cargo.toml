@@ -1,0 +1,9 @@
+[package]
+name = "celtdec"
+version = "0.1.0"
+edition = "2021"
+description = "Contained CELT-only Opus decoder (exercise)"
+license = "BSD-3-Clause"
+
+[profile.release]
+debug = true
