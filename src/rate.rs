@@ -4,6 +4,37 @@ use crate::modes::{ALLOC_VECTORS, CACHE_BITS, CACHE_CAPS, CACHE_INDEX, LOGN};
 use crate::range::RangeDecoder;
 use crate::tables::*;
 
+/// Entropy-coder side of the allocation: the decoder reads the skip /
+/// intensity / dual-stereo symbols, the encoder decides and writes them.
+pub trait AllocIo {
+    /// Skip decision for band `j` (`true` = stop skipping, keep the band).
+    fn skip(&mut self, j: usize, coded_bands: usize, start: usize, band_bits: i32, band_width: i32, lm: i32) -> bool;
+    fn intensity(&mut self, intensity: &mut i32, coded_bands: usize, start: usize);
+    fn dual_stereo(&mut self, dual_stereo: &mut bool);
+    /// Encoder input values (ignored when decoding).
+    fn intensity_in(&self) -> i32 {
+        0
+    }
+    fn dual_stereo_in(&self) -> bool {
+        false
+    }
+}
+
+impl AllocIo for RangeDecoder<'_> {
+    #[inline]
+    fn skip(&mut self, _: usize, _: usize, _: usize, _: i32, _: i32, _: i32) -> bool {
+        self.bit_logp(1)
+    }
+    #[inline]
+    fn intensity(&mut self, intensity: &mut i32, coded_bands: usize, start: usize) {
+        *intensity = start as i32 + self.uint((coded_bands + 1 - start) as u32) as i32;
+    }
+    #[inline]
+    fn dual_stereo(&mut self, dual_stereo: &mut bool) {
+        *dual_stereo = self.bit_logp(1);
+    }
+}
+
 const ALLOC_STEPS: i32 = 6;
 const LOG_MAX_PSEUDO: i32 = 6;
 
@@ -100,7 +131,7 @@ fn interp_bits2pulses(
     mut dual_stereo_rsv: i32,
     c: i32,
     lm: i32,
-    dec: &mut RangeDecoder,
+    dec: &mut impl AllocIo,
     a: &mut Allocation,
 ) {
     let alloc_floor = c << BITRES;
@@ -158,7 +189,7 @@ fn interp_bits2pulses(
         let band_width = eb(coded_bands) - eb(j);
         let mut band_bits = bits[j] + percoeff * band_width + rem;
         if band_bits >= thresh[j].max(alloc_floor + (1 << BITRES)) {
-            if dec.bit_logp(1) {
+            if dec.skip(j, coded_bands, start, band_bits, band_width, lm) {
                 break;
             }
             psum += 1 << BITRES;
@@ -177,20 +208,20 @@ fn interp_bits2pulses(
         }
         coded_bands -= 1;
     }
-    a.intensity = if intensity_rsv > 0 {
-        start as i32 + dec.uint((coded_bands + 1 - start) as u32) as i32
+    if intensity_rsv > 0 {
+        dec.intensity(&mut a.intensity, coded_bands, start);
     } else {
-        0
-    };
+        a.intensity = 0;
+    }
     if a.intensity <= start as i32 {
         total += dual_stereo_rsv;
         dual_stereo_rsv = 0;
     }
-    a.dual_stereo = if dual_stereo_rsv > 0 {
-        dec.bit_logp(1)
+    if dual_stereo_rsv > 0 {
+        dec.dual_stereo(&mut a.dual_stereo);
     } else {
-        false
-    };
+        a.dual_stereo = false;
+    }
 
     let mut left = total - psum;
     let span = eb(coded_bands) - eb(start);
@@ -270,7 +301,7 @@ pub fn compute_allocation(
     total: i32,
     c: usize,
     lm: usize,
-    dec: &mut RangeDecoder,
+    dec: &mut impl AllocIo,
 ) -> Allocation {
     let c = c as i32;
     let lmi = lm as i32;
@@ -363,8 +394,8 @@ pub fn compute_allocation(
     }
     let mut a = Allocation {
         coded_bands: 0,
-        intensity: 0,
-        dual_stereo: false,
+        intensity: dec.intensity_in(),
+        dual_stereo: dec.dual_stereo_in(),
         balance: 0,
         pulses: [0; NB_EBANDS],
         fine_quant: [0; NB_EBANDS],

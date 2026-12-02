@@ -457,6 +457,7 @@ pub struct CeltEncoder {
     energy_error: [f32; NB_EBANDS],
     delayed_intra: f32,
     spread_decision: i32,
+    last_coded_bands: usize,
     pub dbg: Dbg,
 }
 
@@ -477,6 +478,7 @@ impl CeltEncoder {
             energy_error: [0.0; NB_EBANDS],
             delayed_intra: 1.0,
             spread_decision: 2,
+            last_coded_bands: 0,
             dbg: Dbg::from_env(),
         }
     }
@@ -644,7 +646,24 @@ impl CeltEncoder {
             dbg.one("alloc_trim", alloc_trim);
             dbg.one("tell_after_trim", tell);
         }
-        let _ = (alloc_trim, tell);
+        let _ = tell;
+        // Bit allocation
+        let bits = ((nbytes as i32) << 3 << 3) - enc.tell_frac() as i32 - 1;
+        let mut ea = EncAlloc { enc: &mut enc, prev: self.last_coded_bands as i32, signal_bandwidth: end as i32 - 1 };
+        let alloc = crate::rate::compute_allocation(start, end, &offsets, &cap, alloc_trim, bits, 1, LM, &mut ea);
+        dbg.i("pulses", &alloc.pulses);
+        dbg.i("fine_quant", &alloc.fine_quant);
+        dbg.i("fine_priority", &alloc.fine_priority);
+        dbg.one("balance", alloc.balance);
+        dbg.one("codedBands", alloc.coded_bands as i32);
+        dbg.one("bits", bits);
+        if self.last_coded_bands != 0 {
+            let lcb = self.last_coded_bands;
+            self.last_coded_bands = (lcb + 1).min((lcb.max(1) - 1).max(alloc.coded_bands));
+        } else {
+            self.last_coded_bands = alloc.coded_bands;
+        }
+        quant_fine_energy(start, end, &mut self.old_band_e, &mut error, &alloc.fine_quant, &mut enc);
         Vec::new()
     }
 }
@@ -680,4 +699,99 @@ fn alloc_trim_analysis_mono(
     trim -= 2.0f32 * tf_estimate;
     let idx = (0.5f32 + trim).floor() as i32;
     idx.clamp(0, 10)
+}
+
+/// Encoder side of the allocation symbols (`encode=1` branches of rate.c).
+pub struct EncAlloc<'a> {
+    pub enc: &'a mut RangeEncoder,
+    pub prev: i32,
+    pub signal_bandwidth: i32,
+}
+
+impl crate::rate::AllocIo for EncAlloc<'_> {
+    fn skip(&mut self, j: usize, coded_bands: usize, start: usize, band_bits: i32, band_width: i32, lm: i32) -> bool {
+        let depth_threshold = if coded_bands > 17 {
+            if (j as i32) < self.prev { 7 } else { 9 }
+        } else {
+            0
+        };
+        if coded_bands <= start + 2
+            || (band_bits > ((depth_threshold * band_width) << lm << 3) >> 4 && j as i32 <= self.signal_bandwidth)
+        {
+            self.enc.bit_logp(true, 1);
+            true
+        } else {
+            self.enc.bit_logp(false, 1);
+            false
+        }
+    }
+    fn intensity(&mut self, intensity: &mut i32, coded_bands: usize, start: usize) {
+        *intensity = (*intensity).min(coded_bands as i32);
+        self.enc.uint((*intensity - start as i32) as u32, (coded_bands + 1 - start) as u32);
+    }
+    fn dual_stereo(&mut self, dual_stereo: &mut bool) {
+        self.enc.bit_logp(*dual_stereo, 1);
+    }
+}
+
+/// `quant_fine_energy` (float build), mono, `prev_quant == NULL`.
+pub fn quant_fine_energy(
+    start: usize,
+    end: usize,
+    old: &mut [f32],
+    error: &mut [f32],
+    extra_quant: &[i32],
+    enc: &mut RangeEncoder,
+) {
+    for i in start..end {
+        let eq = extra_quant[i];
+        if eq <= 0 {
+            continue;
+        }
+        let extra = 1i32 << eq;
+        if enc.tell() + eq > (enc.storage() * 8) as i32 {
+            continue;
+        }
+        let mut q2 = ((error[i] * 1.0f32 + 0.5f32) * extra as f32).floor() as i32;
+        if q2 > extra - 1 {
+            q2 = extra - 1;
+        }
+        if q2 < 0 {
+            q2 = 0;
+        }
+        enc.bits(q2 as u32, eq as u32);
+        let mut offset = (q2 as f32 + 0.5f32) * (1i32 << (14 - eq)) as f32 * (1.0f32 / 16384.0f32) - 0.5f32;
+        offset *= (1i32 << 14) as f32 * (1.0f32 / 16384.0f32);
+        old[i] += offset;
+        error[i] -= offset;
+    }
+}
+
+/// `quant_energy_finalise` (float build), mono.
+pub fn quant_energy_finalise(
+    start: usize,
+    end: usize,
+    old: &mut [f32],
+    error: &mut [f32],
+    fine_quant: &[i32],
+    fine_priority: &[i32],
+    mut bits_left: i32,
+    enc: &mut RangeEncoder,
+) {
+    for prio in 0..2 {
+        let mut i = start;
+        while i < end && bits_left >= 1 {
+            if fine_quant[i] >= 8 || fine_priority[i] != prio {
+                i += 1;
+                continue;
+            }
+            let q2 = if error[i] < 0.0 { 0 } else { 1 };
+            enc.bits(q2 as u32, 1);
+            let offset = (q2 as f32 - 0.5f32) * (1i32 << (14 - fine_quant[i] - 1)) as f32 * (1.0f32 / 16384.0f32);
+            old[i] += offset;
+            error[i] -= offset;
+            bits_left -= 1;
+            i += 1;
+        }
+    }
 }
