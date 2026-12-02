@@ -1,4 +1,4 @@
-//! `[CH=2] [CX=n] encbench in.f32 [reps]`: encode-only throughput (CBR, 64 kb/s per channel, 20 ms).
+//! `[CH=2] [CX=n] [VBR=vbr|cvbr] encbench in.f32 [reps]`: encode-only throughput (CBR, 64 kb/s per channel, 20 ms).
 use oxopus::encoder::CeltEncoder;
 use std::time::Instant;
 
@@ -13,6 +13,11 @@ fn main() {
     let mut bytes = 0usize;
     for _ in 0..reps {
         let mut enc = CeltEncoder::with_channels(ch);
+        enc.vbr = match std::env::var("VBR").as_deref() {
+            Ok("vbr") => Some(false),
+            Ok("cvbr") => Some(true),
+            _ => None,
+        };
         enc.complexity = std::env::var("CX").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
         let t = Instant::now();
         for f in 0..frames {

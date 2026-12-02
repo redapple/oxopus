@@ -1,3 +1,4 @@
+#include <string.h>
 /* Encode-only throughput of libopus (plain C build): same configuration as
  * enc_ref (CELT-only RESTRICTED_LOWDELAY, CBR).
  *   enc_bench in.f32 channels bitrate complexity frame_ms [reps]
@@ -25,7 +26,8 @@ int main(int argc, char **argv) {
     OpusEncoder *e = opus_encoder_create(48000, ch, OPUS_APPLICATION_RESTRICTED_LOWDELAY, &err);
     opus_encoder_ctl(e, OPUS_SET_BITRATE(bitrate));
     opus_encoder_ctl(e, OPUS_SET_COMPLEXITY(cx));
-    opus_encoder_ctl(e, OPUS_SET_VBR(0));
+    opus_encoder_ctl(e, OPUS_SET_VBR(argc > 7));
+    opus_encoder_ctl(e, OPUS_SET_VBR_CONSTRAINT(argc > 7 && !strcmp(argv[7], "cvbr")));
     opus_encoder_ctl(e, OPUS_SET_BANDWIDTH(OPUS_BANDWIDTH_FULLBAND));
     opus_encoder_ctl(e, OPUS_SET_MAX_BANDWIDTH(OPUS_BANDWIDTH_FULLBAND));
     struct timespec t0, t1;

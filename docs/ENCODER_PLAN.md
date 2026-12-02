@@ -61,7 +61,15 @@ control (CBR shrink / VBR `compute_vbr`), stereo analysis (C = 2).
    c0 ~0.94x (291 vs 309x realtime), c3 ~1.0-1.04x: parity, not yet faster.
 4. **Complexity 4 done** (two-pass coarse energy + intra decision; byte-identical on
    32 real-music configs and `tests/encoder.rs`; speed ~parity, 246 vs 232x on s1).
-   Still to do: VBR / CVBR.
+   **VBR / CVBR done** (`CeltEncoder::vbr = Some(constrained)`): `compute_vbr`,
+   temporal VBR (`spec_avg`), reservoir/drift/offset state, CVBR byte bound,
+   silence shrink, VBR-aware dynalloc (no halving / 2/3 cap in plain VBR). In VBR
+   libopus starts from the 1275-byte cap inside a 3999-byte range coder, so
+   early decisions (`total_bits`, tf budget) see the big budget: reproduced.
+   Byte-identical on 560 configs (mono+stereo, 4 tracks, c0-4, 2.5-20 ms,
+   24-510 kb/s) and `tests/encoder.rs::vbr_and_cvbr`. Speed: parity at c4
+   (238 vs 239x stereo), c0 ~10 % slower than libopus. Analysis-driven VBR terms
+   (tonality, activity: complexity >= 7) belong to M5.
 5. Pitch prefilter (complexity >= 5), then tonality analysis (>= 7) for the
    default complexity 9-10 path. This is the large part.
 6. SIMD (AVX2) for the proven hot spots only after the scalar path is exact.

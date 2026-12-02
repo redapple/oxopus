@@ -41,10 +41,16 @@ fn check(input: &str, want: &str, frame: usize, bitrate: i32, complexity: i32) {
 
 /// `frame` is the number of samples per channel; `pcm` is interleaved.
 fn check_ch(input: &str, want: &str, ch: usize, frame: usize, bitrate: i32, complexity: i32) {
+    check_rate(input, want, ch, frame, bitrate, complexity, None);
+}
+
+/// `vbr`: `None` = CBR, `Some(false)` = VBR, `Some(true)` = constrained VBR.
+fn check_rate(input: &str, want: &str, ch: usize, frame: usize, bitrate: i32, complexity: i32, vbr: Option<bool>) {
     let pcm = read_f32(input);
     let want = read_pkts(want);
     let mut enc = CeltEncoder::with_channels(ch);
     enc.complexity = complexity;
+    enc.vbr = vbr;
     assert!(!want.is_empty());
     for (k, w) in want.iter().enumerate() {
         let got = enc.encode_packet(&pcm[k * frame * ch..(k + 1) * frame * ch], bitrate);
@@ -93,4 +99,18 @@ fn complexity_4_two_pass_energy() {
     let s = "tests/data/enc_syn_st_1s.f32";
     check_ch(s, "tests/data/enc_st_c4_20ms_64k.pkts", 2, 960, 64000, 4);
     check_ch(s, "tests/data/enc_st_c4_10ms_24k.pkts", 2, 480, 24000, 4);
+}
+
+/// VBR and constrained VBR: `compute_vbr`, temporal VBR, the reservoir/drift
+/// state, the CVBR byte bound, silence frames, VBR-aware dynalloc.
+#[test]
+fn vbr_and_cvbr() {
+    let m = "tests/data/enc_syn_1s.f32";
+    check_rate(m, "tests/data/enc_syn_c3_vbr_20ms_32k.pkts", 1, 960, 32000, 3, Some(false));
+    check_rate(m, "tests/data/enc_syn_c4_cvbr_10ms_64k.pkts", 1, 480, 64000, 4, Some(true));
+    check_rate(m, "tests/data/enc_syn_c1_vbr_2.5ms_96k.pkts", 1, 120, 96000, 1, Some(false));
+    let s = "tests/data/enc_syn_st_1s.f32";
+    check_rate(s, "tests/data/enc_st_c2_vbr_20ms_96k.pkts", 2, 960, 96000, 2, Some(false));
+    check_rate(s, "tests/data/enc_st_c4_cvbr_5ms_64k.pkts", 2, 240, 64000, 4, Some(true));
+    check_rate(s, "tests/data/enc_st_c0_cvbr_20ms_24k.pkts", 2, 960, 24000, 0, Some(true));
 }

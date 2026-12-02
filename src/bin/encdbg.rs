@@ -16,6 +16,12 @@ fn main() {
     let frames = if a.len() > 5 { pcm.len() / (fsz * ch) } else { frames };
     let mut enc = CeltEncoder::with_channels(ch);
     enc.complexity = std::env::var("CX").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+    // VBR=vbr | cvbr selects the rate control (default CBR).
+    enc.vbr = match std::env::var("VBR").as_deref() {
+        Ok("vbr") => Some(false),
+        Ok("cvbr") => Some(true),
+        _ => None,
+    };
     for f in 0..frames {
         let _ = nbytes;
         let out = enc.encode_packet(&pcm[f * fsz * ch..(f + 1) * fsz * ch], bitrate);
