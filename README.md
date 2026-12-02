@@ -1,10 +1,12 @@
 # celtdec
 
-A contained, CELT-only Opus decoder in Rust, written as an exercise in building
-a decoder as fast as FFmpeg's native one for offline music decoding.
+A contained Opus decoder in Rust, bit-exact with libopus (plain C, float build),
+written as an exercise in building a decoder as fast as FFmpeg's native one for
+offline decoding.
 
-Scope: CELT-only packets (TOC configs 16–31), mono or stereo, all frame sizes.
-Out of scope: SILK, hybrid, packet-loss concealment, multistream.
+Scope: all three Opus modes (CELT, SILK, hybrid), mono or stereo, all frame
+sizes, including mode switches as libopus encoders produce them.
+Out of scope: packet-loss concealment (PLC/CNG/DTX), multistream.
 
 ## Status
 
@@ -81,26 +83,46 @@ reason (runs average under two dimensions).
 Measured with `tools/bench_ffmpeg.c`, `tools/bench_libopus.c` and
 `cargo run --release --bin bench`.
 
-## SILK (mono, SILK-only)
+## SILK and hybrid
 
 `src/silk.rs` is a bit-exact port of the libopus SILK decoder (fixed-point, so
-exactness is straightforward): NB/MB/WB, 10/20/40/60 ms frames, LBRR parsed and
-skipped, and the 5 ms CELT redundancy frames encoders emit around SILK
-bandwidth switches. Output is resampled to 48 kHz exactly as libopus does.
+exactness is straightforward): NB/MB/WB, 10/20/40/60 ms, mono and stereo
+(predictor decoding, mid-only frames, MS->LR), LBRR parsed and skipped, and the
+same 48 kHz resampler as libopus. Hybrid frames run SILK and then CELT from
+band 17 on the same range decoder (`special_hybrid_folding`, accumulate
+de-emphasis). `decode_opus_frame()` in `src/decoder.rs` follows
+`opus_decode_frame()`: CELT redundancy frames, CELT/SILK state resets, the
+hybrid->SILK fade-out frame.
 
-Verified bit-identical to plain-C libopus on 252 generated streams (6 sources x
-NB/MB/WB x bitrates x frame sizes, plus FEC/DTX variants), on the "I Have a
-Dream" speech at several configs, and on ~120k fuzzed packets. Regression
-streams live in `tests/data/silk_*.pkts`.
+Verified bit-identical to plain-C libopus on:
+- 180 forced-hybrid streams (BBC radio and speech, mono/stereo, SWB/FB,
+  10/20 ms, 16–64 kbps);
+- 252 mono and 76 stereo SILK-only streams (all bandwidths and frame sizes,
+  FEC, bandwidth switches), plus ~120k fuzzed mono packets;
+- auto-mode encodes with real mode switching: 60 min BBC Radio 6 Music
+  podcast at 8–48 kbps, mono and stereo, 10–60 ms, FEC (several hundred
+  CELT<->hybrid and SILK<->hybrid switches), and FFmpeg's own libopus encode
+  of the same hour at 32 kbps.
 
-Speed on 987 s of speech (one core, best of 5): WB 20 ms 613 ms (1611x
-realtime), MB 20 ms 476 ms, NB 60 ms 373 ms; plain-C libopus takes 684 / 502 /
-389 ms. The resampler FIR uses SSE2 `pmaddwd` and the LPC synthesis is unrolled
-per order; both stay exact.
+Regression streams: `tests/data/silk_*.pkts`, `tests/data/hyb_*.pkts`.
+
+Speed on 10 min of the BBC podcast (one core, best of 5):
+
+| stream | celtdec | libopus C | libopus SIMD | FFmpeg |
+|---|---|---|---|---|
+| hybrid stereo FB 20 ms 32k | 837 ms | 1156 ms | 1197 ms | 927 ms |
+| hybrid stereo FB 10 ms 48k | 982 ms | 1349 ms | 1426 ms | 1083 ms |
+| hybrid mono SWB 20 ms 24k | 564 ms | 748 ms | 769 ms | 592 ms |
+| SILK stereo WB 20 ms 24k | 615 ms | 686 ms | 670 ms | 677 ms |
+| FFmpeg-encoded 32k (83% CELT, 17% hybrid) | 607 ms | 760 ms | 878 ms | 527 ms |
+
+On stereo hybrid, SILK is ~75% of the time and the 2x upsampler + FIR
+resampler alone ~27%.
 
 Not implemented: PLC/CNG (frames of 1 byte or less decode to silence where
-libopus conceals), stereo SILK, hybrid, CELT<->SILK mode switches (these
-return `Unsupported`).
+libopus conceals), and mode switches *without* a redundancy frame, which
+libopus handles by running PLC (returns `Unsupported`; libopus encoders always
+send redundancy, so this only shows up after packet loss).
 
 ## Layout
 

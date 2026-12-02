@@ -1,5 +1,5 @@
 //! CELT frame decoder (`celt_decode_with_ec`, float build, no PLC) and the
-//! Opus-level wrapper for CELT-only streams.
+//! Opus-level frame logic (`opus_decode_frame`) for CELT, SILK and hybrid.
 
 use crate::bands::{anti_collapse, denormalise_bands, quant_all_bands};
 use crate::celt::decode_prefix;

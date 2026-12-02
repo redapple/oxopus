@@ -1,6 +1,12 @@
 # Plan: hybrid, stereo SILK and mode transitions
 
-Status: planned, not started. Goal is the same as for CELT and SILK-only:
+Status (2026-12-02): steps 1-4 done. Mono and stereo hybrid, stereo SILK and
+mode switches with redundancy are bit-exact (see README). Open: PLC/CNG
+(step 5), switches without redundancy (need PLC), resampler speed.
+
+Original plan below.
+
+ Goal is the same as for CELT and SILK-only:
 **bit-exact with plain-C libopus**, checked against `refdec_ref`, with small
 regression streams under `tests/data/`.
 
