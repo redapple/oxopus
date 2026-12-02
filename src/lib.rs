@@ -17,6 +17,7 @@ pub mod ogg;
 pub mod packet;
 pub mod pvq_table;
 pub mod range;
+pub mod range_enc;
 pub mod rate;
 pub mod silk;
 pub mod silk_tables;
