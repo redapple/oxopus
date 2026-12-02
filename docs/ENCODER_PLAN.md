@@ -37,7 +37,9 @@ control (CBR shrink / VBR `compute_vbr`), stereo analysis (C = 2).
 
 ## Milestones (each ends with a byte-identical test on `.pkts` fixtures)
 
-1. Mono, complexity 0, CBR, 20 ms: range encoder, pre-emphasis, forward MDCT,
+1. **Done** (301/301 packets identical, `tests/encoder.rs`; scalar port is already
+   ~9% faster than plain-C libopus: 9.45 ms vs 10.33 ms for 301 frames,
+   `encbench` vs `tools/enc_bench.c`). Mono, complexity 0, CBR, 20 ms: range encoder, pre-emphasis, forward MDCT,
    band energies, coarse + fine energy (Laplace), allocation (encoder side),
    PVQ search + CWRS encode, finalise, CBR padding, TOC. Opus-layer glue:
    DC reject, bitrate -> bytes.
