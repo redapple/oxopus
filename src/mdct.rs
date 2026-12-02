@@ -462,7 +462,16 @@ fn mdct_forward_n<const N2: usize, const N4: usize>(input: &[f32], out: &mut [f3
         }
     }
     // Pre-rotation
-    for i in 0..n4 {
+    #[allow(unused_mut)]
+    let mut pre_start = 0usize;
+    #[cfg(target_arch = "x86_64")]
+    if crate::fft_avx2::available() {
+        // SAFETY: f2 is repr(C) Cpx (2 f32 each); bit-reversed indices are < n4.
+        pre_start = unsafe {
+            crate::fft_avx2::mdct_fwd_pre_rotate(&f, trig, st.bitrev, f2.as_mut_ptr() as *mut f32, n4, scale)
+        };
+    }
+    for i in pre_start..n4 {
         let (t0, t1) = (trig[2 * i + 1], trig[2 * i]);
         let (re, im) = (f[2 * i], f[2 * i + 1]);
         let yr = re * t0 - im * t1;
@@ -471,9 +480,17 @@ fn mdct_forward_n<const N2: usize, const N4: usize>(input: &[f32], out: &mut [f3
     }
     fft_impl(&st, &mut f2[..n4]);
     // Post-rotation
-    let mut yp1 = 0usize;
-    let mut yp2 = stride * (n2 - 1);
-    for i in 0..n4 {
+    #[allow(unused_mut)]
+    let mut post_start = 0usize;
+    #[cfg(target_arch = "x86_64")]
+    if stride == 1 && crate::fft_avx2::available() {
+        // SAFETY: Cpx is repr(C) of two f32; `out` holds at least n2 floats.
+        let f2f = unsafe { std::slice::from_raw_parts(f2.as_ptr() as *const f32, 2 * n4) };
+        post_start = unsafe { crate::fft_avx2::mdct_fwd_post_rotate(f2f, trig, out, n2, n4) };
+    }
+    let mut yp1 = 2 * stride * post_start;
+    let mut yp2 = stride * (n2 - 1) - 2 * stride * post_start;
+    for i in post_start..n4 - post_start {
         let (t0, t1) = (trig[2 * i + 1], trig[2 * i]);
         let fp = f2[i];
         out[yp1] = fp.i * t1 - fp.r * t0;
