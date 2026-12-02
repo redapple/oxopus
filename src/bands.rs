@@ -302,8 +302,8 @@ unsafe fn quant_partition(
                 } else {
                     for j in 0..n as usize {
                         ctx.seed = celt_lcg_rand(ctx.seed);
-                        let tmp = 1.0f32 / 256.0;
-                        let tmp = if ctx.seed & 0x8000 != 0 { tmp } else { -tmp };
+                        // +-1/256 by seed bit 15, branchless (the sign is random).
+                        let tmp = f32::from_bits((1.0f32 / 256.0).to_bits() ^ ((!ctx.seed & 0x8000) << 16));
                         *x.add(j) = *lowband.add(j) + tmp;
                     }
                     cm = fill as u32;

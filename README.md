@@ -129,6 +129,25 @@ libopus conceals), and mode switches *without* a redundancy frame, which
 libopus handles by running PLC (returns `Unsupported`; libopus encoders always
 send redundancy, so this only shows up after packet loss).
 
+### CELT vs FFmpeg at low bitrates (2026-12-02)
+
+Folding noise picks a random +-1/256 sign per coefficient; that branch was
+~20% of all mispredicts on low-bitrate music. Making it a sign-bit XOR gave
+3-6%. Alternating runs on 10 min of the BBC podcast (best of 3 x 3):
+
+| stream | celtdec | FFmpeg |
+|---|---|---|
+| FFmpeg-encoded 32k (CELT + hybrid) | 500 ms | 512 ms |
+| CELT stereo 64k 20 ms | 626 ms | 626 ms |
+| CELT stereo 96k 10 ms | 764 ms | 791 ms |
+| CELT stereo 128k 20 ms | 857 ms | 835 ms |
+
+The remaining exact-mode floor is de-emphasis: a float recurrence (add then
+multiply, 8 cycles/sample) that cannot be reassociated without changing the
+output. FFmpeg fuses it into an FMA; `--fast` mode does the same (~6%).
+Branchless variants of the `cwrsi` magnitude search were slower on real
+hardware (callgrind's branch model overstates those mispredicts).
+
 ## Layout
 
 - `range.rs`: range decoder; `celt.rs`: frame prefix; `rate.rs`: allocation;
