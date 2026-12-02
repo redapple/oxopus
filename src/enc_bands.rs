@@ -1,7 +1,7 @@
 //! Band quantisation, encoder side (`celt/bands.c`, `celt/vq.c`, `celt/cwrs.c`),
 //! float build, no resynthesis. Without resynthesis the folding state
 //! (`lowband`, `fill`, collapse masks, seed) cannot influence the bitstream,
-//! so it is not ported. Mono only for now.
+//! so it is not ported. Mono and stereo (no theta RDO: complexity < 8).
 
 use crate::bands::{compute_qn, deinterleave_hadamard, haar1};
 use crate::mathops::{bitexact_cos, bitexact_log2tan, celt_sqrt};
@@ -54,6 +54,42 @@ fn split_itheta(x: &[f32], y: &[f32]) -> i32 {
     let mid = celt_sqrt(emid);
     let side = celt_sqrt(eside);
     (0.5f32 + 65536.0f32 * 16384.0f32 * celt_atan2p_norm(side, mid)).floor() as i32
+}
+
+/// `stereo_itheta` with `stereo == 1` (L/R -> mid/side angle).
+fn stereo_itheta(x: &[f32], y: &[f32]) -> i32 {
+    let (mut emid, mut eside) = (0.0f32, 0.0f32);
+    for (&a, &b) in x.iter().zip(y) {
+        let m = a + b;
+        let s = a - b;
+        emid += m * m;
+        eside += s * s;
+    }
+    let mid = celt_sqrt(emid);
+    let side = celt_sqrt(eside);
+    (0.5f32 + 65536.0f32 * 16384.0f32 * celt_atan2p_norm(side, mid)).floor() as i32
+}
+
+/// `intensity_stereo`: fold both channels into `x` weighted by band energy.
+fn intensity_stereo(band_e: &[f32], band_id: usize, x: &mut [f32], y: &[f32]) {
+    const EPSILON: f32 = 1e-15f32;
+    let left = band_e[band_id];
+    let right = band_e[band_id + NB_EBANDS];
+    let norm = EPSILON + celt_sqrt(EPSILON + left * left + right * right);
+    let a1 = left / norm;
+    let a2 = right / norm;
+    for (a, &b) in x.iter_mut().zip(y) {
+        *a = a1 * *a + a2 * b;
+    }
+}
+
+fn stereo_split(x: &mut [f32], y: &mut [f32]) {
+    for (a, b) in x.iter_mut().zip(y.iter_mut()) {
+        let l = 0.70710678f32 * *a;
+        let r = 0.70710678f32 * *b;
+        *a = l + r;
+        *b = r - l;
+    }
 }
 
 /// `op_pvq_search_c` (float build). `x` is destroyed (abs / replaced).
@@ -161,6 +197,8 @@ fn alg_quant(x: &mut [f32], k: i32, spread: usize, b: usize, enc: &mut RangeEnco
 
 struct Ctx<'a> {
     enc: &'a mut RangeEncoder,
+    band_e: &'a [f32],
+    intensity: i32,
     i: usize,
     spread: usize,
     tf_change: i32,
@@ -177,17 +215,30 @@ struct Split {
     qalloc: i32,
 }
 
-/// `compute_theta` for `stereo == 0`, encoder.
-fn compute_theta(ctx: &mut Ctx, x: &[f32], y: &[f32], n: i32, b: &mut i32, b0: i32, lm: i32) -> Split {
+/// `compute_theta`, encoder (`theta_round == 0`).
+fn compute_theta(
+    ctx: &mut Ctx,
+    x: &mut [f32],
+    y: &mut [f32],
+    n: i32,
+    b: &mut i32,
+    b0: i32,
+    lm: i32,
+    stereo: bool,
+) -> Split {
     let i = ctx.i;
     let pulse_cap = LOGN[i] as i32 + lm * (1 << BITRES);
-    let offset = (pulse_cap >> 1) - QTHETA_OFFSET;
-    let qn = compute_qn(n, *b, offset, pulse_cap, false);
-    let mut itheta = split_itheta(x, y) >> 16;
+    let offset = (pulse_cap >> 1) - if stereo && n == 2 { QTHETA_OFFSET_TWOPHASE } else { QTHETA_OFFSET };
+    let mut qn = compute_qn(n, *b, offset, pulse_cap, stereo);
+    if stereo && i as i32 >= ctx.intensity {
+        qn = 1;
+    }
+    let mut itheta = if stereo { stereo_itheta(x, y) } else { split_itheta(x, y) } >> 16;
     let tell = ctx.enc.tell_frac() as i32;
+    let mut inv = false;
     if qn != 1 {
         itheta = (itheta * qn + 8192) >> 14;
-        if ctx.avoid_split_noise && itheta > 0 && itheta < qn {
+        if !stereo && ctx.avoid_split_noise && itheta > 0 && itheta < qn {
             let unquantized = (itheta as u32 * 16384 / qn as u32) as i32;
             let imid = bitexact_cos(unquantized as i16) as i32;
             let iside = bitexact_cos((16384 - unquantized) as i16) as i32;
@@ -200,7 +251,18 @@ fn compute_theta(ctx: &mut Ctx, x: &[f32], y: &[f32], n: i32, b: &mut i32, b0: i
                 itheta = 0;
             }
         }
-        if b0 > 1 {
+        if stereo && n > 2 {
+            let p0 = 3;
+            let x0 = qn / 2;
+            let ft = p0 * (x0 + 1) + x0;
+            let xx = itheta;
+            let (fl, fh) = if xx <= x0 {
+                (p0 * xx, p0 * (xx + 1))
+            } else {
+                ((xx - 1 - x0) + (x0 + 1) * p0, (xx - x0) + (x0 + 1) * p0)
+            };
+            ctx.enc.encode(fl as u32, fh as u32, ft as u32);
+        } else if b0 > 1 || stereo {
             ctx.enc.uint(itheta as u32, (qn + 1) as u32);
         } else {
             let ft = ((qn >> 1) + 1) * ((qn >> 1) + 1);
@@ -215,7 +277,27 @@ fn compute_theta(ctx: &mut Ctx, x: &[f32], y: &[f32], n: i32, b: &mut i32, b0: i
             ctx.enc.encode(fl as u32, (fl + fs) as u32, ft as u32);
         }
         itheta = (itheta as u32 * 16384 / qn as u32) as i32;
+        if stereo {
+            if itheta == 0 {
+                intensity_stereo(ctx.band_e, i, x, y);
+            } else {
+                stereo_split(x, y);
+            }
+        }
+    } else if stereo {
+        inv = itheta > 8192;
+        if inv {
+            for v in y.iter_mut() {
+                *v = -*v;
+            }
+        }
+        intensity_stereo(ctx.band_e, i, x, y);
+        if *b > 2 << BITRES && ctx.remaining_bits > 2 << BITRES {
+            ctx.enc.bit_logp(inv, 2);
+        }
+        itheta = 0;
     }
+    let _ = inv;
     let qalloc = ctx.enc.tell_frac() as i32 - tell;
     *b -= qalloc;
     let (imid, iside, delta);
@@ -245,7 +327,7 @@ fn quant_partition(ctx: &mut Ctx, x: &mut [f32], mut n: i32, mut b: i32, mut bb:
         lm -= 1;
         bb = (bb + 1) >> 1;
         let (xa, xb) = x.split_at_mut(n as usize);
-        let s = compute_theta(ctx, xa, xb, n, &mut b, b0, lm);
+        let s = compute_theta(ctx, xa, xb, n, &mut b, b0, lm, false);
         let _ = (s.imid, s.iside);
         let mut delta = s.delta;
         if b0 > 1 && (s.itheta & 0x3fff) != 0 {
@@ -327,15 +409,81 @@ fn quant_band(ctx: &mut Ctx, x: &mut [f32], n: i32, b: i32, mut bb: i32, lm: i32
     quant_partition(ctx, x, n, b, bb, lm);
 }
 
-/// `quant_all_bands` (encode, mono, no resynthesis).
+/// `quant_band_stereo` (encoder, no resynthesis).
+fn quant_band_stereo(ctx: &mut Ctx, x: &mut [f32], y: &mut [f32], n: i32, mut b: i32, bb: i32, lm: i32) {
+    let i = ctx.i;
+    if n == 1 {
+        for ch in [&*x, &*y] {
+            if ctx.remaining_bits >= 1 << BITRES {
+                ctx.enc.bits((ch[0] < 0.0) as u32, 1);
+                ctx.remaining_bits -= 1 << BITRES;
+            }
+        }
+        return;
+    }
+    const MIN_STEREO_ENERGY: f32 = 1e-10f32;
+    if ctx.band_e[i] < MIN_STEREO_ENERGY || ctx.band_e[NB_EBANDS + i] < MIN_STEREO_ENERGY {
+        if ctx.band_e[i] > ctx.band_e[NB_EBANDS + i] {
+            y.copy_from_slice(x);
+        } else {
+            x.copy_from_slice(y);
+        }
+    }
+    let s = compute_theta(ctx, x, y, n, &mut b, bb, lm, true);
+    let (delta, itheta, qalloc) = (s.delta, s.itheta, s.qalloc);
+    if n == 2 {
+        let mut mbits = b;
+        let mut sbits = 0;
+        if itheta != 0 && itheta != 16384 {
+            sbits = 1 << BITRES;
+        }
+        mbits -= sbits;
+        let c = itheta > 8192;
+        ctx.remaining_bits -= qalloc + sbits;
+        let (x2, y2) = if c { (&mut *y, &mut *x) } else { (&mut *x, &mut *y) };
+        if sbits != 0 {
+            let sign = x2[0] * y2[1] - x2[1] * y2[0] < 0.0;
+            ctx.enc.bits(sign as u32, 1);
+        }
+        quant_band(ctx, x2, n, mbits, bb, lm);
+    } else {
+        let mut mbits = 0.max(b.min((b - delta) / 2));
+        let mut sbits = b - mbits;
+        ctx.remaining_bits -= qalloc;
+        let mut rebalance = ctx.remaining_bits;
+        if mbits >= sbits {
+            quant_band(ctx, x, n, mbits, bb, lm);
+            rebalance = mbits - (rebalance - ctx.remaining_bits);
+            if rebalance > 3 << BITRES && itheta != 0 {
+                sbits += rebalance - (3 << BITRES);
+            }
+            quant_band(ctx, y, n, sbits, bb, lm);
+        } else {
+            quant_band(ctx, y, n, sbits, bb, lm);
+            rebalance = sbits - (rebalance - ctx.remaining_bits);
+            if rebalance > 3 << BITRES && itheta != 16384 {
+                mbits += rebalance - (3 << BITRES);
+            }
+            quant_band(ctx, x, n, mbits, bb, lm);
+        }
+    }
+}
+
+/// `quant_all_bands` (encode, mono or stereo, no resynthesis). `x` holds the
+/// channels back to back (`c * n0` values), `band_e` the band energies back
+/// to back (`c * NB_EBANDS`).
 #[allow(clippy::too_many_arguments)]
-pub fn quant_all_bands_mono(
+pub fn quant_all_bands(
+    c: usize,
     start: usize,
     end: usize,
     x: &mut [f32],
+    band_e: &[f32],
     pulses: &[i32],
     short_blocks: bool,
     spread: usize,
+    mut dual_stereo: bool,
+    intensity: i32,
     tf_res: &[i32],
     total_bits: i32,
     mut balance: i32,
@@ -345,8 +493,11 @@ pub fn quant_all_bands_mono(
 ) {
     let m = 1i32 << lm;
     let bb = if short_blocks { m } else { 1 };
+    let n0 = x.len() / c;
     let mut ctx = Ctx {
         enc,
+        band_e,
+        intensity,
         i: 0,
         spread,
         tf_change: 0,
@@ -372,7 +523,21 @@ pub fn quant_all_bands_mono(
         };
         ctx.tf_change = tf_res[i];
         let lo = (m * eb(i)) as usize;
-        quant_band(&mut ctx, &mut x[lo..lo + n as usize], n, b, bb, lm);
+        let hi = lo + n as usize;
+        if c == 2 {
+            if dual_stereo && i as i32 == intensity {
+                dual_stereo = false;
+            }
+            let (xl, xr) = x.split_at_mut(n0);
+            if dual_stereo {
+                quant_band(&mut ctx, &mut xl[lo..hi], n, b / 2, bb, lm);
+                quant_band(&mut ctx, &mut xr[lo..hi], n, b / 2, bb, lm);
+            } else {
+                quant_band_stereo(&mut ctx, &mut xl[lo..hi], &mut xr[lo..hi], n, b, bb, lm);
+            }
+        } else {
+            quant_band(&mut ctx, &mut x[lo..hi], n, b, bb, lm);
+        }
         balance += pulses[i] + tell;
         ctx.avoid_split_noise = false;
     }

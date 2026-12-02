@@ -40,7 +40,7 @@ int main(int argc, char **argv) {
   opus_encoder_ctl(e, OPUS_SET_INBAND_FEC(0));
   opus_encoder_ctl(e, OPUS_SET_DTX(0));
   opus_encoder_ctl(e, OPUS_SET_PACKET_LOSS_PERC(0));
-  if (ch == 2) opus_encoder_ctl(e, OPUS_SET_FORCE_CHANNELS(OPUS_AUTO));
+  if (ch == 2) opus_encoder_ctl(e, OPUS_SET_FORCE_CHANNELS(2));
   FILE *o = fopen(argv[2], "wb");
   unsigned char buf[4000];
   long frames = 0;

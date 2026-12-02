@@ -49,7 +49,16 @@ control (CBR shrink / VBR `compute_vbr`), stereo analysis (C = 2).
    tone-driven prefilter. Byte-identical to libopus on real music and on a
    synthetic tone/transient/silence signal at 24-320 kb/s (`tests/encoder.rs`).
    Complexity >= 5 (pitch search, `patch_transient_decision`) still panics.
-3. Stereo: stereo_analysis (M/S vs L/R), intensity, dual stereo.
+3. **Done** (stereo, complexity 0-3): stereo_analysis (M/S vs L/R), intensity,
+   dual stereo, stereo prefilter cancel rule, C=2 dynalloc and alloc_trim.
+   The Opus layer also matters: below ~32 kb/s equivalent rate libopus applies
+   a stereo width reduction (`stereo_fade`, `hybrid_stereo_width_Q14`) before
+   CELT sees the PCM; ported in `encode_packet`. The reference harness forces
+   `OPUS_SET_FORCE_CHANNELS(2)` (AUTO would downmix to mono at low rates; the
+   mono-downmix path is not implemented). Byte-identical on 4 real tracks x
+   c0-3 x 8 frame/bitrate combos (2.5-20 ms, 16-510 kb/s), edge signals, and
+   `tests/data/enc_st_*.pkts`. Speed vs plain-C libopus, 20 ms 128 kb/s:
+   c0 ~0.94x (291 vs 309x realtime), c3 ~1.0-1.04x: parity, not yet faster.
 4. Complexity 4 (two-pass coarse energy, intra decision), then VBR / CVBR.
 5. Pitch prefilter (complexity >= 5), then tonality analysis (>= 7) for the
    default complexity 9-10 path. This is the large part.

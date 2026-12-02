@@ -55,17 +55,23 @@ impl Dbg {
     }
 }
 
-/// `dc_reject` (float build, mono): 3 Hz high-pass on 48 kHz input.
-pub fn dc_reject_mono(input: &[f32], out: &mut [f32], hp_mem: &mut f32) {
+/// `dc_reject` (float build): 3 Hz high-pass on 48 kHz interleaved input,
+/// one memory per channel.
+pub fn dc_reject(input: &[f32], out: &mut [f32], hp_mem: &mut [f32; 2], ch: usize) {
     let coef: f32 = 6.3f32 * 3.0f32 / 48000.0f32;
     let coef2: f32 = 1.0f32 - coef;
     const VERY_SMALL: f32 = 1e-30;
-    let mut m0 = *hp_mem;
-    for (o, &x) in out.iter_mut().zip(input) {
-        *o = x - m0;
-        m0 = coef * x + VERY_SMALL + coef2 * m0;
+    for c in 0..ch {
+        let mut m0 = hp_mem[c];
+        let mut k = c;
+        while k < input.len() {
+            let x = input[k];
+            out[k] = x - m0;
+            m0 = coef * x + VERY_SMALL + coef2 * m0;
+            k += ch;
+        }
+        hp_mem[c] = m0;
     }
-    *hp_mem = m0;
 }
 
 /// `compute_band_energies` (float build) for one channel, `lm` = log2(M).
@@ -101,20 +107,22 @@ pub fn normalise_bands(freq: &[f32], x: &mut [f32], band_e: &[f32], end: usize, 
     }
 }
 
-/// Front-end output of one frame (mono).
+/// Front-end output of one frame; channels back to back.
 pub struct Analysis {
     pub freq: Vec<f32>,
-    pub band_e: [f32; NB_EBANDS],
-    pub band_log_e: [f32; NB_EBANDS],
+    pub band_e: [f32; 2 * NB_EBANDS],
+    pub band_log_e: [f32; 2 * NB_EBANDS],
     pub x: Vec<f32>,
 }
 
 /// Result of the time-domain stage (pre-emphasis, tone, transient).
 pub struct Prepared {
-    pub inb: Vec<f32>,
+    /// One buffer of `OVERLAP + n` samples per channel.
+    pub inb: Vec<Vec<f32>>,
     pub silence: bool,
     pub is_transient: bool,
     pub tf_estimate: f32,
+    pub tf_chan: usize,
     pub tone_freq: f32,
     pub toneishness: f32,
 }
@@ -193,8 +201,8 @@ pub fn tone_detect(inb: &[f32]) -> (f32, f32) {
     (-1.0, 0.0)
 }
 
-/// `transient_analysis` (float build, mono, no weak transients).
-pub fn transient_analysis(inb: &[f32], tone_freq: f32, toneishness: f32) -> (bool, f32) {
+/// Per-channel part of `transient_analysis`: the (non-negative) `unmask` metric.
+fn transient_unmask(inb: &[f32]) -> i32 {
     const INV_TABLE: [u8; 128] = [
         255, 255, 156, 110, 86, 70, 59, 51, 45, 40, 37, 33, 31, 28, 26, 25, 23, 22, 21, 20, 19, 18, 17, 16, 16, 15,
         15, 14, 13, 13, 12, 12, 12, 12, 11, 11, 11, 10, 10, 10, 9, 9, 9, 9, 9, 9, 8, 8, 8, 8, 8, 7, 7, 7, 7, 7, 7, 6,
@@ -243,7 +251,21 @@ pub fn transient_analysis(inb: &[f32], tone_freq: f32, toneishness: f32) -> (boo
         i += 4;
     }
     unmask = 64 * unmask * 4 / (6 * (len2 as i32 - 17));
-    let mut mask_metric = if unmask > 0 { unmask } else { 0 };
+    unmask
+}
+
+/// `transient_analysis` (float build, no weak transients). Returns
+/// (is_transient, tf_estimate, tf_chan).
+pub fn transient_analysis(chs: &[Vec<f32>], tone_freq: f32, toneishness: f32) -> (bool, f32, usize) {
+    let mut mask_metric: i32 = 0;
+    let mut tf_chan = 0usize;
+    for (c, inb) in chs.iter().enumerate() {
+        let unmask = transient_unmask(inb);
+        if unmask > mask_metric {
+            tf_chan = c;
+            mask_metric = unmask;
+        }
+    }
     let mut is_transient = mask_metric > 200;
     if toneishness > 0.98f32 && tone_freq < 0.026f32 {
         is_transient = false;
@@ -252,31 +274,39 @@ pub fn transient_analysis(inb: &[f32], tone_freq: f32, toneishness: f32) -> (boo
     let tf_max = maxg(0.0, ((27 * mask_metric) as f64).sqrt() as f32 - 42.0f32);
     let tfm = if 163.0f32 < tf_max { 163.0f32 } else { tf_max };
     let v = ((0.0069f64 as f32 * tfm) as f64 - 0.139f64).max(0.0);
-    (is_transient, v.sqrt() as f32)
+    (is_transient, v.sqrt() as f32, tf_chan)
 }
 
-/// Mono CELT front end.
+/// CELT front end (one or two channels).
 pub struct Frontend {
-    preemph_mem: f32,
-    in_mem: [f32; OVERLAP],
-    prefilter_mem: Vec<f32>,
+    ch: usize,
+    preemph_mem: [f32; 2],
+    in_mem: [[f32; OVERLAP]; 2],
+    prefilter_mem: [Vec<f32>; 2],
     overlap_max: f32,
 }
 
 impl Default for Frontend {
     fn default() -> Self {
-        Self::new()
+        Self::new(1)
     }
 }
 
 impl Frontend {
-    pub fn new() -> Self {
-        Frontend { preemph_mem: 0.0, in_mem: [0.0; OVERLAP], prefilter_mem: vec![0.0; COMBFILTER_MAXPERIOD], overlap_max: 0.0 }
+    pub fn new(ch: usize) -> Self {
+        Frontend {
+            ch,
+            preemph_mem: [0.0; 2],
+            in_mem: [[0.0; OVERLAP]; 2],
+            prefilter_mem: [vec![0.0; COMBFILTER_MAXPERIOD], vec![0.0; COMBFILTER_MAXPERIOD]],
+            overlap_max: 0.0,
+        }
     }
 
-    /// Time-domain stage. `pcm` is the dc-rejected frame.
+    /// Time-domain stage. `pcm` is the dc-rejected interleaved frame.
     pub fn prepare(&mut self, pcm: &[f32], complexity: i32, dbg: &Dbg) -> Prepared {
-        let n = pcm.len();
+        let ch = self.ch;
+        let n = pcm.len() / ch;
         let maxabs = |s: &[f32]| {
             let (mut mx, mut mn) = (0.0f32, 0.0f32);
             for &v in s {
@@ -285,38 +315,49 @@ impl Frontend {
             }
             if mx > -mn { mx } else { -mn }
         };
-        let mut sample_max = maxabs(&pcm[..n - OVERLAP.min(n)]);
+        let mut sample_max = maxabs(&pcm[..ch * (n - OVERLAP)]);
         if self.overlap_max > sample_max {
             sample_max = self.overlap_max;
         }
-        self.overlap_max = maxabs(&pcm[n - OVERLAP..]);
+        self.overlap_max = maxabs(&pcm[ch * (n - OVERLAP)..]);
         if self.overlap_max > sample_max {
             sample_max = self.overlap_max;
         }
         let silence = sample_max <= 1.0f32 / (1u32 << 24) as f32;
 
-        let mut pre = vec![0.0f32; n + OVERLAP];
-        let mut mm = self.preemph_mem;
-        for i in 0..n {
-            let x = pcm[i] * 32768.0f32;
-            pre[OVERLAP + i] = x - mm;
-            mm = PREEMPH * x;
+        let mut pre: Vec<Vec<f32>> = Vec::with_capacity(ch);
+        for c in 0..ch {
+            let mut p = vec![0.0f32; n + OVERLAP];
+            let mut mm = self.preemph_mem[c];
+            for i in 0..n {
+                let x = pcm[ch * i + c] * 32768.0f32;
+                p[OVERLAP + i] = x - mm;
+                mm = PREEMPH * x;
+            }
+            self.preemph_mem[c] = mm;
+            p[..OVERLAP].copy_from_slice(&self.prefilter_mem[c][COMBFILTER_MAXPERIOD - OVERLAP..]);
+            pre.push(p);
         }
-        self.preemph_mem = mm;
-        pre[..OVERLAP].copy_from_slice(&self.prefilter_mem[COMBFILTER_MAXPERIOD - OVERLAP..]);
-        let (tone_freq, mut toneishness) = tone_detect(&pre);
-        let (mut is_transient, mut tf_estimate) = (false, 0.0f32);
+        let (tone_freq, mut toneishness) = if ch == 2 {
+            let sum: Vec<f32> = pre[0].iter().zip(&pre[1]).map(|(a, b)| a + b).collect();
+            tone_detect(&sum)
+        } else {
+            tone_detect(&pre[0])
+        };
+        let (mut is_transient, mut tf_estimate, mut tf_chan) = (false, 0.0f32, 0usize);
         if complexity >= 1 {
-            let (t, e) = transient_analysis(&pre, tone_freq, toneishness);
+            let (t, e, c) = transient_analysis(&pre, tone_freq, toneishness);
             is_transient = t;
             tf_estimate = e;
+            tf_chan = c;
         }
         let lim = 1.0f32 - tf_estimate;
         toneishness = if toneishness < lim { toneishness } else { lim };
         dbg.f("tone", &[tone_freq]);
         dbg.f("toneish", &[toneishness]);
-        dbg.f("in", &pre);
-        Prepared { inb: pre, silence, is_transient, tf_estimate, tone_freq, toneishness }
+        let all: Vec<f32> = pre.iter().flatten().copied().collect();
+        dbg.f("in", &all);
+        Prepared { inb: pre, silence, is_transient, tf_estimate, tf_chan, tone_freq, toneishness }
     }
 
     /// `run_prefilter` (tone branch and no-pitch branch; the complexity >= 5
@@ -332,11 +373,16 @@ impl Frontend {
         st: &mut PfState,
         prefilter_tapset: usize,
     ) -> PfResult {
-        let n = prep.inb.len() - OVERLAP;
+        let ch = self.ch;
+        let n = prep.inb[0].len() - OVERLAP;
         let max_period = COMBFILTER_MAXPERIOD;
-        let mut pre = vec![0.0f32; n + max_period];
-        pre[..max_period].copy_from_slice(&self.prefilter_mem);
-        pre[max_period..].copy_from_slice(&prep.inb[OVERLAP..]);
+        let mut pre: Vec<Vec<f32>> = Vec::with_capacity(ch);
+        for c in 0..ch {
+            let mut p = vec![0.0f32; n + max_period];
+            p[..max_period].copy_from_slice(&self.prefilter_mem[c]);
+            p[max_period..].copy_from_slice(&prep.inb[c][OVERLAP..]);
+            pre.push(p);
+        }
         let (pitch_index, mut gain1): (i32, f32);
         if enabled && prep.toneishness > 0.99f32 {
             let mut tone_freq = prep.tone_freq;
@@ -395,79 +441,95 @@ impl Frontend {
             pf_on = true;
         }
         st.period = st.period.max(15);
-        let mut inb = vec![0.0f32; n + OVERLAP];
-        inb[..OVERLAP].copy_from_slice(&self.in_mem);
-        let mut before = 0.0f32;
-        for i in 0..n {
-            before += pre[max_period + i].abs();
-        }
-        // shortMdctSize - overlap == 0: only the overlap part is filtered.
-        let _ = &mut inb;
-        comb_filter_oop(
-            &mut inb[OVERLAP..],
-            &pre,
-            max_period,
-            st.period,
-            pitch_index,
-            n,
-            -st.gain,
-            -gain1,
-            st.tapset,
-            prefilter_tapset,
-        );
-        let mut after = 0.0f32;
-        for i in 0..n {
-            after += inb[OVERLAP + i].abs();
-        }
-        // (the C code sums |in| before filtering: `before` is of the unfiltered copy)
-        let _ = before;
-        if after > before_sum(&pre[max_period..]) {
-            inb[OVERLAP..].copy_from_slice(&pre[max_period..]);
+        let mut outs: Vec<Vec<f32>> = Vec::with_capacity(ch);
+        let (mut before, mut after) = ([0.0f32; 2], [0.0f32; 2]);
+        for c in 0..ch {
+            let mut inb = vec![0.0f32; n + OVERLAP];
+            inb[..OVERLAP].copy_from_slice(&self.in_mem[c]);
+            before[c] = before_sum(&pre[c][max_period..]);
+            // shortMdctSize - overlap == 0: only the overlap part is filtered.
             comb_filter_oop(
                 &mut inb[OVERLAP..],
-                &pre,
+                &pre[c],
                 max_period,
                 st.period,
                 pitch_index,
-                OVERLAP,
+                n,
                 -st.gain,
-                -0.0,
+                -gain1,
                 st.tapset,
                 prefilter_tapset,
             );
+            after[c] = before_sum(&inb[OVERLAP..]);
+            outs.push(inb);
+        }
+        let cancel_pitch = if ch == 2 {
+            let g = 0.25f32 * gain1;
+            let thresh0 = g * before[0] + 0.01f32 * before[1];
+            let thresh1 = g * before[1] + 0.01f32 * before[0];
+            let mut cancel = false;
+            if after[0] - before[0] > thresh0 || after[1] - before[1] > thresh1 {
+                cancel = true;
+            }
+            if before[0] - after[0] < thresh0 && before[1] - after[1] < thresh1 {
+                cancel = true;
+            }
+            cancel
+        } else {
+            after[0] > before[0]
+        };
+        if cancel_pitch {
+            for c in 0..ch {
+                let inb = &mut outs[c];
+                inb[OVERLAP..].copy_from_slice(&pre[c][max_period..]);
+                comb_filter_oop(
+                    &mut inb[OVERLAP..],
+                    &pre[c],
+                    max_period,
+                    st.period,
+                    pitch_index,
+                    OVERLAP,
+                    -st.gain,
+                    -0.0,
+                    st.tapset,
+                    prefilter_tapset,
+                );
+            }
             gain1 = 0.0;
             pf_on = false;
             qg = 0;
         }
-        self.in_mem.copy_from_slice(&inb[n..n + OVERLAP]);
-        // prefilter_mem <- last max_period samples of [mem, frame]
-        self.prefilter_mem.copy_from_slice(&pre[n..n + max_period]);
-        prep.inb = inb;
+        for c in 0..ch {
+            self.in_mem[c].copy_from_slice(&outs[c][n..n + OVERLAP]);
+            // prefilter_mem <- last max_period samples of [mem, frame]
+            self.prefilter_mem[c].copy_from_slice(&pre[c][n..n + max_period]);
+        }
+        prep.inb = outs;
         PfResult { pf_on, pitch_index, gain1, qg }
     }
 
     /// Frequency-domain stage for `lm` and short/long blocks.
-    pub fn transform(&self, inb: &[f32], lm: usize, short: bool, dbg: &Dbg) -> Analysis {
-        let n = inb.len() - OVERLAP;
+    pub fn transform(&self, inb: &[Vec<f32>], lm: usize, short: bool) -> Analysis {
+        let ch = self.ch;
+        let n = inb[0].len() - OVERLAP;
         let m = 1usize << lm;
-        let mut freq = vec![0.0f32; n];
-        if short {
-            for b in 0..m {
-                mdct_forward(&inb[b * 120..], &mut freq[b..], 3, m);
+        let mut freq = vec![0.0f32; ch * n];
+        let mut band_e = [0.0f32; 2 * NB_EBANDS];
+        let mut band_log_e = [0.0f32; 2 * NB_EBANDS];
+        let mut x = vec![0.0f32; ch * n];
+        for c in 0..ch {
+            let f = &mut freq[c * n..(c + 1) * n];
+            if short {
+                for b in 0..m {
+                    mdct_forward(&inb[c][b * 120..], &mut f[b..], 3, m);
+                }
+            } else {
+                mdct_forward(&inb[c], f, 3 - lm, 1);
             }
-        } else {
-            mdct_forward(inb, &mut freq, 3 - lm, 1);
+            compute_band_energies(f, &mut band_e[c * NB_EBANDS..], NB_EBANDS, lm);
+            amp2_log2(NB_EBANDS, NB_EBANDS, &band_e[c * NB_EBANDS..], &mut band_log_e[c * NB_EBANDS..]);
+            normalise_bands(f, &mut x[c * n..(c + 1) * n], &band_e[c * NB_EBANDS..], NB_EBANDS, lm);
         }
-        dbg.f("freq", &freq);
-        let mut band_e = [0.0f32; NB_EBANDS];
-        compute_band_energies(&freq, &mut band_e, NB_EBANDS, lm);
-        let mut band_log_e = [0.0f32; NB_EBANDS];
-        amp2_log2(NB_EBANDS, NB_EBANDS, &band_e, &mut band_log_e);
-        dbg.f("bandE", &band_e);
-        dbg.f("bandLogE", &band_log_e);
-        let mut x = vec![0.0f32; n];
-        normalise_bands(&freq, &mut x, &band_e, NB_EBANDS, lm);
-        dbg.f("X", &x);
         let _ = WINDOW.len();
         Analysis { freq, band_e, band_log_e, x }
     }
@@ -521,9 +583,12 @@ pub struct Dynalloc {
     pub tot_boost: i32,
 }
 
-/// `dynalloc_analysis` for mono, CBR, no surround mask / analysis / tone
-/// compensation (toneishness <= .98), `lsb_depth` 24.
+/// `dynalloc_analysis` for CBR, no surround mask / analysis info,
+/// `lsb_depth` 24. `band_log_e*` and `old_band_e` hold `ch` channels back to
+/// back (`NB_EBANDS` apiece).
+#[allow(clippy::too_many_arguments)]
 pub fn dynalloc_analysis(
+    ch: usize,
     band_log_e: &[f32],
     band_log_e2: &[f32],
     old_band_e: &[f32],
@@ -534,7 +599,8 @@ pub fn dynalloc_analysis(
     toneishness: f32,
 ) -> Dynalloc {
     use crate::modes::LOGN;
-    let end = NB_EBANDS;
+    const NB: usize = NB_EBANDS;
+    let end = NB;
     let mut d = Dynalloc {
         offsets: [0; NB_EBANDS],
         importance: [0; NB_EBANDS],
@@ -542,20 +608,27 @@ pub fn dynalloc_analysis(
         max_depth: -31.9f32,
         tot_boost: 0,
     };
-    let mut noise_floor = [0.0f32; NB_EBANDS];
+    let mut noise_floor = [0.0f32; NB];
     for i in 0..end {
         let ii = (i + 5) as f32;
         noise_floor[i] = 0.0625f32 * (LOGN[i] as f32) + 0.5f32 + ((9 - 24) as f32) - EMEANS[i]
             + 0.0062f32 * ii * ii;
     }
-    for i in 0..end {
-        d.max_depth = maxg(d.max_depth, band_log_e[i] - noise_floor[i]);
+    for c in 0..ch {
+        for i in 0..end {
+            d.max_depth = maxg(d.max_depth, band_log_e[c * NB + i] - noise_floor[i]);
+        }
     }
     {
-        let mut mask = [0.0f32; NB_EBANDS];
-        let mut sig = [0.0f32; NB_EBANDS];
+        let mut mask = [0.0f32; NB];
+        let mut sig = [0.0f32; NB];
         for i in 0..end {
             mask[i] = band_log_e[i] - noise_floor[i];
+        }
+        if ch == 2 {
+            for i in 0..end {
+                mask[i] = maxg(mask[i], band_log_e[NB + i] - noise_floor[i]);
+            }
         }
         sig[..end].copy_from_slice(&mask[..end]);
         for i in 1..end {
@@ -571,43 +644,56 @@ pub fn dynalloc_analysis(
         }
     }
     if effective_bytes >= 30 + 5 * lm as i32 {
-        let mut follower = [0.0f32; NB_EBANDS];
+        let mut follower = [0.0f32; 2 * NB];
         let mut last = 0usize;
-        let mut b3v = [0.0f32; NB_EBANDS];
-        b3v.copy_from_slice(&band_log_e2[..end]);
-        if lm == 0 {
-            for i in 0..8 {
-                b3v[i] = maxg(band_log_e2[i], old_band_e[i]);
+        for c in 0..ch {
+            let mut b3v = [0.0f32; NB];
+            b3v.copy_from_slice(&band_log_e2[c * NB..c * NB + end]);
+            if lm == 0 {
+                for i in 0..8 {
+                    b3v[i] = maxg(band_log_e2[c * NB + i], old_band_e[c * NB + i]);
+                }
+            }
+            let b3 = &b3v[..];
+            let f = &mut follower[c * NB..(c + 1) * NB];
+            f[0] = b3[0];
+            for i in 1..end {
+                if b3[i] > b3[i - 1] + 0.5f32 {
+                    last = i;
+                }
+                f[i] = ming(f[i - 1] + 1.5f32, b3[i]);
+            }
+            for i in (0..last).rev() {
+                f[i] = ming(f[i], ming(f[i + 1] + 2.0f32, b3[i]));
+            }
+            let offset = 1.0f32;
+            for i in 2..end - 2 {
+                f[i] = maxg(f[i], median_of_5(&b3[i - 2..]) - offset);
+            }
+            let tmp = median_of_3(&b3[0..]) - offset;
+            f[0] = maxg(f[0], tmp);
+            f[1] = maxg(f[1], tmp);
+            let tmp = median_of_3(&b3[end - 3..]) - offset;
+            f[end - 2] = maxg(f[end - 2], tmp);
+            f[end - 1] = maxg(f[end - 1], tmp);
+            for i in 0..end {
+                f[i] = maxg(f[i], noise_floor[i]);
             }
         }
-        let b3 = &b3v[..];
-        let f = &mut follower;
-        f[0] = b3[0];
-        for i in 1..end {
-            if b3[i] > b3[i - 1] + 0.5f32 {
-                last = i;
+        if ch == 2 {
+            for i in 0..end {
+                // Consider 24 dB "cross-talk".
+                follower[NB + i] = maxg(follower[NB + i], follower[i] - 4.0f32);
+                follower[i] = maxg(follower[i], follower[NB + i] - 4.0f32);
+                follower[i] = 0.5f32
+                    * (maxg(0.0, band_log_e[i] - follower[i]) + maxg(0.0, band_log_e[NB + i] - follower[NB + i]));
             }
-            f[i] = ming(f[i - 1] + 1.5f32, b3[i]);
+        } else {
+            for i in 0..end {
+                follower[i] = maxg(0.0, band_log_e[i] - follower[i]);
+            }
         }
-        for i in (0..last).rev() {
-            f[i] = ming(f[i], ming(f[i + 1] + 2.0f32, b3[i]));
-        }
-        let offset = 1.0f32;
-        for i in 2..end - 2 {
-            f[i] = maxg(f[i], median_of_5(&b3[i - 2..]) - offset);
-        }
-        let tmp = median_of_3(&b3[0..]) - offset;
-        f[0] = maxg(f[0], tmp);
-        f[1] = maxg(f[1], tmp);
-        let tmp = median_of_3(&b3[end - 3..]) - offset;
-        f[end - 2] = maxg(f[end - 2], tmp);
-        f[end - 1] = maxg(f[end - 1], tmp);
-        for i in 0..end {
-            f[i] = maxg(f[i], noise_floor[i]);
-        }
-        for i in 0..end {
-            f[i] = maxg(0.0, band_log_e[i] - f[i]);
-        }
+        let f = &mut follower[..NB];
         // surround_dynalloc is all zero: max(follower, 0) is a no-op here.
         for i in 0..end {
             d.importance[i] =
@@ -651,7 +737,7 @@ pub fn dynalloc_analysis(
         let mut tot_boost = 0i32;
         for i in 0..end {
             f[i] = ming(f[i], 4.0f32);
-            let width = ((EBANDS[i + 1] - EBANDS[i]) as i32) << lm;
+            let width = (ch as i32 * (EBANDS[i + 1] - EBANDS[i]) as i32) << lm;
             let (boost, boost_bits);
             if width < 6 {
                 boost = f[i] as i32;
@@ -692,19 +778,22 @@ const TF_SELECT_TABLE: [[i8; 8]; 4] = [
     [0, -2, 0, -3, 3, 0, 1, -1],
 ];
 
-/// `loss_distortion` (float build), mono.
-fn loss_distortion(e_bands: &[f32], old: &[f32], start: usize, end: usize) -> f32 {
+/// `loss_distortion` (float build), `c` channels back to back.
+fn loss_distortion(e_bands: &[f32], old: &[f32], start: usize, end: usize, c: usize) -> f32 {
     let mut dist = 0.0f32;
-    for i in start..end {
-        let d = e_bands[i] - old[i];
-        dist += d * d;
+    for ch in 0..c {
+        for i in start..end {
+            let d = e_bands[i + ch * NB_EBANDS] - old[i + ch * NB_EBANDS];
+            dist += d * d;
+        }
     }
     if dist < 200.0 { dist } else { 200.0 }
 }
 
-/// `quant_coarse_energy_impl` (float build), mono, no LFE.
+/// `quant_coarse_energy_impl` (float build), no LFE.
 #[allow(clippy::too_many_arguments)]
 fn quant_coarse_energy_impl(
+    c: usize,
     start: usize,
     end: usize,
     e_bands: &[f32],
@@ -717,53 +806,56 @@ fn quant_coarse_energy_impl(
     max_decay: f32,
 ) -> i32 {
     let mut badness = 0;
-    let mut prev = 0.0f32;
+    let mut prev = [0.0f32; 2];
     if enc.tell() + 3 <= budget {
         enc.bit_logp(intra, 3);
     }
     let model = &E_PROB_MODEL[lm][intra as usize];
     let (coef, beta) = if intra { (0.0f32, BETA_INTRA) } else { (PRED_COEF[lm], BETA_COEF[lm]) };
     for i in start..end {
-        let x = e_bands[i];
-        let old_e = maxg(-9.0f32, old[i]);
-        let f = x - coef * old_e - prev;
-        let mut qi = (0.5f32 + f).floor() as i32;
-        let decay_bound = maxg(-28.0f32, old[i]) - max_decay;
-        if qi < 0 && x < decay_bound {
-            qi += (decay_bound - x) as i32;
-            if qi > 0 {
-                qi = 0;
+        for ch in 0..c {
+            let k = i + ch * NB_EBANDS;
+            let x = e_bands[k];
+            let old_e = maxg(-9.0f32, old[k]);
+            let f = x - coef * old_e - prev[ch];
+            let mut qi = (0.5f32 + f).floor() as i32;
+            let decay_bound = maxg(-28.0f32, old[k]) - max_decay;
+            if qi < 0 && x < decay_bound {
+                qi += (decay_bound - x) as i32;
+                if qi > 0 {
+                    qi = 0;
+                }
             }
-        }
-        let qi0 = qi;
-        let tell = enc.tell();
-        let bits_left = budget - tell - 3 * (end - i) as i32;
-        if i != start && bits_left < 30 {
-            if bits_left < 24 {
-                qi = qi.min(1);
+            let qi0 = qi;
+            let tell = enc.tell();
+            let bits_left = budget - tell - 3 * c as i32 * (end - i) as i32;
+            if i != start && bits_left < 30 {
+                if bits_left < 24 {
+                    qi = qi.min(1);
+                }
+                if bits_left < 16 {
+                    qi = qi.max(-1);
+                }
             }
-            if bits_left < 16 {
-                qi = qi.max(-1);
+            if budget - tell >= 15 {
+                let pi = 2 * i.min(20);
+                enc.laplace(&mut qi, (model[pi] as u32) << 7, (model[pi + 1] as i32) << 6);
+            } else if budget - tell >= 2 {
+                qi = qi.clamp(-1, 1);
+                enc.icdf((2 * qi ^ -((qi < 0) as i32)) as usize, &SMALL_ENERGY_ICDF, 2);
+            } else if budget - tell >= 1 {
+                qi = qi.min(0);
+                enc.bit_logp(-qi != 0, 1);
+            } else {
+                qi = -1;
             }
+            error[k] = f - qi as f32;
+            badness += (qi0 - qi).abs();
+            let q = qi as f32;
+            let tmp = coef * old_e + prev[ch] + q;
+            old[k] = tmp;
+            prev[ch] = prev[ch] + q - beta * q;
         }
-        if budget - tell >= 15 {
-            let pi = 2 * i.min(20);
-            enc.laplace(&mut qi, (model[pi] as u32) << 7, (model[pi + 1] as i32) << 6);
-        } else if budget - tell >= 2 {
-            qi = qi.clamp(-1, 1);
-            enc.icdf((2 * qi ^ -((qi < 0) as i32)) as usize, &SMALL_ENERGY_ICDF, 2);
-        } else if budget - tell >= 1 {
-            qi = qi.min(0);
-            enc.bit_logp(-qi != 0, 1);
-        } else {
-            qi = -1;
-        }
-        error[i] = f - qi as f32;
-        badness += (qi0 - qi).abs();
-        let q = qi as f32;
-        let tmp = coef * old_e + prev + q;
-        old[i] = tmp;
-        prev = prev + q - beta * q;
     }
     badness
 }
@@ -881,6 +973,7 @@ fn tf_analysis(
 /// `spreading_decision` (mono, C = 1).
 #[allow(clippy::too_many_arguments)]
 fn spreading_decision(
+    c: usize,
     x: &[f32],
     average: &mut i32,
     last_decision: i32,
@@ -892,41 +985,44 @@ fn spreading_decision(
     spread_weight: &[i32],
 ) -> i32 {
     let m = 1usize << lm;
+    let n0 = x.len() / c;
     if m * (EBANDS[end] - EBANDS[end - 1]) as usize <= 8 {
         return 0;
     }
     let mut sum = 0i32;
     let mut nb_bands = 0i32;
     let mut hf_sum = 0i32;
-    for i in 0..end {
-        let n = m * (EBANDS[i + 1] - EBANDS[i]) as usize;
-        if n <= 8 {
-            continue;
-        }
-        let mut tcount = [0i32; 3];
-        for &v in &x[m * EBANDS[i] as usize..][..n] {
-            let x2n = (v * v) * n as f32;
-            if x2n < 0.25f32 {
-                tcount[0] += 1;
+    for ch in 0..c {
+        for i in 0..end {
+            let n = m * (EBANDS[i + 1] - EBANDS[i]) as usize;
+            if n <= 8 {
+                continue;
             }
-            if x2n < 0.0625f32 {
-                tcount[1] += 1;
+            let mut tcount = [0i32; 3];
+            for &v in &x[ch * n0 + m * EBANDS[i] as usize..][..n] {
+                let x2n = (v * v) * n as f32;
+                if x2n < 0.25f32 {
+                    tcount[0] += 1;
+                }
+                if x2n < 0.0625f32 {
+                    tcount[1] += 1;
+                }
+                if x2n < 0.015625f32 {
+                    tcount[2] += 1;
+                }
             }
-            if x2n < 0.015625f32 {
-                tcount[2] += 1;
+            if i > NB_EBANDS - 4 {
+                hf_sum += (32 * (tcount[1] + tcount[0])) / n as i32;
             }
+            let ni = n as i32;
+            let tmp = (2 * tcount[2] >= ni) as i32 + (2 * tcount[1] >= ni) as i32 + (2 * tcount[0] >= ni) as i32;
+            sum += tmp * spread_weight[i];
+            nb_bands += spread_weight[i];
         }
-        if i > NB_EBANDS - 4 {
-            hf_sum += (32 * (tcount[1] + tcount[0])) / n as i32;
-        }
-        let ni = n as i32;
-        let tmp = (2 * tcount[2] >= ni) as i32 + (2 * tcount[1] >= ni) as i32 + (2 * tcount[0] >= ni) as i32;
-        sum += tmp * spread_weight[i];
-        nb_bands += spread_weight[i];
     }
     if update_hf {
         if hf_sum != 0 {
-            hf_sum /= (4 + end - NB_EBANDS) as i32;
+            hf_sum /= c as i32 * (4 + end as i32 - NB_EBANDS as i32);
         }
         *hf_average = (*hf_average + hf_sum) >> 1;
         hf_sum = *hf_average;
@@ -952,19 +1048,24 @@ fn spreading_decision(
     }
 }
 
-/// Persistent CELT encoder state (mono, CBR, complexity 0 for now).
+/// Persistent CELT encoder state (mono or stereo, CBR).
 pub struct CeltEncoder {
-    hp_mem: f32,
+    ch: usize,
+    hp_mem: [f32; 2],
     fe: Frontend,
-    old_band_e: [f32; NB_EBANDS],
-    old_log_e: [f32; NB_EBANDS],
-    old_log_e2: [f32; NB_EBANDS],
-    energy_error: [f32; NB_EBANDS],
+    old_band_e: [f32; 2 * NB_EBANDS],
+    old_log_e: [f32; 2 * NB_EBANDS],
+    old_log_e2: [f32; 2 * NB_EBANDS],
+    energy_error: [f32; 2 * NB_EBANDS],
     delayed_intra: f32,
     spread_decision: i32,
     tonal_average: i32,
     hf_average: i32,
     tapset_decision: i32,
+    intensity: i32,
+    stereo_saving: f32,
+    /// `hybrid_stereo_width_Q14` of the Opus layer (stereo width reduction).
+    width_q14: i32,
     last_coded_bands: usize,
     consec_transient: i32,
     pf: PfState,
@@ -979,19 +1080,31 @@ impl Default for CeltEncoder {
 }
 
 impl CeltEncoder {
+    /// Mono encoder.
     pub fn new() -> Self {
+        Self::with_channels(1)
+    }
+
+    /// Encoder for `ch` (1 or 2) interleaved channels, always coded as `ch`
+    /// channels (no mono downmix at low rate).
+    pub fn with_channels(ch: usize) -> Self {
+        assert!(ch == 1 || ch == 2);
         CeltEncoder {
-            hp_mem: 0.0,
-            fe: Frontend::new(),
-            old_band_e: [0.0; NB_EBANDS],
-            old_log_e: [-28.0; NB_EBANDS],
-            old_log_e2: [-28.0; NB_EBANDS],
-            energy_error: [0.0; NB_EBANDS],
+            ch,
+            hp_mem: [0.0; 2],
+            fe: Frontend::new(ch),
+            old_band_e: [0.0; 2 * NB_EBANDS],
+            old_log_e: [-28.0; 2 * NB_EBANDS],
+            old_log_e2: [-28.0; 2 * NB_EBANDS],
+            energy_error: [0.0; 2 * NB_EBANDS],
             delayed_intra: 1.0,
             spread_decision: 2,
             tonal_average: 256,
             hf_average: 0,
             tapset_decision: 0,
+            intensity: 0,
+            stereo_saving: 0.0,
+            width_q14: 16384,
             last_coded_bands: 0,
             consec_transient: 0,
             pf: PfState { period: 0, gain: 0.0, tapset: 0 },
@@ -1000,24 +1113,51 @@ impl CeltEncoder {
         }
     }
 
-    /// Encodes one 20 ms mono frame (960 samples, 48 kHz, [-1, 1]) into a
-    /// complete Opus packet (TOC + payload) at `bitrate` bit/s, CBR.
+    /// Encodes one frame (48 kHz, [-1, 1], interleaved) into a complete Opus
+    /// packet (TOC + payload) at `bitrate` bit/s, CBR.
     pub fn encode_packet(&mut self, pcm: &[f32], bitrate: i32) -> Vec<u8> {
         // opus_encode_native: cbr_bytes = (bitrate_to_bits() + 4) / 8, the TOC
         // takes one byte of it.
-        let frame = pcm.len() as i64;
+        let frame = (pcm.len() / self.ch) as i64;
         let bits = (bitrate as i64 * 6 / (6 * 48000 / frame)) as i32;
         let cbr_bytes = ((bits + 4) / 8) as usize;
-        let payload = self.encode_frame(pcm, cbr_bytes - 1);
+        // Opus layer: stereo width reduction at low equivalent rates
+        // (compute_equiv_rate, CBR, CELT-only).
+        let frame_rate = (48000 / frame) as i32;
+        let mut equiv = bitrate;
+        if frame_rate > 50 {
+            equiv -= (40 * self.ch as i32 + 20) * (frame_rate - 50);
+        }
+        equiv -= equiv / 12;
+        equiv = equiv * (90 + self.complexity) / 100;
+        if self.complexity < 5 {
+            equiv = equiv * 9 / 10;
+        }
+        let width = if equiv > 32000 {
+            16384
+        } else if equiv < 16000 {
+            0
+        } else {
+            16384 - 2048 * (32000 - equiv) / (equiv - 14000)
+        };
+        let payload = self.encode_frame_width(pcm, cbr_bytes - 1, width);
         let mut out = Vec::with_capacity(cbr_bytes);
-        out.push((28 + (frame / 120).trailing_zeros() as u8) << 3); // CELT FB, mono, one frame
+        out.push(((28 + (frame / 120).trailing_zeros() as u8) << 3) | ((self.ch == 2) as u8) << 2); // CELT FB, one frame
         out.extend_from_slice(&payload);
         out
     }
 
-    /// Encodes one 20 ms mono frame into `nbytes` payload bytes (CBR).
+    /// Encodes one frame into `nbytes` payload bytes (CBR), no stereo width
+    /// reduction.
     pub fn encode_frame(&mut self, pcm: &[f32], nbytes: usize) -> Vec<u8> {
-        let lm: usize = match pcm.len() { 120 => 0, 240 => 1, 480 => 2, 960 => 3, _ => panic!("bad frame size") };
+        self.encode_frame_width(pcm, nbytes, 16384)
+    }
+
+    /// `encode_frame` with the Opus layer's target stereo width (Q14).
+    pub fn encode_frame_width(&mut self, pcm: &[f32], nbytes: usize, width_q14: i32) -> Vec<u8> {
+        let ch = self.ch;
+        let n = pcm.len() / ch;
+        let lm: usize = match n { 120 => 0, 240 => 1, 480 => 2, 960 => 3, _ => panic!("bad frame size") };
         #[allow(non_snake_case)]
         let LM = lm;
         let end = NB_EBANDS;
@@ -1026,9 +1166,13 @@ impl CeltEncoder {
         let effective_bytes = nbytes as i32;
         let nb_available_bytes = nbytes as i32;
         let dbg = &self.dbg;
-        dbg.one("frame", pcm.len() as i32);
+        dbg.one("frame", n as i32);
         let mut buf = vec![0.0f32; pcm.len()];
-        dc_reject_mono(pcm, &mut buf, &mut self.hp_mem);
+        dc_reject(pcm, &mut buf, &mut self.hp_mem, ch);
+        if ch == 2 && (self.width_q14 < 16384 || width_q14 < 16384) {
+            stereo_fade(&mut buf, self.width_q14 as f32 * (1.0f32 / 16384.0f32), width_q14 as f32 * (1.0f32 / 16384.0f32));
+            self.width_q14 = width_q14;
+        }
         let mut prep = self.fe.prepare(&buf, self.complexity, dbg);
         let silence = prep.silence;
         let tf_estimate = prep.tf_estimate;
@@ -1039,7 +1183,7 @@ impl CeltEncoder {
             enc.add_nbits_total(t);
         }
         // Prefilter. The C code tests the stale pre-silence `tell` (1).
-        let pf_enabled = nb_available_bytes > 12 && !silence && 1 + 16 <= total_bits;
+        let pf_enabled = nb_available_bytes > 12 * ch as i32 && !silence && 1 + 16 <= total_bits;
         let tapset_decision = self.tapset_decision as usize;
         let pf = self.fe.run_prefilter(&mut prep, pf_enabled, self.complexity, nb_available_bytes, &mut self.pf, tapset_decision);
         if !pf.pf_on {
@@ -1063,13 +1207,18 @@ impl CeltEncoder {
             is_transient = false;
             transient_got_disabled = true;
         }
-        let an = self.fe.transform(&prep.inb, LM, is_transient, dbg);
+        let an = self.fe.transform(&prep.inb, LM, is_transient);
+        dbg.f("freq", &an.freq);
+        dbg.f("bandE", &an.band_e[..ch * NB_EBANDS]);
+        dbg.f("bandLogE", &an.band_log_e[..ch * NB_EBANDS]);
+        dbg.f("X", &an.x);
         if LM > 0 && enc.tell() + 3 <= total_bits {
             enc.bit_logp(is_transient, 3);
         }
         let mut band_log_e = an.band_log_e;
         let band_log_e2 = band_log_e;
         let d = dynalloc_analysis(
+            ch,
             &band_log_e,
             &band_log_e2,
             &self.old_band_e,
@@ -1086,26 +1235,38 @@ impl CeltEncoder {
         dbg.one("tot_boost", d.tot_boost);
         let mut tf_res = [0i32; NB_EBANDS];
         let mut tf_select = 0;
-        let enable_tf = effective_bytes >= 15 && self.complexity >= 2 && prep.toneishness < 0.98f32;
+        let enable_tf = effective_bytes >= 15 * ch as i32 && self.complexity >= 2 && prep.toneishness < 0.98f32;
         if enable_tf {
             let lambda = 80.max(20480 / effective_bytes + 2);
-            tf_select = tf_analysis(end, is_transient, &mut tf_res, lambda, &an.x, LM, tf_estimate, &d.importance);
+            tf_select = tf_analysis(
+                end,
+                is_transient,
+                &mut tf_res,
+                lambda,
+                &an.x[prep.tf_chan * n..(prep.tf_chan + 1) * n],
+                LM,
+                tf_estimate,
+                &d.importance,
+            );
         } else {
             for v in tf_res.iter_mut() {
                 *v = is_transient as i32;
             }
         }
-        for i in start..end {
-            if (band_log_e[i] - self.old_band_e[i]).abs() < 2.0f32 {
-                band_log_e[i] -= 0.25f32 * self.energy_error[i];
+        for c in 0..ch {
+            for i in start..end {
+                let k = i + c * NB_EBANDS;
+                if (band_log_e[k] - self.old_band_e[k]).abs() < 2.0f32 {
+                    band_log_e[k] -= 0.25f32 * self.energy_error[k];
+                }
             }
         }
         // quant_coarse_energy (one pass)
-        let mut error = [0.0f32; NB_EBANDS];
+        let mut error = [0.0f32; 2 * NB_EBANDS];
         {
-            let intra = self.delayed_intra > (2 * (end - start)) as f32
-                && nb_available_bytes > (end - start) as i32;
-            let new_distortion = loss_distortion(&band_log_e, &self.old_band_e, start, end);
+            let intra = self.delayed_intra > (2 * ch * (end - start)) as f32
+                && nb_available_bytes > (end - start) as i32 * ch as i32;
+            let new_distortion = loss_distortion(&band_log_e, &self.old_band_e, start, end, ch);
             let mut intra = intra;
             if enc.tell() + 3 > total_bits {
                 intra = false;
@@ -1116,6 +1277,7 @@ impl CeltEncoder {
                 max_decay = if max_decay < m { max_decay } else { m };
             }
             quant_coarse_energy_impl(
+                ch,
                 start,
                 end,
                 &band_log_e,
@@ -1171,10 +1333,11 @@ impl CeltEncoder {
         dbg.one("tf_select", tf_select);
         // Spread decision: complexity 0 -> SPREAD_NONE.
         if enc.tell() + 4 <= total_bits {
-            self.spread_decision = if is_transient || self.complexity < 3 || nb_available_bytes < 10 {
+            self.spread_decision = if is_transient || self.complexity < 3 || nb_available_bytes < 10 * ch as i32 {
                 if self.complexity == 0 { 0 } else { 2 }
             } else {
                 spreading_decision(
+                    ch,
                     &an.x,
                     &mut self.tonal_average,
                     self.spread_decision,
@@ -1192,7 +1355,7 @@ impl CeltEncoder {
         }
         dbg.one("spread", self.spread_decision);
         let mut cap = [0i32; NB_EBANDS];
-        crate::rate::init_caps(&mut cap, LM, 1);
+        crate::rate::init_caps(&mut cap, LM, ch);
         dbg.i("cap", &cap);
         // Dynalloc coding
         let mut offsets = d.offsets;
@@ -1201,7 +1364,7 @@ impl CeltEncoder {
         let mut total_boost = 0i32;
         let mut tell = enc.tell_frac() as i32;
         for i in start..end {
-            let width = ((EBANDS[i + 1] - EBANDS[i]) as i32) << LM;
+            let width = (ch as i32 * (EBANDS[i + 1] - EBANDS[i]) as i32) << LM;
             let quanta = (width << 3).min((6 << 3).max(width));
             let mut loop_logp = dynalloc_logp;
             let mut boost = 0i32;
@@ -1224,10 +1387,37 @@ impl CeltEncoder {
             offsets[i] = boost;
         }
         dbg.i("offsets_final", &offsets);
+        // equiv_rate for CBR with bitrate == OPUS_BITRATE_MAX in the CELT layer.
+        let equiv_rate: i32 =
+            ((nbytes as i32 * 8 * 50) << (3 - LM)) - (40 * ch as i32 + 20) * ((400 >> LM) - 50);
+        let mut dual_stereo = false;
+        if ch == 2 {
+            const THRESH: [f32; 21] = [
+                1., 2., 3., 4., 5., 6., 7., 8., 16., 24., 36., 44., 50., 56., 62., 67., 72., 79., 88., 106., 134.,
+            ];
+            const HYST: [f32; 21] = [1., 1., 1., 1., 1., 1., 1., 2., 2., 2., 2., 2., 2., 2., 3., 3., 4., 5., 6., 8., 8.];
+            // Always use MS for 2.5 ms frames until we can do a better analysis.
+            if LM != 0 {
+                dual_stereo = stereo_analysis(&an.x, LM, n);
+            }
+            self.intensity = hysteresis_decision((equiv_rate / 1000) as f32, &THRESH, &HYST, self.intensity);
+            self.intensity = self.intensity.max(start as i32).min(end as i32);
+        }
         // Allocation trim
         let mut alloc_trim = 5i32;
         if tell + (6 << 3) <= total_bits_f - total_boost {
-            alloc_trim = alloc_trim_analysis_mono(&an.x, &band_log_e, end, LM, tf_estimate, nbytes);
+            alloc_trim = alloc_trim_analysis(
+                ch,
+                &an.x,
+                &band_log_e,
+                end,
+                LM,
+                n,
+                &mut self.stereo_saving,
+                tf_estimate,
+                self.intensity,
+                equiv_rate,
+            );
             enc.icdf(alloc_trim as usize, &TRIM_ICDF, 7);
             tell = enc.tell_frac() as i32;
             dbg.one("alloc_trim", alloc_trim);
@@ -1238,8 +1428,16 @@ impl CeltEncoder {
         let mut bits = ((nbytes as i32) << 3 << 3) - enc.tell_frac() as i32 - 1;
         let anti_collapse_rsv = if is_transient && LM >= 2 && bits >= ((LM as i32 + 2) << 3) { 1 << 3 } else { 0 };
         bits -= anti_collapse_rsv;
-        let mut ea = EncAlloc { enc: &mut enc, prev: self.last_coded_bands as i32, signal_bandwidth: end as i32 - 1 };
-        let alloc = crate::rate::compute_allocation(start, end, &offsets, &cap, alloc_trim, bits, 1, LM, &mut ea);
+        let mut ea = EncAlloc {
+            enc: &mut enc,
+            prev: self.last_coded_bands as i32,
+            signal_bandwidth: end as i32 - 1,
+            intensity: self.intensity,
+            dual_stereo,
+        };
+        let alloc = crate::rate::compute_allocation(start, end, &offsets, &cap, alloc_trim, bits, ch, LM, &mut ea);
+        self.intensity = alloc.intensity;
+        let dual_stereo = alloc.dual_stereo;
         dbg.i("pulses", &alloc.pulses);
         dbg.i("fine_quant", &alloc.fine_quant);
         dbg.i("fine_priority", &alloc.fine_priority);
@@ -1252,15 +1450,19 @@ impl CeltEncoder {
         } else {
             self.last_coded_bands = alloc.coded_bands;
         }
-        quant_fine_energy(start, end, &mut self.old_band_e, &mut error, &alloc.fine_quant, &mut enc);
+        quant_fine_energy(ch, start, end, &mut self.old_band_e, &mut error, &alloc.fine_quant, &mut enc);
         let mut x = an.x;
-        crate::enc_bands::quant_all_bands_mono(
+        crate::enc_bands::quant_all_bands(
+            ch,
             start,
             end,
             &mut x,
+            &an.band_e,
             &alloc.pulses,
             is_transient,
             self.spread_decision as usize,
+            dual_stereo,
+            self.intensity,
             &tf_res,
             (nbytes as i32) * (8 << 3) - anti_collapse_rsv,
             alloc.balance,
@@ -1273,6 +1475,7 @@ impl CeltEncoder {
         }
         let bits_left = (nbytes * 8) as i32 - enc.tell();
         quant_energy_finalise(
+            ch,
             start,
             end,
             &mut self.old_band_e,
@@ -1282,12 +1485,14 @@ impl CeltEncoder {
             bits_left,
             &mut enc,
         );
-        for i in start..end {
-            let e = error[i];
-            self.energy_error[i] = maxg(-0.5f32, ming(0.5f32, e));
+        for c in 0..ch {
+            for i in start..end {
+                let e = error[i + c * NB_EBANDS];
+                self.energy_error[i + c * NB_EBANDS] = maxg(-0.5f32, ming(0.5f32, e));
+            }
         }
         if silence {
-            self.old_band_e = [-28.0; NB_EBANDS];
+            self.old_band_e = [-28.0; 2 * NB_EBANDS];
         }
         self.pf.period = pf.pitch_index;
         self.pf.gain = pf.gain1;
@@ -1297,7 +1502,7 @@ impl CeltEncoder {
             self.old_log_e2 = self.old_log_e;
             self.old_log_e = self.old_band_e;
         } else {
-            for i in 0..NB_EBANDS {
+            for i in 0..2 * NB_EBANDS {
                 self.old_log_e[i] = ming(self.old_log_e[i], self.old_band_e[i]);
             }
         }
@@ -1311,17 +1516,92 @@ impl CeltEncoder {
     }
 }
 
-/// `alloc_trim_analysis` (float build), mono, no analysis info, no surround.
-fn alloc_trim_analysis_mono(
-    _x: &[f32],
+/// `stereo_fade` (float build, 48 kHz): narrows the stereo image, fading from
+/// width `g1` to `g2` over the overlap and holding `g2` afterwards.
+fn stereo_fade(buf: &mut [f32], g1: f32, g2: f32) {
+    let frame = buf.len() / 2;
+    let g1 = 1.0f32 - g1;
+    let g2 = 1.0f32 - g2;
+    for i in 0..frame {
+        let diff0 = 0.5f32 * (buf[2 * i] - buf[2 * i + 1]);
+        let g = if i < OVERLAP {
+            let w = WINDOW[i];
+            let w = w * w;
+            (w * g2) + (1.0f32 - w) * g1
+        } else {
+            g2
+        };
+        let diff = g * diff0;
+        buf[2 * i] -= diff;
+        buf[2 * i + 1] += diff;
+    }
+}
+
+/// `hysteresis_decision` (float build).
+fn hysteresis_decision(val: f32, thresholds: &[f32], hysteresis: &[f32], prev: i32) -> i32 {
+    let n = thresholds.len() as i32;
+    let mut i = 0i32;
+    while i < n {
+        if val < thresholds[i as usize] {
+            break;
+        }
+        i += 1;
+    }
+    if i > prev && val < thresholds[prev as usize] + hysteresis[prev as usize] {
+        i = prev;
+    }
+    if i < prev && val > thresholds[prev as usize - 1] - hysteresis[prev as usize - 1] {
+        i = prev;
+    }
+    i
+}
+
+/// `stereo_analysis` (float build): true selects L/R ("dual stereo").
+fn stereo_analysis(x: &[f32], lm: usize, n0: usize) -> bool {
+    const EPSILON: f32 = 1e-15f32;
+    let (mut sum_lr, mut sum_ms) = (EPSILON, EPSILON);
+    for i in 0..13 {
+        for j in (EBANDS[i] as usize) << lm..(EBANDS[i + 1] as usize) << lm {
+            let l = x[j];
+            let r = x[n0 + j];
+            let m = l + r;
+            let s = l - r;
+            sum_lr = sum_lr + (l.abs() + r.abs());
+            sum_ms = sum_ms + (m.abs() + s.abs());
+        }
+    }
+    sum_ms = 0.707107f32 * sum_ms;
+    let mut thetas = 13;
+    // We don't need thetas for lower bands with LM<=1.
+    if lm <= 1 {
+        thetas -= 8;
+    }
+    let e13 = (EBANDS[13] as i32) << (lm + 1);
+    (e13 + thetas) as f32 * sum_ms > e13 as f32 * sum_lr
+}
+
+fn inner_prod(x: &[f32], y: &[f32]) -> f32 {
+    let mut xy = 0.0f32;
+    for (&a, &b) in x.iter().zip(y) {
+        xy += a * b;
+    }
+    xy
+}
+
+/// `alloc_trim_analysis` (float build), no analysis info, no surround.
+#[allow(clippy::too_many_arguments)]
+fn alloc_trim_analysis(
+    c: usize,
+    x: &[f32],
     band_log_e: &[f32],
     end: usize,
     lm: usize,
+    n0: usize,
+    stereo_saving: &mut f32,
     tf_estimate: f32,
-    nbytes: usize,
+    intensity: i32,
+    equiv_rate: i32,
 ) -> i32 {
-    // equiv_rate for CBR with bitrate == OPUS_BITRATE_MAX in the CELT layer.
-    let equiv_rate: i32 = ((nbytes as i32 * 8 * 50) << (3 - lm)) - (40 + 20) * ((400 >> lm) - 50);
     let mut trim = 5.0f32;
     if equiv_rate < 64000 {
         trim = 4.0f32;
@@ -1329,11 +1609,35 @@ fn alloc_trim_analysis_mono(
         let frac = (equiv_rate - 64000) >> 10;
         trim = 4.0f32 + (1.0f32 / 16.0f32) * frac as f32;
     }
-    let mut diff = 0.0f32;
-    for i in 0..end - 1 {
-        diff += band_log_e[i] * (2 + 2 * i as i32 - end as i32) as f32;
+    if c == 2 {
+        let band = |i: usize| {
+            let lo = (EBANDS[i] as usize) << lm;
+            let hi = (EBANDS[i + 1] as usize) << lm;
+            inner_prod(&x[lo..hi], &x[n0 + lo..n0 + hi])
+        };
+        let mut sum = 0.0f32;
+        for i in 0..8 {
+            sum += band(i);
+        }
+        sum = 0.125f32 * sum;
+        sum = ming(1.0f32, sum.abs());
+        let mut min_xc = sum;
+        for i in 8..intensity.max(8) as usize {
+            min_xc = ming(min_xc, band(i).abs());
+        }
+        min_xc = ming(1.0f32, min_xc.abs());
+        let log_xc = celt_log2(1.001f32 - sum * sum);
+        let log_xc2 = maxg(0.5f32 * log_xc, celt_log2(1.001f32 - min_xc * min_xc));
+        trim += maxg(-4.0f32, 0.75f32 * log_xc);
+        *stereo_saving = ming(*stereo_saving + 0.25f32, -(0.5f32 * log_xc2));
     }
-    diff /= (end - 1) as f32;
+    let mut diff = 0.0f32;
+    for ch in 0..c {
+        for i in 0..end - 1 {
+            diff += band_log_e[i + ch * NB_EBANDS] * (2 + 2 * i as i32 - end as i32) as f32;
+        }
+    }
+    diff /= (c * (end - 1)) as f32;
     let t = (diff + 1.0f32) / 6.0f32;
     let t = if t < 2.0 { t } else { 2.0 };
     let t = if t > -2.0 { t } else { -2.0 };
@@ -1349,6 +1653,8 @@ pub struct EncAlloc<'a> {
     pub enc: &'a mut RangeEncoder,
     pub prev: i32,
     pub signal_bandwidth: i32,
+    pub intensity: i32,
+    pub dual_stereo: bool,
 }
 
 impl crate::rate::AllocIo for EncAlloc<'_> {
@@ -1375,10 +1681,18 @@ impl crate::rate::AllocIo for EncAlloc<'_> {
     fn dual_stereo(&mut self, dual_stereo: &mut bool) {
         self.enc.bit_logp(*dual_stereo, 1);
     }
+    fn intensity_in(&self) -> i32 {
+        self.intensity
+    }
+    fn dual_stereo_in(&self) -> bool {
+        self.dual_stereo
+    }
 }
 
 /// `quant_fine_energy` (float build), mono, `prev_quant == NULL`.
+/// `quant_fine_energy` (float build), `prev_quant == NULL`, `c` channels.
 pub fn quant_fine_energy(
+    c: usize,
     start: usize,
     end: usize,
     old: &mut [f32],
@@ -1392,26 +1706,31 @@ pub fn quant_fine_energy(
             continue;
         }
         let extra = 1i32 << eq;
-        if enc.tell() + eq > (enc.storage() * 8) as i32 {
+        if enc.tell() + c as i32 * eq > (enc.storage() * 8) as i32 {
             continue;
         }
-        let mut q2 = ((error[i] * 1.0f32 + 0.5f32) * extra as f32).floor() as i32;
-        if q2 > extra - 1 {
-            q2 = extra - 1;
+        for ch in 0..c {
+            let k = i + ch * NB_EBANDS;
+            let mut q2 = ((error[k] * 1.0f32 + 0.5f32) * extra as f32).floor() as i32;
+            if q2 > extra - 1 {
+                q2 = extra - 1;
+            }
+            if q2 < 0 {
+                q2 = 0;
+            }
+            enc.bits(q2 as u32, eq as u32);
+            let mut offset = (q2 as f32 + 0.5f32) * (1i32 << (14 - eq)) as f32 * (1.0f32 / 16384.0f32) - 0.5f32;
+            offset *= (1i32 << 14) as f32 * (1.0f32 / 16384.0f32);
+            old[k] += offset;
+            error[k] -= offset;
         }
-        if q2 < 0 {
-            q2 = 0;
-        }
-        enc.bits(q2 as u32, eq as u32);
-        let mut offset = (q2 as f32 + 0.5f32) * (1i32 << (14 - eq)) as f32 * (1.0f32 / 16384.0f32) - 0.5f32;
-        offset *= (1i32 << 14) as f32 * (1.0f32 / 16384.0f32);
-        old[i] += offset;
-        error[i] -= offset;
     }
 }
 
-/// `quant_energy_finalise` (float build), mono.
+/// `quant_energy_finalise` (float build), `c` channels.
+#[allow(clippy::too_many_arguments)]
 pub fn quant_energy_finalise(
+    c: usize,
     start: usize,
     end: usize,
     old: &mut [f32],
@@ -1423,17 +1742,20 @@ pub fn quant_energy_finalise(
 ) {
     for prio in 0..2 {
         let mut i = start;
-        while i < end && bits_left >= 1 {
+        while i < end && bits_left >= c as i32 {
             if fine_quant[i] >= 8 || fine_priority[i] != prio {
                 i += 1;
                 continue;
             }
-            let q2 = if error[i] < 0.0 { 0 } else { 1 };
-            enc.bits(q2 as u32, 1);
-            let offset = (q2 as f32 - 0.5f32) * (1i32 << (14 - fine_quant[i] - 1)) as f32 * (1.0f32 / 16384.0f32);
-            old[i] += offset;
-            error[i] -= offset;
-            bits_left -= 1;
+            for ch in 0..c {
+                let k = i + ch * NB_EBANDS;
+                let q2 = if error[k] < 0.0 { 0 } else { 1 };
+                enc.bits(q2 as u32, 1);
+                let offset = (q2 as f32 - 0.5f32) * (1i32 << (14 - fine_quant[i] - 1)) as f32 * (1.0f32 / 16384.0f32);
+                old[k] += offset;
+                error[k] -= offset;
+                bits_left -= 1;
+            }
             i += 1;
         }
     }
