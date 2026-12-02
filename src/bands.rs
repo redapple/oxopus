@@ -354,7 +354,7 @@ pub(crate) unsafe fn deinterleave_hadamard(
     ptr::copy_nonoverlapping(tmp.as_ptr(), x, n);
 }
 
-unsafe fn interleave_hadamard(
+pub(crate) unsafe fn interleave_hadamard(
     tmp: &mut [f32; 176],
     x: *mut f32,
     n0: usize,

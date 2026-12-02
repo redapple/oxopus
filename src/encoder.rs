@@ -1099,6 +1099,9 @@ pub struct CeltEncoder {
     width_q14: i32,
     last_coded_bands: usize,
     consec_transient: i32,
+    /// `st->rng`: final range coder state of the previous frame; seeds the
+    /// folding noise of the resynthesising (complexity >= 8 stereo) band coder.
+    rng: u32,
     pf: PfState,
     /// `None` = CBR, `Some(constrained)` = VBR / CVBR.
     pub vbr: Option<bool>,
@@ -1147,6 +1150,7 @@ impl CeltEncoder {
             width_q14: 16384,
             last_coded_bands: 0,
             consec_transient: 0,
+            rng: 0,
             pf: PfState { period: 0, gain: 0.0, tapset: 0 },
             vbr: None,
             analysis: TonalityAnalysis::new(),
@@ -1320,6 +1324,17 @@ impl CeltEncoder {
         let mut an = an;
         let mut band_log_e = an.band_log_e;
         let mut band_log_e2 = band_log_e;
+        // Complexity >= 8: on transient frames the dynalloc analysis compares
+        // against the energies of a second, long-block MDCT (`secondMdct`).
+        if is_transient && self.complexity >= 8 {
+            let long = self.fe.transform(&prep.inb, LM, false);
+            band_log_e2 = long.band_log_e;
+            for c in 0..ch {
+                for i in 0..end {
+                    band_log_e2[NB_EBANDS * c + i] += 0.5f32 * LM as f32;
+                }
+            }
+        }
         // Temporal VBR (float build: the shifts are identities).
         let temporal_vbr = {
             let mut follow = -10.0f32;
@@ -1705,6 +1720,8 @@ impl CeltEncoder {
             &mut enc,
             LM as i32,
             alloc.coded_bands,
+            self.complexity as i32,
+            &mut self.rng,
         );
         if anti_collapse_rsv > 0 {
             enc.bits((self.consec_transient < 2) as u32, 1);
@@ -1747,6 +1764,7 @@ impl CeltEncoder {
         } else {
             self.consec_transient = 0;
         }
+        self.rng = enc.rng();
         enc.done();
         enc.bytes()[..nbytes].to_vec()
     }

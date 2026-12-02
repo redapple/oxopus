@@ -14,6 +14,12 @@ fn ilog(x: u32) -> i32 {
     32 - x.leading_zeros() as i32
 }
 
+pub struct EncSnapshot {
+    st: RangeEncoder,
+    start: usize,
+    bytes: Vec<u8>,
+}
+
 #[derive(Clone)]
 pub struct RangeEncoder {
     buf: Vec<u8>,
@@ -46,6 +52,52 @@ impl RangeEncoder {
             ext: 0,
             rem: -1,
             error: false,
+        }
+    }
+
+    /// Snapshot for the theta RDO (`ec_save = *ec` plus the bytes that the
+    /// trial encoding may overwrite).
+    pub fn snapshot(&self) -> EncSnapshot {
+        self.snapshot_from(self.offs)
+    }
+
+    /// Like [`Self::snapshot`] but saves the bytes from `start` (the offset
+    /// of an earlier snapshot): libopus saves the second trial's bytes from
+    /// the offset of the state before the first trial.
+    pub fn snapshot_from(&self, start: usize) -> EncSnapshot {
+        EncSnapshot {
+            st: self.clone_scalars(),
+            start,
+            bytes: self.buf[start..self.storage].to_vec(),
+        }
+    }
+
+    /// Offset at which a [`Self::snapshot`] saved its bytes.
+    pub fn snapshot_start(s: &EncSnapshot) -> usize {
+        s.start
+    }
+
+    /// Restores a [`Self::snapshot`] taken on this encoder.
+    pub fn restore(&mut self, s: &EncSnapshot) {
+        let buf = std::mem::take(&mut self.buf);
+        *self = RangeEncoder { buf, ..s.st.clone_scalars() };
+        self.buf[s.start..s.start + s.bytes.len()].copy_from_slice(&s.bytes);
+    }
+
+    fn clone_scalars(&self) -> RangeEncoder {
+        RangeEncoder {
+            buf: Vec::new(),
+            storage: self.storage,
+            offs: self.offs,
+            end_offs: self.end_offs,
+            end_window: self.end_window,
+            nend_bits: self.nend_bits,
+            nbits_total: self.nbits_total,
+            rng: self.rng,
+            val: self.val,
+            ext: self.ext,
+            rem: self.rem,
+            error: self.error,
         }
     }
 

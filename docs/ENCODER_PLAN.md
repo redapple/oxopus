@@ -78,9 +78,19 @@ control (CBR shrink / VBR `compute_vbr`), stereo analysis (C = 2).
    Byte-identical on c5/c6 sweeps (CBR/VBR/CVBR), analysis dump identical to C,
    c7 sweep (2 ch x 4 tracks x 7 frame/rate configs x 3 modes) with 0 failures,
    `tests/encoder.rs::complexity_7_tonality_analysis`.
-   Remaining for the default complexity 9: `secondMdct` (c>=8, transient
-   frames) and theta RDO (c>=8, stereo bands) in bands.c.
-6. SIMD (AVX2) for the proven hot spots only after the scalar path is exact.
+6. **Complexity 8-10 done.** `secondMdct` (long-block energies for the dynalloc
+   analysis on transient frames) and the stereo theta RDO. The RDO needs the
+   resynthesising band coder: `enc_bands.rs` is now a faithful port of
+   `quant_all_bands` with folding (`lowband`, `fill`, collapse masks, noise
+   seed `st->rng`), `stereo_merge` and the two trial encodings per band
+   (`theta_round` -1/+1, weighted distortion, range coder snapshot). The
+   second snapshot must save the bytes from the offset *before* the first
+   trial (libopus `nstart_bytes`), otherwise the front bytes stay from the
+   wrong trial. Byte-identical on a 504-config sweep per mode (c8, c9, c10;
+   CBR/VBR/CVBR; mono+stereo) and
+   `tests/encoder.rs::complexity_8_to_10_second_mdct_and_theta_rdo`.
+   C complexity >= 9 adds nothing at the CELT layer.
+7. SIMD (AVX2) for the proven hot spots only after the scalar path is exact.
 
 Profile libopus (callgrind) before milestone 6 to confirm the hot spots:
 expected PVQ search, pitch cross-correlation, forward MDCT/FFT.

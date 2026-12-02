@@ -138,3 +138,16 @@ fn complexity_7_tonality_analysis() {
     check_rate(s, "tests/data/enc_st_c7_vbr_10ms_96k.pkts", 2, 480, 96000, 7, Some(false));
     check_ch(s, "tests/data/enc_st_c7_5ms_128k.pkts", 2, 240, 128000, 7);
 }
+
+/// Complexity 8-10: second long MDCT on transient frames (`secondMdct`) and
+/// the stereo theta RDO (resynthesis, two trial encodings per band).
+#[test]
+fn complexity_8_to_10_second_mdct_and_theta_rdo() {
+    let m = "tests/data/enc_syn_1s.f32";
+    check(m, "tests/data/enc_syn_c8_20ms_64k.pkts", 960, 64000, 8);
+    check_rate(m, "tests/data/enc_syn_c9_cvbr_5ms_96k.pkts", 1, 240, 96000, 9, Some(true));
+    let s = "tests/data/enc_syn_st_1s.f32";
+    check_ch(s, "tests/data/enc_st_c8_20ms_96k.pkts", 2, 960, 96000, 8);
+    check_rate(s, "tests/data/enc_st_c9_vbr_10ms_64k.pkts", 2, 480, 64000, 9, Some(false));
+    check_rate(s, "tests/data/enc_st_c10_cvbr_2.5ms_160k.pkts", 2, 120, 160000, 10, Some(true));
+}
