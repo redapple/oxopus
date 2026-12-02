@@ -358,3 +358,326 @@ pub fn dynalloc_analysis(
     }
     d
 }
+
+use crate::range_enc::RangeEncoder;
+use crate::tables::{
+    BETA_COEF, BETA_INTRA, E_PROB_MODEL, PRED_COEF, SMALL_ENERGY_ICDF, SPREAD_ICDF, TRIM_ICDF,
+};
+
+const TF_SELECT_TABLE: [[i8; 8]; 4] = [
+    [0, -1, 0, -1, 0, -1, 0, -1],
+    [0, -1, 0, -2, 1, 0, 1, -1],
+    [0, -2, 0, -3, 2, 0, 1, -1],
+    [0, -2, 0, -3, 3, 0, 1, -1],
+];
+
+/// `loss_distortion` (float build), mono.
+fn loss_distortion(e_bands: &[f32], old: &[f32], start: usize, end: usize) -> f32 {
+    let mut dist = 0.0f32;
+    for i in start..end {
+        let d = e_bands[i] - old[i];
+        dist += d * d;
+    }
+    if dist < 200.0 { dist } else { 200.0 }
+}
+
+/// `quant_coarse_energy_impl` (float build), mono, no LFE.
+#[allow(clippy::too_many_arguments)]
+fn quant_coarse_energy_impl(
+    start: usize,
+    end: usize,
+    e_bands: &[f32],
+    old: &mut [f32],
+    budget: i32,
+    error: &mut [f32],
+    enc: &mut RangeEncoder,
+    lm: usize,
+    intra: bool,
+    max_decay: f32,
+) -> i32 {
+    let mut badness = 0;
+    let mut prev = 0.0f32;
+    if enc.tell() + 3 <= budget {
+        enc.bit_logp(intra, 3);
+    }
+    let model = &E_PROB_MODEL[lm][intra as usize];
+    let (coef, beta) = if intra { (0.0f32, BETA_INTRA) } else { (PRED_COEF[lm], BETA_COEF[lm]) };
+    for i in start..end {
+        let x = e_bands[i];
+        let old_e = maxg(-9.0f32, old[i]);
+        let f = x - coef * old_e - prev;
+        let mut qi = (0.5f32 + f).floor() as i32;
+        let decay_bound = maxg(-28.0f32, old[i]) - max_decay;
+        if qi < 0 && x < decay_bound {
+            qi += (decay_bound - x) as i32;
+            if qi > 0 {
+                qi = 0;
+            }
+        }
+        let qi0 = qi;
+        let tell = enc.tell();
+        let bits_left = budget - tell - 3 * (end - i) as i32;
+        if i != start && bits_left < 30 {
+            if bits_left < 24 {
+                qi = qi.min(1);
+            }
+            if bits_left < 16 {
+                qi = qi.max(-1);
+            }
+        }
+        if budget - tell >= 15 {
+            let pi = 2 * i.min(20);
+            enc.laplace(&mut qi, (model[pi] as u32) << 7, (model[pi + 1] as i32) << 6);
+        } else if budget - tell >= 2 {
+            qi = qi.clamp(-1, 1);
+            enc.icdf((2 * qi ^ -((qi < 0) as i32)) as usize, &SMALL_ENERGY_ICDF, 2);
+        } else if budget - tell >= 1 {
+            qi = qi.min(0);
+            enc.bit_logp(-qi != 0, 1);
+        } else {
+            qi = -1;
+        }
+        error[i] = f - qi as f32;
+        badness += (qi0 - qi).abs();
+        let q = qi as f32;
+        let tmp = coef * old_e + prev + q;
+        old[i] = tmp;
+        prev = prev + q - beta * q;
+    }
+    badness
+}
+
+/// Persistent CELT encoder state (mono, CBR, complexity 0 for now).
+pub struct CeltEncoder {
+    hp_mem: f32,
+    fe: Frontend,
+    old_band_e: [f32; NB_EBANDS],
+    old_log_e: [f32; NB_EBANDS],
+    old_log_e2: [f32; NB_EBANDS],
+    energy_error: [f32; NB_EBANDS],
+    delayed_intra: f32,
+    spread_decision: i32,
+    pub dbg: Dbg,
+}
+
+impl Default for CeltEncoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CeltEncoder {
+    pub fn new() -> Self {
+        CeltEncoder {
+            hp_mem: 0.0,
+            fe: Frontend::new(),
+            old_band_e: [0.0; NB_EBANDS],
+            old_log_e: [-28.0; NB_EBANDS],
+            old_log_e2: [-28.0; NB_EBANDS],
+            energy_error: [0.0; NB_EBANDS],
+            delayed_intra: 1.0,
+            spread_decision: 2,
+            dbg: Dbg::from_env(),
+        }
+    }
+
+    /// Encodes one 20 ms mono frame into `nbytes` payload bytes (CBR).
+    pub fn encode_frame(&mut self, pcm: &[f32], nbytes: usize) -> Vec<u8> {
+        const LM: usize = 3;
+        let end = NB_EBANDS;
+        let start = 0usize;
+        let total_bits = (nbytes * 8) as i32;
+        let effective_bytes = nbytes as i32;
+        let nb_available_bytes = nbytes as i32;
+        let dbg = &self.dbg;
+        dbg.one("frame", pcm.len() as i32);
+        let mut buf = vec![0.0f32; pcm.len()];
+        dc_reject_mono(pcm, &mut buf, &mut self.hp_mem);
+        let (an, silence) = self.fe.analyze(&buf, LM, dbg);
+        assert!(!silence, "silent frames not supported yet");
+        let mut enc = RangeEncoder::new(nbytes);
+        enc.bit_logp(false, 15); // silence flag
+        // Prefilter off (complexity 0): flag 0.
+        enc.bit_logp(false, 1);
+        let is_transient = false;
+        if enc.tell() + 3 <= total_bits {
+            enc.bit_logp(is_transient, 3);
+        }
+        let mut band_log_e = an.band_log_e;
+        let band_log_e2 = band_log_e;
+        let d = dynalloc_analysis(
+            &band_log_e,
+            &band_log_e2,
+            &self.old_band_e,
+            LM,
+            effective_bytes,
+            is_transient,
+        );
+        dbg.i("offsets", &d.offsets);
+        dbg.i("importance", &d.importance);
+        dbg.i("spread_weight", &d.spread_weight);
+        dbg.f("maxDepth", &[d.max_depth]);
+        dbg.one("tot_boost", d.tot_boost);
+        let mut tf_res = [0i32; NB_EBANDS];
+        let tf_select = 0;
+        for i in start..end {
+            if (band_log_e[i] - self.old_band_e[i]).abs() < 2.0f32 {
+                band_log_e[i] -= 0.25f32 * self.energy_error[i];
+            }
+        }
+        // quant_coarse_energy (one pass)
+        let mut error = [0.0f32; NB_EBANDS];
+        {
+            let intra = self.delayed_intra > (2 * (end - start)) as f32
+                && nb_available_bytes > (end - start) as i32;
+            let new_distortion = loss_distortion(&band_log_e, &self.old_band_e, start, end);
+            let mut intra = intra;
+            if enc.tell() + 3 > total_bits {
+                intra = false;
+            }
+            let mut max_decay = 16.0f32;
+            if end - start > 10 {
+                let m = 0.125f32 * nb_available_bytes as f32;
+                max_decay = if max_decay < m { max_decay } else { m };
+            }
+            quant_coarse_energy_impl(
+                start,
+                end,
+                &band_log_e,
+                &mut self.old_band_e,
+                total_bits,
+                &mut error,
+                &mut enc,
+                LM,
+                intra,
+                max_decay,
+            );
+            if intra {
+                self.delayed_intra = new_distortion;
+            } else {
+                self.delayed_intra =
+                    (PRED_COEF[LM] * PRED_COEF[LM]) * self.delayed_intra + new_distortion;
+            }
+        }
+        dbg.f("oldBandE", &self.old_band_e);
+        dbg.f("error", &error);
+        // tf_encode
+        {
+            let mut budget = (enc.storage() * 8) as i32;
+            let mut tell = enc.tell();
+            let mut logp = if is_transient { 2 } else { 4 };
+            let tf_select_rsv = LM > 0 && tell + logp + 1 <= budget;
+            budget -= tf_select_rsv as i32;
+            let (mut curr, mut tf_changed) = (0i32, 0usize);
+            for i in start..end {
+                if tell + logp <= budget {
+                    enc.bit_logp((tf_res[i] ^ curr) != 0, logp as u32);
+                    tell = enc.tell();
+                    curr = tf_res[i];
+                    tf_changed |= curr as usize;
+                } else {
+                    tf_res[i] = curr;
+                }
+                logp = if is_transient { 4 } else { 5 };
+            }
+            let t = &TF_SELECT_TABLE[LM];
+            let it = is_transient as usize;
+            let mut sel = tf_select;
+            if tf_select_rsv && t[4 * it + tf_changed] != t[4 * it + 2 + tf_changed] {
+                enc.bit_logp(sel != 0, 1);
+            } else {
+                sel = 0;
+            }
+            for v in tf_res.iter_mut().take(end).skip(start) {
+                *v = t[4 * it + 2 * sel as usize + *v as usize] as i32;
+            }
+        }
+        dbg.i("tf_res", &tf_res);
+        dbg.one("tf_select", tf_select);
+        // Spread decision: complexity 0 -> SPREAD_NONE.
+        if enc.tell() + 4 <= total_bits {
+            self.spread_decision = 0;
+            enc.icdf(self.spread_decision as usize, &SPREAD_ICDF, 5);
+        } else {
+            self.spread_decision = 2;
+        }
+        dbg.one("spread", self.spread_decision);
+        let mut cap = [0i32; NB_EBANDS];
+        crate::rate::init_caps(&mut cap, LM, 1);
+        dbg.i("cap", &cap);
+        // Dynalloc coding
+        let mut offsets = d.offsets;
+        let mut dynalloc_logp = 6i32;
+        let total_bits_f = total_bits << 3;
+        let mut total_boost = 0i32;
+        let mut tell = enc.tell_frac() as i32;
+        for i in start..end {
+            let width = ((EBANDS[i + 1] - EBANDS[i]) as i32) << LM;
+            let quanta = (width << 3).min((6 << 3).max(width));
+            let mut loop_logp = dynalloc_logp;
+            let mut boost = 0i32;
+            let mut j = 0i32;
+            while tell + (loop_logp << 3) < total_bits_f - total_boost && boost < cap[i] {
+                let flag = j < offsets[i];
+                enc.bit_logp(flag, loop_logp as u32);
+                tell = enc.tell_frac() as i32;
+                if !flag {
+                    break;
+                }
+                boost += quanta;
+                total_boost += quanta;
+                loop_logp = 1;
+                j += 1;
+            }
+            if j > 0 {
+                dynalloc_logp = (dynalloc_logp - 1).max(2);
+            }
+            offsets[i] = boost;
+        }
+        dbg.i("offsets_final", &offsets);
+        // Allocation trim
+        let mut alloc_trim = 5i32;
+        if tell + (6 << 3) <= total_bits_f - total_boost {
+            alloc_trim = alloc_trim_analysis_mono(&an.x, &band_log_e, end, LM, 0.0, nbytes);
+            enc.icdf(alloc_trim as usize, &TRIM_ICDF, 7);
+            tell = enc.tell_frac() as i32;
+            dbg.one("alloc_trim", alloc_trim);
+            dbg.one("tell_after_trim", tell);
+        }
+        let _ = (alloc_trim, tell);
+        Vec::new()
+    }
+}
+
+/// `alloc_trim_analysis` (float build), mono, no analysis info, no surround.
+fn alloc_trim_analysis_mono(
+    _x: &[f32],
+    band_log_e: &[f32],
+    end: usize,
+    lm: usize,
+    tf_estimate: f32,
+    nbytes: usize,
+) -> i32 {
+    // equiv_rate for CBR with bitrate == OPUS_BITRATE_MAX in the CELT layer.
+    let equiv_rate: i32 = ((nbytes as i32 * 8 * 50) << (3 - lm)) - (40 + 20) * ((400 >> lm) - 50);
+    let mut trim = 5.0f32;
+    if equiv_rate < 64000 {
+        trim = 4.0f32;
+    } else if equiv_rate < 80000 {
+        let frac = (equiv_rate - 64000) >> 10;
+        trim = 4.0f32 + (1.0f32 / 16.0f32) * frac as f32;
+    }
+    let mut diff = 0.0f32;
+    for i in 0..end - 1 {
+        diff += band_log_e[i] * (2 + 2 * i as i32 - end as i32) as f32;
+    }
+    diff /= (end - 1) as f32;
+    let t = (diff + 1.0f32) / 6.0f32;
+    let t = if t < 2.0 { t } else { 2.0 };
+    let t = if t > -2.0 { t } else { -2.0 };
+    trim -= t;
+    trim -= 0.0f32; // surround_trim
+    trim -= 2.0f32 * tf_estimate;
+    let idx = (0.5f32 + trim).floor() as i32;
+    idx.clamp(0, 10)
+}
