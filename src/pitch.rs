@@ -66,13 +66,18 @@ unsafe fn xcorr_avx2(x: &[f32], y: &[f32], out: &mut [f32], len: usize, n_out: u
         _mm256_storeu_ps(out.as_mut_ptr().add(i), a);
         i += 8;
     }
-    while i < n_out {
-        let mut s = 0.0f32;
+    if i < n_out {
+        // 1..=7 remaining outputs in one vector: masked loads never touch
+        // memory past the last valid output, masked-out lanes stay zero.
+        let t = n_out - i;
+        let lane = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+        let mask = _mm256_cmpgt_epi32(_mm256_set1_epi32(t as i32), lane);
+        let mut a = _mm256_setzero_ps();
         for j in 0..len {
-            s += *xp.add(j) * *yp.add(i + j);
+            let xv = _mm256_set1_ps(*xp.add(j));
+            a = _mm256_add_ps(a, _mm256_mul_ps(xv, _mm256_maskload_ps(yp.add(i + j), mask)));
         }
-        out[i] = s;
-        i += 1;
+        _mm256_maskstore_ps(out.as_mut_ptr().add(i), mask, a);
     }
 }
 
@@ -243,6 +248,20 @@ fn compute_pitch_gain(xy: f32, xx: f32, yy: f32) -> f32 {
 
 const SECOND_CHECK: [i32; 16] = [0, 0, 3, 2, 3, 2, 5, 2, 3, 2, 3, 2, 5, 2, 3, 2];
 
+/// Eight independent sequential dot products `sum_i x[base+i] * x[base+i-lag]`.
+fn dots8(x: &[f32], base: usize, n: usize, lags: [usize; 8]) -> [f32; 8] {
+    let xs = &x[base..base + n];
+    let ys: [&[f32]; 8] = std::array::from_fn(|m| &x[base - lags[m]..base - lags[m] + n]);
+    let mut acc = [0.0f32; 8];
+    for i in 0..n {
+        let xi = xs[i];
+        for m in 0..8 {
+            acc[m] += xi * ys[m][i];
+        }
+    }
+    acc
+}
+
 /// `remove_doubling`: `x` is the 24 kHz buffer, indices relative to `x[maxperiod/2]`.
 pub fn remove_doubling(
     x: &[f32],
@@ -260,7 +279,8 @@ pub fn remove_doubling(
     let prev_period = prev_period / 2;
     let n = n / 2;
     let base = maxperiod as isize;
-    let at = |i: isize| x[(base + i) as usize];
+    let (base, nn) = (base as usize, n as usize);
+    let at = |i: isize| x[(base as isize + i) as usize];
     if *t0_ >= maxperiod {
         *t0_ = maxperiod - 1;
     }
@@ -268,9 +288,13 @@ pub fn remove_doubling(
     let t0 = *t0_;
     let mut yy_lookup = vec![0.0f32; maxperiod as usize + 1];
     let (mut xx, mut xy) = (0.0f32, 0.0f32);
-    for i in 0..n as isize {
-        xx += at(i) * at(i);
-        xy += at(i) * at(i - t0 as isize);
+    {
+        let xs = &x[base..base + nn];
+        let ys = &x[base - t0 as usize..base - t0 as usize + nn];
+        for i in 0..nn {
+            xx += xs[i] * xs[i];
+            xy += xs[i] * ys[i];
+        }
     }
     yy_lookup[0] = xx;
     let mut yy = xx;
@@ -283,6 +307,11 @@ pub fn remove_doubling(
     let mut best_yy = yy;
     let g0 = compute_pitch_gain(xy, xx, yy);
     let mut g = g0;
+    // The dot products of all subharmonic candidates are independent of the
+    // selection below; computing them together keeps several accumulation
+    // chains in flight (each one is still a sequential sum).
+    let mut cands = [(0i32, 0i32, 0i32); 14];
+    let mut ncand = 0;
     for k in 2..=15i32 {
         let t1 = (2 * t0 + k) / (2 * k);
         if t1 < minperiod {
@@ -293,11 +322,25 @@ pub fn remove_doubling(
         } else {
             (2 * SECOND_CHECK[k as usize] * t0 + k) / (2 * k)
         };
-        let (mut xy1, mut xy2) = (0.0f32, 0.0f32);
-        for i in 0..n as isize {
-            xy1 += at(i) * at(i - t1 as isize);
-            xy2 += at(i) * at(i - t1b as isize);
-        }
+        cands[ncand] = (k, t1, t1b);
+        ncand += 1;
+    }
+    let mut lags = [0usize; 32];
+    for (c, &(_, t1, t1b)) in cands[..ncand].iter().enumerate() {
+        lags[2 * c] = t1 as usize;
+        lags[2 * c + 1] = t1b as usize;
+    }
+    let mut dots = [0.0f32; 32];
+    let mut off = 0;
+    while off < 2 * ncand {
+        let mut l8 = [0usize; 8];
+        l8.copy_from_slice(&lags[off..off + 8]);
+        let d = dots8(x, base, nn, l8);
+        dots[off..off + 8].copy_from_slice(&d);
+        off += 8;
+    }
+    for (c, &(k, t1, t1b)) in cands[..ncand].iter().enumerate() {
+        let (xy1, xy2) = (dots[2 * c], dots[2 * c + 1]);
         let xy = 0.5f32 * (xy1 + xy2);
         let yy = 0.5f32 * (yy_lookup[t1 as usize] + yy_lookup[t1b as usize]);
         let g1 = compute_pitch_gain(xy, xx, yy);
@@ -323,13 +366,21 @@ pub fn remove_doubling(
     }
     best_xy = max32(0.0, best_xy);
     let mut pg = if best_yy <= best_xy { 1.0f32 } else { best_xy / (best_yy + 1.0f32) };
-    let mut xcorr = [0.0f32; 3];
-    for k in 0..3 {
-        let mut s = 0.0f32;
-        for i in 0..n as isize {
-            s += at(i) * at(i - (t + k as i32 - 1) as isize);
+    let xcorr: [f32; 3];
+    {
+        let xs = &x[base..base + nn];
+        let (y0, y1, y2) = (
+            &x[base + 1 - t as usize..base + 1 - t as usize + nn],
+            &x[base - t as usize..base - t as usize + nn],
+            &x[base - t as usize - 1..base - t as usize - 1 + nn],
+        );
+        let (mut s0, mut s1, mut s2) = (0.0f32, 0.0f32, 0.0f32);
+        for i in 0..nn {
+            s0 += xs[i] * y0[i];
+            s1 += xs[i] * y1[i];
+            s2 += xs[i] * y2[i];
         }
-        xcorr[k] = s;
+        xcorr = [s0, s1, s2];
     }
     let offset = if (xcorr[2] - xcorr[0]) > 0.7f32 * (xcorr[1] - xcorr[0]) {
         1

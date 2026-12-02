@@ -202,57 +202,69 @@ pub fn tone_detect(inb: &[f32]) -> (f32, f32) {
     (-1.0, 0.0)
 }
 
-/// Per-channel part of `transient_analysis`: the (non-negative) `unmask` metric.
-fn transient_unmask(inb: &[f32]) -> i32 {
+/// Per-channel part of `transient_analysis`: the (non-negative) `unmask`
+/// metric, for `C` channels in lock-step. Each channel keeps exactly the
+/// scalar operation order; running the channels (and the high-pass and energy
+/// stages) side by side only gives the CPU independent recurrences to overlap.
+fn transient_unmask<const C: usize>(chs: [&[f32]; C]) -> [i32; C] {
     const INV_TABLE: [u8; 128] = [
         255, 255, 156, 110, 86, 70, 59, 51, 45, 40, 37, 33, 31, 28, 26, 25, 23, 22, 21, 20, 19, 18, 17, 16, 16, 15,
         15, 14, 13, 13, 12, 12, 12, 12, 11, 11, 11, 10, 10, 10, 9, 9, 9, 9, 9, 9, 8, 8, 8, 8, 8, 7, 7, 7, 7, 7, 7, 6,
         6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 4, 4, 4, 4, 4, 4, 4, 4, 4,
         4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 2,
     ];
-    let len = inb.len();
+    let len = chs[0].len();
     let forward_decay = 0.0625f32;
-    let mut tmp = vec![0.0f32; len];
     let len2 = len / 2;
-    let (mut mem0, mut mem1) = (0.0f32, 0.0f32);
-    for i in 0..len {
-        let x = inb[i];
-        let y = mem0 + x;
-        let mem00 = mem0;
-        mem0 = mem0 - x + 0.5f32 * mem1;
-        mem1 = x - mem00;
-        tmp[i] = y;
-    }
-    for v in tmp.iter_mut().take(12) {
-        *v = 0.0;
-    }
-    let mut mean = 0.0f32;
-    let mut mem0 = 0.0f32;
+    let mut tmp = [vec![0.0f32; len2], vec![0.0f32; len2]];
+    let (mut mem0, mut mem1) = ([0.0f32; C], [0.0f32; C]);
+    let mut mean = [0.0f32; C];
+    let mut memf = [0.0f32; C];
+    // High-pass (y = x[i] + mem0 ...) and the pairwise energy with its
+    // forward-masking recursion. The first 12 filtered samples are zeroed.
     for i in 0..len2 {
-        let x2 = tmp[2 * i] * tmp[2 * i] + tmp[2 * i + 1] * tmp[2 * i + 1];
-        mean += x2;
-        mem0 = x2 + (1.0f32 - forward_decay) * mem0;
-        tmp[i] = forward_decay * mem0;
+        for c in 0..C {
+            let mut y = [0.0f32; 2];
+            for k in 0..2 {
+                let x = chs[c][2 * i + k];
+                y[k] = mem0[c] + x;
+                let mem00 = mem0[c];
+                mem0[c] = mem0[c] - x + 0.5f32 * mem1[c];
+                mem1[c] = x - mem00;
+            }
+            if 2 * i < 12 {
+                y = [0.0, 0.0];
+            }
+            let x2 = y[0] * y[0] + y[1] * y[1];
+            mean[c] += x2;
+            memf[c] = x2 + (1.0f32 - forward_decay) * memf[c];
+            tmp[c][i] = forward_decay * memf[c];
+        }
     }
-    let mut mem0 = 0.0f32;
-    let mut max_e = 0.0f32;
+    let mut memb = [0.0f32; C];
+    let mut max_e = [0.0f32; C];
     for i in (0..len2).rev() {
-        mem0 = tmp[i] + 0.875f32 * mem0;
-        tmp[i] = 0.125f32 * mem0;
-        max_e = maxg(max_e, 0.125f32 * mem0);
+        for c in 0..C {
+            memb[c] = tmp[c][i] + 0.875f32 * memb[c];
+            tmp[c][i] = 0.125f32 * memb[c];
+            max_e[c] = maxg(max_e[c], 0.125f32 * memb[c]);
+        }
     }
-    let mean = (((mean * max_e) as f64 * 0.5f64) * len2 as f64).sqrt() as f32;
-    let norm = len2 as f32 / (1e-15f32 + mean);
-    let mut unmask: i32 = 0;
-    let mut i = 12;
-    while i < len2 - 5 {
-        let v = ((64.0f32 * norm * (tmp[i] + 1e-15f32)) as f64).floor();
-        let id = v.min(127.0).max(0.0) as i32;
-        unmask += INV_TABLE[id as usize] as i32;
-        i += 4;
+    let mut out = [0i32; C];
+    for c in 0..C {
+        let m = (((mean[c] * max_e[c]) as f64 * 0.5f64) * len2 as f64).sqrt() as f32;
+        let norm = len2 as f32 / (1e-15f32 + m);
+        let mut unmask: i32 = 0;
+        let mut i = 12;
+        while i < len2 - 5 {
+            let v = ((64.0f32 * norm * (tmp[c][i] + 1e-15f32)) as f64).floor();
+            let id = v.min(127.0).max(0.0) as i32;
+            unmask += INV_TABLE[id as usize] as i32;
+            i += 4;
+        }
+        out[c] = 64 * unmask * 4 / (6 * (len2 as i32 - 17));
     }
-    unmask = 64 * unmask * 4 / (6 * (len2 as i32 - 17));
-    unmask
+    out
 }
 
 /// `transient_analysis` (float build, no weak transients). Returns
@@ -260,8 +272,14 @@ fn transient_unmask(inb: &[f32]) -> i32 {
 pub fn transient_analysis(chs: &[Vec<f32>], tone_freq: f32, toneishness: f32) -> (bool, f32, usize) {
     let mut mask_metric: i32 = 0;
     let mut tf_chan = 0usize;
-    for (c, inb) in chs.iter().enumerate() {
-        let unmask = transient_unmask(inb);
+    let unmasks = if chs.len() == 2 {
+        let u = transient_unmask([&chs[0][..], &chs[1][..]]);
+        [u[0], u[1]]
+    } else {
+        [transient_unmask([&chs[0][..]])[0], 0]
+    };
+    for c in 0..chs.len() {
+        let unmask = unmasks[c];
         if unmask > mask_metric {
             tf_chan = c;
             mask_metric = unmask;
@@ -305,7 +323,7 @@ impl Frontend {
     }
 
     /// Time-domain stage. `pcm` is the dc-rejected interleaved frame.
-    pub fn prepare(&mut self, pcm: &[f32], complexity: i32, dbg: &Dbg) -> Prepared {
+        pub fn prepare(&mut self, pcm: &[f32], complexity: i32, dbg: &Dbg) -> Prepared {
         let ch = self.ch;
         let n = pcm.len() / ch;
         let maxabs = |s: &[f32]| {

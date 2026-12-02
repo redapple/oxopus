@@ -94,6 +94,57 @@ fn stereo_split(x: &mut [f32], y: &mut [f32]) {
     }
 }
 
+/// Scans `j = 1..` in blocks of 8 for the pulse position of `op_pvq_search_c`
+/// and returns the first index it did not handle. The scalar loop only changes
+/// the running best at a `j` where `best_den * rxy > ryy * best_num` holds
+/// against the *current* best, so a block in which no lane satisfies it leaves
+/// the best untouched, and a block with a hit is replayed scalar from its
+/// first lane. Every lane uses the same separate IEEE multiplies/adds as the
+/// scalar code (no FMA), so the result is bit-identical.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn scan_avx2(
+    x: &[f32],
+    y: &[f32],
+    n: usize,
+    xy: f32,
+    yy: f32,
+    best_id: &mut usize,
+    best_den: &mut f32,
+    best_num: &mut f32,
+) -> usize {
+    use std::arch::x86_64::*;
+    debug_assert!(x.len() >= n && y.len() >= n);
+    let vxy = _mm256_set1_ps(xy);
+    let vyy = _mm256_set1_ps(yy);
+    let mut vden = _mm256_set1_ps(*best_den);
+    let mut vnum = _mm256_set1_ps(*best_num);
+    let mut j = 1usize;
+    while j + 8 <= n {
+        let rxy = _mm256_add_ps(vxy, _mm256_loadu_ps(x.as_ptr().add(j)));
+        let rxy2 = _mm256_mul_ps(rxy, rxy);
+        let ryy = _mm256_add_ps(vyy, _mm256_loadu_ps(y.as_ptr().add(j)));
+        let gt = _mm256_cmp_ps::<_CMP_GT_OQ>(_mm256_mul_ps(vden, rxy2), _mm256_mul_ps(ryy, vnum));
+        if _mm256_movemask_ps(gt) != 0 {
+            for jj in j..j + 8 {
+                let mut r = xy + x[jj];
+                let ry = yy + y[jj];
+                r = r * r;
+                if *best_den * r > ry * *best_num {
+                    *best_den = ry;
+                    *best_num = r;
+                    *best_id = jj;
+                }
+            }
+            vden = _mm256_set1_ps(*best_den);
+            vnum = _mm256_set1_ps(*best_num);
+        }
+        j += 8;
+    }
+    j
+}
+
 /// `op_pvq_search_c` (float build). `x` is destroyed (abs / replaced).
 fn op_pvq_search(x: &mut [f32], iy: &mut [i32], k: i32, y: &mut [f32; 176], signx: &mut [bool; 176]) -> f32 {
     let n = x.len();
@@ -134,6 +185,8 @@ fn op_pvq_search(x: &mut [f32], iy: &mut [i32], k: i32, y: &mut [f32; 176], sign
         iy[0] += pulses_left;
         pulses_left = 0;
     }
+    #[cfg(target_arch = "x86_64")]
+    let use_simd = n >= 9 && crate::fft_avx2::available();
     for _ in 0..pulses_left {
         let mut best_id = 0usize;
         yy += 1.0;
@@ -142,7 +195,16 @@ fn op_pvq_search(x: &mut [f32], iy: &mut [i32], k: i32, y: &mut [f32; 176], sign
         rxy = rxy * rxy;
         let mut best_den = ryy;
         let mut best_num = rxy;
-        for j in 1..n {
+        #[cfg(target_arch = "x86_64")]
+        let mut j = 1;
+        #[cfg(target_arch = "x86_64")]
+        if use_simd {
+            // SAFETY: AVX2 detected; `scan_avx2` only reads x[..n], y[..n].
+            j = unsafe { scan_avx2(x, y, n, xy, yy, &mut best_id, &mut best_den, &mut best_num) };
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let j = 1;
+        for j in j..n {
             let mut rxy = xy + x[j];
             let ryy = yy + y[j];
             rxy = rxy * rxy;
