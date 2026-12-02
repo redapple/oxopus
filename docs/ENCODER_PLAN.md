@@ -43,8 +43,12 @@ control (CBR shrink / VBR `compute_vbr`), stereo analysis (C = 2).
    band energies, coarse + fine energy (Laplace), allocation (encoder side),
    PVQ search + CWRS encode, finalise, CBR padding, TOC. Opus-layer glue:
    DC reject, bitrate -> bytes.
-2. All frame sizes (2.5-20 ms) and LM > 0 short blocks; complexity 1-3
-   (transient, TF, spreading).
+2. **Done** (mono): all frame sizes (2.5-20 ms), short blocks, silence frames,
+   complexity 1 (transient analysis), 2 (`tf_analysis`), 3 (`spreading_decision`
+   with tapset hysteresis feeding the next prefilter), tone detection and the
+   tone-driven prefilter. Byte-identical to libopus on real music and on a
+   synthetic tone/transient/silence signal at 24-320 kb/s (`tests/encoder.rs`).
+   Complexity >= 5 (pitch search, `patch_transient_decision`) still panics.
 3. Stereo: stereo_analysis (M/S vs L/R), intensity, dual stereo.
 4. Complexity 4 (two-pass coarse energy, intra decision), then VBR / CVBR.
 5. Pitch prefilter (complexity >= 5), then tonality analysis (>= 7) for the

@@ -55,3 +55,14 @@ fn synthetic_tones_and_transients() {
     check(i, "tests/data/enc_syn_c0_5ms.pkts", 240, 96000, 0);
     check(i, "tests/data/enc_syn_c1_2.5ms.pkts", 120, 64000, 1);
 }
+
+#[test]
+fn complexity_2_3_tf_and_spreading() {
+    let i = "tests/data/enc_syn_1s.f32";
+    check(i, "tests/data/enc_syn_c2_20ms.pkts", 960, 24000, 2);
+    check(i, "tests/data/enc_syn_c3_20ms.pkts", 960, 128000, 3);
+    check(i, "tests/data/enc_syn_c3_10ms.pkts", 480, 48000, 3);
+    check(i, "tests/data/enc_syn_c2_5ms.pkts", 240, 96000, 2);
+    check(i, "tests/data/enc_syn_c3_2.5ms.pkts", 120, 64000, 3);
+    check("tests/data/enc_mono_40f.f32", "tests/data/enc_mono_c3_32k.pkts", 960, 32000, 3);
+}

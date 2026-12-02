@@ -337,7 +337,7 @@ impl Frontend {
         let mut pre = vec![0.0f32; n + max_period];
         pre[..max_period].copy_from_slice(&self.prefilter_mem);
         pre[max_period..].copy_from_slice(&prep.inb[OVERLAP..]);
-        let (mut pitch_index, mut gain1): (i32, f32);
+        let (pitch_index, mut gain1): (i32, f32);
         if enabled && prep.toneishness > 0.99f32 {
             let mut tone_freq = prep.tone_freq;
             let mut multiple = 1i32;
@@ -768,6 +768,190 @@ fn quant_coarse_energy_impl(
     badness
 }
 
+fn haar1_safe(x: &mut [f32], n0: usize, stride: usize) {
+    let n0 = n0 >> 1;
+    for i in 0..stride {
+        for j in 0..n0 {
+            let a = x[stride * 2 * j + i];
+            let b = x[stride * (2 * j + 1) + i];
+            let tmp1 = 0.70710678f32 * a;
+            let tmp2 = 0.70710678f32 * b;
+            x[stride * 2 * j + i] = tmp1 + tmp2;
+            x[stride * (2 * j + 1) + i] = tmp1 - tmp2;
+        }
+    }
+}
+
+fn l1_metric(tmp: &[f32], lm: i32, bias: f32) -> f32 {
+    let mut l1 = 0.0f32;
+    for &v in tmp {
+        l1 += v.abs();
+    }
+    // When in doubt, prefer good freq resolution.
+    l1 + (lm as f32 * bias) * l1
+}
+
+/// `tf_analysis` (mono, tf_chan = 0). Returns tf_select.
+#[allow(clippy::too_many_arguments)]
+fn tf_analysis(
+    len: usize,
+    is_transient: bool,
+    tf_res: &mut [i32],
+    lambda: i32,
+    x: &[f32],
+    lm: usize,
+    tf_estimate: f32,
+    importance: &[i32],
+) -> i32 {
+    let m1 = -0.25f32;
+    let m2 = 0.5f32 - tf_estimate;
+    let bias = 0.04f32 * if m1 > m2 { m1 } else { m2 };
+    let lmi = lm as i32;
+    let it = is_transient as usize;
+    let mut metric = [0i32; NB_EBANDS];
+    let mut tmp = [0.0f32; 176];
+    let mut tmp_1 = [0.0f32; 176];
+    for i in 0..len {
+        let bw = (EBANDS[i + 1] - EBANDS[i]) as usize;
+        let n = bw << lm;
+        let narrow = bw == 1;
+        tmp[..n].copy_from_slice(&x[(EBANDS[i] as usize) << lm..][..n]);
+        let mut l1 = l1_metric(&tmp[..n], if is_transient { lmi } else { 0 }, bias);
+        let mut best_l1 = l1;
+        let mut best_level = 0i32;
+        if is_transient && !narrow {
+            tmp_1[..n].copy_from_slice(&tmp[..n]);
+            haar1_safe(&mut tmp_1[..n], n >> lm, 1 << lm);
+            l1 = l1_metric(&tmp_1[..n], lmi + 1, bias);
+            if l1 < best_l1 {
+                best_l1 = l1;
+                best_level = -1;
+            }
+        }
+        let kmax = lmi + (!(is_transient || narrow)) as i32;
+        for k in 0..kmax {
+            let b = if is_transient { lmi - k - 1 } else { k + 1 };
+            haar1_safe(&mut tmp[..n], n >> k, 1 << k);
+            l1 = l1_metric(&tmp[..n], b, bias);
+            if l1 < best_l1 {
+                best_l1 = l1;
+                best_level = k + 1;
+            }
+        }
+        metric[i] = if is_transient { 2 * best_level } else { -2 * best_level };
+        if narrow && (metric[i] == 0 || metric[i] == -2 * lmi) {
+            metric[i] -= 1;
+        }
+    }
+    let t = |sel: usize, f: usize| TF_SELECT_TABLE[lm][4 * it + 2 * sel + f] as i32;
+    let mut selcost = [0i32; 2];
+    for sel in 0..2 {
+        let mut cost0 = importance[0] * (metric[0] - 2 * t(sel, 0)).abs();
+        let mut cost1 =
+            importance[0] * (metric[0] - 2 * t(sel, 1)).abs() + if is_transient { 0 } else { lambda };
+        for i in 1..len {
+            let curr0 = cost0.min(cost1 + lambda);
+            let curr1 = (cost0 + lambda).min(cost1);
+            cost0 = curr0 + importance[i] * (metric[i] - 2 * t(sel, 0)).abs();
+            cost1 = curr1 + importance[i] * (metric[i] - 2 * t(sel, 1)).abs();
+        }
+        selcost[sel] = cost0.min(cost1);
+    }
+    let tf_select = (selcost[1] < selcost[0] && is_transient) as usize;
+    let mut cost0 = importance[0] * (metric[0] - 2 * t(tf_select, 0)).abs();
+    let mut cost1 =
+        importance[0] * (metric[0] - 2 * t(tf_select, 1)).abs() + if is_transient { 0 } else { lambda };
+    let mut path0 = [0i32; NB_EBANDS];
+    let mut path1 = [0i32; NB_EBANDS];
+    for i in 1..len {
+        let (from0, from1) = (cost0, cost1 + lambda);
+        let curr0 = if from0 < from1 { path0[i] = 0; from0 } else { path0[i] = 1; from1 };
+        let (from0, from1) = (cost0 + lambda, cost1);
+        let curr1 = if from0 < from1 { path1[i] = 0; from0 } else { path1[i] = 1; from1 };
+        cost0 = curr0 + importance[i] * (metric[i] - 2 * t(tf_select, 0)).abs();
+        cost1 = curr1 + importance[i] * (metric[i] - 2 * t(tf_select, 1)).abs();
+    }
+    tf_res[len - 1] = if cost0 < cost1 { 0 } else { 1 };
+    for i in (0..len - 1).rev() {
+        tf_res[i] = if tf_res[i + 1] == 1 { path1[i + 1] } else { path0[i + 1] };
+    }
+    tf_select as i32
+}
+
+/// `spreading_decision` (mono, C = 1).
+#[allow(clippy::too_many_arguments)]
+fn spreading_decision(
+    x: &[f32],
+    average: &mut i32,
+    last_decision: i32,
+    hf_average: &mut i32,
+    tapset_decision: &mut i32,
+    update_hf: bool,
+    end: usize,
+    lm: usize,
+    spread_weight: &[i32],
+) -> i32 {
+    let m = 1usize << lm;
+    if m * (EBANDS[end] - EBANDS[end - 1]) as usize <= 8 {
+        return 0;
+    }
+    let mut sum = 0i32;
+    let mut nb_bands = 0i32;
+    let mut hf_sum = 0i32;
+    for i in 0..end {
+        let n = m * (EBANDS[i + 1] - EBANDS[i]) as usize;
+        if n <= 8 {
+            continue;
+        }
+        let mut tcount = [0i32; 3];
+        for &v in &x[m * EBANDS[i] as usize..][..n] {
+            let x2n = (v * v) * n as f32;
+            if x2n < 0.25f32 {
+                tcount[0] += 1;
+            }
+            if x2n < 0.0625f32 {
+                tcount[1] += 1;
+            }
+            if x2n < 0.015625f32 {
+                tcount[2] += 1;
+            }
+        }
+        if i > NB_EBANDS - 4 {
+            hf_sum += (32 * (tcount[1] + tcount[0])) / n as i32;
+        }
+        let ni = n as i32;
+        let tmp = (2 * tcount[2] >= ni) as i32 + (2 * tcount[1] >= ni) as i32 + (2 * tcount[0] >= ni) as i32;
+        sum += tmp * spread_weight[i];
+        nb_bands += spread_weight[i];
+    }
+    if update_hf {
+        if hf_sum != 0 {
+            hf_sum /= (4 + end - NB_EBANDS) as i32;
+        }
+        *hf_average = (*hf_average + hf_sum) >> 1;
+        hf_sum = *hf_average;
+        if *tapset_decision == 2 {
+            hf_sum += 4;
+        } else if *tapset_decision == 0 {
+            hf_sum -= 4;
+        }
+        *tapset_decision = if hf_sum > 22 { 2 } else if hf_sum > 18 { 1 } else { 0 };
+    }
+    let mut sum = (sum << 8) / nb_bands;
+    sum = (sum + *average) >> 1;
+    *average = sum;
+    sum = (3 * sum + (((3 - last_decision) << 7) + 64) + 2) >> 2;
+    if sum < 80 {
+        3
+    } else if sum < 256 {
+        2
+    } else if sum < 384 {
+        1
+    } else {
+        0
+    }
+}
+
 /// Persistent CELT encoder state (mono, CBR, complexity 0 for now).
 pub struct CeltEncoder {
     hp_mem: f32,
@@ -778,6 +962,9 @@ pub struct CeltEncoder {
     energy_error: [f32; NB_EBANDS],
     delayed_intra: f32,
     spread_decision: i32,
+    tonal_average: i32,
+    hf_average: i32,
+    tapset_decision: i32,
     last_coded_bands: usize,
     consec_transient: i32,
     pf: PfState,
@@ -802,6 +989,9 @@ impl CeltEncoder {
             energy_error: [0.0; NB_EBANDS],
             delayed_intra: 1.0,
             spread_decision: 2,
+            tonal_average: 256,
+            hf_average: 0,
+            tapset_decision: 0,
             last_coded_bands: 0,
             consec_transient: 0,
             pf: PfState { period: 0, gain: 0.0, tapset: 0 },
@@ -850,7 +1040,7 @@ impl CeltEncoder {
         }
         // Prefilter. The C code tests the stale pre-silence `tell` (1).
         let pf_enabled = nb_available_bytes > 12 && !silence && 1 + 16 <= total_bits;
-        let tapset_decision = 0usize;
+        let tapset_decision = self.tapset_decision as usize;
         let pf = self.fe.run_prefilter(&mut prep, pf_enabled, self.complexity, nb_available_bytes, &mut self.pf, tapset_decision);
         if !pf.pf_on {
             if 1 + 16 <= total_bits {
@@ -895,9 +1085,15 @@ impl CeltEncoder {
         dbg.f("maxDepth", &[d.max_depth]);
         dbg.one("tot_boost", d.tot_boost);
         let mut tf_res = [0i32; NB_EBANDS];
-        let tf_select = 0;
-        for v in tf_res.iter_mut() {
-            *v = is_transient as i32;
+        let mut tf_select = 0;
+        let enable_tf = effective_bytes >= 15 && self.complexity >= 2 && prep.toneishness < 0.98f32;
+        if enable_tf {
+            let lambda = 80.max(20480 / effective_bytes + 2);
+            tf_select = tf_analysis(end, is_transient, &mut tf_res, lambda, &an.x, LM, tf_estimate, &d.importance);
+        } else {
+            for v in tf_res.iter_mut() {
+                *v = is_transient as i32;
+            }
         }
         for i in start..end {
             if (band_log_e[i] - self.old_band_e[i]).abs() < 2.0f32 {
@@ -978,7 +1174,17 @@ impl CeltEncoder {
             self.spread_decision = if is_transient || self.complexity < 3 || nb_available_bytes < 10 {
                 if self.complexity == 0 { 0 } else { 2 }
             } else {
-                panic!("spreading_decision (complexity >= 3) not implemented")
+                spreading_decision(
+                    &an.x,
+                    &mut self.tonal_average,
+                    self.spread_decision,
+                    &mut self.hf_average,
+                    &mut self.tapset_decision,
+                    pf.pf_on && !is_transient,
+                    end,
+                    LM,
+                    &d.spread_weight,
+                )
             };
             enc.icdf(self.spread_decision as usize, &SPREAD_ICDF, 5);
         } else {
