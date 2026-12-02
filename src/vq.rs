@@ -18,12 +18,12 @@ fn at(r: *const u32, k: usize) -> u32 {
 }
 
 #[inline]
-fn pvq_u(n: usize, k: usize) -> u32 {
+pub(crate) fn pvq_u(n: usize, k: usize) -> u32 {
     at(row(n.min(k)), n.max(k))
 }
 
 #[inline]
-fn pvq_v(n: usize, k: usize) -> u32 {
+pub(crate) fn pvq_v(n: usize, k: usize) -> u32 {
     pvq_u(n, k).wrapping_add(pvq_u(n, k + 1))
 }
 

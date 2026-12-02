@@ -45,7 +45,7 @@ unsafe fn sl<'x>(p: *mut f32, n: usize) -> &'x mut [f32] {
     std::slice::from_raw_parts_mut(p, n)
 }
 
-fn compute_qn(n: i32, b: i32, offset: i32, pulse_cap: i32, stereo: bool) -> i32 {
+pub(crate) fn compute_qn(n: i32, b: i32, offset: i32, pulse_cap: i32, stereo: bool) -> i32 {
     const EXP2_TABLE8: [i32; 8] = [16384, 17866, 19483, 21247, 23170, 25267, 27554, 30048];
     let mut n2 = 2 * n - 1;
     if stereo && n == 2 {
@@ -315,7 +315,7 @@ unsafe fn quant_partition(
     cm
 }
 
-unsafe fn haar1(x: *mut f32, n0: i32, stride: i32) {
+pub(crate) unsafe fn haar1(x: *mut f32, n0: i32, stride: i32) {
     let n0 = n0 >> 1;
     for i in 0..stride {
         for j in 0..n0 {
@@ -329,7 +329,7 @@ unsafe fn haar1(x: *mut f32, n0: i32, stride: i32) {
     }
 }
 
-unsafe fn deinterleave_hadamard(
+pub(crate) unsafe fn deinterleave_hadamard(
     tmp: &mut [f32; 176],
     x: *mut f32,
     n0: usize,

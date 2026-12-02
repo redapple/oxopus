@@ -483,6 +483,20 @@ impl CeltEncoder {
         }
     }
 
+    /// Encodes one 20 ms mono frame (960 samples, 48 kHz, [-1, 1]) into a
+    /// complete Opus packet (TOC + payload) at `bitrate` bit/s, CBR.
+    pub fn encode_packet(&mut self, pcm: &[f32], bitrate: i32) -> Vec<u8> {
+        // opus_encode_native: cbr_bytes = (bitrate_to_bits() + 4) / 8, the TOC
+        // takes one byte of it.
+        let bits = (bitrate as i64 * 6 / (6 * 48000 / 960)) as i32;
+        let cbr_bytes = ((bits + 4) / 8) as usize;
+        let payload = self.encode_frame(pcm, cbr_bytes - 1);
+        let mut out = Vec::with_capacity(cbr_bytes);
+        out.push(0xf8); // CELT fullband, 20 ms, mono, one frame
+        out.extend_from_slice(&payload);
+        out
+    }
+
     /// Encodes one 20 ms mono frame into `nbytes` payload bytes (CBR).
     pub fn encode_frame(&mut self, pcm: &[f32], nbytes: usize) -> Vec<u8> {
         const LM: usize = 3;
@@ -664,7 +678,41 @@ impl CeltEncoder {
             self.last_coded_bands = alloc.coded_bands;
         }
         quant_fine_energy(start, end, &mut self.old_band_e, &mut error, &alloc.fine_quant, &mut enc);
-        Vec::new()
+        let mut x = an.x;
+        crate::enc_bands::quant_all_bands_mono(
+            start,
+            end,
+            &mut x,
+            &alloc.pulses,
+            false,
+            self.spread_decision as usize,
+            &tf_res,
+            (nbytes as i32) * (8 << 3),
+            alloc.balance,
+            &mut enc,
+            LM as i32,
+            alloc.coded_bands,
+        );
+        let bits_left = (nbytes * 8) as i32 - enc.tell();
+        quant_energy_finalise(
+            start,
+            end,
+            &mut self.old_band_e,
+            &mut error,
+            &alloc.fine_quant,
+            &alloc.fine_priority,
+            bits_left,
+            &mut enc,
+        );
+        for i in start..end {
+            let e = error[i];
+            self.energy_error[i] = maxg(-0.5f32, ming(0.5f32, e));
+        }
+        // State updates (non-transient frame).
+        self.old_log_e2 = self.old_log_e;
+        self.old_log_e = self.old_band_e;
+        enc.done();
+        enc.bytes()[..nbytes].to_vec()
     }
 }
 

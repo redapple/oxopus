@@ -8,6 +8,7 @@
 pub mod bands;
 pub mod celt;
 pub mod decoder;
+pub mod enc_bands;
 pub mod encoder;
 #[cfg(target_arch = "x86_64")]
 pub mod fft_avx2;
