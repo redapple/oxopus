@@ -110,3 +110,11 @@ pub const QTHETA_OFFSET_TWOPHASE: i32 = 16;
 pub const SHORT_MDCT_SIZE: usize = 120;
 pub const OVERLAP: usize = 120;
 pub const NB_ALLOC_VECTORS: usize = 11;
+pub const COMBFILTER_MINPERIOD: usize = 15;
+pub const COMBFILTER_MAXPERIOD: usize = 1024;
+/// Comb-filter tap gains per tapset (`gains` in `comb_filter`).
+pub const COMB_GAINS: [[f32; 3]; 3] = [
+    [0.3066406250, 0.2170410156, 0.1296386719],
+    [0.4638671875, 0.2680664062, 0.0],
+    [0.7998046875, 0.1000976562, 0.0],
+];

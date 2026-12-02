@@ -1,6 +1,7 @@
 //! CELT frame decoding (RFC 6716 §4.3). Milestone 1 covers the frame prefix
 //! up to the spread decision.
 
+use crate::energy::{coarse_params, coarse_update};
 use crate::range::RangeDecoder;
 use crate::tables::*;
 
@@ -35,12 +36,7 @@ fn unquant_coarse_energy(
     q_out: &mut [i32; 2 * NB_EBANDS],
     n_out: &mut usize,
 ) {
-    let model = &E_PROB_MODEL[lm][intra as usize];
-    let (coef, beta) = if intra {
-        (0.0, BETA_INTRA)
-    } else {
-        (PRED_COEF[lm], BETA_COEF[lm])
-    };
+    let (model, coef, beta) = coarse_params(lm, intra);
     let mut prev = [0f32; 2];
     let budget = dec.storage() as i32 * 8;
     for i in start..end {
@@ -61,10 +57,7 @@ fn unquant_coarse_energy(
             *n_out += 1;
             let q = qi as f32;
             let e = &mut old_e[i + c * NB_EBANDS];
-            *e = e.max(-9.0);
-            let tmp = coef * *e + prev[c] + q;
-            *e = tmp;
-            prev[c] = prev[c] + q - beta * q;
+            *e = coarse_update(e.max(-9.0), &mut prev[c], q, coef, beta);
         }
     }
 }

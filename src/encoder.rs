@@ -4,12 +4,12 @@
 //! Work in progress: milestone 1 (mono, complexity 0, CBR, 20 ms).
 
 use crate::analysis::{AnalysisInfo, TonalityAnalysis};
-use crate::mathops::celt_sqrt;
+use crate::energy::{coarse_params, coarse_update, fine_offset, finalise_offset};
+use crate::mathops::{celt_sqrt, inner_prod};
+use crate::bands::haar1_slice;
 use crate::mdct::mdct_forward;
 use crate::modes::{PREEMPH, WINDOW};
-use crate::tables::{EBANDS, EMEANS, NB_EBANDS};
-
-pub const OVERLAP: usize = 120;
+use crate::tables::{COMBFILTER_MAXPERIOD, COMBFILTER_MINPERIOD, EBANDS, EMEANS, NB_EBANDS, OVERLAP};
 
 /// `celt_log2` of the plain float build: `(float)(1.4426950408889634*log(x))`.
 #[inline]
@@ -818,15 +818,8 @@ pub fn dynalloc_analysis(
 
 use crate::range_enc::RangeEncoder;
 use crate::tables::{
-    BETA_COEF, BETA_INTRA, E_PROB_MODEL, PRED_COEF, SMALL_ENERGY_ICDF, SPREAD_ICDF, TRIM_ICDF,
+    PRED_COEF, SMALL_ENERGY_ICDF, SPREAD_ICDF, TF_SELECT_TABLE, TRIM_ICDF,
 };
-
-const TF_SELECT_TABLE: [[i8; 8]; 4] = [
-    [0, -1, 0, -1, 0, -1, 0, -1],
-    [0, -1, 0, -2, 1, 0, 1, -1],
-    [0, -2, 0, -3, 2, 0, 1, -1],
-    [0, -2, 0, -3, 3, 0, 1, -1],
-];
 
 /// `loss_distortion` (float build), `c` channels back to back.
 fn loss_distortion(e_bands: &[f32], old: &[f32], start: usize, end: usize, c: usize) -> f32 {
@@ -860,8 +853,7 @@ fn quant_coarse_energy_impl(
     if enc.tell() + 3 <= budget {
         enc.bit_logp(intra, 3);
     }
-    let model = &E_PROB_MODEL[lm][intra as usize];
-    let (coef, beta) = if intra { (0.0f32, BETA_INTRA) } else { (PRED_COEF[lm], BETA_COEF[lm]) };
+    let (model, coef, beta) = coarse_params(lm, intra);
     for i in start..end {
         for ch in 0..c {
             let k = i + ch * NB_EBANDS;
@@ -902,26 +894,10 @@ fn quant_coarse_energy_impl(
             error[k] = f - qi as f32;
             badness += (qi0 - qi).abs();
             let q = qi as f32;
-            let tmp = coef * old_e + prev[ch] + q;
-            old[k] = tmp;
-            prev[ch] = prev[ch] + q - beta * q;
+            old[k] = coarse_update(old_e, &mut prev[ch], q, coef, beta);
         }
     }
     badness
-}
-
-fn haar1_safe(x: &mut [f32], n0: usize, stride: usize) {
-    let n0 = n0 >> 1;
-    for i in 0..stride {
-        for j in 0..n0 {
-            let a = x[stride * 2 * j + i];
-            let b = x[stride * (2 * j + 1) + i];
-            let tmp1 = 0.70710678f32 * a;
-            let tmp2 = 0.70710678f32 * b;
-            x[stride * 2 * j + i] = tmp1 + tmp2;
-            x[stride * (2 * j + 1) + i] = tmp1 - tmp2;
-        }
-    }
 }
 
 fn l1_metric(tmp: &[f32], lm: i32, bias: f32) -> f32 {
@@ -963,7 +939,7 @@ fn tf_analysis(
         let mut best_level = 0i32;
         if is_transient && !narrow {
             tmp_1[..n].copy_from_slice(&tmp[..n]);
-            haar1_safe(&mut tmp_1[..n], n >> lm, 1 << lm);
+            haar1_slice(&mut tmp_1[..n], n >> lm, 1 << lm);
             l1 = l1_metric(&tmp_1[..n], lmi + 1, bias);
             if l1 < best_l1 {
                 best_l1 = l1;
@@ -973,7 +949,7 @@ fn tf_analysis(
         let kmax = lmi + (!(is_transient || narrow)) as i32;
         for k in 0..kmax {
             let b = if is_transient { lmi - k - 1 } else { k + 1 };
-            haar1_safe(&mut tmp[..n], n >> k, 1 << k);
+            haar1_slice(&mut tmp[..n], n >> k, 1 << k);
             l1 = l1_metric(&tmp[..n], b, bias);
             if l1 < best_l1 {
                 best_l1 = l1;
@@ -1853,14 +1829,6 @@ fn stereo_analysis(x: &[f32], lm: usize, n0: usize) -> bool {
     (e13 + thetas) as f32 * sum_ms > e13 as f32 * sum_lr
 }
 
-fn inner_prod(x: &[f32], y: &[f32]) -> f32 {
-    let mut xy = 0.0f32;
-    for (&a, &b) in x.iter().zip(y) {
-        xy += a * b;
-    }
-    xy
-}
-
 /// `alloc_trim_analysis` (float build), no analysis info, no surround.
 #[allow(clippy::too_many_arguments)]
 fn alloc_trim_analysis(
@@ -1997,8 +1965,7 @@ pub fn quant_fine_energy(
                 q2 = 0;
             }
             enc.bits(q2 as u32, eq as u32);
-            let mut offset = (q2 as f32 + 0.5f32) * (1i32 << (14 - eq)) as f32 * (1.0f32 / 16384.0f32) - 0.5f32;
-            offset *= (1i32 << 14) as f32 * (1.0f32 / 16384.0f32);
+            let offset = fine_offset(q2, eq);
             old[k] += offset;
             error[k] -= offset;
         }
@@ -2029,7 +1996,7 @@ pub fn quant_energy_finalise(
                 let k = i + ch * NB_EBANDS;
                 let q2 = if error[k] < 0.0 { 0 } else { 1 };
                 enc.bits(q2 as u32, 1);
-                let offset = (q2 as f32 - 0.5f32) * (1i32 << (14 - fine_quant[i] - 1)) as f32 * (1.0f32 / 16384.0f32);
+                let offset = finalise_offset(q2, fine_quant[i]);
                 old[k] += offset;
                 error[k] -= offset;
                 bits_left -= 1;
@@ -2038,9 +2005,6 @@ pub fn quant_energy_finalise(
         }
     }
 }
-
-pub const COMBFILTER_MINPERIOD: usize = 15;
-const COMBFILTER_MAXPERIOD: usize = 1024;
 
 fn before_sum(x: &[f32]) -> f32 {
     let mut s = 0.0f32;
@@ -2078,11 +2042,7 @@ fn comb_filter_oop(
     tapset0: usize,
     tapset1: usize,
 ) {
-    const GAINS: [[f32; 3]; 3] = [
-        [0.3066406250, 0.2170410156, 0.1296386719],
-        [0.4638671875, 0.2680664062, 0.0],
-        [0.7998046875, 0.1000976562, 0.0],
-    ];
+    use crate::tables::COMB_GAINS as GAINS;
     let mut overlap = OVERLAP.min(n);
     if g0 == 0.0 && g1 == 0.0 {
         y[..n].copy_from_slice(&x[xoff..xoff + n]);

@@ -1,18 +1,9 @@
 //! Range encoder, a direct transcription of libopus `entenc.c` (RFC 6716 §5.1).
 
-const SYM_BITS: u32 = 8;
-const CODE_BITS: u32 = 32;
-const SYM_MAX: u32 = (1 << SYM_BITS) - 1;
-const CODE_TOP: u32 = 1 << (CODE_BITS - 1);
-const CODE_BOT: u32 = CODE_TOP >> SYM_BITS;
-const CODE_SHIFT: u32 = CODE_BITS - SYM_BITS - 1;
-const UINT_BITS: u32 = 8;
-const WINDOW_SIZE: i32 = 32;
+use crate::ec::{self, CODE_BITS, CODE_BOT, CODE_TOP, SYM_BITS, SYM_MAX, UINT_BITS, WINDOW_SIZE};
+use crate::mathops::ilog;
 
-#[inline]
-fn ilog(x: u32) -> i32 {
-    32 - x.leading_zeros() as i32
-}
+const CODE_SHIFT: u32 = CODE_BITS - SYM_BITS - 1;
 
 #[derive(Default)]
 pub struct EncSnapshot {
@@ -127,21 +118,12 @@ impl RangeEncoder {
 
     #[inline]
     pub fn tell(&self) -> i32 {
-        self.nbits_total - ilog(self.rng)
+        ec::tell(self.nbits_total, self.rng)
     }
 
     #[inline]
     pub fn tell_frac(&self) -> u32 {
-        const CORRECTION: [u32; 8] = [35733, 38967, 42495, 46340, 50535, 55109, 60097, 65535];
-        let nbits = (self.nbits_total as u32) << 3;
-        let l = ilog(self.rng);
-        let r = self.rng >> (l - 16);
-        let mut b = (r >> 12) - 8;
-        if r > CORRECTION[b as usize] {
-            b += 1;
-        }
-        let l = ((l as u32) << 3) + b;
-        nbits - l
+        ec::tell_frac(self.nbits_total, self.rng)
     }
 
     #[inline]
@@ -377,7 +359,8 @@ impl RangeEncoder {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::mathops::ilog;
+use super::*;
     use crate::range::RangeDecoder;
 
     #[test]

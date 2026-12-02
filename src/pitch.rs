@@ -7,11 +7,7 @@ fn max32(a: f32, b: f32) -> f32 {
 }
 
 fn inner_prod(x: &[f32], y: &[f32], n: usize) -> f32 {
-    let mut xy = 0.0f32;
-    for i in 0..n {
-        xy += x[i] * y[i];
-    }
-    xy
+    crate::mathops::inner_prod(&x[..n], &y[..n])
 }
 
 /// `celt_pitch_xcorr_c`: every output is a sequential sum.

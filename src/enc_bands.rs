@@ -5,13 +5,16 @@
 //! (`theta_rdo`: two trial encodings per stereo band, rounded down and up,
 //! compared by weighted distortion of the resynthesised signal).
 
-use crate::bands::{compute_qn, deinterleave_hadamard, haar1, interleave_hadamard};
-use crate::mathops::{bitexact_cos, bitexact_log2tan, celt_lcg_rand, celt_rsqrt, celt_sqrt};
+use crate::bands::{
+    compute_qn, deinterleave_hadamard, fill_band, haar1, interleave_hadamard, split_bits, stereo_merge,
+    take_pulse_budget, theta_split,
+};
+use crate::mathops::{bitexact_cos, bitexact_log2tan, celt_rsqrt, celt_sqrt, inner_prod};
 use crate::modes::LOGN;
 use crate::range_enc::{EncSnapshot, RangeEncoder};
-use crate::rate::{bits2pulses, get_pulses, max_cache_bits, pulses2bits};
+use crate::rate::{get_pulses, max_cache_bits};
 use crate::tables::*;
-use crate::vq::{exp_rotation, pvq_u, pvq_v, renormalise_vector};
+use crate::vq::{exp_rotation, pvq_u, pvq_v};
 
 #[inline]
 fn eb(i: usize) -> i32 {
@@ -450,24 +453,7 @@ fn compute_theta(
     }
     let qalloc = ctx.enc.tell_frac() as i32 - tell;
     *b -= qalloc;
-    let (imid, iside, delta);
-    if itheta == 0 {
-        imid = 32767;
-        iside = 0;
-        *fill &= (1 << bb) - 1;
-        delta = -16384;
-    } else if itheta == 16384 {
-        imid = 0;
-        iside = 32767;
-        *fill &= ((1 << bb) - 1) << bb;
-        delta = 16384;
-    } else {
-        imid = bitexact_cos(itheta as i16) as i32;
-        iside = bitexact_cos((16384 - itheta) as i16) as i32;
-        delta = (16384
-            + ((((n - 1) << 7) as i16 as i32) * (bitexact_log2tan(iside, imid) as i16 as i32)))
-            >> 15;
-    }
+    let (imid, iside, delta) = theta_split(itheta, n, bb, fill);
     Split { inv, imid, iside, delta, itheta, qalloc }
 }
 
@@ -497,16 +483,7 @@ fn quant_partition(
         let s = compute_theta(ctx, xa, xb, n, &mut b, bb, b0, lm, false, &mut fill);
         let mid = (1.0f32 / 32768.0) * s.imid as f32;
         let side = (1.0f32 / 32768.0) * s.iside as f32;
-        let mut delta = s.delta;
-        if b0 > 1 && (s.itheta & 0x3fff) != 0 {
-            if s.itheta > 8192 {
-                delta -= delta >> (4 - lm);
-            } else {
-                delta = 0.min(delta + ((n << BITRES) >> (5 - lm)));
-            }
-        }
-        let mut mbits = 0.max(b.min((b - delta) / 2));
-        let mut sbits = b - mbits;
+        let (mut mbits, mut sbits) = split_bits(b, b0, s.itheta, s.delta, n, lm);
         ctx.remaining_bits -= s.qalloc;
         let lowband2 = lowband.map(|l| &l[n as usize..]);
         let mut rebalance = ctx.remaining_bits;
@@ -526,15 +503,7 @@ fn quant_partition(
             cm |= quant_partition(ctx, xa, n, mbits, bb, lowband, lm, gain * mid, fill);
         }
     } else {
-        let mut q = bits2pulses(i, lm, b);
-        let mut curr_bits = pulses2bits(i, lm, q);
-        ctx.remaining_bits -= curr_bits;
-        while ctx.remaining_bits < 0 && q > 0 {
-            ctx.remaining_bits += curr_bits;
-            q -= 1;
-            curr_bits = pulses2bits(i, lm, q);
-            ctx.remaining_bits -= curr_bits;
-        }
+        let q = take_pulse_budget(i, lm, b, &mut ctx.remaining_bits);
         cm = 0;
         if q != 0 {
             let k = get_pulses(q);
@@ -542,27 +511,9 @@ fn quant_partition(
         } else if ctx.resynth {
             // No pulse: fill the band anyway.
             let nu = n as usize;
-            let cm_mask = ((1u64 << bb) - 1) as u32;
-            fill &= cm_mask as i32;
-            if fill == 0 {
-                x[..nu].fill(0.0);
-            } else {
-                if let Some(lb) = lowband {
-                    for j in 0..nu {
-                        ctx.seed = celt_lcg_rand(ctx.seed);
-                        let tmp = f32::from_bits((1.0f32 / 256.0).to_bits() ^ ((!ctx.seed & 0x8000) << 16));
-                        x[j] = lb[j] + tmp;
-                    }
-                    cm = fill as u32;
-                } else {
-                    for j in 0..nu {
-                        ctx.seed = celt_lcg_rand(ctx.seed);
-                        x[j] = ((ctx.seed as i32) >> 20) as f32;
-                    }
-                    cm = cm_mask;
-                }
-                renormalise_vector(&mut x[..nu], gain);
-            }
+            let lb = lowband.map_or(std::ptr::null(), |l| l.as_ptr());
+            // SAFETY: `x[..nu]` is exclusive, `lowband` (if any) holds at least `nu` values.
+            cm = unsafe { fill_band(x.as_mut_ptr(), nu, lb, &mut ctx.seed, &mut fill, bb, gain) };
         }
     }
     cm
@@ -709,33 +660,6 @@ fn quant_band(
     cm
 }
 
-fn stereo_merge(x: &mut [f32], y: &mut [f32], mid: f32) {
-    let n = x.len();
-    let mut xp = 0f32;
-    let mut side = 0f32;
-    for j in 0..n {
-        xp += y[j] * x[j];
-    }
-    for j in 0..n {
-        side += y[j] * y[j];
-    }
-    xp = mid * xp;
-    let el = mid * mid + side - 2.0f32 * xp;
-    let er = mid * mid + side + 2.0f32 * xp;
-    if er < 6e-4f32 || el < 6e-4f32 {
-        y.copy_from_slice(x);
-        return;
-    }
-    let lgain = celt_rsqrt(el);
-    let rgain = celt_rsqrt(er);
-    for j in 0..n {
-        let l = mid * x[j];
-        let r = y[j];
-        x[j] = lgain * (l - r);
-        y[j] = rgain * (l + r);
-    }
-}
-
 /// `quant_band_stereo` (encoder).
 #[allow(clippy::too_many_arguments)]
 fn quant_band_stereo(
@@ -833,14 +757,6 @@ fn quant_band_stereo(
         }
     }
     cm
-}
-
-fn inner_prod(x: &[f32], y: &[f32]) -> f32 {
-    let mut xy = 0.0f32;
-    for (a, b) in x.iter().zip(y) {
-        xy += a * b;
-    }
-    xy
 }
 
 /// `compute_channel_weights` (float build).

@@ -10,6 +10,8 @@ pub mod analysis_tables;
 pub mod bands;
 pub mod celt;
 pub mod decoder;
+pub(crate) mod ec;
+pub(crate) mod energy;
 pub mod enc_bands;
 pub mod encoder;
 #[cfg(target_arch = "x86_64")]

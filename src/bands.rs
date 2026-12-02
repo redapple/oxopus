@@ -62,6 +62,91 @@ pub(crate) fn compute_qn(n: i32, b: i32, offset: i32, pulse_cap: i32, stereo: bo
     }
 }
 
+/// `(imid, iside, delta)` for a quantised angle `itheta`, narrowing `fill`
+/// when the angle is 0 or 16384 (tail of `compute_theta`).
+pub(crate) fn theta_split(itheta: i32, n: i32, bb: i32, fill: &mut i32) -> (i32, i32, i32) {
+    if itheta == 0 {
+        *fill &= (1 << bb) - 1;
+        (32767, 0, -16384)
+    } else if itheta == 16384 {
+        *fill &= ((1 << bb) - 1) << bb;
+        (0, 32767, 16384)
+    } else {
+        let imid = bitexact_cos(itheta as i16) as i32;
+        let iside = bitexact_cos((16384 - itheta) as i16) as i32;
+        let delta = (16384
+            + ((((n - 1) << 7) as i16 as i32) * (bitexact_log2tan(iside, imid) as i16 as i32)))
+            >> 15;
+        (imid, iside, delta)
+    }
+}
+
+/// Mid/side bit split of `quant_partition`: `(mbits, sbits)` out of `b`.
+pub(crate) fn split_bits(b: i32, b0: i32, itheta: i32, mut delta: i32, n: i32, lm: i32) -> (i32, i32) {
+    if b0 > 1 && (itheta & 0x3fff) != 0 {
+        if itheta > 8192 {
+            delta -= delta >> (4 - lm);
+        } else {
+            delta = 0.min(delta + ((n << BITRES) >> (5 - lm)));
+        }
+    }
+    let mbits = 0.max(b.min((b - delta) / 2));
+    (mbits, b - mbits)
+}
+
+/// Pulse count index for `b` bits, backing off while the frame budget
+/// `remaining_bits` would go negative (shared by encoder and decoder).
+pub(crate) fn take_pulse_budget(i: usize, lm: i32, b: i32, remaining_bits: &mut i32) -> i32 {
+    let mut q = bits2pulses(i, lm, b);
+    let mut curr_bits = pulses2bits(i, lm, q);
+    *remaining_bits -= curr_bits;
+    while *remaining_bits < 0 && q > 0 {
+        *remaining_bits += curr_bits;
+        q -= 1;
+        curr_bits = pulses2bits(i, lm, q);
+        *remaining_bits -= curr_bits;
+    }
+    q
+}
+
+/// Band with no pulses: noise (no `lowband`) or folded `lowband` plus a
+/// +-1/256 offset, renormalised to `gain`; returns the collapse mask. `lowband`
+/// may be null and may alias neighbouring memory, hence the raw pointers.
+pub(crate) unsafe fn fill_band(
+    x: *mut f32,
+    n: usize,
+    lowband: *const f32,
+    seed: &mut u32,
+    fill: &mut i32,
+    bb: i32,
+    gain: f32,
+) -> u32 {
+    let cm_mask = ((1u64 << bb) - 1) as u32;
+    *fill &= cm_mask as i32;
+    if *fill == 0 {
+        ptr::write_bytes(x, 0, n);
+        return 0;
+    }
+    let cm;
+    if lowband.is_null() {
+        for j in 0..n {
+            *seed = celt_lcg_rand(*seed);
+            *x.add(j) = ((*seed as i32) >> 20) as f32;
+        }
+        cm = cm_mask;
+    } else {
+        for j in 0..n {
+            *seed = celt_lcg_rand(*seed);
+            // +-1/256 by seed bit 15, branchless (the sign is random).
+            let tmp = f32::from_bits((1.0f32 / 256.0).to_bits() ^ ((!*seed & 0x8000) << 16));
+            *x.add(j) = *lowband.add(j) + tmp;
+        }
+        cm = *fill as u32;
+    }
+    renormalise_vector(sl(x, n), gain);
+    cm
+}
+
 fn compute_theta(
     ctx: &mut Ctx,
     n: i32,
@@ -139,24 +224,7 @@ fn compute_theta(
     }
     let qalloc = ctx.dec.tell_frac() as i32 - tell;
     *b -= qalloc;
-    let (imid, iside, delta);
-    if itheta == 0 {
-        imid = 32767;
-        iside = 0;
-        *fill &= (1 << bb) - 1;
-        delta = -16384;
-    } else if itheta == 16384 {
-        imid = 0;
-        iside = 32767;
-        *fill &= ((1 << bb) - 1) << bb;
-        delta = 16384;
-    } else {
-        imid = bitexact_cos(itheta as i16) as i32;
-        iside = bitexact_cos((16384 - itheta) as i16) as i32;
-        delta = (16384
-            + ((((n - 1) << 7) as i16 as i32) * (bitexact_log2tan(iside, imid) as i16 as i32)))
-            >> 15;
-    }
+    let (imid, iside, delta) = theta_split(itheta, n, bb, fill);
     Split {
         inv,
         imid,
@@ -211,16 +279,7 @@ unsafe fn quant_partition(
         let s = compute_theta(ctx, n, &mut b, bb, b0, lm, false, &mut fill);
         let mid = (1.0f32 / 32768.0) * s.imid as f32;
         let side = (1.0f32 / 32768.0) * s.iside as f32;
-        let mut delta = s.delta;
-        if b0 > 1 && (s.itheta & 0x3fff) != 0 {
-            if s.itheta > 8192 {
-                delta -= delta >> (4 - lm);
-            } else {
-                delta = 0.min(delta + ((n << BITRES) >> (5 - lm)));
-            }
-        }
-        let mut mbits = 0.max(b.min((b - delta) / 2));
-        let mut sbits = b - mbits;
+        let (mut mbits, mut sbits) = split_bits(b, b0, s.itheta, s.delta, n, lm);
         ctx.remaining_bits -= s.qalloc;
         let next_lowband2 = if lowband.is_null() {
             ptr::null_mut()
@@ -264,15 +323,7 @@ unsafe fn quant_partition(
             cm |= quant_partition(ctx, x, n, mbits, bb, lowband, lm, gain * mid, fill);
         }
     } else {
-        let mut q = bits2pulses(i, lm, b);
-        let mut curr_bits = pulses2bits(i, lm, q);
-        ctx.remaining_bits -= curr_bits;
-        while ctx.remaining_bits < 0 && q > 0 {
-            ctx.remaining_bits += curr_bits;
-            q -= 1;
-            curr_bits = pulses2bits(i, lm, q);
-            ctx.remaining_bits -= curr_bits;
-        }
+        let q = take_pulse_budget(i, lm, b, &mut ctx.remaining_bits);
         if q != 0 {
             let k = get_pulses(q);
             cm = alg_unquant(
@@ -287,46 +338,30 @@ unsafe fn quant_partition(
                 ctx.fast,
             );
         } else {
-            let cm_mask = ((1u64 << bb) - 1) as u32;
-            fill &= cm_mask as i32;
-            cm = 0;
-            if fill == 0 {
-                ptr::write_bytes(x, 0, n as usize);
-            } else {
-                if lowband.is_null() {
-                    for j in 0..n as usize {
-                        ctx.seed = celt_lcg_rand(ctx.seed);
-                        *x.add(j) = ((ctx.seed as i32) >> 20) as f32;
-                    }
-                    cm = cm_mask;
-                } else {
-                    for j in 0..n as usize {
-                        ctx.seed = celt_lcg_rand(ctx.seed);
-                        // +-1/256 by seed bit 15, branchless (the sign is random).
-                        let tmp = f32::from_bits((1.0f32 / 256.0).to_bits() ^ ((!ctx.seed & 0x8000) << 16));
-                        *x.add(j) = *lowband.add(j) + tmp;
-                    }
-                    cm = fill as u32;
-                }
-                renormalise_vector(sl(x, n as usize), gain);
-            }
+            cm = fill_band(x, n as usize, lowband, &mut ctx.seed, &mut fill, bb, gain);
         }
     }
     cm
 }
 
-pub(crate) unsafe fn haar1(x: *mut f32, n0: i32, stride: i32) {
+/// `haar1`: in-place Haar transform of `stride` interleaved blocks of `n0` values.
+pub(crate) fn haar1_slice(x: &mut [f32], n0: usize, stride: usize) {
     let n0 = n0 >> 1;
     for i in 0..stride {
         for j in 0..n0 {
-            let a = x.add((stride * 2 * j + i) as usize);
-            let b = x.add((stride * (2 * j + 1) + i) as usize);
-            let tmp1 = 0.70710678f32 * *a;
-            let tmp2 = 0.70710678f32 * *b;
-            *a = tmp1 + tmp2;
-            *b = tmp1 - tmp2;
+            let a = x[stride * 2 * j + i];
+            let b = x[stride * (2 * j + 1) + i];
+            let tmp1 = 0.70710678f32 * a;
+            let tmp2 = 0.70710678f32 * b;
+            x[stride * 2 * j + i] = tmp1 + tmp2;
+            x[stride * (2 * j + 1) + i] = tmp1 - tmp2;
         }
     }
+}
+
+/// Pointer form of [`haar1_slice`] for the aliasing band code.
+pub(crate) unsafe fn haar1(x: *mut f32, n0: i32, stride: i32) {
+    haar1_slice(sl(x, (stride * (n0 >> 1) * 2) as usize), n0 as usize, stride as usize);
 }
 
 pub(crate) unsafe fn deinterleave_hadamard(
@@ -480,29 +515,31 @@ unsafe fn quant_band(
     cm & ((1u32 << bb) - 1)
 }
 
-unsafe fn stereo_merge(x: *mut f32, y: *mut f32, mid: f32, n: usize) {
+/// `stereo_merge`: M/S -> L/R of one band, `mid` being the mid-channel gain.
+pub(crate) fn stereo_merge(x: &mut [f32], y: &mut [f32], mid: f32) {
+    let n = x.len();
     let mut xp = 0f32;
     let mut side = 0f32;
     for j in 0..n {
-        xp += *y.add(j) * *x.add(j);
+        xp += y[j] * x[j];
     }
     for j in 0..n {
-        side += *y.add(j) * *y.add(j);
+        side += y[j] * y[j];
     }
     xp = mid * xp;
     let el = mid * mid + side - 2.0f32 * xp;
     let er = mid * mid + side + 2.0f32 * xp;
     if er < 6e-4f32 || el < 6e-4f32 {
-        ptr::copy(x, y, n);
+        y.copy_from_slice(x);
         return;
     }
     let lgain = celt_rsqrt(el);
     let rgain = celt_rsqrt(er);
     for j in 0..n {
-        let l = mid * *x.add(j);
-        let r = *y.add(j);
-        *x.add(j) = lgain * (l - r);
-        *y.add(j) = rgain * (l + r);
+        let l = mid * x[j];
+        let r = y[j];
+        x[j] = lgain * (l - r);
+        y[j] = rgain * (l + r);
     }
 }
 
@@ -638,7 +675,7 @@ unsafe fn quant_band_stereo(
         }
     }
     if n != 2 {
-        stereo_merge(x, y, mid, n as usize);
+        stereo_merge(sl(x, n as usize), sl(y, n as usize), mid);
     }
     if s.inv {
         for j in 0..n as usize {

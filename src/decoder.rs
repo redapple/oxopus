@@ -3,6 +3,7 @@
 
 use crate::bands::{anti_collapse, denormalise_bands, quant_all_bands};
 use crate::celt::decode_prefix;
+use crate::energy::{fine_offset, finalise_offset};
 use crate::mdct::mdct_backward;
 use crate::modes::{PREEMPH, WINDOW};
 use crate::packet::{self, Mode};
@@ -12,7 +13,6 @@ use crate::silk::SilkDecoder;
 use crate::tables::*;
 
 const DECODE_BUFFER_SIZE: usize = 2048;
-const COMBFILTER_MINPERIOD: i32 = 15;
 const MEM: usize = DECODE_BUFFER_SIZE + OVERLAP;
 
 pub struct OpusDecoder {
@@ -387,11 +387,7 @@ impl OpusDecoder {
             }
             for ch in 0..c {
                 let q2 = dec.bits(extra as u32);
-                let mut offset =
-                    (q2 as f32 + 0.5f32) * (1i32 << (14 - extra)) as f32 * (1.0f32 / 16384.0)
-                        - 0.5f32;
-                offset *= (1i32 << 14) as f32 * (1.0f32 / 16384.0);
-                self.old_band_e[i + ch * NB_EBANDS] += offset;
+                self.old_band_e[i + ch * NB_EBANDS] += fine_offset(q2 as i32, extra);
             }
         }
 
@@ -439,10 +435,7 @@ impl OpusDecoder {
                 }
                 for ch in 0..c {
                     let q2 = dec.bits(1);
-                    let offset = (q2 as f32 - 0.5f32)
-                        * (1i32 << (14 - alloc.fine_quant[i] - 1)) as f32
-                        * (1.0f32 / 16384.0);
-                    self.old_band_e[i + ch * NB_EBANDS] += offset;
+                    self.old_band_e[i + ch * NB_EBANDS] += finalise_offset(q2 as i32, alloc.fine_quant[i]);
                     bits_left -= 1;
                 }
                 i += 1;
@@ -525,8 +518,8 @@ impl OpusDecoder {
 
         // Postfilter
         for ch in 0..if mono_once { 1 } else { cc } {
-            self.pf_period = self.pf_period.max(COMBFILTER_MINPERIOD);
-            self.pf_period_old = self.pf_period_old.max(COMBFILTER_MINPERIOD);
+            self.pf_period = self.pf_period.max(COMBFILTER_MINPERIOD as i32);
+            self.pf_period_old = self.pf_period_old.max(COMBFILTER_MINPERIOD as i32);
             let buf = &mut self.decode_mem[ch];
             comb_filter(
                 buf,
@@ -663,16 +656,12 @@ fn comb_filter(
     tapset0: usize,
     tapset1: usize,
 ) {
-    const GAINS: [[f32; 3]; 3] = [
-        [0.3066406250, 0.2170410156, 0.1296386719],
-        [0.4638671875, 0.2680664062, 0.0],
-        [0.7998046875, 0.1000976562, 0.0],
-    ];
+    use crate::tables::COMB_GAINS as GAINS;
     if g0 == 0.0 && g1 == 0.0 {
         return;
     }
-    let t0 = t0.max(COMBFILTER_MINPERIOD) as usize;
-    let t1 = t1.max(COMBFILTER_MINPERIOD) as usize;
+    let t0 = t0.max(COMBFILTER_MINPERIOD as i32) as usize;
+    let t1 = t1.max(COMBFILTER_MINPERIOD as i32) as usize;
     let g00 = g0 * GAINS[tapset0][0];
     let g01 = g0 * GAINS[tapset0][1];
     let g02 = g0 * GAINS[tapset0][2];
