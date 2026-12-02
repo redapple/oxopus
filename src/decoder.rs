@@ -11,12 +11,18 @@ use crate::rate::{compute_allocation, init_caps};
 use crate::silk::SilkDecoder;
 use crate::tables::*;
 
-const DECODE_BUFFER_SIZE: usize = 2048;
+/// History kept before each frame's output (comb filter reads up to 1024 + 2).
+const HIST: usize = 1040;
+/// Length of each channel's synthesis buffer. Frames advance through it and
+/// the live part is moved back to the start only when the end is reached.
+const MEM_LEN: usize = 4096;
 const COMBFILTER_MINPERIOD: i32 = 15;
-const MEM: usize = DECODE_BUFFER_SIZE + OVERLAP;
 
 pub struct OpusDecoder {
     decode_mem: [Vec<f32>; 2],
+    /// Start of the next frame's output in `decode_mem` (where the previous
+    /// frame's overlap tail begins).
+    mem_pos: usize,
     old_band_e: [f32; 2 * NB_EBANDS],
     old_log_e: [f32; 2 * NB_EBANDS],
     old_log_e2: [f32; 2 * NB_EBANDS],
@@ -63,7 +69,8 @@ impl OpusDecoder {
     /// A stereo-output decoder (CC = 2), matching `opus_decoder_create(48000, 2)`.
     pub fn new() -> Self {
         OpusDecoder {
-            decode_mem: [vec![0.0; MEM], vec![0.0; MEM]],
+            decode_mem: [vec![0.0; MEM_LEN], vec![0.0; MEM_LEN]],
+            mem_pos: HIST,
             old_band_e: [0.0; 2 * NB_EBANDS],
             old_log_e: [-28.0; 2 * NB_EBANDS],
             old_log_e2: [-28.0; 2 * NB_EBANDS],
@@ -288,6 +295,7 @@ impl OpusDecoder {
         self.pf_tapset = 0;
         self.pf_tapset_old = 0;
         self.channels_in_sync = true;
+        self.mem_pos = HIST;
     }
 
     /// `celt_decode_with_ec` on its own range decoder over `data`.
@@ -395,9 +403,14 @@ impl OpusDecoder {
             }
         }
 
-        for ch in 0..cc {
-            self.decode_mem[ch].copy_within(n.., 0);
+        let mut out_off = self.mem_pos;
+        if out_off + n + OVERLAP > MEM_LEN {
+            for ch in 0..cc {
+                self.decode_mem[ch].copy_within(out_off - HIST..out_off + OVERLAP, 0);
+            }
+            out_off = HIST;
         }
+        self.mem_pos = out_off + n;
 
         let nn = m * EBANDS[NB_EBANDS] as usize;
         let mut x = std::mem::take(&mut self.x);
@@ -470,7 +483,6 @@ impl OpusDecoder {
         }
 
         // celt_synthesis
-        let out_off = DECODE_BUFFER_SIZE - n;
         let (bcount, nb, shift) = if is_transient {
             (m, SHORT_MDCT_SIZE, 3)
         } else {
@@ -555,7 +567,7 @@ impl OpusDecoder {
         }
         if mono_once {
             let (a, b) = self.decode_mem.split_at_mut(1);
-            b[0][out_off..].copy_from_slice(&a[0][out_off..]);
+            b[0][out_off..out_off + n + OVERLAP].copy_from_slice(&a[0][out_off..out_off + n + OVERLAP]);
         }
         self.pf_period_old = self.pf_period;
         self.pf_gain_old = self.pf_gain;
