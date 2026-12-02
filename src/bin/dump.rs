@@ -29,7 +29,7 @@ fn main() {
         let c = if toc.stereo { 2 } else { 1 };
         for fr in frames {
             let mut dec = RangeDecoder::new(fr);
-            let p = celt::decode_prefix(&mut dec, toc.lm(), c, toc.end_band, &mut old_e);
+            let p = celt::decode_prefix(&mut dec, toc.lm(), c, 0, toc.end_band, &mut old_e);
             write!(
                 o,
                 "F len={} LM={} C={} end={} sil={} pf={},{},{} tr={} intra={} q=",

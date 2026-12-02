@@ -112,10 +112,10 @@ pub fn decode_prefix(
     dec: &mut RangeDecoder,
     lm: usize,
     channels: usize,
+    start: usize,
     end: usize,
     old_e: &mut [f32],
 ) -> FramePrefix {
-    let start = 0;
     let total_bits = dec.storage() as i32 * 8;
     let mut f = FramePrefix {
         silence: false,

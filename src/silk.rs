@@ -1266,6 +1266,23 @@ impl SilkDecoder {
     /// Decodes one Opus frame (SILK-only, mono). `fs_khz` is the internal rate
     /// (8, 12 or 16), `payload_ms` the frame duration (10, 20, 40 or 60).
     /// Appends `payload_ms * 48` stereo-interleaved samples (mono duplicated).
+    /// Decodes all SILK frames of one Opus frame from a shared range decoder
+    /// (hybrid and SILK-only), appending interleaved stereo 48 kHz samples.
+    pub fn decode_with(
+        &mut self,
+        rd: &mut RangeDecoder,
+        fs_khz: usize,
+        payload_ms: usize,
+        out: &mut Vec<f32>,
+    ) -> Result<(), SilkError> {
+        let total = payload_ms * 48;
+        let mut decoded = 0usize;
+        while decoded < total {
+            decoded += self.decode_internal_frame(rd, fs_khz, payload_ms, decoded == 0, out)?;
+        }
+        Ok(())
+    }
+
     pub fn decode_frame_payload(
         &mut self,
         data: &[u8],

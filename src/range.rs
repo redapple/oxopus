@@ -113,6 +113,12 @@ impl<'a> RangeDecoder<'a> {
         nbits - l
     }
 
+    /// Drops the last `n` bytes from the buffer (`dec.storage -= n` in
+    /// libopus), used when a redundancy frame is appended after the CELT data.
+    pub fn shrink(&mut self, n: usize) {
+        self.buf = &self.buf[..self.buf.len() - n];
+    }
+
     /// Marks all remaining bits as consumed (used for silence frames).
     pub fn skip_to_end(&mut self) {
         let total = (self.buf.len() * 8) as i32;

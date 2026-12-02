@@ -106,3 +106,15 @@ fn fast_mode_close_to_exact() {
     let snr = 10.0 * (sig / err.max(1e-300)).log10();
     assert!(snr > 120.0, "fast mode SNR {snr:.1} dB");
 }
+
+/// Hybrid (SILK WB + CELT from band 17), mono FB, 20 ms, 24 kbps radio.
+#[test]
+fn hybrid_mono_fb_20ms() {
+    check_pkts("hyb_mono_fb20.pkts", 960000, 0x2bfffc41a545cf39);
+}
+
+/// Hybrid, mono SWB, 10 ms, 32 kbps radio.
+#[test]
+fn hybrid_mono_swb_10ms() {
+    check_pkts("hyb_mono_swb10.pkts", 960000, 0x870d113e7422c19d);
+}

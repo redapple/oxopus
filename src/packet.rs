@@ -23,7 +23,7 @@ impl Toc {
         let config = b >> 3;
         let stereo = b & 4 != 0;
         let (mode, frame_size, end_band) = match config {
-            0..=11 => (Mode::Silk, [480, 960, 1920, 2880][(config & 3) as usize], 0),
+            0..=11 => (Mode::Silk, [480, 960, 1920, 2880][(config & 3) as usize], if config < 4 { 13 } else { 17 }),
             12..=15 => (
                 Mode::Hybrid,
                 [480, 960][(config & 1) as usize],

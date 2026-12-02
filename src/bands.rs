@@ -726,6 +726,18 @@ pub fn quant_all_bands(
             {
                 lowband_offset = i;
             }
+            if i == start + 1 {
+                // special_hybrid_folding: duplicate enough of the first band's
+                // folding data to fold the second one (no-op for start == 0).
+                let n1 = (m * (eb(start + 1) - eb(start))) as usize;
+                let n2 = (m * (eb(start + 2) - eb(start + 1))) as usize;
+                if n2 > n1 {
+                    ptr::copy(norm.add(2 * n1 - n2), norm.add(n1), n2 - n1);
+                    if dual_stereo {
+                        ptr::copy(norm2.add(2 * n1 - n2), norm2.add(n1), n2 - n1);
+                    }
+                }
+            }
             let tf_change = tf_res[i];
             ctx.tf_change = tf_change;
             if last {
