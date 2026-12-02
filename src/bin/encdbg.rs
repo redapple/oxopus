@@ -1,6 +1,6 @@
 //! Front-end debug: `encdbg mono.f32 [frames]` dumps (OXOPUS_DBG=1) the
 //! intermediate values of the first frames in the libopus OPUS_DBG format.
-use oxopus::encoder::{dc_reject_mono, Dbg, Frontend};
+use oxopus::encoder::{dc_reject_mono, dynalloc_analysis, Dbg, Frontend};
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
@@ -14,6 +14,12 @@ fn main() {
     for f in 0..frames {
         dbg.one("frame", 960);
         dc_reject_mono(&pcm[f * 960..(f + 1) * 960], &mut buf, &mut hp);
-        let _ = fe.analyze(&buf, 3, &dbg);
+        let (an, _sil) = fe.analyze(&buf, 3, &dbg);
+        let d = dynalloc_analysis(&an.band_log_e, &an.band_log_e, &[0.0; 21], 3, 159, false);
+        dbg.i("offsets", &d.offsets);
+        dbg.i("importance", &d.importance);
+        dbg.i("spread_weight", &d.spread_weight);
+        dbg.f("maxDepth", &[d.max_depth]);
+        dbg.one("tot_boost", d.tot_boost);
     }
 }
