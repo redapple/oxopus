@@ -5,7 +5,7 @@
 
 use crate::analysis::{AnalysisInfo, TonalityAnalysis};
 use crate::energy::{coarse_params, coarse_update, fine_offset, finalise_offset};
-use crate::mathops::{celt_sqrt, inner_prod};
+use crate::mathops::{celt_sqrt, floor_i32, inner_prod};
 use crate::bands::haar1_slice;
 use crate::mdct::mdct_forward;
 use crate::modes::{PREEMPH, WINDOW};
@@ -739,7 +739,7 @@ pub fn dynalloc_analysis(
         // surround_dynalloc is all zero: max(follower, 0) is a no-op here.
         for i in 0..end {
             d.importance[i] =
-                (0.5f32 + 13.0f32 * crate::mathops::celt_exp2(ming(f[i], 4.0f32))).floor() as i32;
+                floor_i32(0.5f32 + 13.0f32 * crate::mathops::celt_exp2(ming(f[i], 4.0f32)));
         }
         // Non-transient CBR/CVBR frames: halve the dynalloc contribution.
         if (vbr.is_none() || vbr == Some(true)) && !is_transient {
@@ -860,7 +860,7 @@ fn quant_coarse_energy_impl(
             let x = e_bands[k];
             let old_e = maxg(-9.0f32, old[k]);
             let f = x - coef * old_e - prev[ch];
-            let mut qi = (0.5f32 + f).floor() as i32;
+            let mut qi = floor_i32(0.5f32 + f);
             let decay_bound = maxg(-28.0f32, old[k]) - max_decay;
             if qi < 0 && x < decay_bound {
                 qi += (decay_bound - x) as i32;
@@ -1890,7 +1890,7 @@ fn alloc_trim_analysis(
         let v = 2.0f32 * (sl + 0.05f32);
         trim -= maxg(-2.0f32, ming(2.0f32, v));
     }
-    let idx = (0.5f32 + trim).floor() as i32;
+    let idx = floor_i32(0.5f32 + trim);
     idx.clamp(0, 10)
 }
 
@@ -1957,7 +1957,7 @@ pub fn quant_fine_energy(
         }
         for ch in 0..c {
             let k = i + ch * NB_EBANDS;
-            let mut q2 = ((error[k] * 1.0f32 + 0.5f32) * extra as f32).floor() as i32;
+            let mut q2 = floor_i32((error[k] * 1.0f32 + 0.5f32) * extra as f32);
             if q2 > extra - 1 {
                 q2 = extra - 1;
             }

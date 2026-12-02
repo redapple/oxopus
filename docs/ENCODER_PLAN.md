@@ -129,6 +129,8 @@ control (CBR shrink / VBR `compute_vbr`), stereo analysis (C = 2).
    `bands.rs`, `ec.rs`, `energy.rs`; what is left is the control flow, the
    decoder's aliasing raw pointers vs the encoder's X transforms/resynthesis/
    theta RDO. Check decoder speed (~1060x) and all sweeps after each step.
+   Inline `floor_i32` instead of the libm `floorf` call (baseline x86-64 has
+   no `roundss`): c0 stereo 84.6 -> 79.4 ms, c2 107 -> 102, c9 224 -> 215.
    Tried, no gain, not kept: AVX2 dense/GRU layers of the music/speech MLP
    (bit-exact, but c7 151.4 vs 149.6 ms, c9 224-228 vs 226 ms: LLVM already
    vectorises the scalar `gemm_accum` across neurons).
@@ -136,8 +138,7 @@ control (CBR shrink / VBR `compute_vbr`), stereo analysis (C = 2).
    yet ported:** the per-bin
    tonality loop, `spreading_decision` counting loop, `maxabs`, preemphasis,
    `haar1`, `pitch_downsample` (`celt_fir5` + stride-2 smoothing). Others:
-   `exp_rotation` for strides < 8 (sequential per lane), inline `floorf`
-   (libm call, ~2% of c9), `deinterleave_hadamard`, resampler `down2_hp`.
+   `exp_rotation` for strides < 8 (sequential per lane), `deinterleave_hadamard`, resampler `down2_hp`.
 8. SIMD (AVX2) for the proven hot spots only after the scalar path is exact.
 
 Profile libopus (callgrind) before milestone 6 to confirm the hot spots:

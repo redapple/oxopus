@@ -83,3 +83,15 @@ pub fn isqrt32(mut val: u32) -> u32 {
     }
     g
 }
+
+/// `floorf(x) as i32` (saturating, NaN -> 0) without the libm call: the
+/// baseline x86-64 target has no `roundss`, so `f32::floor` is a function call.
+#[inline(always)]
+pub fn floor_i32(x: f32) -> i32 {
+    let t = x as i32;
+    if (t as f32) > x {
+        t.saturating_sub(1)
+    } else {
+        t
+    }
+}

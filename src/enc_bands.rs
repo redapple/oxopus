@@ -9,7 +9,7 @@ use crate::bands::{
     compute_qn, deinterleave_hadamard, fill_band, haar1, interleave_hadamard, split_bits, stereo_merge,
     take_pulse_budget, theta_split,
 };
-use crate::mathops::{bitexact_cos, bitexact_log2tan, celt_rsqrt, celt_sqrt, inner_prod};
+use crate::mathops::{bitexact_cos, bitexact_log2tan, celt_rsqrt, celt_sqrt, floor_i32, inner_prod};
 use crate::modes::LOGN;
 use crate::range_enc::{EncSnapshot, RangeEncoder};
 use crate::rate::{get_pulses, max_cache_bits};
@@ -58,7 +58,7 @@ fn split_itheta(x: &[f32], y: &[f32]) -> i32 {
     }
     let mid = celt_sqrt(emid);
     let side = celt_sqrt(eside);
-    (0.5f32 + 65536.0f32 * 16384.0f32 * celt_atan2p_norm(side, mid)).floor() as i32
+    floor_i32(0.5f32 + 65536.0f32 * 16384.0f32 * celt_atan2p_norm(side, mid))
 }
 
 /// `stereo_itheta` with `stereo == 1` (L/R -> mid/side angle).
@@ -72,7 +72,7 @@ fn stereo_itheta(x: &[f32], y: &[f32]) -> i32 {
     }
     let mid = celt_sqrt(emid);
     let side = celt_sqrt(eside);
-    (0.5f32 + 65536.0f32 * 16384.0f32 * celt_atan2p_norm(side, mid)).floor() as i32
+    floor_i32(0.5f32 + 65536.0f32 * 16384.0f32 * celt_atan2p_norm(side, mid))
 }
 
 /// `intensity_stereo`: fold both channels into `x` weighted by band energy.
@@ -173,7 +173,7 @@ fn op_pvq_search(x: &mut [f32], iy: &mut [i32], k: i32, y: &mut [f32; 176], sign
         }
         let rcp = (k as f32 + 0.8f32) * (1.0f32 / sum);
         for j in 0..n {
-            iy[j] = (rcp * x[j]).floor() as i32;
+            iy[j] = floor_i32(rcp * x[j]);
             y[j] = iy[j] as f32;
             yy += y[j] * y[j];
             xy += x[j] * y[j];
