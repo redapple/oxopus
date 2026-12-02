@@ -1,0 +1,294 @@
+//! Pitch estimation for the encoder's prefilter (`celt/pitch.c`,
+//! `_celt_autocorr`, `_celt_lpc`), float build, plain C operation order.
+
+#[inline(always)]
+fn max32(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+fn inner_prod(x: &[f32], y: &[f32], n: usize) -> f32 {
+    let mut xy = 0.0f32;
+    for i in 0..n {
+        xy += x[i] * y[i];
+    }
+    xy
+}
+
+/// `celt_pitch_xcorr_c`: every output is a sequential sum.
+fn pitch_xcorr(x: &[f32], y: &[f32], xcorr: &mut [f32], len: usize, max_pitch: usize) {
+    for i in 0..max_pitch {
+        xcorr[i] = inner_prod(x, &y[i..], len);
+    }
+}
+
+fn celt_autocorr4(x: &[f32], ac: &mut [f32; 5], n: usize) {
+    let lag = 4usize;
+    let fast_n = n - lag;
+    pitch_xcorr(x, x, ac, fast_n, lag + 1);
+    for k in 0..=lag {
+        let mut d = 0.0f32;
+        for i in k + fast_n..n {
+            d += x[i] * x[i - k];
+        }
+        ac[k] += d;
+    }
+}
+
+fn celt_lpc4(lpc: &mut [f32; 4], ac: &[f32; 5]) {
+    let p = 4;
+    let mut error = ac[0];
+    *lpc = [0.0; 4];
+    if ac[0] > 1e-10f32 {
+        for i in 0..p {
+            let mut rr = 0.0f32;
+            for j in 0..i {
+                rr += lpc[j] * ac[i - j];
+            }
+            rr += ac[i + 1];
+            let r = -(rr / error);
+            lpc[i] = r;
+            for j in 0..(i + 1) >> 1 {
+                let tmp1 = lpc[j];
+                let tmp2 = lpc[i - 1 - j];
+                lpc[j] = tmp1 + r * tmp2;
+                lpc[i - 1 - j] = tmp2 + r * tmp1;
+            }
+            error = error - (r * r) * error;
+            if error <= 0.001f32 * ac[0] {
+                break;
+            }
+        }
+    }
+}
+
+fn celt_fir5(x: &mut [f32], num: &[f32; 5], n: usize) {
+    let (mut mem0, mut mem1, mut mem2, mut mem3, mut mem4) = (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    for i in 0..n {
+        let mut sum = x[i];
+        sum += num[0] * mem0;
+        sum += num[1] * mem1;
+        sum += num[2] * mem2;
+        sum += num[3] * mem3;
+        sum += num[4] * mem4;
+        mem4 = mem3;
+        mem3 = mem2;
+        mem2 = mem1;
+        mem1 = mem0;
+        mem0 = x[i];
+        x[i] = sum;
+    }
+}
+
+/// `pitch_downsample` with factor 2: `x` holds one slice per channel.
+pub fn pitch_downsample(x: &[&[f32]], x_lp: &mut [f32], len: usize) {
+    let c = x.len();
+    let factor = 2;
+    let offset = factor / 2;
+    let x0 = x[0];
+    for i in 1..len {
+        x_lp[i] = 0.25f32 * x0[factor * i - offset] + 0.25f32 * x0[factor * i + offset] + 0.5f32 * x0[factor * i];
+    }
+    x_lp[0] = 0.25f32 * x0[offset] + 0.5f32 * x0[0];
+    if c == 2 {
+        let x1 = x[1];
+        for i in 1..len {
+            x_lp[i] += 0.25f32 * x1[factor * i - offset] + 0.25f32 * x1[factor * i + offset] + 0.5f32 * x1[factor * i];
+        }
+        x_lp[0] += 0.25f32 * x1[offset] + 0.5f32 * x1[0];
+    }
+    let mut ac = [0.0f32; 5];
+    celt_autocorr4(x_lp, &mut ac, len);
+    // Noise floor -40 dB, then lag windowing.
+    ac[0] *= 1.0001f32;
+    for i in 1..=4 {
+        ac[i] -= ac[i] * (0.008f32 * i as f32) * (0.008f32 * i as f32);
+    }
+    let mut lpc = [0.0f32; 4];
+    celt_lpc4(&mut lpc, &ac);
+    let mut tmp = 1.0f32;
+    for l in lpc.iter_mut() {
+        tmp = 0.9f32 * tmp;
+        *l = *l * tmp;
+    }
+    let c1 = 0.8f32;
+    let lpc2 = [lpc[0] + 0.8f32, lpc[1] + c1 * lpc[0], lpc[2] + c1 * lpc[1], lpc[3] + c1 * lpc[2], c1 * lpc[3]];
+    celt_fir5(x_lp, &lpc2, len);
+}
+
+fn find_best_pitch(xcorr: &[f32], y: &[f32], len: usize, max_pitch: usize) -> [usize; 2] {
+    let mut syy = 1.0f32;
+    let mut best_num = [-1.0f32, -1.0f32];
+    let mut best_den = [0.0f32, 0.0f32];
+    let mut best_pitch = [0usize, 1usize];
+    for j in 0..len {
+        syy += y[j] * y[j];
+    }
+    for i in 0..max_pitch {
+        if xcorr[i] > 0.0 {
+            let mut xcorr16 = xcorr[i];
+            xcorr16 *= 1e-12f32;
+            let num = xcorr16 * xcorr16;
+            if num * best_den[1] > best_num[1] * syy {
+                if num * best_den[0] > best_num[0] * syy {
+                    best_num[1] = best_num[0];
+                    best_den[1] = best_den[0];
+                    best_pitch[1] = best_pitch[0];
+                    best_num[0] = num;
+                    best_den[0] = syy;
+                    best_pitch[0] = i;
+                } else {
+                    best_num[1] = num;
+                    best_den[1] = syy;
+                    best_pitch[1] = i;
+                }
+            }
+        }
+        syy += y[i + len] * y[i + len] - y[i] * y[i];
+        syy = max32(1.0, syy);
+    }
+    best_pitch
+}
+
+/// `pitch_search`: `x_lp` and `y` as in the C code (`y` starts at the same
+/// buffer, `x_lp` is `y[max_period/2..]`).
+pub fn pitch_search(x_lp: &[f32], y: &[f32], len: usize, max_pitch: usize) -> i32 {
+    let lag = len + max_pitch;
+    let x_lp4: Vec<f32> = (0..len >> 2).map(|j| x_lp[2 * j]).collect();
+    let y_lp4: Vec<f32> = (0..lag >> 2).map(|j| y[2 * j]).collect();
+    let mut xcorr = vec![0.0f32; max_pitch >> 1];
+    pitch_xcorr(&x_lp4, &y_lp4, &mut xcorr, len >> 2, max_pitch >> 2);
+    let mut best = find_best_pitch(&xcorr, &y_lp4, len >> 2, max_pitch >> 2);
+    for i in 0..max_pitch >> 1 {
+        xcorr[i] = 0.0;
+        if (i as i32 - 2 * best[0] as i32).abs() > 2 && (i as i32 - 2 * best[1] as i32).abs() > 2 {
+            continue;
+        }
+        let sum = inner_prod(x_lp, &y[i..], len >> 1);
+        xcorr[i] = max32(-1.0, sum);
+    }
+    best = find_best_pitch(&xcorr, y, len >> 1, max_pitch >> 1);
+    let offset = if best[0] > 0 && best[0] < (max_pitch >> 1) - 1 {
+        let (a, b, c) = (xcorr[best[0] - 1], xcorr[best[0]], xcorr[best[0] + 1]);
+        if (c - a) > 0.7f32 * (b - a) {
+            1
+        } else if (a - c) > 0.7f32 * (b - c) {
+            -1
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+    2 * best[0] as i32 - offset
+}
+
+fn compute_pitch_gain(xy: f32, xx: f32, yy: f32) -> f32 {
+    xy / crate::mathops::celt_sqrt(1.0f32 + xx * yy)
+}
+
+const SECOND_CHECK: [i32; 16] = [0, 0, 3, 2, 3, 2, 5, 2, 3, 2, 3, 2, 5, 2, 3, 2];
+
+/// `remove_doubling`: `x` is the 24 kHz buffer, indices relative to `x[maxperiod/2]`.
+pub fn remove_doubling(
+    x: &[f32],
+    maxperiod: i32,
+    minperiod: i32,
+    n: i32,
+    t0_: &mut i32,
+    prev_period: i32,
+    prev_gain: f32,
+) -> f32 {
+    let minperiod0 = minperiod;
+    let maxperiod = maxperiod / 2;
+    let minperiod = minperiod / 2;
+    *t0_ /= 2;
+    let prev_period = prev_period / 2;
+    let n = n / 2;
+    let base = maxperiod as isize;
+    let at = |i: isize| x[(base + i) as usize];
+    if *t0_ >= maxperiod {
+        *t0_ = maxperiod - 1;
+    }
+    let mut t = *t0_;
+    let t0 = *t0_;
+    let mut yy_lookup = vec![0.0f32; maxperiod as usize + 1];
+    let (mut xx, mut xy) = (0.0f32, 0.0f32);
+    for i in 0..n as isize {
+        xx += at(i) * at(i);
+        xy += at(i) * at(i - t0 as isize);
+    }
+    yy_lookup[0] = xx;
+    let mut yy = xx;
+    for i in 1..=maxperiod as isize {
+        yy = yy + at(-i) * at(-i) - at(n as isize - i) * at(n as isize - i);
+        yy_lookup[i as usize] = max32(0.0, yy);
+    }
+    yy = yy_lookup[t0 as usize];
+    let mut best_xy = xy;
+    let mut best_yy = yy;
+    let g0 = compute_pitch_gain(xy, xx, yy);
+    let mut g = g0;
+    for k in 2..=15i32 {
+        let t1 = (2 * t0 + k) / (2 * k);
+        if t1 < minperiod {
+            break;
+        }
+        let t1b = if k == 2 {
+            if t1 + t0 > maxperiod { t0 } else { t0 + t1 }
+        } else {
+            (2 * SECOND_CHECK[k as usize] * t0 + k) / (2 * k)
+        };
+        let (mut xy1, mut xy2) = (0.0f32, 0.0f32);
+        for i in 0..n as isize {
+            xy1 += at(i) * at(i - t1 as isize);
+            xy2 += at(i) * at(i - t1b as isize);
+        }
+        let xy = 0.5f32 * (xy1 + xy2);
+        let yy = 0.5f32 * (yy_lookup[t1 as usize] + yy_lookup[t1b as usize]);
+        let g1 = compute_pitch_gain(xy, xx, yy);
+        let cont = if (t1 - prev_period).abs() <= 1 {
+            prev_gain
+        } else if (t1 - prev_period).abs() <= 2 && 5 * k * k < t0 {
+            0.5f32 * prev_gain
+        } else {
+            0.0
+        };
+        let mut thresh = max32(0.3f32, 0.7f32 * g0 - cont);
+        if t1 < 3 * minperiod {
+            thresh = max32(0.4f32, 0.85f32 * g0 - cont);
+        } else if t1 < 2 * minperiod {
+            thresh = max32(0.5f32, 0.9f32 * g0 - cont);
+        }
+        if g1 > thresh {
+            best_xy = xy;
+            best_yy = yy;
+            t = t1;
+            g = g1;
+        }
+    }
+    best_xy = max32(0.0, best_xy);
+    let mut pg = if best_yy <= best_xy { 1.0f32 } else { best_xy / (best_yy + 1.0f32) };
+    let mut xcorr = [0.0f32; 3];
+    for k in 0..3 {
+        let mut s = 0.0f32;
+        for i in 0..n as isize {
+            s += at(i) * at(i - (t + k as i32 - 1) as isize);
+        }
+        xcorr[k] = s;
+    }
+    let offset = if (xcorr[2] - xcorr[0]) > 0.7f32 * (xcorr[1] - xcorr[0]) {
+        1
+    } else if (xcorr[0] - xcorr[2]) > 0.7f32 * (xcorr[1] - xcorr[2]) {
+        -1
+    } else {
+        0
+    };
+    if pg > g {
+        pg = g;
+    }
+    *t0_ = 2 * t + offset;
+    if *t0_ < minperiod0 {
+        *t0_ = minperiod0;
+    }
+    pg
+}

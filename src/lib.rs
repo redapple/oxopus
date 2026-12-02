@@ -19,6 +19,7 @@ pub mod mdct;
 pub mod modes;
 pub mod ogg;
 pub mod packet;
+pub mod pitch;
 pub mod pvq_table;
 pub mod range;
 pub mod range_enc;

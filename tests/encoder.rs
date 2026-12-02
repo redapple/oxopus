@@ -114,3 +114,15 @@ fn vbr_and_cvbr() {
     check_rate(s, "tests/data/enc_st_c4_cvbr_5ms_64k.pkts", 2, 240, 64000, 4, Some(true));
     check_rate(s, "tests/data/enc_st_c0_cvbr_20ms_24k.pkts", 2, 960, 24000, 0, Some(true));
 }
+
+/// Complexity 5-6: pitch prefilter (pitch search, remove_doubling) and
+/// `patch_transient_decision`.
+#[test]
+fn complexity_5_6_pitch_and_patch_transient() {
+    let m = "tests/data/enc_syn_1s.f32";
+    check(m, "tests/data/enc_syn_c5_20ms_64k.pkts", 960, 64000, 5);
+    check_rate("tests/data/enc_mono_40f.f32", "tests/data/enc_mono_c5_cvbr_32k.pkts", 1, 960, 32000, 5, Some(true));
+    let s = "tests/data/enc_syn_st_1s.f32";
+    check_rate(s, "tests/data/enc_st_c6_vbr_10ms_96k.pkts", 2, 480, 96000, 6, Some(false));
+    check_ch(s, "tests/data/enc_st_c5_5ms_128k.pkts", 2, 240, 128000, 5);
+}

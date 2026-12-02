@@ -372,6 +372,7 @@ impl Frontend {
         nb_available_bytes: i32,
         st: &mut PfState,
         prefilter_tapset: usize,
+        max_pitch_ratio: Option<f32>,
     ) -> PfResult {
         let ch = self.ch;
         let n = prep.inb[0].len() - OVERLAP;
@@ -401,10 +402,29 @@ impl Frontend {
             }
             gain1 = 0.75f32;
         } else if enabled && complexity >= 5 {
-            panic!("pitch search (complexity >= 5) not implemented");
+            let min_period = COMBFILTER_MINPERIOD as i32;
+            let mp = max_period as i32;
+            let half = (max_period + n) >> 1;
+            let mut pitch_buf = vec![0.0f32; half];
+            {
+                let chs: Vec<&[f32]> = pre.iter().map(|v| &v[..]).collect();
+                crate::pitch::pitch_downsample(&chs, &mut pitch_buf, half);
+            }
+            let mut pi = crate::pitch::pitch_search(&pitch_buf[(max_period >> 1)..], &pitch_buf, n, (mp - 3 * min_period) as usize);
+            pi = mp - pi;
+            let mut g = crate::pitch::remove_doubling(&pitch_buf, mp, min_period, n as i32, &mut pi, st.period, st.gain);
+            if pi > mp - 2 {
+                pi = mp - 2;
+            }
+            g = 0.7f32 * g;
+            pitch_index = pi;
+            gain1 = g;
         } else {
             gain1 = 0.0;
             pitch_index = 15;
+        }
+        if let Some(r) = max_pitch_ratio {
+            gain1 *= r;
         }
         let mut pf_threshold = 0.2f32;
         if (pitch_index - st.period).abs() * 10 > pitch_index {
@@ -1228,7 +1248,7 @@ impl CeltEncoder {
         }
         let mut prep = self.fe.prepare(&buf, self.complexity, dbg);
         let silence = prep.silence;
-        let tf_estimate = prep.tf_estimate;
+        let mut tf_estimate = prep.tf_estimate;
         let mut enc = RangeEncoder::new(storage);
         if let Some(sz) = shrink_to {
             enc.shrink(sz);
@@ -1248,7 +1268,7 @@ impl CeltEncoder {
         // Prefilter. The C code tests the stale pre-silence `tell` (1).
         let pf_enabled = nb_available_bytes > 12 * ch as i32 && !silence && 1 + 16 <= total_bits;
         let tapset_decision = self.tapset_decision as usize;
-        let pf = self.fe.run_prefilter(&mut prep, pf_enabled, self.complexity, nb_available_bytes, &mut self.pf, tapset_decision);
+        let pf = self.fe.run_prefilter(&mut prep, pf_enabled, self.complexity, nb_available_bytes, &mut self.pf, tapset_decision, None);
         if !pf.pf_on {
             if 1 + 16 <= total_bits {
                 enc.bit_logp(false, 1);
@@ -1277,11 +1297,9 @@ impl CeltEncoder {
         dbg.f("bandE", &an.band_e[..ch * NB_EBANDS]);
         dbg.f("bandLogE", &an.band_log_e[..ch * NB_EBANDS]);
         dbg.f("X", &an.x);
-        if LM > 0 && enc.tell() + 3 <= total_bits {
-            enc.bit_logp(is_transient, 3);
-        }
+        let mut an = an;
         let mut band_log_e = an.band_log_e;
-        let band_log_e2 = band_log_e;
+        let mut band_log_e2 = band_log_e;
         // Temporal VBR (float build: the shifts are identities).
         let temporal_vbr = {
             let mut follow = -10.0f32;
@@ -1299,6 +1317,23 @@ impl CeltEncoder {
             self.spec_avg += 0.02f32 * tv;
             tv
         };
+        // Last chance to catch a transient missed by the time-domain analysis.
+        if LM > 0 && enc.tell() + 3 <= total_bits && !is_transient && self.complexity >= 5 {
+            if patch_transient_decision(&band_log_e, &self.old_band_e, start, end, ch) {
+                is_transient = true;
+                an = self.fe.transform(&prep.inb, LM, true);
+                band_log_e = an.band_log_e;
+                for c in 0..ch {
+                    for i in 0..end {
+                        band_log_e2[NB_EBANDS * c + i] += 0.5f32 * LM as f32;
+                    }
+                }
+                tf_estimate = 0.2f32;
+            }
+        }
+        if LM > 0 && enc.tell() + 3 <= total_bits {
+            enc.bit_logp(is_transient, 3);
+        }
         let d = dynalloc_analysis(
             ch,
             &band_log_e,
@@ -1923,7 +1958,8 @@ pub fn quant_energy_finalise(
     }
 }
 
-pub const COMBFILTER_MAXPERIOD: usize = 1024;
+pub const COMBFILTER_MINPERIOD: usize = 15;
+const COMBFILTER_MAXPERIOD: usize = 1024;
 
 fn before_sum(x: &[f32]) -> f32 {
     let mut s = 0.0f32;
@@ -2083,4 +2119,33 @@ fn compute_vbr(
     }
     dbg.one("vbr_pre_double", target);
     target.min(2 * base_target)
+}
+
+/// `patch_transient_decision`.
+fn patch_transient_decision(new_e: &[f32], old_e: &[f32], start: usize, end: usize, c: usize) -> bool {
+    let mut spread_old = [0.0f32; 26];
+    if c == 1 {
+        spread_old[start] = old_e[start];
+        for i in start + 1..end {
+            spread_old[i] = maxg(spread_old[i - 1] - 1.0f32, old_e[i]);
+        }
+    } else {
+        spread_old[start] = maxg(old_e[start], old_e[start + NB_EBANDS]);
+        for i in start + 1..end {
+            spread_old[i] = maxg(spread_old[i - 1] - 1.0f32, maxg(old_e[i], old_e[i + NB_EBANDS]));
+        }
+    }
+    for i in (start..end - 1).rev() {
+        spread_old[i] = maxg(spread_old[i], spread_old[i + 1] - 1.0f32);
+    }
+    let mut mean_diff = 0.0f32;
+    for ch in 0..c {
+        for i in start.max(2)..end - 1 {
+            let x1 = maxg(0.0, new_e[i + ch * NB_EBANDS]);
+            let x2 = maxg(0.0, spread_old[i]);
+            mean_diff += maxg(0.0, x1 - x2);
+        }
+    }
+    mean_diff /= (c * (end - 1 - start.max(2))) as f32;
+    mean_diff > 1.0f32
 }
