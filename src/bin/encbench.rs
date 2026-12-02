@@ -12,6 +12,7 @@ fn main() {
     let mut bytes = 0usize;
     for _ in 0..reps {
         let mut enc = CeltEncoder::new();
+        enc.complexity = std::env::var("CX").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
         let t = Instant::now();
         for f in 0..frames {
             bytes += enc.encode_packet(&pcm[f * 960..(f + 1) * 960], 64000).len();
