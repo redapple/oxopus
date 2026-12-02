@@ -34,3 +34,24 @@ fn mono_c0_cbr_20ms_64k() {
         assert_eq!(&got, w, "packet {k}");
     }
 }
+
+fn check(input: &str, want: &str, frame: usize, bitrate: i32, complexity: i32) {
+    let pcm = read_f32(input);
+    let want = read_pkts(want);
+    let mut enc = CeltEncoder::new();
+    enc.complexity = complexity;
+    assert!(!want.is_empty());
+    for (k, w) in want.iter().enumerate() {
+        let got = enc.encode_packet(&pcm[k * frame..(k + 1) * frame], bitrate);
+        assert_eq!(&got, w, "packet {k}");
+    }
+}
+
+#[test]
+fn synthetic_tones_and_transients() {
+    let i = "tests/data/enc_syn_1s.f32";
+    check(i, "tests/data/enc_syn_c1_20ms.pkts", 960, 64000, 1);
+    check(i, "tests/data/enc_syn_c1_10ms.pkts", 480, 48000, 1);
+    check(i, "tests/data/enc_syn_c0_5ms.pkts", 240, 96000, 0);
+    check(i, "tests/data/enc_syn_c1_2.5ms.pkts", 120, 64000, 1);
+}

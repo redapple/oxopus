@@ -259,7 +259,7 @@ pub fn transient_analysis(inb: &[f32], tone_freq: f32, toneishness: f32) -> (boo
 pub struct Frontend {
     preemph_mem: f32,
     in_mem: [f32; OVERLAP],
-    pre_hist: [f32; OVERLAP],
+    prefilter_mem: Vec<f32>,
     overlap_max: f32,
 }
 
@@ -271,7 +271,7 @@ impl Default for Frontend {
 
 impl Frontend {
     pub fn new() -> Self {
-        Frontend { preemph_mem: 0.0, in_mem: [0.0; OVERLAP], pre_hist: [0.0; OVERLAP], overlap_max: 0.0 }
+        Frontend { preemph_mem: 0.0, in_mem: [0.0; OVERLAP], prefilter_mem: vec![0.0; COMBFILTER_MAXPERIOD], overlap_max: 0.0 }
     }
 
     /// Time-domain stage. `pcm` is the dc-rejected frame.
@@ -303,8 +303,7 @@ impl Frontend {
             mm = PREEMPH * x;
         }
         self.preemph_mem = mm;
-        pre[..OVERLAP].copy_from_slice(&self.pre_hist);
-        self.pre_hist.copy_from_slice(&pre[n..n + OVERLAP]);
+        pre[..OVERLAP].copy_from_slice(&self.prefilter_mem[COMBFILTER_MAXPERIOD - OVERLAP..]);
         let (tone_freq, mut toneishness) = tone_detect(&pre);
         let (mut is_transient, mut tf_estimate) = (false, 0.0f32);
         if complexity >= 1 {
@@ -316,12 +315,135 @@ impl Frontend {
         toneishness = if toneishness < lim { toneishness } else { lim };
         dbg.f("tone", &[tone_freq]);
         dbg.f("toneish", &[toneishness]);
-        // Prefilter off: the MDCT input starts with the filtered history.
-        let mut inb = pre;
+        dbg.f("in", &pre);
+        Prepared { inb: pre, silence, is_transient, tf_estimate, tone_freq, toneishness }
+    }
+
+    /// `run_prefilter` (tone branch and no-pitch branch; the complexity >= 5
+    /// pitch search is not ported). Converts `prep.inb` into the filtered MDCT
+    /// input and updates the history.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_prefilter(
+        &mut self,
+        prep: &mut Prepared,
+        enabled: bool,
+        complexity: i32,
+        nb_available_bytes: i32,
+        st: &mut PfState,
+        prefilter_tapset: usize,
+    ) -> PfResult {
+        let n = prep.inb.len() - OVERLAP;
+        let max_period = COMBFILTER_MAXPERIOD;
+        let mut pre = vec![0.0f32; n + max_period];
+        pre[..max_period].copy_from_slice(&self.prefilter_mem);
+        pre[max_period..].copy_from_slice(&prep.inb[OVERLAP..]);
+        let (mut pitch_index, mut gain1): (i32, f32);
+        if enabled && prep.toneishness > 0.99f32 {
+            let mut tone_freq = prep.tone_freq;
+            let mut multiple = 1i32;
+            if tone_freq >= 3.1416f32 {
+                tone_freq = 3.141593f32 - tone_freq;
+            }
+            while tone_freq >= multiple as f32 * 0.39f32 {
+                multiple += 1;
+            }
+            if tone_freq > 0.006148f32 {
+                let v = (0.5f64 + 2.0f32 as f64 * std::f64::consts::PI * multiple as f64 / tone_freq as f64).floor();
+                pitch_index = (v as i32).min(max_period as i32 - 2);
+            } else {
+                pitch_index = 15;
+            }
+            gain1 = 0.75f32;
+        } else if enabled && complexity >= 5 {
+            panic!("pitch search (complexity >= 5) not implemented");
+        } else {
+            gain1 = 0.0;
+            pitch_index = 15;
+        }
+        let mut pf_threshold = 0.2f32;
+        if (pitch_index - st.period).abs() * 10 > pitch_index {
+            pf_threshold += 0.2f32;
+            if prep.tf_estimate > 0.98f32 {
+                gain1 = 0.0;
+            }
+        }
+        if nb_available_bytes < 25 {
+            pf_threshold += 0.1f32;
+        }
+        if nb_available_bytes < 35 {
+            pf_threshold += 0.1f32;
+        }
+        if st.gain > 0.4f32 {
+            pf_threshold -= 0.1f32;
+        }
+        if st.gain > 0.55f32 {
+            pf_threshold -= 0.1f32;
+        }
+        pf_threshold = maxg(pf_threshold, 0.2f32);
+        let (mut pf_on, mut qg);
+        if gain1 < pf_threshold {
+            gain1 = 0.0;
+            pf_on = false;
+            qg = 0;
+        } else {
+            if (gain1 - st.gain).abs() < 0.1f32 {
+                gain1 = st.gain;
+            }
+            qg = ((0.5f32 + gain1 * 32.0f32 / 3.0f32) as f64).floor() as i32 - 1;
+            qg = qg.clamp(0, 7);
+            gain1 = 0.09375f32 * (qg + 1) as f32;
+            pf_on = true;
+        }
+        st.period = st.period.max(15);
+        let mut inb = vec![0.0f32; n + OVERLAP];
         inb[..OVERLAP].copy_from_slice(&self.in_mem);
+        let mut before = 0.0f32;
+        for i in 0..n {
+            before += pre[max_period + i].abs();
+        }
+        // shortMdctSize - overlap == 0: only the overlap part is filtered.
+        let _ = &mut inb;
+        comb_filter_oop(
+            &mut inb[OVERLAP..],
+            &pre,
+            max_period,
+            st.period,
+            pitch_index,
+            n,
+            -st.gain,
+            -gain1,
+            st.tapset,
+            prefilter_tapset,
+        );
+        let mut after = 0.0f32;
+        for i in 0..n {
+            after += inb[OVERLAP + i].abs();
+        }
+        // (the C code sums |in| before filtering: `before` is of the unfiltered copy)
+        let _ = before;
+        if after > before_sum(&pre[max_period..]) {
+            inb[OVERLAP..].copy_from_slice(&pre[max_period..]);
+            comb_filter_oop(
+                &mut inb[OVERLAP..],
+                &pre,
+                max_period,
+                st.period,
+                pitch_index,
+                OVERLAP,
+                -st.gain,
+                -0.0,
+                st.tapset,
+                prefilter_tapset,
+            );
+            gain1 = 0.0;
+            pf_on = false;
+            qg = 0;
+        }
         self.in_mem.copy_from_slice(&inb[n..n + OVERLAP]);
-        dbg.f("in", &inb);
-        Prepared { inb, silence, is_transient, tf_estimate, tone_freq, toneishness }
+        // prefilter_mem <- last max_period samples of [mem, frame]
+        self.prefilter_mem.copy_from_slice(&pre[n..n + max_period]);
+        prep.inb = inb;
+        PfResult { pf_on, pitch_index, gain1, qg }
     }
 
     /// Frequency-domain stage for `lm` and short/long blocks.
@@ -408,6 +530,8 @@ pub fn dynalloc_analysis(
     lm: usize,
     effective_bytes: i32,
     is_transient: bool,
+    tone_freq: f32,
+    toneishness: f32,
 ) -> Dynalloc {
     use crate::modes::LOGN;
     let end = NB_EBANDS;
@@ -500,6 +624,28 @@ pub fn dynalloc_analysis(
             }
             if i >= 12 {
                 f[i] = 0.5f32 * f[i];
+            }
+        }
+        if toneishness > 0.98f32 {
+            let freq_bin = (0.5f64 + (tone_freq * 120.0f32) as f64 / std::f64::consts::PI).floor() as i32;
+            let eb = |i: usize| EBANDS[i] as i32;
+            for i in 0..end {
+                if freq_bin >= eb(i) && freq_bin <= eb(i + 1) {
+                    f[i] += 2.0f32;
+                }
+                if freq_bin >= eb(i) - 1 && freq_bin <= eb(i + 1) + 1 {
+                    f[i] += 1.0f32;
+                }
+                if freq_bin >= eb(i) - 2 && freq_bin <= eb(i + 1) + 2 {
+                    f[i] += 1.0f32;
+                }
+                if freq_bin >= eb(i) - 3 && freq_bin <= eb(i + 1) + 3 {
+                    f[i] += 0.5f32;
+                }
+            }
+            if freq_bin >= eb(end) {
+                f[end - 1] += 2.0f32;
+                f[end - 2] += 1.0f32;
             }
         }
         let mut tot_boost = 0i32;
@@ -634,6 +780,7 @@ pub struct CeltEncoder {
     spread_decision: i32,
     last_coded_bands: usize,
     consec_transient: i32,
+    pf: PfState,
     pub complexity: i32,
     pub dbg: Dbg,
 }
@@ -657,6 +804,7 @@ impl CeltEncoder {
             spread_decision: 2,
             last_coded_bands: 0,
             consec_transient: 0,
+            pf: PfState { period: 0, gain: 0.0, tapset: 0 },
             complexity: 0,
             dbg: Dbg::from_env(),
         }
@@ -691,7 +839,7 @@ impl CeltEncoder {
         dbg.one("frame", pcm.len() as i32);
         let mut buf = vec![0.0f32; pcm.len()];
         dc_reject_mono(pcm, &mut buf, &mut self.hp_mem);
-        let prep = self.fe.prepare(&buf, self.complexity, dbg);
+        let mut prep = self.fe.prepare(&buf, self.complexity, dbg);
         let silence = prep.silence;
         let tf_estimate = prep.tf_estimate;
         let mut enc = RangeEncoder::new(nbytes);
@@ -700,10 +848,22 @@ impl CeltEncoder {
             let t = total_bits - enc.tell();
             enc.add_nbits_total(t);
         }
-        // Prefilter off (complexity 0): flag 0 (the C code tests the stale
-        // pre-silence `tell`, i.e. 1).
-        if 1 + 16 <= total_bits {
-            enc.bit_logp(false, 1);
+        // Prefilter. The C code tests the stale pre-silence `tell` (1).
+        let pf_enabled = nb_available_bytes > 12 && !silence && 1 + 16 <= total_bits;
+        let tapset_decision = 0usize;
+        let pf = self.fe.run_prefilter(&mut prep, pf_enabled, self.complexity, nb_available_bytes, &mut self.pf, tapset_decision);
+        if !pf.pf_on {
+            if 1 + 16 <= total_bits {
+                enc.bit_logp(false, 1);
+            }
+        } else {
+            enc.bit_logp(true, 1);
+            let pi = pf.pitch_index + 1;
+            let octave = (32 - (pi as u32).leading_zeros()) as i32 - 5;
+            enc.uint(octave as u32, 6);
+            enc.bits((pi - (16 << octave)) as u32, (4 + octave) as u32);
+            enc.bits(pf.qg as u32, 3);
+            enc.icdf(tapset_decision, &[2, 1, 0], 2);
         }
         let mut is_transient = prep.is_transient;
         let mut transient_got_disabled = false;
@@ -726,6 +886,8 @@ impl CeltEncoder {
             LM,
             effective_bytes,
             is_transient,
+            prep.tone_freq,
+            prep.toneishness,
         );
         dbg.i("offsets", &d.offsets);
         dbg.i("importance", &d.importance);
@@ -921,6 +1083,9 @@ impl CeltEncoder {
         if silence {
             self.old_band_e = [-28.0; NB_EBANDS];
         }
+        self.pf.period = pf.pitch_index;
+        self.pf.gain = pf.gain1;
+        self.pf.tapset = tapset_decision;
         // State updates (non-transient frame).
         if !is_transient {
             self.old_log_e2 = self.old_log_e;
@@ -1065,5 +1230,107 @@ pub fn quant_energy_finalise(
             bits_left -= 1;
             i += 1;
         }
+    }
+}
+
+pub const COMBFILTER_MAXPERIOD: usize = 1024;
+
+fn before_sum(x: &[f32]) -> f32 {
+    let mut s = 0.0f32;
+    for v in x {
+        s += v.abs();
+    }
+    s
+}
+
+/// Prefilter state carried between frames.
+pub struct PfState {
+    pub period: i32,
+    pub gain: f32,
+    pub tapset: usize,
+}
+
+pub struct PfResult {
+    pub pf_on: bool,
+    pub pitch_index: i32,
+    pub gain1: f32,
+    pub qg: i32,
+}
+
+/// Out-of-place `comb_filter`: `y[..n]` from `x[xoff..]` (history before `xoff`).
+#[allow(clippy::too_many_arguments)]
+fn comb_filter_oop(
+    y: &mut [f32],
+    x: &[f32],
+    xoff: usize,
+    t0: i32,
+    t1: i32,
+    n: usize,
+    g0: f32,
+    g1: f32,
+    tapset0: usize,
+    tapset1: usize,
+) {
+    const GAINS: [[f32; 3]; 3] = [
+        [0.3066406250, 0.2170410156, 0.1296386719],
+        [0.4638671875, 0.2680664062, 0.0],
+        [0.7998046875, 0.1000976562, 0.0],
+    ];
+    let mut overlap = OVERLAP.min(n);
+    if g0 == 0.0 && g1 == 0.0 {
+        y[..n].copy_from_slice(&x[xoff..xoff + n]);
+        return;
+    }
+    let t0 = t0.max(15) as isize;
+    let t1 = t1.max(15) as isize;
+    let g00 = g0 * GAINS[tapset0][0];
+    let g01 = g0 * GAINS[tapset0][1];
+    let g02 = g0 * GAINS[tapset0][2];
+    let g10 = g1 * GAINS[tapset1][0];
+    let g11 = g1 * GAINS[tapset1][1];
+    let g12 = g1 * GAINS[tapset1][2];
+    let xi = |i: isize| x[(xoff as isize + i) as usize];
+    let mut x1 = xi(-t1 + 1);
+    let mut x2 = xi(-t1);
+    let mut x3 = xi(-t1 - 1);
+    let mut x4 = xi(-t1 - 2);
+    if g0 == g1 && t0 == t1 && tapset0 == tapset1 {
+        overlap = 0;
+    }
+    let mut i = 0usize;
+    while i < overlap {
+        let ii = i as isize;
+        let x0 = xi(ii - t1 + 2);
+        let f = WINDOW[i] * WINDOW[i];
+        y[i] = xi(ii)
+            + ((1.0f32 - f) * g00) * xi(ii - t0)
+            + ((1.0f32 - f) * g01) * (xi(ii - t0 + 1) + xi(ii - t0 - 1))
+            + ((1.0f32 - f) * g02) * (xi(ii - t0 + 2) + xi(ii - t0 - 2))
+            + (f * g10) * x2
+            + (f * g11) * (x1 + x3)
+            + (f * g12) * (x0 + x4);
+        x4 = x3;
+        x3 = x2;
+        x2 = x1;
+        x1 = x0;
+        i += 1;
+    }
+    if g1 == 0.0 {
+        let rest = n - overlap;
+        y[overlap..n].copy_from_slice(&x[xoff + overlap..xoff + overlap + rest]);
+        return;
+    }
+    let mut x4 = xi(i as isize - t1 - 2);
+    let mut x3 = xi(i as isize - t1 - 1);
+    let mut x2 = xi(i as isize - t1);
+    let mut x1 = xi(i as isize - t1 + 1);
+    for k in i..n {
+        let kk = k as isize;
+        let x0 = xi(kk - t1 + 2);
+        y[k] = xi(kk) + g10 * x2 + g11 * (x1 + x3) + g12 * (x0 + x4);
+        x4 = x3;
+        x3 = x2;
+        x2 = x1;
+        x1 = x0;
     }
 }
