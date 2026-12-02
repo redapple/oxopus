@@ -80,7 +80,7 @@ pub fn plans() -> &'static Plans {
 pub fn available() -> bool {
     static A: OnceLock<bool> = OnceLock::new();
     *A.get_or_init(|| {
-        std::arch::is_x86_feature_detected!("avx2") && std::env::var_os("CELTDEC_NO_SIMD").is_none()
+        std::arch::is_x86_feature_detected!("avx2") && std::env::var_os("OXOPUS_NO_SIMD").is_none()
     })
 }
 

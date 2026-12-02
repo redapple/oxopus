@@ -3,5 +3,5 @@
 version = 4
 
 [[package]]
-name = "celtdec"
+name = "oxopus"
 version = "0.1.0"

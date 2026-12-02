@@ -2,8 +2,8 @@
 //! with plain-C float libopus. Output is always 48 kHz interleaved stereo f32.
 //!
 //! Entry points: [`ogg::parse`] (minimal Ogg demux), [`packet::split`] (RFC 6716
-//! §3 framing) and [`decoder::CeltDecoder::decode_packet`] (the decoder itself,
-//! despite its historical name). Packet loss concealment is not implemented.
+//! §3 framing) and [`decoder::OpusDecoder::decode_packet`] (the decoder itself).
+//! Packet loss concealment is not implemented.
 
 pub mod bands;
 pub mod celt;

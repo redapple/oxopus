@@ -15,7 +15,7 @@ const DECODE_BUFFER_SIZE: usize = 2048;
 const COMBFILTER_MINPERIOD: i32 = 15;
 const MEM: usize = DECODE_BUFFER_SIZE + OVERLAP;
 
-pub struct CeltDecoder {
+pub struct OpusDecoder {
     decode_mem: [Vec<f32>; 2],
     old_band_e: [f32; 2 * NB_EBANDS],
     old_log_e: [f32; 2 * NB_EBANDS],
@@ -39,6 +39,11 @@ pub struct CeltDecoder {
     silk: Option<Box<SilkDecoder>>,
     prev_mode: Option<Mode>,
     prev_redundancy: bool,
+    /// True while both channels' CELT state (history, de-emphasis memory) is
+    /// identical: from reset until the first stereo CELT frame. Then a mono
+    /// frame only needs to be synthesized once (see `decode_frame_ec`).
+    channels_in_sync: bool,
+    mono_shortcut: bool,
 }
 
 #[derive(Debug)]
@@ -48,16 +53,16 @@ pub enum DecodeError {
     Corrupt,
 }
 
-impl Default for CeltDecoder {
+impl Default for OpusDecoder {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl CeltDecoder {
+impl OpusDecoder {
     /// A stereo-output decoder (CC = 2), matching `opus_decoder_create(48000, 2)`.
     pub fn new() -> Self {
-        CeltDecoder {
+        OpusDecoder {
             decode_mem: [vec![0.0; MEM], vec![0.0; MEM]],
             old_band_e: [0.0; 2 * NB_EBANDS],
             old_log_e: [-28.0; 2 * NB_EBANDS],
@@ -78,7 +83,16 @@ impl CeltDecoder {
             silk: None,
             prev_mode: None,
             prev_redundancy: false,
+            channels_in_sync: true,
+            mono_shortcut: true,
         }
+    }
+
+    /// Test knob: `false` synthesizes both channels of a mono frame, as libopus
+    /// does. Output is identical either way.
+    #[doc(hidden)]
+    pub fn set_mono_shortcut(&mut self, on: bool) {
+        self.mono_shortcut = on;
     }
 
     /// Fast mode: fused multiply-add on the two serial recurrences (spreading
@@ -273,6 +287,7 @@ impl CeltDecoder {
         self.pf_gain_old = 0.0;
         self.pf_tapset = 0;
         self.pf_tapset_old = 0;
+        self.channels_in_sync = true;
     }
 
     /// `celt_decode_with_ec` on its own range decoder over `data`.
@@ -462,10 +477,16 @@ impl CeltDecoder {
             (1, n, 3 - lm)
         };
         let mut freq = std::mem::take(&mut self.freq);
+        // Mono frame with identical channel state: synthesize channel 0 and
+        // the postfilter once, then copy the new samples to channel 1.
+        let mono_once = c == 1 && self.channels_in_sync && self.mono_shortcut;
+        if c == 2 {
+            self.channels_in_sync = false;
+        }
         if c == 1 {
             // Mono stream to two channels: both IMDCTs read the same spectrum.
             denormalise_bands(&x, &mut freq, &self.old_band_e, start, end, m, silence);
-            for ch in 0..cc {
+            for ch in 0..if mono_once { 1 } else { cc } {
                 for b in 0..bcount {
                     mdct_backward(
                         &freq,
@@ -503,7 +524,7 @@ impl CeltDecoder {
         self.x = x;
 
         // Postfilter
-        for ch in 0..cc {
+        for ch in 0..if mono_once { 1 } else { cc } {
             self.pf_period = self.pf_period.max(COMBFILTER_MINPERIOD);
             self.pf_period_old = self.pf_period_old.max(COMBFILTER_MINPERIOD);
             let buf = &mut self.decode_mem[ch];
@@ -531,6 +552,10 @@ impl CeltDecoder {
                     postfilter_tapset,
                 );
             }
+        }
+        if mono_once {
+            let (a, b) = self.decode_mem.split_at_mut(1);
+            b[0][out_off..].copy_from_slice(&a[0][out_off..]);
         }
         self.pf_period_old = self.pf_period;
         self.pf_gain_old = self.pf_gain;

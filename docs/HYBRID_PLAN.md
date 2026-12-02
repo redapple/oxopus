@@ -41,7 +41,7 @@ Where this plan states libopus behaviour from memory, confirm it against
 
 Hybrid = SILK (WB, 16 kHz internal) for 0-8 kHz plus CELT for bands 17+.
 
-1. **CELT start band.** `CeltDecoder::decode_frame` currently assumes start 0.
+1. **CELT start band.** `OpusDecoder::decode_frame` currently assumes start 0.
    Thread `start` through: band energy decode (coarse/fine, intra prediction
    from `start`), allocation, tf_select, spreading, PVQ, anti-collapse,
    denormalise. Bands below `start` are zero and their old-energy state is left

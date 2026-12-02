@@ -1,5 +1,5 @@
 # Speed / accuracy comparison against other Rust Opus decoders. Standalone
-# package (not part of the celtdec build); clone the references first with
+# package (not part of the oxopus build); clone the references first with
 # tools/setup_references.sh.
 [package]
 name = "cmp"
@@ -10,7 +10,7 @@ publish = false
 [workspace]
 
 [dependencies]
-celtdec = { path = "../.." }
+oxopus = { path = "../.." }
 opus-rs = { path = "../../references/opus-rs" }
 oxideav-opus = { path = "../../references/oxideav-opus" }
 

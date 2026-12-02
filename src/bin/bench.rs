@@ -1,5 +1,5 @@
 //! Decode-only throughput: decodes the file `reps` times from memory.
-use celtdec::{decoder::CeltDecoder, ogg};
+use oxopus::{decoder::OpusDecoder, ogg};
 use std::time::Instant;
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -22,8 +22,8 @@ fn main() {
     let mut best = f64::MAX;
     let mut samples = 0;
     for _ in 0..reps {
-        let mut dec = CeltDecoder::new();
-        dec.set_fast(std::env::var_os("CELTDEC_FAST").is_some());
+        let mut dec = OpusDecoder::new();
+        dec.set_fast(std::env::var_os("OXOPUS_FAST").is_some());
         let t = Instant::now();
         samples = 0;
         for p in &pk {
