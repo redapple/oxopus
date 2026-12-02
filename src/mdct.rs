@@ -389,3 +389,84 @@ pub fn mdct_backward(input: &[f32], in_off: usize, out: &mut [f32], shift: usize
         }
     }
 }
+
+/// `clt_mdct_forward_c` (float build): `input` holds `n2 + overlap` samples of
+/// one block; `out` receives `n2` coefficients interleaved with `stride`.
+pub fn mdct_forward(input: &[f32], out: &mut [f32], shift: usize, stride: usize) {
+    let overlap = WINDOW.len();
+    let mut n = 1920usize;
+    let mut trig_off = 0usize;
+    for _ in 0..shift {
+        n >>= 1;
+        trig_off += n;
+    }
+    let trig = &MDCT_TRIG[trig_off..];
+    let n2 = n >> 1;
+    let n4 = n >> 2;
+    let st = fft_state(shift);
+    debug_assert_eq!(st.nfft, n4);
+    let scale = [FFT0_SCALE, FFT1_SCALE, FFT2_SCALE, FFT3_SCALE][shift];
+    let mut f = [0f32; 960];
+    let mut f2 = [Cpx::default(); 480];
+    let half = overlap >> 1;
+    // Window, shuffle, fold. [a, b, c, d] -> (-d-cR, -b+aR) ...
+    {
+        let x = |i: isize| input[i as usize];
+        let mut xp1 = half as isize;
+        let mut xp2 = (n2 - 1 + half) as isize;
+        let (n2i, mut yp) = (n2 as isize, 0usize);
+        let mut wp1 = half;
+        let mut wp2 = half - 1;
+        let mut i = 0usize;
+        while i < (overlap + 3) >> 2 {
+            f[yp] = x(xp1 + n2i) * WINDOW[wp2] + x(xp2) * WINDOW[wp1];
+            f[yp + 1] = x(xp1) * WINDOW[wp1] - x(xp2 - n2i) * WINDOW[wp2];
+            yp += 2;
+            xp1 += 2;
+            xp2 -= 2;
+            wp1 += 2;
+            wp2 = wp2.wrapping_sub(2);
+            i += 1;
+        }
+        let mut wp1 = 0usize;
+        let mut wp2 = overlap - 1;
+        while i < n4 - ((overlap + 3) >> 2) {
+            f[yp] = x(xp2);
+            f[yp + 1] = x(xp1);
+            yp += 2;
+            xp1 += 2;
+            xp2 -= 2;
+            i += 1;
+        }
+        while i < n4 {
+            f[yp] = -(x(xp1 - n2i) * WINDOW[wp1]) + x(xp2) * WINDOW[wp2];
+            f[yp + 1] = x(xp1) * WINDOW[wp2] + x(xp2 + n2i) * WINDOW[wp1];
+            yp += 2;
+            xp1 += 2;
+            xp2 -= 2;
+            wp1 += 2;
+            wp2 = wp2.wrapping_sub(2);
+            i += 1;
+        }
+    }
+    // Pre-rotation
+    for i in 0..n4 {
+        let (t0, t1) = (trig[2 * i + 1], trig[2 * i]);
+        let (re, im) = (f[2 * i], f[2 * i + 1]);
+        let yr = re * t0 - im * t1;
+        let yi = im * t0 + re * t1;
+        f2[st.bitrev[i] as usize] = Cpx { r: yr * scale, i: yi * scale };
+    }
+    fft_impl(&st, &mut f2[..n4]);
+    // Post-rotation
+    let mut yp1 = 0usize;
+    let mut yp2 = stride * (n2 - 1);
+    for i in 0..n4 {
+        let (t0, t1) = (trig[2 * i + 1], trig[2 * i]);
+        let fp = f2[i];
+        out[yp1] = fp.i * t1 - fp.r * t0;
+        out[yp2] = fp.r * t1 + fp.i * t0;
+        yp1 += 2 * stride;
+        yp2 = yp2.wrapping_sub(2 * stride);
+    }
+}
