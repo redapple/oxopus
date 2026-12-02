@@ -129,8 +129,11 @@ control (CBR shrink / VBR `compute_vbr`), stereo analysis (C = 2).
    `bands.rs`, `ec.rs`, `energy.rs`; what is left is the control flow, the
    decoder's aliasing raw pointers vs the encoder's X transforms/resynthesis/
    theta RDO. Check decoder speed (~1060x) and all sweeps after each step.
+   Tried, no gain, not kept: AVX2 dense/GRU layers of the music/speech MLP
+   (bit-exact, but c7 151.4 vs 149.6 ms, c9 224-228 vs 226 ms: LLVM already
+   vectorises the scalar `gemm_accum` across neurons).
    **TODO (not started), AVX2 ideas of the libopus `avx2-analysis` branch not
-   yet ported:** dense/GRU layers of the music/speech MLP, the per-bin
+   yet ported:** the per-bin
    tonality loop, `spreading_decision` counting loop, `maxabs`, preemphasis,
    `haar1`, `pitch_downsample` (`celt_fir5` + stride-2 smoothing). Others:
    `exp_rotation` for strides < 8 (sequential per lane), inline `floorf`
