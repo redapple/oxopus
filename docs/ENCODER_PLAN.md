@@ -114,6 +114,14 @@ control (CBR shrink / VBR `compute_vbr`), stereo analysis (C = 2).
    stereo: bands 95 us/frame of ~155, prefilter 17, analysis 15, prep 13.
    Open: c0-c3 are still at parity (energy/transform/range coder bound), AVX2
    forward MDCT, tonality analysis (GRU/dense layers), `alg_quant` rotation.
+   Second round: AVX2 forward-MDCT pre/post rotation (exact, stride 1 only)
+   and no zero-init for the prep/prefilter/transient buffers (c0 stereo
+   91.3 -> 84.6 ms, c2 111.5 -> 107, c9 228 -> 226).
+   **TODO (not started):** persistent scratch buffers in `Frontend` /
+   `CeltEncoder` for what still allocates and zeroes per frame: `inb`
+   (`comb_filter_oop` needs a pre-sized slice), `freq` and `x` in `transform`
+   (`x` must be zero past the coded bands), `f`/`f2` in `mdct_forward`
+   (avoid `MaybeUninit`). Gain uncertain; callgrind overstates memset.
 8. SIMD (AVX2) for the proven hot spots only after the scalar path is exact.
 
 Profile libopus (callgrind) before milestone 6 to confirm the hot spots:
