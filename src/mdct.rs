@@ -470,3 +470,14 @@ pub fn mdct_forward(input: &[f32], out: &mut [f32], shift: usize, stride: usize)
         yp2 = yp2.wrapping_sub(2 * stride);
     }
 }
+
+/// `opus_fft_c` on the 480-point FFT of the 48 kHz mode (`kfft[0]`), used by
+/// the tonality analysis. `input` and `out` hold 480 points.
+pub fn opus_fft480(input: &[Cpx], out: &mut [Cpx]) {
+    let st = fft_state(0);
+    for i in 0..st.nfft {
+        let r = st.bitrev[i] as usize;
+        out[r] = Cpx { r: FFT0_SCALE * input[i].r, i: FFT0_SCALE * input[i].i };
+    }
+    fft_impl(&st, &mut out[..st.nfft]);
+}

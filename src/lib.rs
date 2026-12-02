@@ -5,6 +5,8 @@
 //! §3 framing) and [`decoder::OpusDecoder::decode_packet`] (the decoder itself).
 //! Packet loss concealment is not implemented.
 
+pub mod analysis;
+pub mod analysis_tables;
 pub mod bands;
 pub mod celt;
 pub mod decoder;

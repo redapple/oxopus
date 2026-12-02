@@ -1,0 +1,805 @@
+//! Tonality / music analysis (`src/analysis.c`, `src/mlp.c`), float build,
+//! 48 kHz input only. Operation-for-operation port so that the `AnalysisInfo`
+//! it produces (which steers several CELT decisions at complexity >= 7) is
+//! bit-identical to libopus.
+
+use crate::analysis_tables::*;
+use crate::mdct::{opus_fft480, Cpx};
+
+pub const NB_TBANDS: usize = 18;
+const NB_FRAMES: usize = 8;
+const ANALYSIS_BUF_SIZE: usize = 720;
+const DETECT_SIZE: usize = 100;
+pub const LEAK_BANDS: usize = 19;
+const NB_TONAL_SKIP_BANDS: usize = 9;
+const TRANSITION_PENALTY: f32 = 10.0;
+const MAX_NEURONS: usize = 32;
+const M_PI: f64 = 3.1415926535897931;
+const LEAKAGE_OFFSET: f32 = 2.5;
+const LEAKAGE_SLOPE: f32 = 2.0;
+
+#[inline(always)]
+fn max32(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+#[inline(always)]
+fn min32(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
+}
+
+#[derive(Clone, Copy, Default, Debug)]
+pub struct AnalysisInfo {
+    pub valid: bool,
+    pub tonality: f32,
+    pub tonality_slope: f32,
+    pub noisiness: f32,
+    pub activity: f32,
+    pub music_prob: f32,
+    pub music_prob_min: f32,
+    pub music_prob_max: f32,
+    pub bandwidth: i32,
+    pub activity_probability: f32,
+    pub max_pitch_ratio: f32,
+    pub leak_boost: [u8; LEAK_BANDS],
+}
+
+pub struct TonalityAnalysis {
+    angle: [f32; 240],
+    d_angle: [f32; 240],
+    d2_angle: [f32; 240],
+    inmem: [f32; ANALYSIS_BUF_SIZE],
+    mem_fill: usize,
+    prev_band_tonality: [f32; NB_TBANDS],
+    prev_tonality: f32,
+    prev_bandwidth: i32,
+    e: [[f32; NB_TBANDS]; NB_FRAMES],
+    log_e: [[f32; NB_TBANDS]; NB_FRAMES],
+    low_e: [f32; NB_TBANDS],
+    high_e: [f32; NB_TBANDS],
+    mean_e: [f32; NB_TBANDS + 1],
+    mem: [f32; 32],
+    cmean: [f32; 8],
+    std: [f32; 9],
+    e_tracker: f32,
+    low_e_count: f32,
+    e_count: usize,
+    count: i32,
+    analysis_offset: i32,
+    write_pos: usize,
+    read_pos: usize,
+    read_subframe: i32,
+    hp_ener_accum: f32,
+    initialized: bool,
+    rnn_state: [f32; MAX_NEURONS],
+    downmix_state: [f32; 3],
+    info: Vec<AnalysisInfo>,
+}
+
+impl Default for TonalityAnalysis {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// ---- MLP (`mlp.c`) ----
+
+fn tansig_approx(x: f32) -> f32 {
+    const N0: f32 = 952.52801514;
+    const N1: f32 = 96.39235687;
+    const N2: f32 = 0.60863042;
+    const D0: f32 = 952.72399902;
+    const D1: f32 = 413.36801147;
+    const D2: f32 = 11.88600922;
+    let x2 = x * x;
+    let num = (N2 * x2 + N1) * x2 + N0;
+    let den = (D2 * x2 + D1) * x2 + D0;
+    let num = num * x / den;
+    max32(-1.0, min32(1.0, num))
+}
+
+fn sigmoid_approx(x: f32) -> f32 {
+    0.5f32 + 0.5f32 * tansig_approx(0.5f32 * x)
+}
+
+fn gemm_accum(out: &mut [f32], weights: &[i8], rows: usize, cols: usize, col_stride: usize, x: &[f32]) {
+    for i in 0..rows {
+        for j in 0..cols {
+            out[i] += weights[j * col_stride + i] as f32 * x[j];
+        }
+    }
+}
+
+const WEIGHTS_SCALE: f32 = 1.0 / 128.0;
+
+fn compute_dense(bias: &[i8], w: &[i8], m: usize, n: usize, sigmoid: bool, output: &mut [f32], input: &[f32]) {
+    for i in 0..n {
+        output[i] = bias[i] as f32;
+    }
+    gemm_accum(output, w, n, m, n, input);
+    for i in 0..n {
+        output[i] *= WEIGHTS_SCALE;
+    }
+    for i in 0..n {
+        output[i] = if sigmoid { sigmoid_approx(output[i]) } else { tansig_approx(output[i]) };
+    }
+}
+
+fn compute_gru(state: &mut [f32], input: &[f32]) {
+    let (m, n) = (32usize, 24usize);
+    let stride = 3 * n;
+    let (bias, w, rw) = (&LAYER1_BIAS[..], &LAYER1_WEIGHTS[..], &LAYER1_RECUR_WEIGHTS[..]);
+    let (mut z, mut r, mut h, mut tmp) = ([0f32; MAX_NEURONS], [0f32; MAX_NEURONS], [0f32; MAX_NEURONS], [0f32; MAX_NEURONS]);
+    for i in 0..n {
+        z[i] = bias[i] as f32;
+    }
+    gemm_accum(&mut z, w, n, m, stride, input);
+    gemm_accum(&mut z, rw, n, n, stride, state);
+    for i in 0..n {
+        z[i] = sigmoid_approx(WEIGHTS_SCALE * z[i]);
+    }
+    for i in 0..n {
+        r[i] = bias[n + i] as f32;
+    }
+    gemm_accum(&mut r, &w[n..], n, m, stride, input);
+    gemm_accum(&mut r, &rw[n..], n, n, stride, state);
+    for i in 0..n {
+        r[i] = sigmoid_approx(WEIGHTS_SCALE * r[i]);
+    }
+    for i in 0..n {
+        h[i] = bias[2 * n + i] as f32;
+    }
+    for i in 0..n {
+        tmp[i] = state[i] * r[i];
+    }
+    gemm_accum(&mut h, &w[2 * n..], n, m, stride, input);
+    gemm_accum(&mut h, &rw[2 * n..], n, n, stride, &tmp);
+    for i in 0..n {
+        h[i] = z[i] * state[i] + (1.0f32 - z[i]) * tansig_approx(WEIGHTS_SCALE * h[i]);
+    }
+    state[..n].copy_from_slice(&h[..n]);
+}
+
+// ---- helpers ----
+
+fn fast_atan2f(y: f32, x: f32) -> f32 {
+    const CA: f32 = 0.43157974;
+    const CB: f32 = 0.67848403;
+    const CC: f32 = 0.08595542;
+    let ce: f32 = (3.1415926535897931f64 as f32) / 2.0;
+    let x2 = x * x;
+    let y2 = y * y;
+    if x2 + y2 < 1e-18f32 {
+        return 0.0;
+    }
+    if x2 < y2 {
+        let den = (y2 + CB * x2) * (y2 + CC * x2);
+        -x * y * (y2 + CA * x2) / den + (if y < 0.0 { -ce } else { ce })
+    } else {
+        let den = (x2 + CB * y2) * (x2 + CC * y2);
+        x * y * (x2 + CA * y2) / den + (if y < 0.0 { -ce } else { ce }) - (if x * y < 0.0 { -ce } else { ce })
+    }
+}
+
+/// `float2int` = `lrintf` (round half to even).
+#[inline(always)]
+fn float2int(x: f32) -> i32 {
+    x.round_ties_even() as i32
+}
+
+/// `downmix_float` (c2 = -2: sum of all channels) with the +/-6 dBFS cap.
+fn downmix_float(x: &[f32], y: &mut [f32], subframe: usize, offset: usize, c1: usize, c: usize) {
+    for j in 0..subframe {
+        y[j] = x[(j + offset) * c + c1] * 32768.0f32;
+    }
+    for ch in 1..c {
+        for j in 0..subframe {
+            y[j] += x[(j + offset) * c + ch] * 32768.0f32;
+        }
+    }
+    for v in y.iter_mut().take(subframe) {
+        if *v < -65536.0f32 {
+            *v = -65536.0f32;
+        }
+        if *v > 65536.0f32 {
+            *v = 65536.0f32;
+        }
+        if *v != *v {
+            *v = 0.0;
+        }
+    }
+}
+
+/// `silk_resampler_down2_hp`: returns the high-pass energy.
+fn resampler_down2_hp(s: &mut [f32; 3], out: &mut [f32], input: &[f32], in_len: usize) -> f32 {
+    let len2 = in_len / 2;
+    let mut hp_ener = 0.0f32;
+    for k in 0..len2 {
+        let in32 = input[2 * k];
+        let y = in32 - s[0];
+        let x = 0.6074371f32 * y;
+        let mut out32 = s[0] + x;
+        s[0] = in32 + x;
+        let mut out32_hp = out32;
+        let in32 = input[2 * k + 1];
+        let y = in32 - s[1];
+        let x = 0.15063f32 * y;
+        out32 += s[1];
+        out32 += x;
+        s[1] = in32 + x;
+        let y = -in32 - s[2];
+        let x = 0.15063f32 * y;
+        out32_hp += s[2];
+        out32_hp += x;
+        s[2] = -in32 + x;
+        hp_ener += out32_hp * out32_hp;
+        out[k] = 0.5f32 * out32;
+    }
+    hp_ener
+}
+
+/// `downmix_and_resample` for Fs = 48000. `subframe` and `offset` are at 24 kHz.
+fn downmix_and_resample(x: &[f32], y: &mut [f32], s: &mut [f32; 3], subframe: usize, offset: usize, c: usize) -> f32 {
+    if subframe == 0 {
+        return 0.0;
+    }
+    let (subframe, offset) = (subframe * 2, offset * 2);
+    let mut tmp = vec![0.0f32; subframe];
+    downmix_float(x, &mut tmp, subframe, offset, 0, c);
+    if c == 2 {
+        for v in tmp.iter_mut() {
+            *v = 0.5f32 * *v;
+        }
+    }
+    let mut ret = resampler_down2_hp(s, y, &tmp, subframe);
+    ret *= 1.0f32 / 32768.0f32 / 32768.0f32;
+    ret
+}
+
+fn is_digital_silence32(pcm: &[f32], lsb_depth: i32) -> bool {
+    let mut maxv = 0.0f32;
+    let mut minv = 0.0f32;
+    for &v in pcm {
+        if v > maxv {
+            maxv = v;
+        }
+        if v < minv {
+            minv = v;
+        }
+    }
+    let m = if maxv > -minv { maxv } else { -minv };
+    m <= 1.0f32 / (1i32 << lsb_depth) as f32
+}
+
+impl TonalityAnalysis {
+    pub fn new() -> Self {
+        TonalityAnalysis {
+            angle: [0.0; 240],
+            d_angle: [0.0; 240],
+            d2_angle: [0.0; 240],
+            inmem: [0.0; ANALYSIS_BUF_SIZE],
+            mem_fill: 0,
+            prev_band_tonality: [0.0; NB_TBANDS],
+            prev_tonality: 0.0,
+            prev_bandwidth: 0,
+            e: [[0.0; NB_TBANDS]; NB_FRAMES],
+            log_e: [[0.0; NB_TBANDS]; NB_FRAMES],
+            low_e: [0.0; NB_TBANDS],
+            high_e: [0.0; NB_TBANDS],
+            mean_e: [0.0; NB_TBANDS + 1],
+            mem: [0.0; 32],
+            cmean: [0.0; 8],
+            std: [0.0; 9],
+            e_tracker: 0.0,
+            low_e_count: 0.0,
+            e_count: 0,
+            count: 0,
+            analysis_offset: 0,
+            write_pos: 0,
+            read_pos: 0,
+            read_subframe: 0,
+            hp_ener_accum: 0.0,
+            initialized: false,
+            rnn_state: [0.0; MAX_NEURONS],
+            downmix_state: [0.0; 3],
+            info: vec![AnalysisInfo::default(); DETECT_SIZE],
+        }
+    }
+
+    /// `run_analysis` for one packet of `frame_size` samples per channel
+    /// (48 kHz, interleaved `pcm`, `c` channels, one frame per packet).
+    pub fn run(&mut self, pcm: &[f32], frame_size: usize, c: usize, lsb_depth: i32) -> AnalysisInfo {
+        let mut analysis_frame_size = (frame_size - (frame_size & 1)) as i32;
+        analysis_frame_size = analysis_frame_size.min(((DETECT_SIZE - 5) * 48000 / 50) as i32);
+        let mut pcm_len = analysis_frame_size - self.analysis_offset;
+        let mut offset = self.analysis_offset;
+        while pcm_len > 0 {
+            self.tonality_analysis(pcm, pcm_len.min(960) as usize, offset as usize, c, lsb_depth);
+            offset += 960;
+            pcm_len -= 960;
+        }
+        self.analysis_offset = analysis_frame_size;
+        self.analysis_offset -= frame_size as i32;
+        self.get_info(frame_size)
+    }
+
+    fn tonality_analysis(&mut self, x: &[f32], len: usize, offset: usize, c: usize, lsb_depth: i32) {
+        const N: usize = 480;
+        const N2: usize = 240;
+        let pi4 = (M_PI * M_PI * M_PI * M_PI) as f32;
+        let half_over_pi = (0.5f64 / M_PI) as f32;
+        if !self.initialized {
+            self.mem_fill = 240;
+            self.initialized = true;
+        }
+        let alpha = 1.0f32 / (10.min(1 + self.count)) as f32;
+        let alpha_e = 1.0f32 / (25.min(1 + self.count)) as f32;
+        let mut alpha_e2 = 1.0f32 / (100.min(1 + self.count)) as f32;
+        if self.count <= 1 {
+            alpha_e2 = 1.0;
+        }
+        let len = len / 2;
+        let offset = offset / 2;
+        let take = len.min(ANALYSIS_BUF_SIZE - self.mem_fill);
+        let mf = self.mem_fill;
+        let r = downmix_and_resample(x, &mut self.inmem[mf..], &mut self.downmix_state, take, offset, c);
+        self.hp_ener_accum += r;
+        if self.mem_fill + len < ANALYSIS_BUF_SIZE {
+            self.mem_fill += len;
+            return;
+        }
+        let hp_ener = self.hp_ener_accum;
+        let wp = self.write_pos;
+        self.write_pos += 1;
+        if self.write_pos >= DETECT_SIZE {
+            self.write_pos -= DETECT_SIZE;
+        }
+        let is_silence = is_digital_silence32(&self.inmem, lsb_depth);
+        let mut inp = [Cpx::default(); N];
+        let mut out = [Cpx::default(); N];
+        for i in 0..N2 {
+            let w = ANALYSIS_WINDOW[i];
+            inp[i].r = w * self.inmem[i];
+            inp[i].i = w * self.inmem[N2 + i];
+            inp[N - i - 1].r = w * self.inmem[N - i - 1];
+            inp[N - i - 1].i = w * self.inmem[N + N2 - i - 1];
+        }
+        self.inmem.copy_within(ANALYSIS_BUF_SIZE - 240..ANALYSIS_BUF_SIZE, 0);
+        let remaining = len - (ANALYSIS_BUF_SIZE - self.mem_fill);
+        let off2 = offset + ANALYSIS_BUF_SIZE - self.mem_fill;
+        self.hp_ener_accum = downmix_and_resample(x, &mut self.inmem[240..], &mut self.downmix_state, remaining, off2, c);
+        self.mem_fill = 240 + remaining;
+        if is_silence {
+            let prev_pos = if self.write_pos < 2 { self.write_pos + DETECT_SIZE - 2 } else { self.write_pos - 2 };
+            self.info[wp] = self.info[prev_pos];
+            return;
+        }
+        opus_fft480(&inp, &mut out);
+        if out[0].r != out[0].r {
+            self.info[wp].valid = false;
+            return;
+        }
+        let mut tonality = [0.0f32; 240];
+        let mut noisiness = [0.0f32; 240];
+        let mut tonality2 = [0.0f32; 240];
+        for i in 1..N2 {
+            let x1r = out[i].r + out[N - i].r;
+            let x1i = out[i].i - out[N - i].i;
+            let x2r = out[i].i + out[N - i].i;
+            let x2i = out[N - i].r - out[i].r;
+            let angle = half_over_pi * fast_atan2f(x1i, x1r);
+            let d_angle = angle - self.angle[i];
+            let d2_angle = d_angle - self.d_angle[i];
+            let angle2 = half_over_pi * fast_atan2f(x2i, x2r);
+            let d_angle2 = angle2 - angle;
+            let d2_angle2 = d_angle2 - d_angle;
+            let mut mod1 = d2_angle - float2int(d2_angle) as f32;
+            noisiness[i] = mod1.abs();
+            mod1 *= mod1;
+            mod1 *= mod1;
+            let mut mod2 = d2_angle2 - float2int(d2_angle2) as f32;
+            noisiness[i] += mod2.abs();
+            mod2 *= mod2;
+            mod2 *= mod2;
+            let avg_mod = 0.25f32 * (self.d2_angle[i] + mod1 + 2.0f32 * mod2);
+            tonality[i] = 1.0f32 / (1.0f32 + 40.0f32 * 16.0f32 * pi4 * avg_mod) - 0.015f32;
+            tonality2[i] = 1.0f32 / (1.0f32 + 40.0f32 * 16.0f32 * pi4 * mod2) - 0.015f32;
+            self.angle[i] = angle2;
+            self.d_angle[i] = d_angle2;
+            self.d2_angle[i] = mod2;
+        }
+        for i in 2..N2 - 1 {
+            let tt = min32(tonality2[i], max32(tonality2[i - 1], tonality2[i + 1]));
+            tonality[i] = 0.9f32 * max32(tonality[i], tt - 0.1f32);
+        }
+        let mut frame_tonality = 0.0f32;
+        let mut max_frame_tonality = 0.0f32;
+        let mut frame_noisiness = 0.0f32;
+        let mut frame_stationarity = 0.0f32;
+        let mut slope = 0.0f32;
+        let mut info = self.info[wp];
+        info.activity = 0.0;
+        if self.count == 0 {
+            for b in 0..NB_TBANDS {
+                self.low_e[b] = 1e10;
+                self.high_e[b] = -1e10;
+            }
+        }
+        let mut relative_e = 0.0f32;
+        let mut frame_loudness = 0.0f32;
+        let mut band_log2 = [0.0f32; NB_TBANDS + 1];
+        let scale_ener = |e: f32| (1.0f32 / 32768.0f32 / 32768.0f32) * e;
+        let bin_e = |out: &[Cpx], i: usize| {
+            out[i].r * out[i].r + out[N - i].r * out[N - i].r + out[i].i * out[i].i + out[N - i].i * out[N - i].i
+        };
+        {
+            let x1r = 2.0f32 * out[0].r;
+            let x2r = 2.0f32 * out[0].i;
+            let mut e = x1r * x1r + x2r * x2r;
+            for i in 1..4 {
+                e += bin_e(&out, i);
+            }
+            e = scale_ener(e);
+            band_log2[0] = 0.5f32 * 1.442695f32 * ((e + 1e-10f32) as f64).ln() as f32;
+        }
+        let mut log_e = [0.0f32; NB_TBANDS];
+        let mut band_tonality = [0.0f32; NB_TBANDS];
+        for b in 0..NB_TBANDS {
+            let (mut e, mut t_e, mut n_e) = (0.0f32, 0.0f32, 0.0f32);
+            for i in TBANDS[b]..TBANDS[b + 1] {
+                let be = scale_ener(bin_e(&out, i));
+                e += be;
+                t_e += be * max32(0.0, tonality[i]);
+                n_e += be * 2.0f32 * (0.5f32 - noisiness[i]);
+            }
+            if !(e < 1e9f32) || e != e {
+                self.info[wp].valid = false;
+                return;
+            }
+            self.e[self.e_count][b] = e;
+            frame_noisiness += n_e / (1e-15f32 + e);
+            frame_loudness += ((e + 1e-10f32) as f64).sqrt() as f32;
+            log_e[b] = ((e + 1e-10f32) as f64).ln() as f32;
+            band_log2[b + 1] = 0.5f32 * 1.442695f32 * ((e + 1e-10f32) as f64).ln() as f32;
+            self.log_e[self.e_count][b] = log_e[b];
+            if self.count == 0 {
+                self.high_e[b] = log_e[b];
+                self.low_e[b] = log_e[b];
+            }
+            if (self.high_e[b] as f64) > (self.low_e[b] as f64) + 7.5 {
+                if self.high_e[b] - log_e[b] > log_e[b] - self.low_e[b] {
+                    self.high_e[b] -= 0.01f32;
+                } else {
+                    self.low_e[b] += 0.01f32;
+                }
+            }
+            if log_e[b] > self.high_e[b] {
+                self.high_e[b] = log_e[b];
+                self.low_e[b] = max32(self.high_e[b] - 15.0, self.low_e[b]);
+            } else if log_e[b] < self.low_e[b] {
+                self.low_e[b] = log_e[b];
+                self.high_e[b] = min32(self.low_e[b] + 15.0, self.high_e[b]);
+            }
+            relative_e += (log_e[b] - self.low_e[b]) / (1e-5f32 + (self.high_e[b] - self.low_e[b]));
+            let (mut l1, mut l2) = (0.0f32, 0.0f32);
+            for i in 0..NB_FRAMES {
+                l1 += (self.e[i][b] as f64).sqrt() as f32;
+                l2 += self.e[i][b];
+            }
+            let mut stationarity = min32(0.99f32, l1 / ((1e-15f64 + (NB_FRAMES as f32 * l2) as f64).sqrt() as f32));
+            stationarity *= stationarity;
+            stationarity *= stationarity;
+            frame_stationarity += stationarity;
+            band_tonality[b] = max32(t_e / (1e-15f32 + e), stationarity * self.prev_band_tonality[b]);
+            frame_tonality += band_tonality[b];
+            if b >= NB_TBANDS - NB_TONAL_SKIP_BANDS {
+                frame_tonality -= band_tonality[b - NB_TBANDS + NB_TONAL_SKIP_BANDS];
+            }
+            max_frame_tonality = max32(max_frame_tonality, (1.0f32 + 0.03f32 * (b as i32 - NB_TBANDS as i32) as f32) * frame_tonality);
+            slope += band_tonality[b] * (b as i32 - 8) as f32;
+            self.prev_band_tonality[b] = band_tonality[b];
+        }
+        let mut leakage_from = [0.0f32; NB_TBANDS + 1];
+        let mut leakage_to = [0.0f32; NB_TBANDS + 1];
+        leakage_from[0] = band_log2[0];
+        leakage_to[0] = band_log2[0] - LEAKAGE_OFFSET;
+        for b in 1..NB_TBANDS + 1 {
+            let leak_slope = LEAKAGE_SLOPE * (TBANDS[b] - TBANDS[b - 1]) as f32 / 4.0f32;
+            leakage_from[b] = min32(leakage_from[b - 1] + leak_slope, band_log2[b]);
+            leakage_to[b] = max32(leakage_to[b - 1] - leak_slope, band_log2[b] - LEAKAGE_OFFSET);
+        }
+        for b in (0..NB_TBANDS - 1).rev() {
+            let leak_slope = LEAKAGE_SLOPE * (TBANDS[b + 1] - TBANDS[b]) as f32 / 4.0f32;
+            leakage_from[b] = min32(leakage_from[b + 1] + leak_slope, leakage_from[b]);
+            leakage_to[b] = max32(leakage_to[b + 1] - leak_slope, leakage_to[b]);
+        }
+        for b in 0..NB_TBANDS + 1 {
+            let boost = max32(0.0, leakage_to[b] - band_log2[b]) + max32(0.0, band_log2[b] - (leakage_from[b] + LEAKAGE_OFFSET));
+            info.leak_boost[b] = 255.min(((0.5f64 + (64.0f32 * boost) as f64).floor()) as i32) as u8;
+        }
+        for b in NB_TBANDS + 1..LEAK_BANDS {
+            info.leak_boost[b] = 0;
+        }
+        let mut spec_variability = 0.0f32;
+        for i in 0..NB_FRAMES {
+            let mut mindist = 1e15f32;
+            for j in 0..NB_FRAMES {
+                let mut dist = 0.0f32;
+                for k in 0..NB_TBANDS {
+                    let tmp = self.log_e[i][k] - self.log_e[j][k];
+                    dist += tmp * tmp;
+                }
+                if j != i {
+                    mindist = min32(mindist, dist);
+                }
+            }
+            spec_variability += mindist;
+        }
+        spec_variability = ((spec_variability / NB_FRAMES as f32 / NB_TBANDS as f32) as f64).sqrt() as f32;
+        let mut bandwidth_mask = 0.0f32;
+        let mut bandwidth = 0i32;
+        let mut max_e = 0.0f32;
+        let mut noise_floor = 5.7e-4f32 / (1i32 << (0.max(lsb_depth - 8))) as f32;
+        noise_floor *= noise_floor;
+        let (mut below_max_pitch, mut above_max_pitch) = (0.0f32, 0.0f32);
+        let mut is_masked = [false; NB_TBANDS + 1];
+        for b in 0..NB_TBANDS {
+            let mut e = 0.0f32;
+            let (band_start, band_end) = (TBANDS[b], TBANDS[b + 1]);
+            for i in band_start..band_end {
+                e += bin_e(&out, i);
+            }
+            e = scale_ener(e);
+            max_e = max32(max_e, e);
+            if band_start < 64 {
+                below_max_pitch += e;
+            } else {
+                above_max_pitch += e;
+            }
+            self.mean_e[b] = max32((1.0f32 - alpha_e2) * self.mean_e[b], e);
+            let em = max32(e, self.mean_e[b]);
+            let width = (band_end - band_start) as f32;
+            if e * 1e9f32 > max_e && (em > 3.0f32 * noise_floor * width || e > noise_floor * width) {
+                bandwidth = b as i32 + 1;
+            }
+            is_masked[b] = e < (if self.prev_bandwidth >= b as i32 + 1 { 0.01f32 } else { 0.05f32 }) * bandwidth_mask;
+            bandwidth_mask = max32(0.05f32 * bandwidth_mask, e);
+        }
+        {
+            let b = NB_TBANDS;
+            let e = hp_ener * (1.0f32 / (60.0f32 * 60.0f32));
+            let noise_ratio = if self.prev_bandwidth == 20 { 10.0f32 } else { 30.0f32 };
+            above_max_pitch += e;
+            self.mean_e[b] = max32((1.0f32 - alpha_e2) * self.mean_e[b], e);
+            let em = max32(e, self.mean_e[b]);
+            if em > 3.0f32 * noise_ratio * noise_floor * 160.0f32 || e > noise_ratio * noise_floor * 160.0f32 {
+                bandwidth = 20;
+            }
+            is_masked[b] = e < (if self.prev_bandwidth == 20 { 0.01f32 } else { 0.05f32 }) * bandwidth_mask;
+        }
+        info.max_pitch_ratio = if above_max_pitch > below_max_pitch { below_max_pitch / above_max_pitch } else { 1.0 };
+        if bandwidth == 20 && is_masked[NB_TBANDS] {
+            bandwidth -= 2;
+        } else if bandwidth > 0 && bandwidth <= NB_TBANDS as i32 && is_masked[bandwidth as usize - 1] {
+            bandwidth -= 1;
+        }
+        if self.count <= 2 {
+            bandwidth = 20;
+        }
+        frame_loudness = 20.0f32 * (frame_loudness as f64).log10() as f32;
+        self.e_tracker = max32(self.e_tracker - 0.003f32, frame_loudness);
+        self.low_e_count *= 1.0f32 - alpha_e;
+        if frame_loudness < self.e_tracker - 30.0 {
+            self.low_e_count += alpha_e;
+        }
+        let mut bfcc = [0.0f32; 8];
+        let mut mid_e = [0.0f32; 8];
+        for i in 0..8 {
+            let mut sum = 0.0f32;
+            for b in 0..16 {
+                sum += DCT_TABLE[i * 16 + b] * log_e[b];
+            }
+            bfcc[i] = sum;
+        }
+        for i in 0..8 {
+            let mut sum = 0.0f32;
+            for b in 0..16 {
+                sum += DCT_TABLE[i * 16 + b] * 0.5f32 * (self.high_e[b] + self.low_e[b]);
+            }
+            mid_e[i] = sum;
+        }
+        frame_stationarity /= NB_TBANDS as f32;
+        relative_e /= NB_TBANDS as f32;
+        if self.count < 10 {
+            relative_e = 0.5;
+        }
+        frame_noisiness /= NB_TBANDS as f32;
+        info.activity = frame_noisiness + (1.0f32 - frame_noisiness) * relative_e;
+        frame_tonality = max_frame_tonality / (NB_TBANDS - NB_TONAL_SKIP_BANDS) as f32;
+        frame_tonality = max32(frame_tonality, self.prev_tonality * 0.8f32);
+        self.prev_tonality = frame_tonality;
+        slope /= (8 * 8) as f32;
+        info.tonality_slope = slope;
+        self.e_count = (self.e_count + 1) % NB_FRAMES;
+        self.count = (self.count + 1).min(10000);
+        info.tonality = frame_tonality;
+        let mut features = [0.0f32; 25];
+        let m = &mut self.mem;
+        for i in 0..4 {
+            features[i] = -0.12299f32 * (bfcc[i] + m[i + 24]) + 0.49195f32 * (m[i] + m[i + 16]) + 0.69693f32 * m[i + 8]
+                - 1.4349f32 * self.cmean[i];
+        }
+        for i in 0..4 {
+            self.cmean[i] = (1.0f32 - alpha) * self.cmean[i] + alpha * bfcc[i];
+        }
+        for i in 0..4 {
+            features[4 + i] = 0.63246f32 * (bfcc[i] - m[i + 24]) + 0.31623f32 * (m[i] - m[i + 16]);
+        }
+        for i in 0..3 {
+            features[8 + i] =
+                0.53452f32 * (bfcc[i] + m[i + 24]) - 0.26726f32 * (m[i] + m[i + 16]) - 0.53452f32 * m[i + 8];
+        }
+        if self.count > 5 {
+            for i in 0..9 {
+                self.std[i] = (1.0f32 - alpha) * self.std[i] + alpha * features[i] * features[i];
+            }
+        }
+        for i in 0..4 {
+            features[i] = bfcc[i] - mid_e[i];
+        }
+        for i in 0..8 {
+            m[i + 24] = m[i + 16];
+            m[i + 16] = m[i + 8];
+            m[i + 8] = m[i];
+            m[i] = bfcc[i];
+        }
+        for i in 0..9 {
+            features[11 + i] = (self.std[i] as f64).sqrt() as f32 - STD_FEATURE_BIAS[i];
+        }
+        features[18] = spec_variability - 0.78f32;
+        features[20] = info.tonality - 0.154723f32;
+        features[21] = info.activity - 0.724643f32;
+        features[22] = frame_stationarity - 0.743717f32;
+        features[23] = info.tonality_slope + 0.069216f32;
+        features[24] = self.low_e_count - 0.067930f32;
+        let mut layer_out = [0.0f32; MAX_NEURONS];
+        let mut frame_probs = [0.0f32; 2];
+        compute_dense(&LAYER0_BIAS, &LAYER0_WEIGHTS, 25, 32, false, &mut layer_out, &features);
+        compute_gru(&mut self.rnn_state, &layer_out);
+        let rs = self.rnn_state;
+        compute_dense(&LAYER2_BIAS, &LAYER2_WEIGHTS, 24, 2, true, &mut frame_probs, &rs);
+        info.activity_probability = frame_probs[1];
+        info.music_prob = frame_probs[0];
+        info.bandwidth = bandwidth;
+        self.prev_bandwidth = bandwidth;
+        info.noisiness = frame_noisiness;
+        info.valid = true;
+        self.info[wp] = info;
+    }
+
+    fn get_info(&mut self, len: usize) -> AnalysisInfo {
+        let mut pos = self.read_pos as i32;
+        let dsz = DETECT_SIZE as i32;
+        let write_pos = self.write_pos as i32;
+        let mut curr_lookahead = write_pos - self.read_pos as i32;
+        if curr_lookahead < 0 {
+            curr_lookahead += dsz;
+        }
+        self.read_subframe += (len / (48000 / 400)) as i32;
+        while self.read_subframe >= 8 {
+            self.read_subframe -= 8;
+            self.read_pos += 1;
+        }
+        if self.read_pos >= DETECT_SIZE {
+            self.read_pos -= DETECT_SIZE;
+        }
+        if len > 48000 / 50 && pos != write_pos {
+            pos += 1;
+            if pos == dsz {
+                pos = 0;
+            }
+        }
+        if pos == write_pos {
+            pos -= 1;
+        }
+        if pos < 0 {
+            pos = dsz - 1;
+        }
+        let pos0 = pos;
+        let mut out = self.info[pos as usize];
+        if !out.valid {
+            return out;
+        }
+        let mut tonality_max = out.tonality;
+        let mut tonality_avg = out.tonality;
+        let mut tonality_count = 1;
+        let mut bandwidth_span = 6;
+        for _ in 0..3 {
+            pos += 1;
+            if pos == dsz {
+                pos = 0;
+            }
+            if pos == write_pos {
+                break;
+            }
+            let t = self.info[pos as usize].tonality;
+            tonality_max = max32(tonality_max, t);
+            tonality_avg += t;
+            tonality_count += 1;
+            out.bandwidth = out.bandwidth.max(self.info[pos as usize].bandwidth);
+            bandwidth_span -= 1;
+        }
+        pos = pos0;
+        for _ in 0..bandwidth_span {
+            pos -= 1;
+            if pos < 0 {
+                pos = dsz - 1;
+            }
+            if pos == write_pos {
+                break;
+            }
+            out.bandwidth = out.bandwidth.max(self.info[pos as usize].bandwidth);
+        }
+        out.tonality = max32(tonality_avg / tonality_count as f32, tonality_max - 0.2f32);
+        let (mut mpos, mut vpos) = (pos0, pos0);
+        if curr_lookahead > 15 {
+            mpos += 5;
+            if mpos >= dsz {
+                mpos -= dsz;
+            }
+            vpos += 1;
+            if vpos >= dsz {
+                vpos -= dsz;
+            }
+        }
+        let mut prob_min = 1.0f32;
+        let mut prob_max = 0.0f32;
+        let vad_prob = self.info[vpos as usize].activity_probability;
+        let mut prob_count = max32(0.1f32, vad_prob);
+        let mut prob_avg = max32(0.1f32, vad_prob) * self.info[mpos as usize].music_prob;
+        loop {
+            mpos += 1;
+            if mpos == dsz {
+                mpos = 0;
+            }
+            if mpos == write_pos {
+                break;
+            }
+            vpos += 1;
+            if vpos == dsz {
+                vpos = 0;
+            }
+            if vpos == write_pos {
+                break;
+            }
+            let pos_vad = self.info[vpos as usize].activity_probability;
+            prob_min = min32((prob_avg - TRANSITION_PENALTY * (vad_prob - pos_vad)) / prob_count, prob_min);
+            prob_max = max32((prob_avg + TRANSITION_PENALTY * (vad_prob - pos_vad)) / prob_count, prob_max);
+            prob_count += max32(0.1f32, pos_vad);
+            prob_avg += max32(0.1f32, pos_vad) * self.info[mpos as usize].music_prob;
+        }
+        out.music_prob = prob_avg / prob_count;
+        prob_min = min32(prob_avg / prob_count, prob_min);
+        prob_max = max32(prob_avg / prob_count, prob_max);
+        prob_min = max32(prob_min, 0.0);
+        prob_max = min32(prob_max, 1.0);
+        if curr_lookahead < 10 {
+            let (mut pmin, mut pmax) = (prob_min, prob_max);
+            pos = pos0;
+            for _ in 0..(self.count - 1).min(15) {
+                pos -= 1;
+                if pos < 0 {
+                    pos = dsz - 1;
+                }
+                pmin = min32(pmin, self.info[pos as usize].music_prob);
+                pmax = max32(pmax, self.info[pos as usize].music_prob);
+            }
+            pmin = max32(0.0, pmin - 0.1f32 * vad_prob);
+            pmax = min32(1.0, pmax + 0.1f32 * vad_prob);
+            prob_min += (1.0f32 - 0.1f32 * curr_lookahead as f32) * (pmin - prob_min);
+            prob_max += (1.0f32 - 0.1f32 * curr_lookahead as f32) * (pmax - prob_max);
+        }
+        out.music_prob_min = prob_min;
+        out.music_prob_max = prob_max;
+        out
+    }
+}
