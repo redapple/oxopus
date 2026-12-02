@@ -14,6 +14,7 @@ fn ilog(x: u32) -> i32 {
     32 - x.leading_zeros() as i32
 }
 
+#[derive(Clone)]
 pub struct RangeEncoder {
     buf: Vec<u8>,
     storage: usize,

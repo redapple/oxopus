@@ -1261,14 +1261,16 @@ impl CeltEncoder {
                 }
             }
         }
-        // quant_coarse_energy (one pass)
+        // quant_coarse_energy (optionally two-pass for complexity >= 4)
         let mut error = [0.0f32; 2 * NB_EBANDS];
         {
-            let intra = self.delayed_intra > (2 * ch * (end - start)) as f32
+            let mut two_pass = self.complexity >= 4;
+            let mut intra = !two_pass
+                && self.delayed_intra > (2 * ch * (end - start)) as f32
                 && nb_available_bytes > (end - start) as i32 * ch as i32;
             let new_distortion = loss_distortion(&band_log_e, &self.old_band_e, start, end, ch);
-            let mut intra = intra;
             if enc.tell() + 3 > total_bits {
+                two_pass = false;
                 intra = false;
             }
             let mut max_decay = 16.0f32;
@@ -1276,19 +1278,38 @@ impl CeltEncoder {
                 let m = 0.125f32 * nb_available_bytes as f32;
                 max_decay = if max_decay < m { max_decay } else { m };
             }
-            quant_coarse_energy_impl(
-                ch,
-                start,
-                end,
-                &band_log_e,
-                &mut self.old_band_e,
-                total_bits,
-                &mut error,
-                &mut enc,
-                LM,
-                intra,
-                max_decay,
-            );
+            let start_state = enc.clone();
+            let mut old_intra = self.old_band_e;
+            let mut error_intra = [0.0f32; 2 * NB_EBANDS];
+            let mut badness1 = 0;
+            if two_pass || intra {
+                badness1 = quant_coarse_energy_impl(
+                    ch, start, end, &band_log_e, &mut old_intra, total_bits,
+                    &mut error_intra, &mut enc, LM, true, max_decay,
+                );
+            }
+            if !intra {
+                let intra_state = enc.clone();
+                let tell_intra = enc.tell_frac();
+                enc = start_state;
+                let badness2 = quant_coarse_energy_impl(
+                    ch, start, end, &band_log_e, &mut self.old_band_e, total_bits,
+                    &mut error, &mut enc, LM, false, max_decay,
+                );
+                // loss_rate is 0, so intra_bias is 0.
+                if two_pass
+                    && (badness1 < badness2
+                        || (badness1 == badness2 && enc.tell_frac() as i32 > tell_intra as i32))
+                {
+                    enc = intra_state;
+                    self.old_band_e = old_intra;
+                    error = error_intra;
+                    intra = true;
+                }
+            } else {
+                self.old_band_e = old_intra;
+                error = error_intra;
+            }
             if intra {
                 self.delayed_intra = new_distortion;
             } else {

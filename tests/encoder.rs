@@ -83,3 +83,14 @@ fn stereo_synthetic() {
     check_ch(i, "tests/data/enc_st_c2_5ms_40k.pkts", 2, 240, 40000, 2);
     check_ch(i, "tests/data/enc_st_c3_2.5ms_96k.pkts", 2, 120, 96000, 3);
 }
+
+/// Complexity 4: two-pass coarse energy (intra vs inter chosen by badness).
+#[test]
+fn complexity_4_two_pass_energy() {
+    let i = "tests/data/enc_syn_1s.f32";
+    check(i, "tests/data/enc_syn_c4_20ms_24k.pkts", 960, 24000, 4);
+    check(i, "tests/data/enc_syn_c4_5ms_96k.pkts", 240, 96000, 4);
+    let s = "tests/data/enc_syn_st_1s.f32";
+    check_ch(s, "tests/data/enc_st_c4_20ms_64k.pkts", 2, 960, 64000, 4);
+    check_ch(s, "tests/data/enc_st_c4_10ms_24k.pkts", 2, 480, 24000, 4);
+}

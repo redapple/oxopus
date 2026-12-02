@@ -59,7 +59,9 @@ control (CBR shrink / VBR `compute_vbr`), stereo analysis (C = 2).
    c0-3 x 8 frame/bitrate combos (2.5-20 ms, 16-510 kb/s), edge signals, and
    `tests/data/enc_st_*.pkts`. Speed vs plain-C libopus, 20 ms 128 kb/s:
    c0 ~0.94x (291 vs 309x realtime), c3 ~1.0-1.04x: parity, not yet faster.
-4. Complexity 4 (two-pass coarse energy, intra decision), then VBR / CVBR.
+4. **Complexity 4 done** (two-pass coarse energy + intra decision; byte-identical on
+   32 real-music configs and `tests/encoder.rs`; speed ~parity, 246 vs 232x on s1).
+   Still to do: VBR / CVBR.
 5. Pitch prefilter (complexity >= 5), then tonality analysis (>= 7) for the
    default complexity 9-10 path. This is the large part.
 6. SIMD (AVX2) for the proven hot spots only after the scalar path is exact.
