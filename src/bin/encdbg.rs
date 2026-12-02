@@ -10,10 +10,13 @@ fn main() {
     let nbytes: usize = a.get(3).map(|s| s.parse().unwrap()).unwrap_or(159);
     let mut outf = a.get(4).map(|p| std::io::BufWriter::new(std::fs::File::create(p).unwrap()));
     use std::io::Write;
+    let fsz: usize = a.get(5).map(|s| s.parse().unwrap()).unwrap_or(960);
+    let bitrate: i32 = a.get(6).map(|s| s.parse().unwrap()).unwrap_or(64000);
+    let frames = if a.len() > 5 { pcm.len() / fsz } else { frames };
     let mut enc = CeltEncoder::new();
     for f in 0..frames {
         let _ = nbytes;
-        let out = enc.encode_packet(&pcm[f * 960..(f + 1) * 960], 64000);
+        let out = enc.encode_packet(&pcm[f * fsz..(f + 1) * fsz], bitrate);
         if let Some(w) = &mut outf { w.write_all(&(out.len() as u32).to_le_bytes()).unwrap(); w.write_all(&out).unwrap(); }
     }
 }

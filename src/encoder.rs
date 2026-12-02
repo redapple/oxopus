@@ -236,7 +236,7 @@ pub struct Dynalloc {
 pub fn dynalloc_analysis(
     band_log_e: &[f32],
     band_log_e2: &[f32],
-    _old_band_e: &[f32], // only used for LM == 0 (M2)
+    old_band_e: &[f32],
     lm: usize,
     effective_bytes: i32,
     is_transient: bool,
@@ -281,7 +281,14 @@ pub fn dynalloc_analysis(
     if effective_bytes >= 30 + 5 * lm as i32 {
         let mut follower = [0.0f32; NB_EBANDS];
         let mut last = 0usize;
-        let b3 = &band_log_e2[..end];
+        let mut b3v = [0.0f32; NB_EBANDS];
+        b3v.copy_from_slice(&band_log_e2[..end]);
+        if lm == 0 {
+            for i in 0..8 {
+                b3v[i] = maxg(band_log_e2[i], old_band_e[i]);
+            }
+        }
+        let b3 = &b3v[..];
         let f = &mut follower;
         f[0] = b3[0];
         for i in 1..end {
@@ -488,18 +495,21 @@ impl CeltEncoder {
     pub fn encode_packet(&mut self, pcm: &[f32], bitrate: i32) -> Vec<u8> {
         // opus_encode_native: cbr_bytes = (bitrate_to_bits() + 4) / 8, the TOC
         // takes one byte of it.
-        let bits = (bitrate as i64 * 6 / (6 * 48000 / 960)) as i32;
+        let frame = pcm.len() as i64;
+        let bits = (bitrate as i64 * 6 / (6 * 48000 / frame)) as i32;
         let cbr_bytes = ((bits + 4) / 8) as usize;
         let payload = self.encode_frame(pcm, cbr_bytes - 1);
         let mut out = Vec::with_capacity(cbr_bytes);
-        out.push(0xf8); // CELT fullband, 20 ms, mono, one frame
+        out.push((28 + (frame / 120).trailing_zeros() as u8) << 3); // CELT FB, mono, one frame
         out.extend_from_slice(&payload);
         out
     }
 
     /// Encodes one 20 ms mono frame into `nbytes` payload bytes (CBR).
     pub fn encode_frame(&mut self, pcm: &[f32], nbytes: usize) -> Vec<u8> {
-        const LM: usize = 3;
+        let lm: usize = match pcm.len() { 120 => 0, 240 => 1, 480 => 2, 960 => 3, _ => panic!("bad frame size") };
+        #[allow(non_snake_case)]
+        let LM = lm;
         let end = NB_EBANDS;
         let start = 0usize;
         let total_bits = (nbytes * 8) as i32;
@@ -510,13 +520,19 @@ impl CeltEncoder {
         let mut buf = vec![0.0f32; pcm.len()];
         dc_reject_mono(pcm, &mut buf, &mut self.hp_mem);
         let (an, silence) = self.fe.analyze(&buf, LM, dbg);
-        assert!(!silence, "silent frames not supported yet");
         let mut enc = RangeEncoder::new(nbytes);
-        enc.bit_logp(false, 15); // silence flag
-        // Prefilter off (complexity 0): flag 0.
-        enc.bit_logp(false, 1);
+        enc.bit_logp(silence, 15); // silence flag
+        if silence {
+            let t = total_bits - enc.tell();
+            enc.add_nbits_total(t);
+        }
+        // Prefilter off (complexity 0): flag 0 (the C code tests the stale
+        // pre-silence `tell`, i.e. 1).
+        if 1 + 16 <= total_bits {
+            enc.bit_logp(false, 1);
+        }
         let is_transient = false;
-        if enc.tell() + 3 <= total_bits {
+        if LM > 0 && enc.tell() + 3 <= total_bits {
             enc.bit_logp(is_transient, 3);
         }
         let mut band_log_e = an.band_log_e;
@@ -707,6 +723,9 @@ impl CeltEncoder {
         for i in start..end {
             let e = error[i];
             self.energy_error[i] = maxg(-0.5f32, ming(0.5f32, e));
+        }
+        if silence {
+            self.old_band_e = [-28.0; NB_EBANDS];
         }
         // State updates (non-transient frame).
         self.old_log_e2 = self.old_log_e;
