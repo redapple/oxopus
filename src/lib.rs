@@ -1,8 +1,9 @@
-//! A contained, CELT-only Opus decoder.
+//! A contained Opus decoder (CELT, SILK and hybrid; mono or stereo), bit-exact
+//! with plain-C float libopus. Output is always 48 kHz interleaved stereo f32.
 //!
-//! Milestone 1: Ogg demux, Opus packet framing (RFC 6716 §3), range decoder
-//! (§4.1) and the CELT frame prefix: silence, postfilter, transient, intra,
-//! coarse energy symbols, tf_res and spread.
+//! Entry points: [`ogg::parse`] (minimal Ogg demux), [`packet::split`] (RFC 6716
+//! §3 framing) and [`decoder::CeltDecoder::decode_packet`] (the decoder itself,
+//! despite its historical name). Packet loss concealment is not implemented.
 
 pub mod bands;
 pub mod celt;

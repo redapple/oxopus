@@ -17,9 +17,10 @@ Out of scope: packet-loss concealment (PLC/CNG/DTX), multistream.
 - [x] Milestone 2: full scalar CELT decode. **Bit-exact** with libopus built as
       pure C (`-DOPUS_DISABLE_INTRINSICS=ON`, no `FLOAT_APPROX`) on real music
       (64–510 kbps, 2.5–60 ms frames, NB/WB/SWB/FB, mono and stereo, packet
-      codes 0–3) and on 24k random packets. `unsafe` is confined to `bands.rs`
-      (which keeps libopus's buffer aliasing on purpose) and one f32-to-complex
-      slice cast in `mdct.rs`.
+      codes 0–3) and on 24k random packets. The scalar code keeps `unsafe` to `bands.rs`
+      (which keeps libopus's buffer aliasing on purpose), one f32-to-complex
+      slice cast in `mdct.rs` and the CWRS table lookups in `vq.rs`; the
+      AVX2 modules (`fft_avx2.rs`, parts of `silk.rs`) are `unsafe` throughout.
 - [x] Milestone 3: AVX2 (runtime-detected, still bit-exact): 1.3× faster than
       libopus pure C, slightly faster than libopus with the redapple AVX2
       series, ~5% behind FFmpeg's decoder.
@@ -128,6 +129,27 @@ Not implemented: PLC/CNG (frames of 1 byte or less decode to silence where
 libopus conceals), and mode switches *without* a redundancy frame, which
 libopus handles by running PLC (returns `Unsupported`; libopus encoders always
 send redundancy, so this only shows up after packet loss).
+
+### Second machine, Ubuntu FFmpeg 6.1 (2026-12-02)
+
+Core i7-1370P (13th gen), one core. libavcodec 60.31 / FFmpeg 6.1 from the
+distribution (not master), `tools/bench_ffmpeg.c`; libopus is plain C built
+from source with `-DOPUS_DISABLE_INTRINSICS=ON`. celtdec built with fat LTO
+and `codegen-units=1`. Best of 8 (best of 30 for the short streams),
+interleaved runs, range over 3 rounds. The 6 min track is a 60 s music clip
+looped 6x, encoded with `opusenc --comp 10`.
+
+| stream | celtdec | celtdec fast | FFmpeg 6.1 | libopus C |
+|---|---|---|---|---|
+| CELT music 64k, 6 min | 239-258 ms | 218-224 ms | 226-240 ms | 300-312 ms |
+| CELT music 128k, 6 min | 332-341 ms | 319-329 ms | 332-351 ms | 408-420 ms |
+| hybrid stereo FB 20 ms 32k | 11.9-12.5 ms | | 14.2-14.4 ms | 17.4-17.7 ms |
+| SILK mono WB 20 ms 24k | 2.0-2.2 ms | | 3.3-3.4 ms | 2.6-2.8 ms |
+
+Same picture as above: exact mode is within about 5% of FFmpeg on CELT music,
+fast mode is ahead of it, and SILK/hybrid are clearly faster than FFmpeg's
+decoder. All eight `tests/data/*.pkts` streams were also checked byte for
+byte against this plain-C libopus build.
 
 ### CELT vs FFmpeg at low bitrates (2026-12-02)
 

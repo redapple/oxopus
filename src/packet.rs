@@ -55,6 +55,9 @@ impl Toc {
     }
 }
 
+/// Largest legal frame payload (RFC 6716 §3.2.1).
+const MAX_FRAME: usize = 1275;
+
 fn frame_len(d: &[u8], p: &mut usize) -> Result<usize, String> {
     let b0 = *d.get(*p).ok_or("truncated length")? as usize;
     *p += 1;
@@ -63,7 +66,7 @@ fn frame_len(d: &[u8], p: &mut usize) -> Result<usize, String> {
     } else {
         let b1 = *d.get(*p).ok_or("truncated length")? as usize;
         *p += 1;
-        Ok(b1 * 4 + b0)
+        Ok(b1 * 4 + b0) // at most 1275
     }
 }
 
@@ -75,19 +78,30 @@ pub fn split(pkt: &[u8]) -> Result<(Toc, Vec<&[u8]>), String> {
     let toc = Toc::parse(pkt[0]);
     let mut p = 1usize;
     let frames = match pkt[0] & 3 {
-        0 => vec![&pkt[1..]],
+        0 => {
+            if pkt.len() - 1 > MAX_FRAME {
+                return Err("frame longer than 1275 bytes".into());
+            }
+            vec![&pkt[1..]]
+        }
         1 => {
             let rest = &pkt[1..];
             if rest.len() % 2 != 0 {
                 return Err("code 1 with odd length".into());
             }
             let h = rest.len() / 2;
+            if h > MAX_FRAME {
+                return Err("frame longer than 1275 bytes".into());
+            }
             vec![&rest[..h], &rest[h..]]
         }
         2 => {
             let n0 = frame_len(pkt, &mut p)?;
             if p + n0 > pkt.len() {
                 return Err("code 2 overflow".into());
+            }
+            if pkt.len() - p - n0 > MAX_FRAME {
+                return Err("frame longer than 1275 bytes".into());
             }
             vec![&pkt[p..p + n0], &pkt[p + n0..]]
         }
@@ -125,6 +139,9 @@ pub fn split(pkt: &[u8]) -> Result<(Toc, Vec<&[u8]>), String> {
                     return Err("cbr not divisible".into());
                 }
                 lens.resize(count, total / count);
+            }
+            if lens.iter().any(|&l| l > MAX_FRAME) {
+                return Err("frame longer than 1275 bytes".into());
             }
             let mut v = Vec::with_capacity(count);
             for l in lens {

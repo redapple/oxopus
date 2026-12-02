@@ -25,12 +25,17 @@ fn read_packets(data: &[u8]) -> Result<Vec<Vec<u8>>, String> {
         }
         let page_serial = u32::from_le_bytes(data[p + 14..p + 18].try_into().unwrap());
         let nseg = data[p + 26] as usize;
-        let lacing = &data[p + 27..p + 27 + nseg];
+        let lacing = data
+            .get(p + 27..p + 27 + nseg)
+            .ok_or_else(|| format!("truncated segment table at {p}"))?;
         let mut q = p + 27 + nseg;
         let ours = *serial.get_or_insert(page_serial) == page_serial;
         for &l in lacing {
+            let seg = data
+                .get(q..q + l as usize)
+                .ok_or_else(|| format!("truncated page body at {q}"))?;
             if ours {
-                cur.extend_from_slice(&data[q..q + l as usize]);
+                cur.extend_from_slice(seg);
                 if l < 255 {
                     packets.push(std::mem::take(&mut cur));
                 }

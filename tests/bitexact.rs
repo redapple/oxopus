@@ -130,3 +130,18 @@ fn hybrid_stereo_fb_20ms() {
 fn silk_stereo_fec_20ms() {
     check_pkts("silk_stereo_fec20.pkts", 1440000, 0x4825e6d77d24e777);
 }
+
+/// Corrupt or truncated containers and packets must return errors, not panic.
+#[test]
+fn malformed_input_is_rejected() {
+    let data = std::fs::read(format!("{}/tests/data/stereo64.opus", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    for cut in [0, 10, 100, 137, 30000, data.len() - 1] {
+        let _ = ogg::parse(&data[..cut]);
+    }
+    // Implicit-length frames over 1275 bytes (code 0, code 2 second frame).
+    assert!(celtdec::packet::split(&vec![0u8; 1277]).is_err());
+    let mut p = vec![0x02u8, 1];
+    p.resize(2 + 1 + 1276, 0);
+    assert!(celtdec::packet::split(&p).is_err());
+    assert!(celtdec::packet::split(&vec![0u8; 1276]).is_ok());
+}

@@ -43,7 +43,6 @@ pub struct CeltDecoder {
 
 #[derive(Debug)]
 pub enum DecodeError {
-    NotCelt(u8),
     Unsupported(&'static str),
     Packet(String),
     Corrupt,
@@ -95,20 +94,20 @@ impl CeltDecoder {
     }
 
     /// Decodes one Opus packet into interleaved stereo f32 samples appended
-    /// to `out`. Returns the number of samples per channel.
+    /// to `out`. Returns the number of samples per channel. On error nothing
+    /// is appended to `out`, but decoder state may already have advanced.
     pub fn decode_packet(&mut self, pkt: &[u8], out: &mut Vec<f32>) -> Result<usize, DecodeError> {
         let (toc, frames) = packet::split(pkt).map_err(DecodeError::Packet)?;
         let n = toc.frame_size;
         let mut total = 0;
+        let start = out.len();
         for fr in frames {
             let base = out.len();
-            out.reserve(2 * n);
-            // SAFETY: every path of decode_opus_frame writes all 2*n samples
-            // before reading any (CELT accumulates only on top of SILK output),
-            // and the length is only extended on success.
-            let spare = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().add(base), 2 * n) };
-            self.decode_opus_frame(fr, &toc, spare)?;
-            unsafe { out.set_len(base + 2 * n) };
+            out.resize(base + 2 * n, 0.0);
+            if let Err(e) = self.decode_opus_frame(fr, &toc, &mut out[base..]) {
+                out.truncate(start);
+                return Err(e);
+            }
             total += n;
         }
         Ok(total)

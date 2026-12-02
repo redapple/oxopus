@@ -2,8 +2,14 @@
 name = "celtdec"
 version = "0.1.0"
 edition = "2021"
-description = "Contained CELT-only Opus decoder (exercise)"
+description = "Contained Opus decoder (CELT, SILK, hybrid), bit-exact with libopus"
 license = "BSD-3-Clause"
 
 [profile.release]
+lto = "fat"
+codegen-units = 1
+
+# Release plus symbols, for perf / callgrind: cargo build --profile profiling
+[profile.profiling]
+inherits = "release"
 debug = true
