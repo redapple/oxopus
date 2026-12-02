@@ -139,17 +139,14 @@ impl CeltDecoder {
 
         // SILK
         if mode != Mode::Celt {
-            if c == 2 {
-                return Err(DecodeError::Unsupported("stereo SILK"));
-            }
             let mut silk = self.silk.take().unwrap_or_else(|| Box::new(SilkDecoder::new()));
             if prev == Some(Mode::Celt) {
-                *silk = SilkDecoder::new();
+                silk.reset();
             }
             let fs_khz = if mode == Mode::Hybrid { 16 } else { [8, 12, 16][(toc.config >> 2) as usize] };
             let mut buf = std::mem::take(&mut self.silk_buf);
             buf.clear();
-            let r = silk.decode_with(&mut dec, fs_khz, (frame_size / 48).max(10), &mut buf);
+            let r = silk.decode_with(&mut dec, fs_khz, (frame_size / 48).max(10), c, &mut buf);
             self.silk = Some(silk);
             if let Err(e) = r {
                 self.silk_buf = buf;

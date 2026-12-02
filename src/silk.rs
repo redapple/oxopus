@@ -26,6 +26,7 @@ const TYPE_NO_VOICE_ACTIVITY: i8 = 0;
 const TYPE_VOICED: i8 = 2;
 
 const CODE_INDEPENDENTLY: i32 = 0;
+const CODE_INDEPENDENTLY_NO_LTP_SCALING: i32 = 1;
 const CODE_CONDITIONALLY: i32 = 2;
 
 // SILK_FIX_CONST values computed by libopus' macros (see tools/).
@@ -505,6 +506,7 @@ fn fir8(b: &[i16; 8], c: &[i16; 8]) -> i32 {
 
 const RESAMPLER_ORDER_FIR_12: usize = 8;
 
+#[derive(Clone)]
 struct Resampler {
     /// Polyphase FIR taps per table index, ordered to match 8 consecutive
     /// input samples: [f0[0..4], f1[3..0]] with f1 = row 11 - index.
@@ -669,12 +671,6 @@ struct Ctrl {
 }
 
 /// A CELT redundancy frame found after the SILK payload: `data[offset..]`.
-#[derive(Debug, Clone, Copy)]
-pub struct Redundancy {
-    pub celt_to_silk: bool,
-    pub offset: usize,
-}
-
 #[derive(Debug)]
 pub enum SilkError {
     /// Stereo, hybrid or other unsupported stream feature.
@@ -682,7 +678,8 @@ pub enum SilkError {
     Corrupt,
 }
 
-pub struct SilkDecoder {
+/// Per-channel SILK state (`silk_decoder_state`).
+struct ChannelState {
     // reset state
     prev_gain_q16: i32,
     exc_q14: [i32; MAX_FRAME_LENGTH],
@@ -711,19 +708,17 @@ pub struct SilkDecoder {
     // scratch for LTP
     s_ltp: [i16; MAX_FRAME_LENGTH],
     s_ltp_q15: [i32; 2 * MAX_FRAME_LENGTH],
-    // 2-sample buffer carried between frames (stereo-prediction alignment)
-    s_mid: [i16; 2],
 }
 
-impl Default for SilkDecoder {
+impl Default for ChannelState {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl SilkDecoder {
+impl ChannelState {
     pub fn new() -> Self {
-        SilkDecoder {
+        ChannelState {
             prev_gain_q16: 65536,
             exc_q14: [0; MAX_FRAME_LENGTH],
             slpc_q14_buf: [0; MAX_LPC_ORDER],
@@ -750,13 +745,7 @@ impl SilkDecoder {
             prev_signal_type: 0,
             s_ltp: [0; MAX_FRAME_LENGTH],
             s_ltp_q15: [0; 2 * MAX_FRAME_LENGTH],
-            s_mid: [0; 2],
         }
-    }
-
-    /// silk_ResetDecoder (also used by silk_InitDecoder).
-    pub fn reset(&mut self) {
-        *self = Self::new();
     }
 
     fn cb(&self) -> &'static NlsfCb {
@@ -1042,7 +1031,7 @@ fn lpc_synth<const ORDER: usize>(
     }
 }
 
-impl SilkDecoder {
+impl ChannelState {
     /// silk_decode_parameters
     fn decode_parameters(&mut self, ctrl: &mut Ctrl, cond_coding: i32) {
         let nb = self.nb_subfr;
@@ -1154,7 +1143,7 @@ impl SilkDecoder {
         s_lpc[..MAX_LPC_ORDER].copy_from_slice(&self.slpc_q14_buf);
         let mut res_q14 = [0i32; MAX_SUB_FRAME_LENGTH];
         let mut s_ltp_buf_idx = ltp_mem;
-        let mut lag = 0usize;
+        let mut lag;
 
         for k in 0..self.nb_subfr {
             let a_q12: [i16; MAX_LPC_ORDER] = ctrl.pred_coef_q12[k >> 1];
@@ -1263,68 +1252,106 @@ impl SilkDecoder {
         self.lag_prev = ctrl.pitch_l[self.nb_subfr - 1];
     }
 
-    /// Decodes one Opus frame (SILK-only, mono). `fs_khz` is the internal rate
-    /// (8, 12 or 16), `payload_ms` the frame duration (10, 20, 40 or 60).
-    /// Appends `payload_ms * 48` stereo-interleaved samples (mono duplicated).
-    /// Decodes all SILK frames of one Opus frame from a shared range decoder
-    /// (hybrid and SILK-only), appending interleaved stereo 48 kHz samples.
+}
+
+/// silk_stereo_decode_pred: two mid->side predictors in Q13.
+fn stereo_decode_pred(rd: &mut RangeDecoder, pred_q13: &mut [i32; 2]) {
+    let n = rd.icdf(&STEREO_PRED_JOINT_ICDF, 8) as i32;
+    let mut ix = [[0i32; 3]; 2];
+    ix[0][2] = n / 5;
+    ix[1][2] = n - 5 * ix[0][2];
+    for row in ix.iter_mut() {
+        row[0] = rd.icdf(&UNIFORM3_ICDF, 8) as i32;
+        row[1] = rd.icdf(&UNIFORM5_ICDF, 8) as i32;
+    }
+    for n in 0..2 {
+        ix[n][0] += 3 * ix[n][2];
+        let low = STEREO_PRED_QUANT_Q13[ix[n][0] as usize] as i32;
+        let step = smulwb(STEREO_PRED_QUANT_Q13[ix[n][0] as usize + 1] as i32 - low, 6554);
+        pred_q13[n] = low + smulbb(step, 2 * ix[n][1] + 1);
+    }
+    pred_q13[0] -= pred_q13[1];
+}
+
+/// silk_stereo_dec_state plus channel bookkeeping of `silk_decoder`.
+pub struct SilkDecoder {
+    ch: [ChannelState; 2],
+    n_channels_api: usize,
+    n_channels_internal: usize,
+    pred_prev_q13: [i32; 2],
+    s_mid: [i16; 2],
+    s_side: [i16; 2],
+    prev_decode_only_middle: bool,
+}
+
+impl Default for SilkDecoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SilkDecoder {
+    pub fn new() -> Self {
+        SilkDecoder {
+            ch: [ChannelState::new(), ChannelState::new()],
+            n_channels_api: 0,
+            n_channels_internal: 0,
+            pred_prev_q13: [0; 2],
+            s_mid: [0; 2],
+            s_side: [0; 2],
+            prev_decode_only_middle: false,
+        }
+    }
+
+    /// silk_ResetDecoder: channel and stereo state; channel counts are kept.
+    pub fn reset(&mut self) {
+        self.ch = [ChannelState::new(), ChannelState::new()];
+        self.pred_prev_q13 = [0; 2];
+        self.s_mid = [0; 2];
+        self.s_side = [0; 2];
+        self.prev_decode_only_middle = false;
+    }
+
+    /// Decodes all SILK frames of one Opus frame (`channels` = stream
+    /// channels) from a shared range decoder, appending interleaved stereo
+    /// 48 kHz samples to `out`.
     pub fn decode_with(
         &mut self,
         rd: &mut RangeDecoder,
         fs_khz: usize,
         payload_ms: usize,
+        channels: usize,
         out: &mut Vec<f32>,
     ) -> Result<(), SilkError> {
         let total = payload_ms * 48;
         let mut decoded = 0usize;
         while decoded < total {
-            decoded += self.decode_internal_frame(rd, fs_khz, payload_ms, decoded == 0, out)?;
+            decoded += self.decode_call(rd, fs_khz, payload_ms, channels, decoded == 0, out)?;
         }
         Ok(())
     }
 
-    pub fn decode_frame_payload(
-        &mut self,
-        data: &[u8],
-        fs_khz: usize,
-        payload_ms: usize,
-        out: &mut Vec<f32>,
-    ) -> Result<Option<Redundancy>, SilkError> {
-        let mut rd = RangeDecoder::new(data);
-        let total = payload_ms * 48;
-        let mut decoded = 0usize;
-        while decoded < total {
-            decoded += self.decode_internal_frame(&mut rd, fs_khz, payload_ms, decoded == 0, out)?;
-        }
-        // Optional 5 ms CELT redundancy frame, appended after the SILK data
-        // (encoders add one on both sides of a SILK bandwidth switch).
-        let len = data.len() as i32;
-        let mut red = None;
-        if rd.tell() + 17 <= 8 * len {
-            let celt_to_silk = rd.bit_logp(1);
-            let red_bytes = len - ((rd.tell() + 7) >> 3);
-            // libopus drops the redundancy if the sizes are inconsistent.
-            if (len - red_bytes) * 8 >= rd.tell() {
-                red = Some(Redundancy { celt_to_silk, offset: (len - red_bytes) as usize });
-            }
-        }
-        Ok(red)
-    }
-
-    /// One call of silk_Decode (mono): decodes one 10 or 20 ms SILK frame and
-    /// returns the number of 48 kHz samples produced.
-    fn decode_internal_frame(
+    /// One call of silk_Decode (normal decoding, stereo API): one 10 or 20 ms
+    /// frame per channel. Returns the number of 48 kHz samples produced.
+    fn decode_call(
         &mut self,
         rd: &mut RangeDecoder,
         fs_khz: usize,
         payload_ms: usize,
-        first: bool,
+        nch: usize,
+        new_packet: bool,
         out: &mut Vec<f32>,
     ) -> Result<usize, SilkError> {
-        if first {
-            self.n_frames_decoded = 0;
+        if new_packet {
+            for n in 0..nch {
+                self.ch[n].n_frames_decoded = 0;
+            }
         }
-        if self.n_frames_decoded == 0 {
+        if nch > self.n_channels_internal {
+            self.ch[1] = ChannelState::new();
+        }
+        let stereo_to_mono = nch == 1 && self.n_channels_internal == 2 && fs_khz == self.ch[0].fs_khz;
+        if self.ch[0].n_frames_decoded == 0 {
             let (nfpp, nb_subfr) = match payload_ms {
                 10 => (1, 2),
                 20 => (1, 4),
@@ -1332,65 +1359,174 @@ impl SilkDecoder {
                 60 => (3, 4),
                 _ => return Err(SilkError::Corrupt),
             };
-            self.n_frames_per_packet = nfpp;
-            self.nb_subfr = nb_subfr;
-            self.set_fs(fs_khz);
-
-            for i in 0..nfpp {
-                self.vad_flags[i] = rd.bit_logp(1);
+            for n in 0..nch {
+                self.ch[n].n_frames_per_packet = nfpp;
+                self.ch[n].nb_subfr = nb_subfr;
+                self.ch[n].set_fs(fs_khz);
             }
-            self.lbrr_flag = rd.bit_logp(1);
-            self.lbrr_flags = [false; 3];
-            if self.lbrr_flag {
-                if nfpp == 1 {
-                    self.lbrr_flags[0] = true;
-                } else {
-                    let tab: &[u8] = if nfpp == 2 { &LBRR_FLAGS_2_ICDF } else { &LBRR_FLAGS_3_ICDF };
-                    let sym = rd.icdf(tab, 8) as u32 + 1;
-                    for i in 0..nfpp {
-                        self.lbrr_flags[i] = (sym >> i) & 1 != 0;
+        }
+        if nch == 2 && (self.n_channels_api == 1 || self.n_channels_internal == 1) {
+            self.pred_prev_q13 = [0; 2];
+            self.s_side = [0; 2];
+            self.ch[1].resampler = self.ch[0].resampler.clone();
+        }
+        self.n_channels_api = 2;
+        self.n_channels_internal = nch;
+
+        let mut ms_pred = [0i32; 2];
+        let mut decode_only_middle = false;
+        if self.ch[0].n_frames_decoded == 0 {
+            for n in 0..nch {
+                let c = &mut self.ch[n];
+                for i in 0..c.n_frames_per_packet {
+                    c.vad_flags[i] = rd.bit_logp(1);
+                }
+                c.lbrr_flag = rd.bit_logp(1);
+            }
+            for n in 0..nch {
+                let c = &mut self.ch[n];
+                c.lbrr_flags = [false; 3];
+                if c.lbrr_flag {
+                    let nfpp = c.n_frames_per_packet;
+                    if nfpp == 1 {
+                        c.lbrr_flags[0] = true;
+                    } else {
+                        let tab: &[u8] = if nfpp == 2 { &LBRR_FLAGS_2_ICDF } else { &LBRR_FLAGS_3_ICDF };
+                        let sym = rd.icdf(tab, 8) as u32 + 1;
+                        for i in 0..nfpp {
+                            c.lbrr_flags[i] = (sym >> i) & 1 != 0;
+                        }
                     }
                 }
             }
             // Regular decoding: parse and discard all LBRR data.
-            for i in 0..nfpp {
-                if self.lbrr_flags[i] {
+            for i in 0..self.ch[0].n_frames_per_packet {
+                for n in 0..nch {
+                    if !self.ch[n].lbrr_flags[i] {
+                        continue;
+                    }
+                    if nch == 2 && n == 0 {
+                        stereo_decode_pred(rd, &mut ms_pred);
+                        if !self.ch[1].lbrr_flags[i] {
+                            decode_only_middle = rd.icdf(&STEREO_ONLY_CODE_MID_ICDF, 8) != 0;
+                        }
+                    }
+                    let c = &mut self.ch[n];
+                    let cond = if i > 0 && c.lbrr_flags[i - 1] { CODE_CONDITIONALLY } else { CODE_INDEPENDENTLY };
                     let mut pulses = [0i16; MAX_FRAME_LENGTH + SHELL_CODEC_FRAME_LENGTH];
-                    let cond = if i > 0 && self.lbrr_flags[i - 1] { CODE_CONDITIONALLY } else { CODE_INDEPENDENTLY };
-                    self.decode_indices(rd, i, true, cond);
+                    c.decode_indices(rd, i, true, cond);
                     decode_pulses(
                         rd,
                         &mut pulses,
-                        self.indices.signal_type as usize,
-                        self.indices.quant_offset_type as usize,
-                        self.frame_length,
+                        c.indices.signal_type as usize,
+                        c.indices.quant_offset_type as usize,
+                        c.frame_length,
                     );
                 }
             }
         }
 
-        let cond = if self.n_frames_decoded == 0 { CODE_INDEPENDENTLY } else { CODE_CONDITIONALLY };
-        let n = self.frame_length;
-        let mut tmp = [0i16; MAX_FRAME_LENGTH + 2];
-        self.decode_frame(rd, &mut tmp[2..2 + n], cond);
-        self.n_frames_decoded += 1;
-
-        // One-sample delay line shared with the stereo path (sMid buffering).
-        tmp[0] = self.s_mid[0];
-        tmp[1] = self.s_mid[1];
-        self.s_mid = [tmp[n], tmp[n + 1]];
-
-        let n_out = n * 48 / fs_khz;
-        let mut pcm = [0i16; 960];
-        let rs = self.resampler.as_mut().unwrap();
-        let produced = rs.process(&mut pcm[..n_out], &tmp[1..1 + n]);
-        debug_assert_eq!(produced, n_out);
-        const S: f32 = 1.0 / 32768.0;
-        for &s in &pcm[..n_out] {
-            let v = s as f32 * S;
-            out.push(v);
-            out.push(v);
+        if nch == 2 {
+            stereo_decode_pred(rd, &mut ms_pred);
+            let fi = self.ch[0].n_frames_decoded;
+            decode_only_middle = if !self.ch[1].vad_flags[fi] {
+                rd.icdf(&STEREO_ONLY_CODE_MID_ICDF, 8) != 0
+            } else {
+                false
+            };
         }
+        if nch == 2 && !decode_only_middle && self.prev_decode_only_middle {
+            let c = &mut self.ch[1];
+            c.out_buf = [0; MAX_FRAME_LENGTH + 2 * MAX_SUB_FRAME_LENGTH];
+            c.slpc_q14_buf = [0; MAX_LPC_ORDER];
+            c.lag_prev = 100;
+            c.last_gain_index = 10;
+            c.prev_signal_type = TYPE_NO_VOICE_ACTIVITY;
+            c.first_frame_after_reset = true;
+        }
+
+        let n = self.ch[0].frame_length;
+        let mut tmp = [[0i16; MAX_FRAME_LENGTH + 2]; 2];
+        for c in 0..nch {
+            if c == 0 || !decode_only_middle {
+                let fi = self.ch[0].n_frames_decoded as i32 - c as i32;
+                let cond = if fi <= 0 {
+                    CODE_INDEPENDENTLY
+                } else if c > 0 && self.prev_decode_only_middle {
+                    CODE_INDEPENDENTLY_NO_LTP_SCALING
+                } else {
+                    CODE_CONDITIONALLY
+                };
+                self.ch[c].decode_frame(rd, &mut tmp[c][2..2 + n], cond);
+            }
+            self.ch[c].n_frames_decoded += 1;
+        }
+
+        let fs = self.ch[0].fs_khz;
+        if nch == 2 {
+            let [t0, t1] = &mut tmp;
+            self.ms_to_lr(t0, t1, &ms_pred, fs, n);
+        } else {
+            tmp[0][0] = self.s_mid[0];
+            tmp[0][1] = self.s_mid[1];
+            self.s_mid = [tmp[0][n], tmp[0][n + 1]];
+        }
+
+        let n_out = n * 48 / fs;
+        let mut pcm = [[0i16; 960]; 2];
+        for c in 0..nch {
+            let rs = self.ch[c].resampler.as_mut().unwrap();
+            rs.process(&mut pcm[c][..n_out], &tmp[c][1..1 + n]);
+        }
+        if nch == 1 {
+            if stereo_to_mono {
+                let rs = self.ch[1].resampler.as_mut().unwrap();
+                rs.process(&mut pcm[1][..n_out], &tmp[0][1..1 + n]);
+            } else {
+                pcm[1] = pcm[0];
+            }
+        }
+        const S: f32 = 1.0 / 32768.0;
+        out.reserve(2 * n_out);
+        for i in 0..n_out {
+            out.push(pcm[0][i] as f32 * S);
+            out.push(pcm[1][i] as f32 * S);
+        }
+        self.prev_decode_only_middle = decode_only_middle;
         Ok(n_out)
+    }
+
+    /// silk_stereo_MS_to_LR on the two delay-buffered channel signals.
+    fn ms_to_lr(&mut self, x1: &mut [i16], x2: &mut [i16], pred_q13: &[i32; 2], fs_khz: usize, n: usize) {
+        x1[..2].copy_from_slice(&self.s_mid);
+        x2[..2].copy_from_slice(&self.s_side);
+        self.s_mid = [x1[n], x1[n + 1]];
+        self.s_side = [x2[n], x2[n + 1]];
+        let mut pred0 = self.pred_prev_q13[0];
+        let mut pred1 = self.pred_prev_q13[1];
+        let interp = 8 * fs_khz;
+        let denom_q16 = (1i32 << 16) / interp as i32;
+        let delta0 = rshift_round(smulbb(pred_q13[0] - pred0, denom_q16), 16);
+        let delta1 = rshift_round(smulbb(pred_q13[1] - pred1, denom_q16), 16);
+        for i in 0..n {
+            if i < interp {
+                pred0 += delta0;
+                pred1 += delta1;
+            } else if i == interp {
+                pred0 = pred_q13[0];
+                pred1 = pred_q13[1];
+            }
+            let mut sum = ((x1[i] as i32 + x1[i + 2] as i32) + ((x1[i + 1] as i32) << 1)) << 9;
+            sum = smlawb((x2[i + 1] as i32) << 8, sum, pred0);
+            sum = smlawb(sum, (x1[i + 1] as i32) << 11, pred1);
+            x2[i + 1] = sat16(rshift_round(sum, 8)) as i16;
+        }
+        self.pred_prev_q13 = *pred_q13;
+        for i in 0..n {
+            let a = x1[i + 1] as i32;
+            let b = x2[i + 1] as i32;
+            x1[i + 1] = sat16(a + b) as i16;
+            x2[i + 1] = sat16(a - b) as i16;
+        }
     }
 }

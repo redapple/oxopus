@@ -118,3 +118,15 @@ fn hybrid_mono_fb_20ms() {
 fn hybrid_mono_swb_10ms() {
     check_pkts("hyb_mono_swb10.pkts", 960000, 0x870d113e7422c19d);
 }
+
+/// Hybrid, stereo FB, 20 ms, 48 kbps radio (stereo SILK + stereo CELT).
+#[test]
+fn hybrid_stereo_fb_20ms() {
+    check_pkts("hyb_stereo_fb20.pkts", 960000, 0x146391e085ca9fff);
+}
+
+/// SILK-only stereo WB 20 ms with in-band FEC (LBRR) and mid-only frames.
+#[test]
+fn silk_stereo_fec_20ms() {
+    check_pkts("silk_stereo_fec20.pkts", 1440000, 0x4825e6d77d24e777);
+}
