@@ -14,13 +14,15 @@ fn ilog(x: u32) -> i32 {
     32 - x.leading_zeros() as i32
 }
 
+#[derive(Default)]
 pub struct EncSnapshot {
     st: RangeEncoder,
     start: usize,
-    bytes: Vec<u8>,
+    front: Vec<u8>,
+    end: Vec<u8>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct RangeEncoder {
     buf: Vec<u8>,
     storage: usize,
@@ -55,33 +57,40 @@ impl RangeEncoder {
         }
     }
 
-    /// Snapshot for the theta RDO (`ec_save = *ec` plus the bytes that the
-    /// trial encoding may overwrite).
-    pub fn snapshot(&self) -> EncSnapshot {
-        self.snapshot_from(self.offs)
+    /// Saves the scalar state (`ec_save = *ec`); no bytes. Restoring it leaves
+    /// the buffer as the trial encoding left it, like libopus does.
+    pub fn save_state(&self, snap: &mut EncSnapshot) {
+        snap.st = self.clone_scalars();
+        snap.start = self.offs;
+        snap.front.clear();
+        snap.end.clear();
     }
 
-    /// Like [`Self::snapshot`] but saves the bytes from `start` (the offset
-    /// of an earlier snapshot): libopus saves the second trial's bytes from
-    /// the offset of the state before the first trial.
-    pub fn snapshot_from(&self, start: usize) -> EncSnapshot {
-        EncSnapshot {
-            st: self.clone_scalars(),
-            start,
-            bytes: self.buf[start..self.storage].to_vec(),
-        }
+    /// Saves the scalar state and the bytes written since offset `start`
+    /// (the offset of the state before the first trial): the front bytes
+    /// `start..offs` and the end bytes. Everything in between is cleared by
+    /// [`Self::done`], so it cannot reach the output.
+    pub fn save_bytes_from(&self, snap: &mut EncSnapshot, start: usize) {
+        snap.st = self.clone_scalars();
+        snap.start = start;
+        snap.front.clear();
+        snap.front.extend_from_slice(&self.buf[start..self.offs]);
+        snap.end.clear();
+        snap.end.extend_from_slice(&self.buf[self.storage - self.end_offs..self.storage]);
     }
 
-    /// Offset at which a [`Self::snapshot`] saved its bytes.
-    pub fn snapshot_start(s: &EncSnapshot) -> usize {
-        s.start
-    }
-
-    /// Restores a [`Self::snapshot`] taken on this encoder.
+    /// Restores a saved state (and bytes, if any).
     pub fn restore(&mut self, s: &EncSnapshot) {
         let buf = std::mem::take(&mut self.buf);
         *self = RangeEncoder { buf, ..s.st.clone_scalars() };
-        self.buf[s.start..s.start + s.bytes.len()].copy_from_slice(&s.bytes);
+        self.buf[s.start..s.start + s.front.len()].copy_from_slice(&s.front);
+        let st = self.storage;
+        self.buf[st - s.end.len()..st].copy_from_slice(&s.end);
+    }
+
+    /// Offset at which a saved state was taken.
+    pub fn snapshot_start(s: &EncSnapshot) -> usize {
+        s.start
     }
 
     fn clone_scalars(&self) -> RangeEncoder {

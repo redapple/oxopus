@@ -8,7 +8,7 @@
 use crate::bands::{compute_qn, deinterleave_hadamard, haar1, interleave_hadamard};
 use crate::mathops::{bitexact_cos, bitexact_log2tan, celt_lcg_rand, celt_rsqrt, celt_sqrt};
 use crate::modes::LOGN;
-use crate::range_enc::RangeEncoder;
+use crate::range_enc::{EncSnapshot, RangeEncoder};
 use crate::rate::{bits2pulses, get_pulses, max_cache_bits, pulses2bits};
 use crate::tables::*;
 use crate::vq::{exp_rotation, pvq_u, pvq_v, renormalise_vector};
@@ -95,10 +95,8 @@ fn stereo_split(x: &mut [f32], y: &mut [f32]) {
 }
 
 /// `op_pvq_search_c` (float build). `x` is destroyed (abs / replaced).
-fn op_pvq_search(x: &mut [f32], iy: &mut [i32], k: i32) -> f32 {
+fn op_pvq_search(x: &mut [f32], iy: &mut [i32], k: i32, y: &mut [f32; 176], signx: &mut [bool; 176]) -> f32 {
     let n = x.len();
-    let mut y = [0.0f32; 176];
-    let mut signx = [false; 176];
     for j in 0..n {
         signx[j] = x[j] < 0.0;
         x[j] = x[j].abs();
@@ -206,11 +204,21 @@ fn extract_collapse_mask(iy: &[i32], b: usize) -> u32 {
 }
 
 /// `alg_quant`; with `resynth` the quantised band is written back to `x`.
-fn alg_quant(x: &mut [f32], k: i32, spread: usize, b: usize, enc: &mut RangeEncoder, gain: f32, resynth: bool) -> u32 {
+#[allow(clippy::too_many_arguments)]
+fn alg_quant(
+    x: &mut [f32],
+    k: i32,
+    spread: usize,
+    b: usize,
+    enc: &mut RangeEncoder,
+    gain: f32,
+    resynth: bool,
+    pvq: &mut PvqScratch,
+) -> u32 {
     let n = x.len();
-    let mut iy = [0i32; 176];
+    let iy = &mut pvq.iy;
     exp_rotation(x, n, 1, b, k as usize, spread, false);
-    let yy = op_pvq_search(x, &mut iy[..n], k);
+    let yy = op_pvq_search(x, &mut iy[..n], k, &mut pvq.y, &mut pvq.signx);
     let cm = extract_collapse_mask(&iy[..n], b);
     encode_pulses(&iy[..n], n, k as usize, enc);
     if resynth {
@@ -223,8 +231,16 @@ fn alg_quant(x: &mut [f32], k: i32, spread: usize, b: usize, enc: &mut RangeEnco
     cm
 }
 
+/// Per-frame scratch that is fully rewritten before each use (no re-zeroing).
+struct PvqScratch {
+    iy: [i32; 176],
+    y: [f32; 176],
+    signx: [bool; 176],
+}
+
 struct Ctx<'a> {
     enc: &'a mut RangeEncoder,
+    pvq: PvqScratch,
     band_e: &'a [f32],
     intensity: i32,
     i: usize,
@@ -235,6 +251,8 @@ struct Ctx<'a> {
     seed: u32,
     resynth: bool,
     theta_round: i32,
+    /// Set when the stereo angle was coded with a rounding direction (qn != 1).
+    theta_rounded: bool,
     tmp: [f32; 176],
 }
 
@@ -314,6 +332,7 @@ fn compute_theta(
                 }
             }
         } else {
+            ctx.theta_rounded = true;
             // Bias the quantisation towards itheta = 0 and itheta = 16384.
             let bias = if itheta > 8192 { 32767 / qn } else { -32767 / qn };
             let down = (qn - 1).min(0.max((itheta * qn + bias) >> 14));
@@ -457,7 +476,7 @@ fn quant_partition(
         cm = 0;
         if q != 0 {
             let k = get_pulses(q);
-            cm = alg_quant(&mut x[..n as usize], k, ctx.spread, bb as usize, ctx.enc, gain, ctx.resynth);
+            cm = alg_quant(&mut x[..n as usize], k, ctx.spread, bb as usize, ctx.enc, gain, ctx.resynth, &mut ctx.pvq);
         } else if ctx.resynth {
             // No pulse: fill the band anyway.
             let nu = n as usize;
@@ -519,7 +538,7 @@ fn quant_band(
     lm: i32,
     lowband_out: Option<&mut [f32]>,
     gain: f32,
-    use_scratch: bool,
+    scratch: Option<&mut [f32; 176]>,
     mut fill: i32,
 ) -> u32 {
     const BIT_INTERLEAVE: [i32; 16] = [0, 1, 1, 1, 2, 3, 3, 3, 2, 3, 3, 3, 2, 3, 3, 3];
@@ -540,19 +559,23 @@ fn quant_band(
     }
     // The folding source is only modified (in a scratch copy) when it is
     // recombined, split in time or deinterleaved.
-    let mut scratch = [0.0f32; 176];
+    let mut scratch = scratch;
     let mut copied = false;
-    if let Some(lb) = lowband {
-        if use_scratch && (recombine != 0 || ((n_b & 1) == 0 && tf_change < 0) || b0 > 1) {
-            scratch[..n as usize].copy_from_slice(&lb[..n as usize]);
+    if let (Some(lb), Some(sc)) = (lowband, scratch.as_deref_mut()) {
+        if recombine != 0 || ((n_b & 1) == 0 && tf_change < 0) || b0 > 1 {
+            sc[..n as usize].copy_from_slice(&lb[..n as usize]);
             copied = true;
         }
     }
+    let scp: *mut f32 = match scratch.as_deref_mut() {
+        Some(sc) if copied => sc.as_mut_ptr(),
+        _ => std::ptr::null_mut(),
+    };
     let xp = x.as_mut_ptr();
     for k in 0..recombine {
         unsafe { haar1(xp, n0 >> k, 1 << k) };
         if copied {
-            unsafe { haar1(scratch.as_mut_ptr(), n >> k, 1 << k) };
+            unsafe { haar1(scp, n >> k, 1 << k) };
         }
         fill = BIT_INTERLEAVE[(fill & 0xF) as usize] | BIT_INTERLEAVE[(fill >> 4) as usize] << 2;
     }
@@ -561,7 +584,7 @@ fn quant_band(
     while (n_b & 1) == 0 && tf_change < 0 {
         unsafe { haar1(xp, n_b, bb) };
         if copied {
-            unsafe { haar1(scratch.as_mut_ptr(), n_b, bb) };
+            unsafe { haar1(scp, n_b, bb) };
         }
         fill |= fill << bb;
         bb <<= 1;
@@ -572,15 +595,15 @@ fn quant_band(
     b0 = bb;
     let n_b0 = n_b;
     if b0 > 1 {
-        let mut tmp = ctx.tmp;
+        let tmp = &mut ctx.tmp;
         unsafe {
-            deinterleave_hadamard(&mut tmp, xp, (n_b >> recombine) as usize, (b0 << recombine) as usize, long_blocks)
+            deinterleave_hadamard(tmp, xp, (n_b >> recombine) as usize, (b0 << recombine) as usize, long_blocks)
         };
         if copied {
             unsafe {
                 deinterleave_hadamard(
-                    &mut tmp,
-                    scratch.as_mut_ptr(),
+                    tmp,
+                    scp,
                     (n_b >> recombine) as usize,
                     (b0 << recombine) as usize,
                     long_blocks,
@@ -588,13 +611,16 @@ fn quant_band(
             };
         }
     }
-    let lb: Option<&[f32]> = if copied { Some(&scratch[..n as usize]) } else { lowband };
+    let lb: Option<&[f32]> = match scratch {
+        Some(sc) if copied => Some(&sc[..n as usize]),
+        _ => lowband,
+    };
     let mut cm = quant_partition(ctx, x, n, b, bb, lb, lm, gain, fill);
     if ctx.resynth {
         if b0 > 1 {
-            let mut tmp = ctx.tmp;
+            let tmp = &mut ctx.tmp;
             unsafe {
-                interleave_hadamard(&mut tmp, xp, (n_b >> recombine) as usize, (b0 << recombine) as usize, long_blocks)
+                interleave_hadamard(tmp, xp, (n_b >> recombine) as usize, (b0 << recombine) as usize, long_blocks)
             };
         }
         n_b = n_b0;
@@ -660,7 +686,7 @@ fn quant_band_stereo(
     lowband: Option<&[f32]>,
     lm: i32,
     lowband_out: Option<&mut [f32]>,
-    use_scratch: bool,
+    scratch: Option<&mut [f32; 176]>,
     mut fill: i32,
 ) -> u32 {
     let i = ctx.i;
@@ -698,7 +724,7 @@ fn quant_band_stereo(
             sign = sg as i32;
         }
         sign = 1 - 2 * sign;
-        cm = quant_band(ctx, x2, n, mbits, bb, lowband, lm, lowband_out, 1.0, use_scratch, orig_fill);
+        cm = quant_band(ctx, x2, n, mbits, bb, lowband, lm, lowband_out, 1.0, scratch, orig_fill);
         if ctx.resynth {
             y2[0] = (-sign) as f32 * x2[1];
             y2[1] = sign as f32 * x2[0];
@@ -719,19 +745,19 @@ fn quant_band_stereo(
         ctx.remaining_bits -= qalloc;
         let mut rebalance = ctx.remaining_bits;
         if mbits >= sbits {
-            cm = quant_band(ctx, x, n, mbits, bb, lowband, lm, lowband_out, 1.0, use_scratch, fill);
+            cm = quant_band(ctx, x, n, mbits, bb, lowband, lm, lowband_out, 1.0, scratch, fill);
             rebalance = mbits - (rebalance - ctx.remaining_bits);
             if rebalance > 3 << BITRES && itheta != 0 {
                 sbits += rebalance - (3 << BITRES);
             }
-            cm |= quant_band(ctx, y, n, sbits, bb, None, lm, None, side, false, fill >> bb);
+            cm |= quant_band(ctx, y, n, sbits, bb, None, lm, None, side, None, fill >> bb);
         } else {
-            cm = quant_band(ctx, y, n, sbits, bb, None, lm, None, side, false, fill >> bb);
+            cm = quant_band(ctx, y, n, sbits, bb, None, lm, None, side, None, fill >> bb);
             rebalance = sbits - (rebalance - ctx.remaining_bits);
             if rebalance > 3 << BITRES && itheta != 16384 {
                 mbits += rebalance - (3 << BITRES);
             }
-            cm |= quant_band(ctx, x, n, mbits, bb, lowband, lm, lowband_out, 1.0, use_scratch, fill);
+            cm |= quant_band(ctx, x, n, mbits, bb, lowband, lm, lowband_out, 1.0, scratch, fill);
         }
     }
     if ctx.resynth {
@@ -799,6 +825,7 @@ pub fn quant_all_bands(
     let mut update_lowband = true;
     let mut ctx = Ctx {
         enc,
+        pvq: PvqScratch { iy: [0; 176], y: [0.0; 176], signx: [false; 176] },
         band_e,
         intensity,
         i: 0,
@@ -809,8 +836,11 @@ pub fn quant_all_bands(
         seed: *seed,
         resynth,
         theta_round: 0,
+        theta_rounded: false,
         tmp: [0.0; 176],
     };
+    let mut lb_scratch = [0.0f32; 176];
+    let (mut ec_save, mut ec_save2) = (EncSnapshot::default(), EncSnapshot::default());
     let (mut x_save, mut y_save, mut x_save2, mut y_save2, mut norm_save2) =
         ([0.0f32; 176], [0.0f32; 176], [0.0f32; 176], [0.0f32; 176], [0.0f32; 176]);
     for i in start..end {
@@ -880,8 +910,8 @@ pub fn quant_all_bands(
             let (xl, xr) = x.split_at_mut(n0);
             let (xb, yb) = (&mut xl[lo..hi], &mut xr[lo..hi]);
             if dual_stereo {
-                x_cm = quant_band(&mut ctx, xb, n, b / 2, bb, None, lm, None, 1.0, false, x_cm as i32);
-                y_cm = quant_band(&mut ctx, yb, n, b / 2, bb, None, lm, None, 1.0, false, y_cm as i32);
+                x_cm = quant_band(&mut ctx, xb, n, b / 2, bb, None, lm, None, 1.0, None, x_cm as i32);
+                y_cm = quant_band(&mut ctx, yb, n, b / 2, bb, None, lm, None, 1.0, None, y_cm as i32);
             } else if theta_rdo && (i as i32) < intensity {
                 let w = channel_weights(band_e[i], band_e[NB_EBANDS + i]);
                 let cm = x_cm | y_cm;
@@ -891,11 +921,12 @@ pub fn quant_all_bands(
                 let split = out_start.min(norm.len());
                 let (norm_lo, norm_hi) = norm.split_at_mut(split);
                 let lowband: Option<&[f32]> = if eff != -1 { Some(&norm_lo[eff as usize..]) } else { None };
-                let ec_save = ctx.enc.snapshot();
+                ctx.enc.save_state(&mut ec_save);
                 let ctx_save = ctx.save();
                 x_save[..nu].copy_from_slice(xb);
                 y_save[..nu].copy_from_slice(yb);
                 ctx.theta_round = -1;
+                ctx.theta_rounded = false;
                 x_cm = quant_band_stereo(
                     &mut ctx,
                     xb,
@@ -906,45 +937,49 @@ pub fn quant_all_bands(
                     lowband,
                     lm,
                     if last { None } else { Some(&mut norm_hi[..nu]) },
-                    true,
+                    Some(&mut lb_scratch),
                     cm as i32,
                 );
                 let dist0 = w[0] * inner_prod(&x_save[..nu], xb) + w[1] * inner_prod(&y_save[..nu], yb);
-                let cm2 = x_cm;
-                let ec_save2 = ctx.enc.snapshot_from(RangeEncoder::snapshot_start(&ec_save));
-                let ctx_save2 = ctx.save();
-                x_save2[..nu].copy_from_slice(xb);
-                y_save2[..nu].copy_from_slice(yb);
-                if !last {
-                    norm_save2[..nu].copy_from_slice(&norm_hi[..nu]);
-                }
-                ctx.enc.restore(&ec_save);
-                ctx.load(ctx_save);
-                xb.copy_from_slice(&x_save[..nu]);
-                yb.copy_from_slice(&y_save[..nu]);
-                ctx.theta_round = 1;
-                x_cm = quant_band_stereo(
-                    &mut ctx,
-                    xb,
-                    yb,
-                    n,
-                    b,
-                    bb,
-                    lowband,
-                    lm,
-                    if last { None } else { Some(&mut norm_hi[..nu]) },
-                    true,
-                    cm as i32,
-                );
-                let dist1 = w[0] * inner_prod(&x_save[..nu], xb) + w[1] * inner_prod(&y_save[..nu], yb);
-                if dist0 >= dist1 {
-                    x_cm = cm2;
-                    ctx.enc.restore(&ec_save2);
-                    ctx.load(ctx_save2);
-                    xb.copy_from_slice(&x_save2[..nu]);
-                    yb.copy_from_slice(&y_save2[..nu]);
+                // Without a coded angle (qn == 1) both trials are identical and
+                // trial 1 wins the tie: nothing to compare.
+                if ctx.theta_rounded {
+                    let cm2 = x_cm;
+                    ctx.enc.save_bytes_from(&mut ec_save2, RangeEncoder::snapshot_start(&ec_save));
+                    let ctx_save2 = ctx.save();
+                    x_save2[..nu].copy_from_slice(xb);
+                    y_save2[..nu].copy_from_slice(yb);
                     if !last {
-                        norm_hi[..nu].copy_from_slice(&norm_save2[..nu]);
+                        norm_save2[..nu].copy_from_slice(&norm_hi[..nu]);
+                    }
+                    ctx.enc.restore(&ec_save);
+                    ctx.load(ctx_save);
+                    xb.copy_from_slice(&x_save[..nu]);
+                    yb.copy_from_slice(&y_save[..nu]);
+                    ctx.theta_round = 1;
+                    x_cm = quant_band_stereo(
+                        &mut ctx,
+                        xb,
+                        yb,
+                        n,
+                        b,
+                        bb,
+                        lowband,
+                        lm,
+                        if last { None } else { Some(&mut norm_hi[..nu]) },
+                        Some(&mut lb_scratch),
+                        cm as i32,
+                    );
+                    let dist1 = w[0] * inner_prod(&x_save[..nu], xb) + w[1] * inner_prod(&y_save[..nu], yb);
+                    if dist0 >= dist1 {
+                        x_cm = cm2;
+                        ctx.enc.restore(&ec_save2);
+                        ctx.load(ctx_save2);
+                        xb.copy_from_slice(&x_save2[..nu]);
+                        yb.copy_from_slice(&y_save2[..nu]);
+                        if !last {
+                            norm_hi[..nu].copy_from_slice(&norm_save2[..nu]);
+                        }
                     }
                 }
                 y_cm = x_cm;
@@ -964,13 +999,13 @@ pub fn quant_all_bands(
                     lowband,
                     lm,
                     if last || !resynth { None } else { Some(&mut norm_hi[..n as usize]) },
-                    resynth,
+                    if resynth { Some(&mut lb_scratch) } else { None },
                     (x_cm | y_cm) as i32,
                 );
                 y_cm = x_cm;
             }
         } else {
-            x_cm = quant_band(&mut ctx, &mut x[lo..hi], n, b, bb, None, lm, None, 1.0, false, (x_cm | y_cm) as i32);
+            x_cm = quant_band(&mut ctx, &mut x[lo..hi], n, b, bb, None, lm, None, 1.0, None, (x_cm | y_cm) as i32);
             y_cm = x_cm;
         }
         collapse_masks[i * c] = x_cm as u8;

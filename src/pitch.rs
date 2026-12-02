@@ -16,8 +16,63 @@ fn inner_prod(x: &[f32], y: &[f32], n: usize) -> f32 {
 
 /// `celt_pitch_xcorr_c`: every output is a sequential sum.
 fn pitch_xcorr(x: &[f32], y: &[f32], xcorr: &mut [f32], len: usize, max_pitch: usize) {
+    assert!(x.len() >= len && xcorr.len() >= max_pitch);
+    assert!(max_pitch == 0 || y.len() >= max_pitch - 1 + len);
+    #[cfg(target_arch = "x86_64")]
+    if crate::fft_avx2::available() {
+        // SAFETY: AVX2 detected; the asserts above bound every access.
+        unsafe { xcorr_avx2(x, y, xcorr, len, max_pitch) };
+        return;
+    }
     for i in 0..max_pitch {
         xcorr[i] = inner_prod(x, &y[i..], len);
+    }
+}
+
+/// Same sums as the scalar loop, 8 (or 32) outputs per step: each lane
+/// accumulates `x[j] * y[i + j]` for ascending `j` with a separate multiply
+/// and add (no FMA), so the result is bit-identical.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn xcorr_avx2(x: &[f32], y: &[f32], out: &mut [f32], len: usize, n_out: usize) {
+    use std::arch::x86_64::*;
+    let xp = x.as_ptr();
+    let yp = y.as_ptr();
+    let mut i = 0;
+    while i + 32 <= n_out {
+        let (mut a0, mut a1, mut a2, mut a3) =
+            (_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps());
+        for j in 0..len {
+            let xv = _mm256_set1_ps(*xp.add(j));
+            let p = yp.add(i + j);
+            a0 = _mm256_add_ps(a0, _mm256_mul_ps(xv, _mm256_loadu_ps(p)));
+            a1 = _mm256_add_ps(a1, _mm256_mul_ps(xv, _mm256_loadu_ps(p.add(8))));
+            a2 = _mm256_add_ps(a2, _mm256_mul_ps(xv, _mm256_loadu_ps(p.add(16))));
+            a3 = _mm256_add_ps(a3, _mm256_mul_ps(xv, _mm256_loadu_ps(p.add(24))));
+        }
+        let o = out.as_mut_ptr().add(i);
+        _mm256_storeu_ps(o, a0);
+        _mm256_storeu_ps(o.add(8), a1);
+        _mm256_storeu_ps(o.add(16), a2);
+        _mm256_storeu_ps(o.add(24), a3);
+        i += 32;
+    }
+    while i + 8 <= n_out {
+        let mut a = _mm256_setzero_ps();
+        for j in 0..len {
+            let xv = _mm256_set1_ps(*xp.add(j));
+            a = _mm256_add_ps(a, _mm256_mul_ps(xv, _mm256_loadu_ps(yp.add(i + j))));
+        }
+        _mm256_storeu_ps(out.as_mut_ptr().add(i), a);
+        i += 8;
+    }
+    while i < n_out {
+        let mut s = 0.0f32;
+        for j in 0..len {
+            s += *xp.add(j) * *yp.add(i + j);
+        }
+        out[i] = s;
+        i += 1;
     }
 }
 

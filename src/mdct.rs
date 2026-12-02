@@ -393,6 +393,17 @@ pub fn mdct_backward(input: &[f32], in_off: usize, out: &mut [f32], shift: usize
 /// `clt_mdct_forward_c` (float build): `input` holds `n2 + overlap` samples of
 /// one block; `out` receives `n2` coefficients interleaved with `stride`.
 pub fn mdct_forward(input: &[f32], out: &mut [f32], shift: usize, stride: usize) {
+    // Scratch is sized to the transform (n2 floats, n4 complex values): the
+    // short-block transforms would otherwise zero 7.5 KB per call.
+    match shift {
+        0 => mdct_forward_n::<960, 480>(input, out, shift, stride),
+        1 => mdct_forward_n::<480, 240>(input, out, shift, stride),
+        2 => mdct_forward_n::<240, 120>(input, out, shift, stride),
+        _ => mdct_forward_n::<120, 60>(input, out, shift, stride),
+    }
+}
+
+fn mdct_forward_n<const N2: usize, const N4: usize>(input: &[f32], out: &mut [f32], shift: usize, stride: usize) {
     let overlap = WINDOW.len();
     let mut n = 1920usize;
     let mut trig_off = 0usize;
@@ -406,8 +417,9 @@ pub fn mdct_forward(input: &[f32], out: &mut [f32], shift: usize, stride: usize)
     let st = fft_state(shift);
     debug_assert_eq!(st.nfft, n4);
     let scale = [FFT0_SCALE, FFT1_SCALE, FFT2_SCALE, FFT3_SCALE][shift];
-    let mut f = [0f32; 960];
-    let mut f2 = [Cpx::default(); 480];
+    debug_assert!(n2 == N2 && n4 == N4);
+    let mut f = [0f32; N2];
+    let mut f2 = [Cpx::default(); N4];
     let half = overlap >> 1;
     // Window, shuffle, fold. [a, b, c, d] -> (-d-cR, -b+aR) ...
     {
