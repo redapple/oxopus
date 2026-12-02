@@ -106,18 +106,23 @@ Verified bit-identical to plain-C libopus on:
 
 Regression streams: `tests/data/silk_*.pkts`, `tests/data/hyb_*.pkts`.
 
-Speed on 10 min of the BBC podcast (one core, best of 5):
+Speed (one core, best of 5; 10 min of the BBC podcast, 987 s for the speech):
 
 | stream | celtdec | libopus C | libopus SIMD | FFmpeg |
 |---|---|---|---|---|
-| hybrid stereo FB 20 ms 32k | 837 ms | 1156 ms | 1197 ms | 927 ms |
-| hybrid stereo FB 10 ms 48k | 982 ms | 1349 ms | 1426 ms | 1083 ms |
-| hybrid mono SWB 20 ms 24k | 564 ms | 748 ms | 769 ms | 592 ms |
-| SILK stereo WB 20 ms 24k | 615 ms | 686 ms | 670 ms | 677 ms |
+| hybrid stereo FB 20 ms 32k | 775 ms | 1168 ms | 1191 ms | 904 ms |
+| hybrid stereo FB 10 ms 48k | 912 ms | 1309 ms | 1395 ms | 1061 ms |
+| hybrid mono SWB 20 ms 24k | 502 ms | 772 ms | 788 ms | 595 ms |
+| SILK stereo WB 20 ms 24k | 504 ms | 694 ms | 680 ms | 681 ms |
+| SILK mono WB 20 ms 24k (speech) | 534 ms | 689 ms | 684 ms | 815 ms |
+| SILK mono NB 60 ms 10k (speech) | 300 ms | 387 ms | 378 ms | 384 ms |
 | FFmpeg-encoded 32k (83% CELT, 17% hybrid) | 607 ms | 760 ms | 878 ms | 527 ms |
 
-On stereo hybrid, SILK is ~75% of the time and the 2x upsampler + FIR
-resampler alone ~27%.
+SILK SIMD (AVX2, runtime-detected, integer-exact): the resampler's polyphase
+FIR computes 8 outputs per iteration; the LPC synthesis sums taps 2..15 in
+vector lanes using (s*a)>>16 = (s>>16)*a + (((s&0xFFFF)*a)>>16) and keeps the
+two newest taps scalar, off the recurrence's critical path; the stereo
+channels' 2x upsampler IIRs run interleaved.
 
 Not implemented: PLC/CNG (frames of 1 byte or less decode to silence where
 libopus conceals), and mode switches *without* a redundancy frame, which

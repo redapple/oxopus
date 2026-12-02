@@ -500,6 +500,54 @@ fn fir8(b: &[i16; 8], c: &[i16; 8]) -> i32 {
     }
 }
 
+/// Eight polyphase FIR outputs per iteration (as long as 8 more fit before
+/// `max_index_q16`); returns (outputs written, next index). Integer-exact.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn fir_batch_avx2(
+    buf: &[i16],
+    coefs: &[[i16; 8]; 12],
+    inv: i32,
+    max_index_q16: i32,
+    out: &mut [i16],
+) -> (usize, i32) {
+    use std::arch::x86_64::*;
+    let mut idx = 0i32;
+    let mut w = 0usize;
+    let bp = buf.as_ptr();
+    let cp = coefs.as_ptr() as *const i16;
+    let one = _mm256_set1_epi32(1);
+    while idx + 7 * inv < max_index_q16 && w + 8 <= out.len() {
+        let mut m = [_mm256_setzero_si256(); 4];
+        for (k, mk) in m.iter_mut().enumerate() {
+            let i0 = idx + (2 * k as i32) * inv;
+            let i1 = i0 + inv;
+            let t0 = smulwb(i0 & 0xFFFF, 12) as usize;
+            let t1 = smulwb(i1 & 0xFFFF, 12) as usize;
+            let x = _mm256_loadu2_m128i(
+                bp.add((i1 >> 16) as usize) as *const __m128i,
+                bp.add((i0 >> 16) as usize) as *const __m128i,
+            );
+            let c = _mm256_loadu2_m128i(cp.add(8 * t1) as *const __m128i, cp.add(8 * t0) as *const __m128i);
+            *mk = _mm256_madd_epi16(x, c);
+        }
+        // lanes: m[k] = [o(2k) partials | o(2k+1) partials]
+        let h01 = _mm256_hadd_epi32(m[0], m[1]);
+        let h23 = _mm256_hadd_epi32(m[2], m[3]);
+        let h = _mm256_hadd_epi32(h01, h23); // [o0 o2 o4 o6 | o1 o3 o5 o7]
+        // rshift_round(r, 15) = ((r >> 14) + 1) >> 1, then saturate to i16
+        let r = _mm256_srai_epi32(_mm256_add_epi32(_mm256_srai_epi32(h, 14), one), 1);
+        let lo = _mm256_castsi256_si128(r);
+        let hi = _mm256_extracti128_si256(r, 1);
+        let p = _mm_packs_epi32(lo, hi); // o0 o2 o4 o6 o1 o3 o5 o7
+        let p = _mm_shuffle_epi8(p, _mm_setr_epi8(0, 1, 8, 9, 2, 3, 10, 11, 4, 5, 12, 13, 6, 7, 14, 15));
+        _mm_storeu_si128(out.as_mut_ptr().add(w) as *mut __m128i, p);
+        w += 8;
+        idx = idx.wrapping_add(8 * inv);
+    }
+    (w, idx)
+}
+
 // ---------------------------------------------------------------------
 // Resampler (silk_resampler: 8/12/16 kHz -> 48 kHz, IIR_FIR)
 // ---------------------------------------------------------------------
@@ -511,6 +559,7 @@ struct Resampler {
     /// Polyphase FIR taps per table index, ordered to match 8 consecutive
     /// input samples: [f0[0..4], f1[3..0]] with f1 = row 11 - index.
     coefs: [[i16; 8]; 12],
+    buf: [i16; 2 * 160 + RESAMPLER_ORDER_FIR_12],
     s_iir: [i32; 6],
     s_fir: [i16; RESAMPLER_ORDER_FIR_12],
     delay_buf: [i16; 96],
@@ -542,6 +591,7 @@ impl Resampler {
         }
         Resampler {
             coefs,
+            buf: [0; 2 * 160 + RESAMPLER_ORDER_FIR_12],
             s_iir: [0; 6],
             s_fir: [0; RESAMPLER_ORDER_FIR_12],
             delay_buf: [0; 96],
@@ -553,79 +603,124 @@ impl Resampler {
         }
     }
 
-    /// silk_resampler_private_up2_HQ
-    fn up2_hq(s: &mut [i32; 6], out: &mut [i16], inp: &[i16]) {
+    /// One input sample of silk_resampler_private_up2_HQ.
+    #[inline(always)]
+    fn up2_step(s: &mut [i32; 6], x: i16) -> (i16, i16) {
         const C0: [i32; 3] = [1746, 14986, 39083 - 65536];
         const C1: [i32; 3] = [6854, 25769, 55542 - 65536];
-        for (k, &x) in inp.iter().enumerate() {
-            let in32 = (x as i32) << 10;
+        let in32 = (x as i32) << 10;
 
-            let mut y = in32.wrapping_sub(s[0]);
-            let mut xx = smulwb(y, C0[0]);
-            let out1 = s[0].wrapping_add(xx);
-            s[0] = in32.wrapping_add(xx);
+        let mut y = in32.wrapping_sub(s[0]);
+        let mut xx = smulwb(y, C0[0]);
+        let out1 = s[0].wrapping_add(xx);
+        s[0] = in32.wrapping_add(xx);
 
-            y = out1.wrapping_sub(s[1]);
-            xx = smulwb(y, C0[1]);
-            let out2 = s[1].wrapping_add(xx);
-            s[1] = out1.wrapping_add(xx);
+        y = out1.wrapping_sub(s[1]);
+        xx = smulwb(y, C0[1]);
+        let out2 = s[1].wrapping_add(xx);
+        s[1] = out1.wrapping_add(xx);
 
-            y = out2.wrapping_sub(s[2]);
-            xx = smlawb(y, y, C0[2]);
-            let out1 = s[2].wrapping_add(xx);
-            s[2] = out2.wrapping_add(xx);
-            out[2 * k] = sat16(rshift_round(out1, 10)) as i16;
+        y = out2.wrapping_sub(s[2]);
+        xx = smlawb(y, y, C0[2]);
+        let even = s[2].wrapping_add(xx);
+        s[2] = out2.wrapping_add(xx);
 
-            y = in32.wrapping_sub(s[3]);
-            xx = smulwb(y, C1[0]);
-            let out1 = s[3].wrapping_add(xx);
-            s[3] = in32.wrapping_add(xx);
+        y = in32.wrapping_sub(s[3]);
+        xx = smulwb(y, C1[0]);
+        let out1 = s[3].wrapping_add(xx);
+        s[3] = in32.wrapping_add(xx);
 
-            y = out1.wrapping_sub(s[4]);
-            xx = smulwb(y, C1[1]);
-            let out2 = s[4].wrapping_add(xx);
-            s[4] = out1.wrapping_add(xx);
+        y = out1.wrapping_sub(s[4]);
+        xx = smulwb(y, C1[1]);
+        let out2 = s[4].wrapping_add(xx);
+        s[4] = out1.wrapping_add(xx);
 
-            y = out2.wrapping_sub(s[5]);
-            xx = smlawb(y, y, C1[2]);
-            let out1 = s[5].wrapping_add(xx);
-            s[5] = out2.wrapping_add(xx);
-            out[2 * k + 1] = sat16(rshift_round(out1, 10)) as i16;
+        y = out2.wrapping_sub(s[5]);
+        xx = smlawb(y, y, C1[2]);
+        let odd = s[5].wrapping_add(xx);
+        s[5] = out2.wrapping_add(xx);
+        (sat16(rshift_round(even, 10)) as i16, sat16(rshift_round(odd, 10)) as i16)
+    }
+
+    /// Polyphase FIR over one batch of 2x-upsampled samples in `buf`
+    /// (8 history samples first); returns the number of outputs.
+    fn fir(coefs: &[[i16; 8]; 12], inv: i32, buf: &[i16], n_in: usize, out: &mut [i16]) -> usize {
+        let max_index_q16 = (n_in as i32) << (16 + 1);
+        let mut index_q16 = 0i32;
+        let mut written = 0usize;
+        #[cfg(target_arch = "x86_64")]
+        if crate::fft_avx2::available() {
+            // SAFETY: AVX2 checked; all buffer reads stay within `buf`.
+            let (w, idx) = unsafe { fir_batch_avx2(buf, coefs, inv, max_index_q16, out) };
+            written = w;
+            index_q16 = idx;
         }
+        while index_q16 < max_index_q16 {
+            let table_index = smulwb(index_q16 & 0xFFFF, 12) as usize;
+            let b: &[i16; 8] = buf[(index_q16 >> 16) as usize..][..8].try_into().unwrap();
+            let r = fir8(b, &coefs[table_index]);
+            out[written] = sat16(rshift_round(r, 15)) as i16;
+            written += 1;
+            index_q16 = index_q16.wrapping_add(inv);
+        }
+        written
     }
 
     /// silk_resampler_private_IIR_FIR; returns the number of samples written.
     fn iir_fir(&mut self, out: &mut [i16], inp: &[i16]) -> usize {
-        let mut buf = [0i16; 2 * 160 + RESAMPLER_ORDER_FIR_12];
-        buf[..RESAMPLER_ORDER_FIR_12].copy_from_slice(&self.s_fir);
+        const F: usize = RESAMPLER_ORDER_FIR_12;
+        let buf = &mut self.buf;
+        buf[..F].copy_from_slice(&self.s_fir);
         let mut written = 0usize;
         let mut pos = 0usize;
-        let mut n_in;
         loop {
-            n_in = (inp.len() - pos).min(self.batch_size);
-            Self::up2_hq(
-                &mut self.s_iir,
-                &mut buf[RESAMPLER_ORDER_FIR_12..RESAMPLER_ORDER_FIR_12 + 2 * n_in],
-                &inp[pos..pos + n_in],
-            );
-            let max_index_q16 = (n_in as i32) << (16 + 1);
-            let mut index_q16 = 0i32;
-            while index_q16 < max_index_q16 {
-                let table_index = smulwb(index_q16 & 0xFFFF, 12) as usize;
-                let b: &[i16; 8] = buf[(index_q16 >> 16) as usize..][..8].try_into().unwrap();
-                let r = fir8(b, &self.coefs[table_index]);
-                out[written] = sat16(rshift_round(r, 15)) as i16;
-                written += 1;
-                index_q16 = index_q16.wrapping_add(self.inv_ratio_q16);
+            let n_in = (inp.len() - pos).min(self.batch_size);
+            for (k, &x) in inp[pos..pos + n_in].iter().enumerate() {
+                let (e, o) = Self::up2_step(&mut self.s_iir, x);
+                buf[F + 2 * k] = e;
+                buf[F + 2 * k + 1] = o;
             }
+            written += Self::fir(&self.coefs, self.inv_ratio_q16, &buf[..], n_in, &mut out[written..]);
             pos += n_in;
-            if pos < inp.len() {
-                buf.copy_within(n_in * 2..n_in * 2 + RESAMPLER_ORDER_FIR_12, 0);
-            } else {
+            buf.copy_within(n_in * 2..n_in * 2 + F, 0);
+            if pos >= inp.len() {
                 break;
             }
         }
-        self.s_fir.copy_from_slice(&buf[n_in * 2..n_in * 2 + RESAMPLER_ORDER_FIR_12]);
+        self.s_fir.copy_from_slice(&buf[..F]);
+        written
+    }
+
+    /// `iir_fir` on two resamplers with identical settings (the two stereo
+    /// channels), interleaving their serial IIR recurrences.
+    fn iir_fir_pair(a: &mut Self, b: &mut Self, out_a: &mut [i16], out_b: &mut [i16], in_a: &[i16], in_b: &[i16]) -> usize {
+        const F: usize = RESAMPLER_ORDER_FIR_12;
+        a.buf[..F].copy_from_slice(&a.s_fir);
+        b.buf[..F].copy_from_slice(&b.s_fir);
+        let mut written = 0usize;
+        let mut pos = 0usize;
+        loop {
+            let n_in = (in_a.len() - pos).min(a.batch_size);
+            for k in 0..n_in {
+                let (e0, o0) = Self::up2_step(&mut a.s_iir, in_a[pos + k]);
+                let (e1, o1) = Self::up2_step(&mut b.s_iir, in_b[pos + k]);
+                a.buf[F + 2 * k] = e0;
+                a.buf[F + 2 * k + 1] = o0;
+                b.buf[F + 2 * k] = e1;
+                b.buf[F + 2 * k + 1] = o1;
+            }
+            let w = Self::fir(&a.coefs, a.inv_ratio_q16, &a.buf[..], n_in, &mut out_a[written..]);
+            Self::fir(&b.coefs, b.inv_ratio_q16, &b.buf[..], n_in, &mut out_b[written..]);
+            written += w;
+            pos += n_in;
+            a.buf.copy_within(n_in * 2..n_in * 2 + F, 0);
+            b.buf.copy_within(n_in * 2..n_in * 2 + F, 0);
+            if pos >= in_a.len() {
+                break;
+            }
+        }
+        a.s_fir.copy_from_slice(&a.buf[..F]);
+        b.s_fir.copy_from_slice(&b.buf[..F]);
         written
     }
 
@@ -639,6 +734,29 @@ impl Resampler {
         let n1 = self.iir_fir(&mut out[self.fs_out_khz..], &inp[n_samples..inp.len() - d]);
         debug_assert_eq!(n0, self.fs_out_khz);
         self.delay_buf[..d].copy_from_slice(&inp[inp.len() - d..]);
+        n0 + n1
+    }
+
+    /// `process` for both stereo channels at once (same rates).
+    fn process_pair(a: &mut Self, b: &mut Self, out_a: &mut [i16], out_b: &mut [i16], in_a: &[i16], in_b: &[i16]) -> usize {
+        let n_samples = a.fs_in_khz - a.input_delay;
+        let d = a.input_delay;
+        a.delay_buf[d..d + n_samples].copy_from_slice(&in_a[..n_samples]);
+        b.delay_buf[d..d + n_samples].copy_from_slice(&in_b[..n_samples]);
+        let (da, db) = (a.delay_buf, b.delay_buf);
+        let k = a.fs_in_khz;
+        let n0 = Self::iir_fir_pair(a, b, out_a, out_b, &da[..k], &db[..k]);
+        let fo = a.fs_out_khz;
+        let n1 = Self::iir_fir_pair(
+            a,
+            b,
+            &mut out_a[fo..],
+            &mut out_b[fo..],
+            &in_a[n_samples..in_a.len() - d],
+            &in_b[n_samples..in_b.len() - d],
+        );
+        a.delay_buf[..d].copy_from_slice(&in_a[in_a.len() - d..]);
+        b.delay_buf[..d].copy_from_slice(&in_b[in_b.len() - d..]);
         n0 + n1
     }
 }
@@ -1013,6 +1131,12 @@ fn lpc_synth<const ORDER: usize>(
     gain_q10: i32,
     out: &mut [i16],
 ) {
+    #[cfg(target_arch = "x86_64")]
+    if crate::fft_avx2::available() {
+        // SAFETY: AVX2 checked.
+        unsafe { lpc_synth_avx2::<ORDER>(s_lpc, res_q14, a_q12, gain_q10, out) };
+        return;
+    }
     let mut a = [0i64; ORDER];
     for j in 0..ORDER {
         a[j] = a_q12[j] as i64;
@@ -1029,6 +1153,66 @@ fn lpc_synth<const ORDER: usize>(
         s_lpc[MAX_LPC_ORDER + i] = v;
         out[i] = sat16(rshift_round(smulww(v, gain_q10), 8)) as i16;
     }
+}
+
+/// AVX2 `lpc_synth`: taps 2..ORDER-1 (samples at least three iterations
+/// old) are summed with 32-bit lanes using the exact split
+/// (s*a)>>16 = (s>>16)*a + (((s&0xFFFF)*a)>>16); the two newest taps stay
+/// scalar so the vector work is off the recurrence's critical path.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn lpc_synth_avx2<const ORDER: usize>(
+    s_lpc: &mut [i32; MAX_SUB_FRAME_LENGTH + MAX_LPC_ORDER],
+    res_q14: &[i32; MAX_SUB_FRAME_LENGTH],
+    a_q12: &[i16; MAX_LPC_ORDER],
+    gain_q10: i32,
+    out: &mut [i16],
+) {
+    use std::arch::x86_64::*;
+    const L: usize = MAX_SUB_FRAME_LENGTH + MAX_LPC_ORDER;
+    // pb[2 + k] = s_lpc[k]; two zero pads in front.
+    let mut pb = [0i32; L + 2];
+    pb[2..].copy_from_slice(s_lpc);
+    // Lane k of the 16-lane window at iteration i is s_lpc[i - 2 + k], which
+    // is tap j = 17 - k.
+    let mut c = [0i32; 16];
+    for (k, ck) in c.iter_mut().enumerate() {
+        let j = 17 - k as i32;
+        if j >= 2 && (j as usize) < ORDER {
+            *ck = a_q12[j as usize] as i32;
+        }
+    }
+    let c0 = _mm256_loadu_si256(c.as_ptr() as *const __m256i);
+    let c1 = _mm256_loadu_si256(c.as_ptr().add(8) as *const __m256i);
+    let mask = _mm256_set1_epi32(0xFFFF);
+    let a0 = a_q12[0] as i64;
+    let a1 = a_q12[1] as i64;
+    let p = pb.as_mut_ptr();
+    #[inline(always)]
+    unsafe fn tap(x: __m256i, c: __m256i, mask: __m256i) -> __m256i {
+        let hi = _mm256_mullo_epi32(_mm256_srai_epi32(x, 16), c);
+        let lo = _mm256_srai_epi32(_mm256_mullo_epi32(_mm256_and_si256(x, mask), c), 16);
+        _mm256_add_epi32(hi, lo)
+    }
+    for i in 0..out.len() {
+        let x0 = _mm256_loadu_si256(p.add(i) as *const __m256i);
+        let x1 = _mm256_loadu_si256(p.add(i + 8) as *const __m256i);
+        let v = _mm256_add_epi32(tap(x0, c0, mask), tap(x1, c1, mask));
+        let v = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
+        let v = _mm_add_epi32(v, _mm_shuffle_epi32(v, 0b01_00_11_10));
+        let v = _mm_add_epi32(v, _mm_shuffle_epi32(v, 0b10_11_00_01));
+        let older = _mm_cvtsi128_si32(v);
+        let s1 = *p.add(2 + MAX_LPC_ORDER + i - 1) as i64;
+        let s2 = *p.add(2 + MAX_LPC_ORDER + i - 2) as i64;
+        let pred = ((ORDER >> 1) as i32)
+            .wrapping_add(older)
+            .wrapping_add(((s1 * a0) >> 16) as i32)
+            .wrapping_add(((s2 * a1) >> 16) as i32);
+        let val = res_q14[i].saturating_add(lshift_sat32(pred, 4));
+        *p.add(2 + MAX_LPC_ORDER + i) = val;
+        out[i] = sat16(rshift_round(smulww(val, gain_q10), 8)) as i16;
+    }
+    s_lpc.copy_from_slice(&pb[2..]);
 }
 
 impl ChannelState {
@@ -1282,6 +1466,19 @@ pub struct SilkDecoder {
     s_mid: [i16; 2],
     s_side: [i16; 2],
     prev_decode_only_middle: bool,
+    scratch: Option<Box<Scratch>>,
+}
+
+/// Per-call work buffers, kept to avoid re-zeroing them for every frame.
+struct Scratch {
+    tmp: [[i16; MAX_FRAME_LENGTH + 2]; 2],
+    pcm: [[i16; 960]; 2],
+}
+
+impl Default for Box<Scratch> {
+    fn default() -> Self {
+        Box::new(Scratch { tmp: [[0; MAX_FRAME_LENGTH + 2]; 2], pcm: [[0; 960]; 2] })
+    }
 }
 
 impl Default for SilkDecoder {
@@ -1300,6 +1497,7 @@ impl SilkDecoder {
             s_mid: [0; 2],
             s_side: [0; 2],
             prev_decode_only_middle: false,
+            scratch: None,
         }
     }
 
@@ -1321,12 +1519,12 @@ impl SilkDecoder {
         fs_khz: usize,
         payload_ms: usize,
         channels: usize,
-        out: &mut Vec<f32>,
+        out: &mut [f32],
     ) -> Result<(), SilkError> {
         let total = payload_ms * 48;
         let mut decoded = 0usize;
         while decoded < total {
-            decoded += self.decode_call(rd, fs_khz, payload_ms, channels, decoded == 0, out)?;
+            decoded += self.decode_call(rd, fs_khz, payload_ms, channels, decoded == 0, &mut out[2 * decoded..])?;
         }
         Ok(())
     }
@@ -1340,7 +1538,7 @@ impl SilkDecoder {
         payload_ms: usize,
         nch: usize,
         new_packet: bool,
-        out: &mut Vec<f32>,
+        out: &mut [f32],
     ) -> Result<usize, SilkError> {
         if new_packet {
             for n in 0..nch {
@@ -1446,7 +1644,8 @@ impl SilkDecoder {
         }
 
         let n = self.ch[0].frame_length;
-        let mut tmp = [[0i16; MAX_FRAME_LENGTH + 2]; 2];
+        let mut sc = self.scratch.take().unwrap_or_default();
+        let tmp = &mut sc.tmp;
         for c in 0..nch {
             if c == 0 || !decode_only_middle {
                 let fi = self.ch[0].n_frames_decoded as i32 - c as i32;
@@ -1458,13 +1657,15 @@ impl SilkDecoder {
                     CODE_CONDITIONALLY
                 };
                 self.ch[c].decode_frame(rd, &mut tmp[c][2..2 + n], cond);
+            } else {
+                tmp[c][2..2 + n].fill(0);
             }
             self.ch[c].n_frames_decoded += 1;
         }
 
         let fs = self.ch[0].fs_khz;
         if nch == 2 {
-            let [t0, t1] = &mut tmp;
+            let [t0, t1] = tmp;
             self.ms_to_lr(t0, t1, &ms_pred, fs, n);
         } else {
             tmp[0][0] = self.s_mid[0];
@@ -1473,10 +1674,26 @@ impl SilkDecoder {
         }
 
         let n_out = n * 48 / fs;
-        let mut pcm = [[0i16; 960]; 2];
-        for c in 0..nch {
-            let rs = self.ch[c].resampler.as_mut().unwrap();
-            rs.process(&mut pcm[c][..n_out], &tmp[c][1..1 + n]);
+        let pcm = &mut sc.pcm;
+        if nch == 2
+            && self.ch[0].resampler.as_ref().map(|r| (r.fs_in_khz, r.fs_out_khz))
+                == self.ch[1].resampler.as_ref().map(|r| (r.fs_in_khz, r.fs_out_khz))
+        {
+            let (c0, c1) = self.ch.split_at_mut(1);
+            let (p0, p1) = pcm.split_at_mut(1);
+            Resampler::process_pair(
+                c0[0].resampler.as_mut().unwrap(),
+                c1[0].resampler.as_mut().unwrap(),
+                &mut p0[0][..n_out],
+                &mut p1[0][..n_out],
+                &tmp[0][1..1 + n],
+                &tmp[1][1..1 + n],
+            );
+        } else {
+            for c in 0..nch {
+                let rs = self.ch[c].resampler.as_mut().unwrap();
+                rs.process(&mut pcm[c][..n_out], &tmp[c][1..1 + n]);
+            }
         }
         if nch == 1 {
             if stereo_to_mono {
@@ -1487,11 +1704,12 @@ impl SilkDecoder {
             }
         }
         const S: f32 = 1.0 / 32768.0;
-        out.reserve(2 * n_out);
-        for i in 0..n_out {
-            out.push(pcm[0][i] as f32 * S);
-            out.push(pcm[1][i] as f32 * S);
+        let (l, r) = (&pcm[0][..n_out], &pcm[1][..n_out]);
+        for (i, o) in out[..2 * n_out].chunks_exact_mut(2).enumerate() {
+            o[0] = l[i] as f32 * S;
+            o[1] = r[i] as f32 * S;
         }
+        self.scratch = Some(sc);
         self.prev_decode_only_middle = decode_only_middle;
         Ok(n_out)
     }

@@ -37,7 +37,6 @@ pub struct CeltDecoder {
     norm: Vec<f32>,
     // SILK-only (mono) support, allocated on first use.
     silk: Option<Box<SilkDecoder>>,
-    silk_buf: Vec<f32>,
     prev_mode: Option<Mode>,
     prev_redundancy: bool,
 }
@@ -78,7 +77,6 @@ impl CeltDecoder {
             freq: vec![0.0; 960],
             norm: vec![0.0; 2 * 8 * 78],
             silk: None,
-            silk_buf: Vec::with_capacity(2 * 2880),
             prev_mode: None,
             prev_redundancy: false,
         }
@@ -104,11 +102,13 @@ impl CeltDecoder {
         let mut total = 0;
         for fr in frames {
             let base = out.len();
-            out.resize(base + 2 * n, 0.0);
-            if let Err(e) = self.decode_opus_frame(fr, &toc, &mut out[base..base + 2 * n]) {
-                out.truncate(base);
-                return Err(e);
-            }
+            out.reserve(2 * n);
+            // SAFETY: every path of decode_opus_frame writes all 2*n samples
+            // before reading any (CELT accumulates only on top of SILK output),
+            // and the length is only extended on success.
+            let spare = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().add(base), 2 * n) };
+            self.decode_opus_frame(fr, &toc, spare)?;
+            unsafe { out.set_len(base + 2 * n) };
             total += n;
         }
         Ok(total)
@@ -144,19 +144,14 @@ impl CeltDecoder {
                 silk.reset();
             }
             let fs_khz = if mode == Mode::Hybrid { 16 } else { [8, 12, 16][(toc.config >> 2) as usize] };
-            let mut buf = std::mem::take(&mut self.silk_buf);
-            buf.clear();
-            let r = silk.decode_with(&mut dec, fs_khz, (frame_size / 48).max(10), c, &mut buf);
+            let r = silk.decode_with(&mut dec, fs_khz, (frame_size / 48).max(10), c, pcm);
             self.silk = Some(silk);
             if let Err(e) = r {
-                self.silk_buf = buf;
                 return Err(match e {
                     crate::silk::SilkError::Unsupported(m) => DecodeError::Unsupported(m),
                     crate::silk::SilkError::Corrupt => DecodeError::Corrupt,
                 });
             }
-            pcm.copy_from_slice(&buf[..2 * frame_size]);
-            self.silk_buf = buf;
         }
 
         // Redundancy signalling
