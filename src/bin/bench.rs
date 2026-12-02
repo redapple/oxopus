@@ -18,19 +18,18 @@ fn main() {
     } else {
         ogg::parse(&data).unwrap().packets
     };
-    let mut pcm = Vec::with_capacity(pk.len() * 2 * 960);
+    let mut pcm = vec![0f32; 2 * 5760];
     let mut best = f64::MAX;
     let mut samples = 0;
     for _ in 0..reps {
         let mut dec = CeltDecoder::new();
         dec.set_fast(std::env::var_os("CELTDEC_FAST").is_some());
-        pcm.clear();
         let t = Instant::now();
+        samples = 0;
         for p in &pk {
-            dec.decode_packet(p, &mut pcm).unwrap();
+            samples += dec.decode_packet_into(p, &mut pcm).unwrap();
         }
         best = best.min(t.elapsed().as_secs_f64());
-        samples = pcm.len() / 2;
     }
     println!(
         "rust  {:.3} ms  ({:.0}x realtime)",

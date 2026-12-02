@@ -145,3 +145,25 @@ fn malformed_input_is_rejected() {
     assert!(celtdec::packet::split(&p).is_err());
     assert!(celtdec::packet::split(&vec![0u8; 1276]).is_ok());
 }
+
+/// `decode_packet_into` produces the same samples as `decode_packet`, and
+/// rejects a buffer that is too small.
+#[test]
+fn decode_packet_into_matches_vec_api() {
+    let data = std::fs::read(format!("{}/tests/data/silk_stereo_fec20.pkts", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let (mut a, mut b) = (CeltDecoder::new(), CeltDecoder::new());
+    let (mut va, mut buf) = (Vec::new(), vec![0f32; 2 * 5760]);
+    let mut p = 0;
+    while p + 4 <= data.len() {
+        let n = u32::from_le_bytes(data[p..p + 4].try_into().unwrap()) as usize;
+        let pkt = &data[p + 4..p + 4 + n];
+        let before = va.len();
+        let na = a.decode_packet(pkt, &mut va).unwrap();
+        let nb = b.decode_packet_into(pkt, &mut buf).unwrap();
+        assert_eq!(na, nb);
+        assert_eq!(&va[before..], &buf[..2 * nb]);
+        p += 4 + n;
+    }
+    let mut tiny = [0f32; 8];
+    assert!(CeltDecoder::new().decode_packet_into(&data[4..4 + 40], &mut tiny).is_err());
+}

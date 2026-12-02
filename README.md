@@ -215,7 +215,9 @@ for packet in &opus.packets {
 ```
 
 Output is always 48 kHz stereo f32 (mono streams are duplicated to both
-channels). Pre-skip, output gain and end trimming are left to the caller (the `decode`
+channels). `decode_packet_into(pkt, &mut [f32])` decodes into a reused buffer
+(at most 2 * 5760 values per packet) without zero-filling or growing a `Vec`;
+it is a few percent faster and is what `bench` uses. Pre-skip, output gain and end trimming are left to the caller (the `decode`
 binary does not apply them either: its output includes the pre-skip samples). `set_fast(true)` trades bit-exactness
 for speed, see above. `cargo build --release` uses fat LTO; use
 `--profile profiling` for a build with debug symbols (perf, callgrind).

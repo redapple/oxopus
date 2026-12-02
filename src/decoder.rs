@@ -96,21 +96,41 @@ impl CeltDecoder {
     /// Decodes one Opus packet into interleaved stereo f32 samples appended
     /// to `out`. Returns the number of samples per channel. On error nothing
     /// is appended to `out`, but decoder state may already have advanced.
+    ///
+    /// Zero-fills the new samples first; use [`Self::decode_packet_into`] with
+    /// a reused buffer to avoid that (and the `Vec` growth).
     pub fn decode_packet(&mut self, pkt: &[u8], out: &mut Vec<f32>) -> Result<usize, DecodeError> {
         let (toc, frames) = packet::split(pkt).map_err(DecodeError::Packet)?;
-        let n = toc.frame_size;
-        let mut total = 0;
         let start = out.len();
-        for fr in frames {
-            let base = out.len();
-            out.resize(base + 2 * n, 0.0);
-            if let Err(e) = self.decode_opus_frame(fr, &toc, &mut out[base..]) {
+        out.resize(start + 2 * toc.frame_size * frames.len(), 0.0);
+        match self.decode_frames(&toc, &frames, &mut out[start..]) {
+            Ok(n) => Ok(n),
+            Err(e) => {
                 out.truncate(start);
-                return Err(e);
+                Err(e)
             }
-            total += n;
         }
-        Ok(total)
+    }
+
+    /// Like [`Self::decode_packet`] but writes into `out`, which must hold at
+    /// least `2 * samples_per_channel` values (at most 2 * 5760 for any
+    /// packet). Returns the number of samples per channel; only the first
+    /// `2 * n` values of `out` are written. Contents of `out` are unspecified
+    /// after an error.
+    pub fn decode_packet_into(&mut self, pkt: &[u8], out: &mut [f32]) -> Result<usize, DecodeError> {
+        let (toc, frames) = packet::split(pkt).map_err(DecodeError::Packet)?;
+        if out.len() < 2 * toc.frame_size * frames.len() {
+            return Err(DecodeError::Packet("output buffer too small".into()));
+        }
+        self.decode_frames(&toc, &frames, out)
+    }
+
+    fn decode_frames(&mut self, toc: &packet::Toc, frames: &[&[u8]], out: &mut [f32]) -> Result<usize, DecodeError> {
+        let n = toc.frame_size;
+        for (i, fr) in frames.iter().enumerate() {
+            self.decode_opus_frame(fr, toc, &mut out[2 * n * i..2 * n * (i + 1)])?;
+        }
+        Ok(n * frames.len())
     }
 
     /// One frame of `opus_decode_frame()` (no PLC, no FEC): SILK, hybrid or
