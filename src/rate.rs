@@ -16,6 +16,31 @@ pub fn init_caps(cap: &mut [i32; NB_EBANDS], lm: usize, c: usize) {
     *cap = CAPS[2 * lm + c - 1];
 }
 
+/// `(c * n * ALLOC_VECTORS[v][j]) << lm >> 2` for each (lm, c) and vector v.
+static ALLOC_BASE: [[[i16; NB_EBANDS]; NB_ALLOC_VECTORS]; 8] = {
+    let mut t = [[[0i16; NB_EBANDS]; NB_ALLOC_VECTORS]; 8];
+    let mut lm = 0;
+    while lm < 4 {
+        let mut c = 1;
+        while c <= 2 {
+            let mut v = 0;
+            while v < NB_ALLOC_VECTORS {
+                let mut j = 0;
+                while j < NB_EBANDS {
+                    let n = (EBANDS[j + 1] - EBANDS[j]) as i32;
+                    t[2 * lm + c - 1][v][j] =
+                        ((c as i32 * n * ALLOC_VECTORS[v * NB_EBANDS + j] as i32) << lm >> 2) as i16;
+                    j += 1;
+                }
+                v += 1;
+            }
+            c += 1;
+        }
+        lm += 1;
+    }
+    t
+};
+
 /// `cap[]` for each (lm, c), index `2 * lm + c - 1`.
 static CAPS: [[i32; NB_EBANDS]; 8] = {
     let mut t = [[0i32; NB_EBANDS]; 8];
@@ -322,7 +347,7 @@ pub fn compute_allocation(
             trim_offset[j] -= c << BITRES;
         }
     }
-    let len = NB_EBANDS;
+    let base = &ALLOC_BASE[2 * lm + c as usize - 1];
     let mut lo = 1i32;
     let mut hi = NB_ALLOC_VECTORS as i32 - 1;
     loop {
@@ -330,8 +355,7 @@ pub fn compute_allocation(
         let mut psum = 0i32;
         let mid = (lo + hi) >> 1;
         for j in (start..end).rev() {
-            let n = eb(j + 1) - eb(j);
-            let mut bitsj = (c * n * ALLOC_VECTORS[mid as usize * len + j] as i32) << lmi >> 2;
+            let mut bitsj = base[mid as usize][j] as i32;
             if bitsj > 0 {
                 bitsj = (bitsj + trim_offset[j]).max(0);
             }
@@ -355,12 +379,11 @@ pub fn compute_allocation(
     hi = lo;
     lo -= 1;
     for j in start..end {
-        let n = eb(j + 1) - eb(j);
-        let mut bits1j = (c * n * ALLOC_VECTORS[lo as usize * len + j] as i32) << lmi >> 2;
+        let mut bits1j = base[lo as usize][j] as i32;
         let mut bits2j = if hi >= NB_ALLOC_VECTORS as i32 {
             cap[j]
         } else {
-            (c * n * ALLOC_VECTORS[hi as usize * len + j] as i32) << lmi >> 2
+            base[hi as usize][j] as i32
         };
         if bits1j > 0 {
             bits1j = (bits1j + trim_offset[j]).max(0);
