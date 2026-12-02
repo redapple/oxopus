@@ -90,7 +90,31 @@ control (CBR shrink / VBR `compute_vbr`), stereo analysis (C = 2).
    CBR/VBR/CVBR; mono+stereo) and
    `tests/encoder.rs::complexity_8_to_10_second_mdct_and_theta_rdo`.
    C complexity >= 9 adds nothing at the CELT layer.
-7. SIMD (AVX2) for the proven hot spots only after the scalar path is exact.
+7. **Speed, first round done** (bit-exact, scalar fallback kept; 30 s of
+   music, best of 10, 20 ms frames; ms, lower is better):
+
+   | config      | oxopus | libopus (plain C) |
+   |-------------|-------:|------------------:|
+   | c0 mono     |   49.3 |              50.4 |
+   | c0 stereo   |   92.7 |              91.6 |
+   | c4 mono     |   64.9 |              68.5 |
+   | c4 stereo   |  113.6 |             126.2 |
+   | c7 mono     |  104.9 |             123.9 |
+   | c7 stereo   |  159.3 |             179.9 |
+   | c9 mono     |  103.7 |             126.6 |
+   | c9 stereo   |  230.4 |             251.5 |
+
+   What paid off: `pitch_xcorr` over 8/32 outputs per AVX2 step (one multiply
+   and one add per lane in scalar order, masked tail), the exact block scan in
+   `op_pvq_search` (a block with no hit leaves the running best unchanged, a
+   hit is replayed scalar), independent dot products batched in
+   `remove_doubling`, lock-step channels in `transient_analysis`, persistent
+   PVQ/folding scratch instead of per-call zeroing. Not worth it: skipping the
+   second RDO trial when no angle is coded (rarely true). Phase profile at c9
+   stereo: bands 95 us/frame of ~155, prefilter 17, analysis 15, prep 13.
+   Open: c0-c3 are still at parity (energy/transform/range coder bound), AVX2
+   forward MDCT, tonality analysis (GRU/dense layers), `alg_quant` rotation.
+8. SIMD (AVX2) for the proven hot spots only after the scalar path is exact.
 
 Profile libopus (callgrind) before milestone 6 to confirm the hot spots:
 expected PVQ search, pitch cross-correlation, forward MDCT/FFT.
