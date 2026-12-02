@@ -101,7 +101,7 @@ pub fn normalise_bands(freq: &[f32], x: &mut [f32], band_e: &[f32], end: usize, 
     }
 }
 
-/// Front-end output of one frame (mono, long blocks).
+/// Front-end output of one frame (mono).
 pub struct Analysis {
     pub freq: Vec<f32>,
     pub band_e: [f32; NB_EBANDS],
@@ -109,10 +109,157 @@ pub struct Analysis {
     pub x: Vec<f32>,
 }
 
-/// Mono CELT front end: `pcm` is the dc-rejected frame (48 kHz, [-1,1]).
+/// Result of the time-domain stage (pre-emphasis, tone, transient).
+pub struct Prepared {
+    pub inb: Vec<f32>,
+    pub silence: bool,
+    pub is_transient: bool,
+    pub tf_estimate: f32,
+    pub tone_freq: f32,
+    pub toneishness: f32,
+}
+
+/// `tone_lpc` (float build). Returns None on failure.
+fn tone_lpc(x: &[f32], delay: usize) -> Option<[f32; 2]> {
+    let len = x.len();
+    let (mut r00, mut r01, mut r02) = (0.0f32, 0.0f32, 0.0f32);
+    for i in 0..len - 2 * delay {
+        r00 += x[i] * x[i];
+        r01 += x[i] * x[i + delay];
+        r02 += x[i] * x[i + 2 * delay];
+    }
+    let mut edges = 0.0f32;
+    for i in 0..delay {
+        edges += x[len + i - 2 * delay] * x[len + i - 2 * delay] - x[i] * x[i];
+    }
+    let r11 = r00 + edges;
+    let mut edges = 0.0f32;
+    for i in 0..delay {
+        edges += x[len + i - delay] * x[len + i - delay] - x[i + delay] * x[i + delay];
+    }
+    let r22 = r11 + edges;
+    let mut edges = 0.0f32;
+    for i in 0..delay {
+        edges += x[len + i - 2 * delay] * x[len + i - delay] - x[i] * x[i + delay];
+    }
+    let r12 = r01 + edges;
+    let (r00n, r01n, r11n, r02n, r12n) = (r00 + r22, r01 + r12, 2.0f32 * r11, 2.0f32 * r02, r12 + r01);
+    let (r00, r01, r11, r02, r12) = (r00n, r01n, r11n, r02n, r12n);
+    let den = r00 * r11 - r01 * r01;
+    if den < 0.001f32 * (r00 * r11) {
+        return None;
+    }
+    let num1 = r02 * r11 - r01 * r12;
+    let l1 = if num1 >= den {
+        1.0f32
+    } else if num1 <= -den {
+        -1.0f32
+    } else {
+        num1 / den
+    };
+    let num0 = r00 * r12 - r02 * r01;
+    let l0 = if 0.5f32 * num0 >= den {
+        1.999999f32
+    } else if 0.5f32 * num0 <= -den {
+        -1.999999f32
+    } else {
+        num0 / den
+    };
+    Some([l0, l1])
+}
+
+/// `tone_detect` (float build, mono). Returns (freq, toneishness).
+pub fn tone_detect(inb: &[f32]) -> (f32, f32) {
+    let mut delay = 1usize;
+    let mut r = tone_lpc(inb, delay);
+    while delay <= 16 {
+        let again = match r {
+            None => true,
+            Some(l) => l[0] > 1.0f32 && l[1] < 0.0,
+        };
+        if !again {
+            break;
+        }
+        delay *= 2;
+        r = tone_lpc(inb, delay);
+    }
+    if let Some(l) = r {
+        let t = (l[0] * l[0]) as f64 + 3.999999f64 * l[1] as f64;
+        if t < 0.0 {
+            let freq = ((0.5f32 * l[0]) as f64).acos() / delay as f64;
+            return (freq as f32, -l[1]);
+        }
+    }
+    (-1.0, 0.0)
+}
+
+/// `transient_analysis` (float build, mono, no weak transients).
+pub fn transient_analysis(inb: &[f32], tone_freq: f32, toneishness: f32) -> (bool, f32) {
+    const INV_TABLE: [u8; 128] = [
+        255, 255, 156, 110, 86, 70, 59, 51, 45, 40, 37, 33, 31, 28, 26, 25, 23, 22, 21, 20, 19, 18, 17, 16, 16, 15,
+        15, 14, 13, 13, 12, 12, 12, 12, 11, 11, 11, 10, 10, 10, 9, 9, 9, 9, 9, 9, 8, 8, 8, 8, 8, 7, 7, 7, 7, 7, 7, 6,
+        6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 4, 4, 4, 4, 4, 4, 4, 4, 4,
+        4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 2,
+    ];
+    let len = inb.len();
+    let forward_decay = 0.0625f32;
+    let mut tmp = vec![0.0f32; len];
+    let len2 = len / 2;
+    let (mut mem0, mut mem1) = (0.0f32, 0.0f32);
+    for i in 0..len {
+        let x = inb[i];
+        let y = mem0 + x;
+        let mem00 = mem0;
+        mem0 = mem0 - x + 0.5f32 * mem1;
+        mem1 = x - mem00;
+        tmp[i] = y;
+    }
+    for v in tmp.iter_mut().take(12) {
+        *v = 0.0;
+    }
+    let mut mean = 0.0f32;
+    let mut mem0 = 0.0f32;
+    for i in 0..len2 {
+        let x2 = tmp[2 * i] * tmp[2 * i] + tmp[2 * i + 1] * tmp[2 * i + 1];
+        mean += x2;
+        mem0 = x2 + (1.0f32 - forward_decay) * mem0;
+        tmp[i] = forward_decay * mem0;
+    }
+    let mut mem0 = 0.0f32;
+    let mut max_e = 0.0f32;
+    for i in (0..len2).rev() {
+        mem0 = tmp[i] + 0.875f32 * mem0;
+        tmp[i] = 0.125f32 * mem0;
+        max_e = maxg(max_e, 0.125f32 * mem0);
+    }
+    let mean = (((mean * max_e) as f64 * 0.5f64) * len2 as f64).sqrt() as f32;
+    let norm = len2 as f32 / (1e-15f32 + mean);
+    let mut unmask: i32 = 0;
+    let mut i = 12;
+    while i < len2 - 5 {
+        let v = ((64.0f32 * norm * (tmp[i] + 1e-15f32)) as f64).floor();
+        let id = v.min(127.0).max(0.0) as i32;
+        unmask += INV_TABLE[id as usize] as i32;
+        i += 4;
+    }
+    unmask = 64 * unmask * 4 / (6 * (len2 as i32 - 17));
+    let mut mask_metric = if unmask > 0 { unmask } else { 0 };
+    let mut is_transient = mask_metric > 200;
+    if toneishness > 0.98f32 && tone_freq < 0.026f32 {
+        is_transient = false;
+        mask_metric = 0;
+    }
+    let tf_max = maxg(0.0, ((27 * mask_metric) as f64).sqrt() as f32 - 42.0f32);
+    let tfm = if 163.0f32 < tf_max { 163.0f32 } else { tf_max };
+    let v = ((0.0069f64 as f32 * tfm) as f64 - 0.139f64).max(0.0);
+    (is_transient, v.sqrt() as f32)
+}
+
+/// Mono CELT front end.
 pub struct Frontend {
     preemph_mem: f32,
     in_mem: [f32; OVERLAP],
+    pre_hist: [f32; OVERLAP],
     overlap_max: f32,
 }
 
@@ -124,15 +271,12 @@ impl Default for Frontend {
 
 impl Frontend {
     pub fn new() -> Self {
-        Frontend { preemph_mem: 0.0, in_mem: [0.0; OVERLAP], overlap_max: 0.0 }
+        Frontend { preemph_mem: 0.0, in_mem: [0.0; OVERLAP], pre_hist: [0.0; OVERLAP], overlap_max: 0.0 }
     }
 
-    /// Returns (analysis, silence).
-    pub fn analyze(&mut self, pcm: &[f32], lm: usize, dbg: &Dbg) -> (Analysis, bool) {
+    /// Time-domain stage. `pcm` is the dc-rejected frame.
+    pub fn prepare(&mut self, pcm: &[f32], complexity: i32, dbg: &Dbg) -> Prepared {
         let n = pcm.len();
-        let m = 1usize << lm;
-        debug_assert_eq!(n, 120 * m);
-        // Silence detection (celt_maxabs16 over both parts).
         let maxabs = |s: &[f32]| {
             let (mut mx, mut mn) = (0.0f32, 0.0f32);
             for &v in s {
@@ -141,7 +285,7 @@ impl Frontend {
             }
             if mx > -mn { mx } else { -mn }
         };
-        let mut sample_max = maxabs(&pcm[..n - OVERLAP]);
+        let mut sample_max = maxabs(&pcm[..n - OVERLAP.min(n)]);
         if self.overlap_max > sample_max {
             sample_max = self.overlap_max;
         }
@@ -151,23 +295,47 @@ impl Frontend {
         }
         let silence = sample_max <= 1.0f32 / (1u32 << 24) as f32;
 
-        // Pre-emphasis into in[overlap..], history into in[..overlap].
-        let mut inb = vec![0.0f32; n + OVERLAP];
-        let coef0 = PREEMPH;
+        let mut pre = vec![0.0f32; n + OVERLAP];
         let mut mm = self.preemph_mem;
         for i in 0..n {
             let x = pcm[i] * 32768.0f32;
-            inb[OVERLAP + i] = x - mm;
-            mm = coef0 * x;
+            pre[OVERLAP + i] = x - mm;
+            mm = PREEMPH * x;
         }
         self.preemph_mem = mm;
+        pre[..OVERLAP].copy_from_slice(&self.pre_hist);
+        self.pre_hist.copy_from_slice(&pre[n..n + OVERLAP]);
+        let (tone_freq, mut toneishness) = tone_detect(&pre);
+        let (mut is_transient, mut tf_estimate) = (false, 0.0f32);
+        if complexity >= 1 {
+            let (t, e) = transient_analysis(&pre, tone_freq, toneishness);
+            is_transient = t;
+            tf_estimate = e;
+        }
+        let lim = 1.0f32 - tf_estimate;
+        toneishness = if toneishness < lim { toneishness } else { lim };
+        dbg.f("tone", &[tone_freq]);
+        dbg.f("toneish", &[toneishness]);
+        // Prefilter off: the MDCT input starts with the filtered history.
+        let mut inb = pre;
         inb[..OVERLAP].copy_from_slice(&self.in_mem);
-        // Prefilter with zero gain is a plain copy at complexity 0.
         self.in_mem.copy_from_slice(&inb[n..n + OVERLAP]);
         dbg.f("in", &inb);
+        Prepared { inb, silence, is_transient, tf_estimate, tone_freq, toneishness }
+    }
 
+    /// Frequency-domain stage for `lm` and short/long blocks.
+    pub fn transform(&self, inb: &[f32], lm: usize, short: bool, dbg: &Dbg) -> Analysis {
+        let n = inb.len() - OVERLAP;
+        let m = 1usize << lm;
         let mut freq = vec![0.0f32; n];
-        mdct_forward(&inb, &mut freq, 3 - lm, 1);
+        if short {
+            for b in 0..m {
+                mdct_forward(&inb[b * 120..], &mut freq[b..], 3, m);
+            }
+        } else {
+            mdct_forward(inb, &mut freq, 3 - lm, 1);
+        }
         dbg.f("freq", &freq);
         let mut band_e = [0.0f32; NB_EBANDS];
         compute_band_energies(&freq, &mut band_e, NB_EBANDS, lm);
@@ -179,7 +347,7 @@ impl Frontend {
         normalise_bands(&freq, &mut x, &band_e, NB_EBANDS, lm);
         dbg.f("X", &x);
         let _ = WINDOW.len();
-        (Analysis { freq, band_e, band_log_e, x }, silence)
+        Analysis { freq, band_e, band_log_e, x }
     }
 }
 
@@ -465,6 +633,8 @@ pub struct CeltEncoder {
     delayed_intra: f32,
     spread_decision: i32,
     last_coded_bands: usize,
+    consec_transient: i32,
+    pub complexity: i32,
     pub dbg: Dbg,
 }
 
@@ -486,6 +656,8 @@ impl CeltEncoder {
             delayed_intra: 1.0,
             spread_decision: 2,
             last_coded_bands: 0,
+            consec_transient: 0,
+            complexity: 0,
             dbg: Dbg::from_env(),
         }
     }
@@ -519,7 +691,9 @@ impl CeltEncoder {
         dbg.one("frame", pcm.len() as i32);
         let mut buf = vec![0.0f32; pcm.len()];
         dc_reject_mono(pcm, &mut buf, &mut self.hp_mem);
-        let (an, silence) = self.fe.analyze(&buf, LM, dbg);
+        let prep = self.fe.prepare(&buf, self.complexity, dbg);
+        let silence = prep.silence;
+        let tf_estimate = prep.tf_estimate;
         let mut enc = RangeEncoder::new(nbytes);
         enc.bit_logp(silence, 15); // silence flag
         if silence {
@@ -531,7 +705,15 @@ impl CeltEncoder {
         if 1 + 16 <= total_bits {
             enc.bit_logp(false, 1);
         }
-        let is_transient = false;
+        let mut is_transient = prep.is_transient;
+        let mut transient_got_disabled = false;
+        if LM > 0 && enc.tell() + 3 <= total_bits {
+            // short blocks iff transient
+        } else {
+            is_transient = false;
+            transient_got_disabled = true;
+        }
+        let an = self.fe.transform(&prep.inb, LM, is_transient, dbg);
         if LM > 0 && enc.tell() + 3 <= total_bits {
             enc.bit_logp(is_transient, 3);
         }
@@ -552,6 +734,9 @@ impl CeltEncoder {
         dbg.one("tot_boost", d.tot_boost);
         let mut tf_res = [0i32; NB_EBANDS];
         let tf_select = 0;
+        for v in tf_res.iter_mut() {
+            *v = is_transient as i32;
+        }
         for i in start..end {
             if (band_log_e[i] - self.old_band_e[i]).abs() < 2.0f32 {
                 band_log_e[i] -= 0.25f32 * self.energy_error[i];
@@ -628,7 +813,11 @@ impl CeltEncoder {
         dbg.one("tf_select", tf_select);
         // Spread decision: complexity 0 -> SPREAD_NONE.
         if enc.tell() + 4 <= total_bits {
-            self.spread_decision = 0;
+            self.spread_decision = if is_transient || self.complexity < 3 || nb_available_bytes < 10 {
+                if self.complexity == 0 { 0 } else { 2 }
+            } else {
+                panic!("spreading_decision (complexity >= 3) not implemented")
+            };
             enc.icdf(self.spread_decision as usize, &SPREAD_ICDF, 5);
         } else {
             self.spread_decision = 2;
@@ -670,7 +859,7 @@ impl CeltEncoder {
         // Allocation trim
         let mut alloc_trim = 5i32;
         if tell + (6 << 3) <= total_bits_f - total_boost {
-            alloc_trim = alloc_trim_analysis_mono(&an.x, &band_log_e, end, LM, 0.0, nbytes);
+            alloc_trim = alloc_trim_analysis_mono(&an.x, &band_log_e, end, LM, tf_estimate, nbytes);
             enc.icdf(alloc_trim as usize, &TRIM_ICDF, 7);
             tell = enc.tell_frac() as i32;
             dbg.one("alloc_trim", alloc_trim);
@@ -678,7 +867,9 @@ impl CeltEncoder {
         }
         let _ = tell;
         // Bit allocation
-        let bits = ((nbytes as i32) << 3 << 3) - enc.tell_frac() as i32 - 1;
+        let mut bits = ((nbytes as i32) << 3 << 3) - enc.tell_frac() as i32 - 1;
+        let anti_collapse_rsv = if is_transient && LM >= 2 && bits >= ((LM as i32 + 2) << 3) { 1 << 3 } else { 0 };
+        bits -= anti_collapse_rsv;
         let mut ea = EncAlloc { enc: &mut enc, prev: self.last_coded_bands as i32, signal_bandwidth: end as i32 - 1 };
         let alloc = crate::rate::compute_allocation(start, end, &offsets, &cap, alloc_trim, bits, 1, LM, &mut ea);
         dbg.i("pulses", &alloc.pulses);
@@ -700,15 +891,18 @@ impl CeltEncoder {
             end,
             &mut x,
             &alloc.pulses,
-            false,
+            is_transient,
             self.spread_decision as usize,
             &tf_res,
-            (nbytes as i32) * (8 << 3),
+            (nbytes as i32) * (8 << 3) - anti_collapse_rsv,
             alloc.balance,
             &mut enc,
             LM as i32,
             alloc.coded_bands,
         );
+        if anti_collapse_rsv > 0 {
+            enc.bits((self.consec_transient < 2) as u32, 1);
+        }
         let bits_left = (nbytes * 8) as i32 - enc.tell();
         quant_energy_finalise(
             start,
@@ -728,8 +922,19 @@ impl CeltEncoder {
             self.old_band_e = [-28.0; NB_EBANDS];
         }
         // State updates (non-transient frame).
-        self.old_log_e2 = self.old_log_e;
-        self.old_log_e = self.old_band_e;
+        if !is_transient {
+            self.old_log_e2 = self.old_log_e;
+            self.old_log_e = self.old_band_e;
+        } else {
+            for i in 0..NB_EBANDS {
+                self.old_log_e[i] = ming(self.old_log_e[i], self.old_band_e[i]);
+            }
+        }
+        if is_transient || transient_got_disabled {
+            self.consec_transient += 1;
+        } else {
+            self.consec_transient = 0;
+        }
         enc.done();
         enc.bytes()[..nbytes].to_vec()
     }

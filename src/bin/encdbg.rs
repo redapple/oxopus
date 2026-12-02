@@ -14,6 +14,7 @@ fn main() {
     let bitrate: i32 = a.get(6).map(|s| s.parse().unwrap()).unwrap_or(64000);
     let frames = if a.len() > 5 { pcm.len() / fsz } else { frames };
     let mut enc = CeltEncoder::new();
+    enc.complexity = std::env::var("CX").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
     for f in 0..frames {
         let _ = nbytes;
         let out = enc.encode_packet(&pcm[f * fsz..(f + 1) * fsz], bitrate);
