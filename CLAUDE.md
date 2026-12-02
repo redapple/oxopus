@@ -19,7 +19,9 @@ cargo run --release --bin dump -- in.opus [out.pkts]       # CELT frame-prefix s
 CELTDEC_NO_SIMD=1 cargo run ...      # force scalar path (must give identical output)
 ```
 
-`tools/` holds C/Python harnesses (not built by cargo): `refdec.c` (libopus reference decoder over `.pkts`), `cmp.py a.f32 b.f32` (bit-exact/SNR/first-diff report), `ogg2pkts.py`, `bench_libopus.c`, `bench_ffmpeg.c`, `enc_*.c` (generate test streams), `gen_silk_tables.*`. Comparing against libopus requires building libopus yourself as plain C.
+`tools/` holds C/Python harnesses (not built by cargo): `refdec.c` (libopus reference decoder over `.pkts`), `cmp.py a.f32 b.f32` (bit-exact/SNR/first-diff report, needs numpy), `snr.c`, `ogg2pkts.py`, `bench_libopus.c`, `bench_ffmpeg.c`, `enc_*.c` (generate test streams), `gen_silk_tables.*`.
+
+Reference decoders: `tools/setup_references.sh` clones libopus (pinned, built as plain C), opus-rs and oxideav-opus into the gitignored `references/`, builds everything into `references/bin` and the `tools/cmp` crate (standalone, own `[workspace]`). `tools/compare.sh file.pkts [reps]` then prints speed and accuracy against libopus. Needs git, cmake, gcc, cargo (and libav dev headers for the FFmpeg timing).
 
 ## Architecture
 
@@ -31,6 +33,6 @@ CELTDEC_NO_SIMD=1 cargo run ...      # force scalar path (must give identical ou
 
 - **Bit-exactness is the contract.** Float SIMD keeps each lane doing the same operations in the same order as the scalar code (no FMA, no reassociation). SILK SIMD is integer-exact. Any optimization that changes output bits is wrong unless it lives behind `set_fast(true)` (FMA, needs AVX2+FMA; only required to stay >120 dB SNR vs exact mode).
 - SIMD is runtime-detected AVX2 with scalar fallback; always keep the scalar path in sync.
-- `unsafe` is confined on purpose: `bands.rs` (mirrors libopus buffer aliasing), one f32->complex cast in `mdct.rs`, and the AVX2 modules.
+- `unsafe` is kept to: `bands.rs` (mirrors libopus buffer aliasing), one f32->complex cast in `mdct.rs`, CWRS table lookups in `vq.rs`, and the AVX2 modules (`fft_avx2.rs`, parts of `silk.rs`).
 - Regression data lives in `tests/data/` (`.opus` and length-prefixed `.pkts`: u32le length + payload). New expected hashes come from libopus output via `tools/refdec.c`, not from this decoder.
 - Perf notes in README record what was tried and was slower (branchless CWRS, parallel-scan recurrences); check before retrying. De-emphasis is the remaining exact-mode floor.

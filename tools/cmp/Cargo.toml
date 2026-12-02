@@ -1,0 +1,19 @@
+# Speed / accuracy comparison against other Rust Opus decoders. Standalone
+# package (not part of the celtdec build); clone the references first with
+# tools/setup_references.sh.
+[package]
+name = "cmp"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+celtdec = { path = "../.." }
+opus-rs = { path = "../../references/opus-rs" }
+oxideav-opus = { path = "../../references/oxideav-opus" }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1

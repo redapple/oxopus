@@ -151,6 +151,36 @@ fast mode is ahead of it, and SILK/hybrid are clearly faster than FFmpeg's
 decoder. All eight `tests/data/*.pkts` streams were also checked byte for
 byte against this plain-C libopus build.
 
+### Versus other pure-Rust decoders (2026-12-02)
+
+`tools/setup_references.sh` clones libopus (v1.6.1, built as plain C),
+[opus-rs](https://github.com/restsend/opus-rs) and
+[oxideav-opus](https://github.com/OxideAV/oxideav-opus) at pinned commits
+into the gitignored `references/` and builds the harnesses;
+`tools/compare.sh file.pkts [reps]` then prints speed and accuracy against
+libopus. Same machine and conditions as the previous section (i7-1370P, one
+core, interleaved, best of 5 for the 6 min tracks and best of 30 for the rest;
+all decoders write stereo 48 kHz). Symphonia has no Opus decoder yet (its
+`symphonia-codec-opus` crate is an empty placeholder).
+
+| stream | celtdec | opus-rs | oxideav-opus | FFmpeg 6.1 | libopus C |
+|---|---|---|---|---|---|
+| CELT music 64k, 6 min | 244-249 ms | 349-354 | 917-965 | 236-241 | 306-312 |
+| CELT music 128k, 6 min | 335-341 | 452-468 | 1079-1089 | 322-338 | 390-407 |
+| hybrid stereo FB 20 ms | 11.0-11.5 | 18.1-18.2 | 33.5-34.3 | 13.2-13.5 | 16.1-16.6 |
+| hybrid mono FB 20 ms | 6.5-6.6 | 11.1-11.5 | 17.3-18.6 | 8.2-8.6 | 10.0-10.8 |
+| SILK mono WB 20 ms | 1.9-2.1 | 2.9-3.1 | 3.5-3.8 | 3.0-3.3 | 2.5-2.8 |
+| SILK stereo WB 20 ms | 7.4-7.5 | 11.6-12.2 | 14.6-14.9 | 9.8-10.0 | 9.9-10.2 |
+
+Accuracy against plain-C libopus (float output): celtdec is bit-identical on
+every stream. opus-rs is close but not bit-exact (77-89% identical samples on
+CELT and hybrid, 148-184 dB SNR; SILK-only mostly identical). oxideav-opus
+outputs 16-bit PCM, so on CELT and hybrid it sits at 70-110 dB against the
+float reference (identical on most SILK-only streams). Neither Rust crate
+was tuned or profiled by us; both implement PLC and multistream, which
+celtdec does not. The harness adds a small per-packet cost to the two crates
+(allocation, i16 to f32 conversion, output copy), not enough to explain the gaps.
+
 ### CELT vs FFmpeg at low bitrates (2026-12-02)
 
 Folding noise picks a random +-1/256 sign per coefficient; that branch was
