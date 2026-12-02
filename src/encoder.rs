@@ -216,7 +216,7 @@ fn transient_unmask<const C: usize>(chs: [&[f32]; C]) -> [i32; C] {
     let len = chs[0].len();
     let forward_decay = 0.0625f32;
     let len2 = len / 2;
-    let mut tmp = [vec![0.0f32; len2], vec![0.0f32; len2]];
+    let mut tmp = [Vec::with_capacity(len2), Vec::with_capacity(len2)];
     let (mut mem0, mut mem1) = ([0.0f32; C], [0.0f32; C]);
     let mut mean = [0.0f32; C];
     let mut memf = [0.0f32; C];
@@ -238,7 +238,7 @@ fn transient_unmask<const C: usize>(chs: [&[f32]; C]) -> [i32; C] {
             let x2 = y[0] * y[0] + y[1] * y[1];
             mean[c] += x2;
             memf[c] = x2 + (1.0f32 - forward_decay) * memf[c];
-            tmp[c][i] = forward_decay * memf[c];
+            tmp[c].push(forward_decay * memf[c]);
         }
     }
     let mut memb = [0.0f32; C];
@@ -346,15 +346,16 @@ impl Frontend {
 
         let mut pre: Vec<Vec<f32>> = Vec::with_capacity(ch);
         for c in 0..ch {
-            let mut p = vec![0.0f32; n + OVERLAP];
+            let mut p = Vec::with_capacity(n + OVERLAP);
+            p.extend_from_slice(&self.prefilter_mem[c][COMBFILTER_MAXPERIOD - OVERLAP..]);
             let mut mm = self.preemph_mem[c];
-            for i in 0..n {
+            p.extend((0..n).map(|i| {
                 let x = pcm[ch * i + c] * 32768.0f32;
-                p[OVERLAP + i] = x - mm;
+                let v = x - mm;
                 mm = PREEMPH * x;
-            }
+                v
+            }));
             self.preemph_mem[c] = mm;
-            p[..OVERLAP].copy_from_slice(&self.prefilter_mem[c][COMBFILTER_MAXPERIOD - OVERLAP..]);
             pre.push(p);
         }
         let (tone_freq, mut toneishness) = if ch == 2 {
@@ -398,9 +399,9 @@ impl Frontend {
         let max_period = COMBFILTER_MAXPERIOD;
         let mut pre: Vec<Vec<f32>> = Vec::with_capacity(ch);
         for c in 0..ch {
-            let mut p = vec![0.0f32; n + max_period];
-            p[..max_period].copy_from_slice(&self.prefilter_mem[c]);
-            p[max_period..].copy_from_slice(&prep.inb[c][OVERLAP..]);
+            let mut p = Vec::with_capacity(n + max_period);
+            p.extend_from_slice(&self.prefilter_mem[c]);
+            p.extend_from_slice(&prep.inb[c][OVERLAP..]);
             pre.push(p);
         }
         let (pitch_index, mut gain1): (i32, f32);
