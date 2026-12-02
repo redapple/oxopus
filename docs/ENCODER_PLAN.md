@@ -122,6 +122,19 @@ control (CBR shrink / VBR `compute_vbr`), stereo analysis (C = 2).
    (`comb_filter_oop` needs a pre-sized slice), `freq` and `x` in `transform`
    (`x` must be zero past the coded bands), `f`/`f2` in `mdct_forward`
    (avoid `MaybeUninit`). Gain uncertain; callgrind overstates memset.
+   **TODO (not started):** merge the decoder (`bands.rs`) and encoder
+   (`enc_bands.rs`) ports of `quant_partition` / `quant_band` /
+   `quant_band_stereo` / `quant_all_bands` into one generic port, as in
+   libopus (`encode` flag / `BandCoder` trait). Shared helpers already live in
+   `bands.rs`, `ec.rs`, `energy.rs`; what is left is the control flow, the
+   decoder's aliasing raw pointers vs the encoder's X transforms/resynthesis/
+   theta RDO. Check decoder speed (~1060x) and all sweeps after each step.
+   **TODO (not started), AVX2 ideas of the libopus `avx2-analysis` branch not
+   yet ported:** dense/GRU layers of the music/speech MLP, the per-bin
+   tonality loop, `spreading_decision` counting loop, `maxabs`, preemphasis,
+   `haar1`, `pitch_downsample` (`celt_fir5` + stride-2 smoothing). Others:
+   `exp_rotation` for strides < 8 (sequential per lane), inline `floorf`
+   (libm call, ~2% of c9), `deinterleave_hadamard`, resampler `down2_hp`.
 8. SIMD (AVX2) for the proven hot spots only after the scalar path is exact.
 
 Profile libopus (callgrind) before milestone 6 to confirm the hot spots:
