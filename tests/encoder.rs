@@ -126,3 +126,15 @@ fn complexity_5_6_pitch_and_patch_transient() {
     check_rate(s, "tests/data/enc_st_c6_vbr_10ms_96k.pkts", 2, 480, 96000, 6, Some(false));
     check_ch(s, "tests/data/enc_st_c5_5ms_128k.pkts", 2, 240, 128000, 5);
 }
+
+/// Complexity 7: tonality analysis (leak boost, alloc trim slope, bandwidth,
+/// pitch gain ratio, VBR activity/tonality).
+#[test]
+fn complexity_7_tonality_analysis() {
+    let m = "tests/data/enc_syn_1s.f32";
+    check(m, "tests/data/enc_syn_c7_20ms_64k.pkts", 960, 64000, 7);
+    check_rate("tests/data/enc_mono_40f.f32", "tests/data/enc_mono_c7_cvbr_32k.pkts", 1, 960, 32000, 7, Some(true));
+    let s = "tests/data/enc_syn_st_1s.f32";
+    check_rate(s, "tests/data/enc_st_c7_vbr_10ms_96k.pkts", 2, 480, 96000, 7, Some(false));
+    check_ch(s, "tests/data/enc_st_c7_5ms_128k.pkts", 2, 240, 128000, 7);
+}

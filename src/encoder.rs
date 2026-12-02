@@ -3,6 +3,7 @@
 //!
 //! Work in progress: milestone 1 (mono, complexity 0, CBR, 20 ms).
 
+use crate::analysis::{AnalysisInfo, TonalityAnalysis};
 use crate::mathops::celt_sqrt;
 use crate::mdct::mdct_forward;
 use crate::modes::{PREEMPH, WINDOW};
@@ -618,6 +619,7 @@ pub fn dynalloc_analysis(
     tone_freq: f32,
     toneishness: f32,
     vbr: Option<bool>,
+    leak_boost: Option<&[u8; 19]>,
 ) -> Dynalloc {
     use crate::modes::LOGN;
     const NB: usize = NB_EBANDS;
@@ -754,6 +756,11 @@ pub fn dynalloc_analysis(
             if freq_bin >= eb(end) {
                 f[end - 1] += 2.0f32;
                 f[end - 2] += 1.0f32;
+            }
+        }
+        if let Some(lb) = leak_boost {
+            for i in 0..end.min(19) {
+                f[i] = f[i] + (1.0f32 / 64.0f32) * lb[i] as f32;
             }
         }
         let mut tot_boost = 0i32;
@@ -1095,6 +1102,8 @@ pub struct CeltEncoder {
     pf: PfState,
     /// `None` = CBR, `Some(constrained)` = VBR / CVBR.
     pub vbr: Option<bool>,
+    analysis: TonalityAnalysis,
+    cur_analysis: AnalysisInfo,
     spec_avg: f32,
     vbr_reservoir: i32,
     vbr_drift: i32,
@@ -1140,6 +1149,8 @@ impl CeltEncoder {
             consec_transient: 0,
             pf: PfState { period: 0, gain: 0.0, tapset: 0 },
             vbr: None,
+            analysis: TonalityAnalysis::new(),
+            cur_analysis: AnalysisInfo::default(),
             spec_avg: 0.0,
             vbr_reservoir: 0,
             vbr_drift: 0,
@@ -1155,6 +1166,12 @@ impl CeltEncoder {
     pub fn encode_packet(&mut self, pcm: &[f32], bitrate: i32) -> Vec<u8> {
         let frame = (pcm.len() / self.ch) as i64;
         let vbr = self.vbr.is_some();
+        // Opus layer: the tonality analysis runs on the raw input at complexity >= 7.
+        self.cur_analysis = if self.complexity >= 7 {
+            self.analysis.run(pcm, frame as usize, self.ch, 24)
+        } else {
+            AnalysisInfo::default()
+        };
         // opus_encode_native: cbr_bytes = (bitrate_to_bits() + 4) / 8, the TOC
         // takes one byte of it.
         let bits = (bitrate as i64 * 6 / (6 * 48000 / frame)) as i32;
@@ -1199,6 +1216,7 @@ impl CeltEncoder {
 
     /// `encode_frame` with the Opus layer's target stereo width (Q14).
     pub fn encode_frame_width(&mut self, pcm: &[f32], nbytes: usize, width_q14: i32) -> Vec<u8> {
+        self.cur_analysis = AnalysisInfo::default();
         self.encode_core(pcm, nbytes, width_q14, None)
     }
 
@@ -1206,6 +1224,7 @@ impl CeltEncoder {
     /// `nbytes` is ignored; the size comes from `compute_vbr` and the reservoir.
     fn encode_core(&mut self, pcm: &[f32], nbytes: usize, width_q14: i32, vbr_bitrate: Option<i32>) -> Vec<u8> {
         let ch = self.ch;
+        let an_info = self.cur_analysis;
         let n = pcm.len() / ch;
         let lm: usize = match n { 120 => 0, 240 => 1, 480 => 2, 960 => 3, _ => panic!("bad frame size") };
         #[allow(non_snake_case)]
@@ -1268,7 +1287,7 @@ impl CeltEncoder {
         // Prefilter. The C code tests the stale pre-silence `tell` (1).
         let pf_enabled = nb_available_bytes > 12 * ch as i32 && !silence && 1 + 16 <= total_bits;
         let tapset_decision = self.tapset_decision as usize;
-        let pf = self.fe.run_prefilter(&mut prep, pf_enabled, self.complexity, nb_available_bytes, &mut self.pf, tapset_decision, None);
+        let pf = self.fe.run_prefilter(&mut prep, pf_enabled, self.complexity, nb_available_bytes, &mut self.pf, tapset_decision, an_info.valid.then_some(an_info.max_pitch_ratio));
         if !pf.pf_on {
             if 1 + 16 <= total_bits {
                 enc.bit_logp(false, 1);
@@ -1283,6 +1302,7 @@ impl CeltEncoder {
             enc.icdf(tapset_decision, &[2, 1, 0], 2);
         }
         let pitch_change = (pf.gain1 > 0.4f32 || self.pf.gain > 0.4f32)
+            && (!an_info.valid || an_info.tonality as f64 > 0.3)
             && (pf.pitch_index as f64 > 1.26 * self.pf.period as f64 || (pf.pitch_index as f64) < 0.79 * self.pf.period as f64);
         let mut is_transient = prep.is_transient;
         let mut transient_got_disabled = false;
@@ -1345,6 +1365,7 @@ impl CeltEncoder {
             prep.tone_freq,
             prep.toneishness,
             if vbr_rate > 0 { self.vbr } else { None },
+            an_info.valid.then_some(&an_info.leak_boost),
         );
         dbg.i("offsets", &d.offsets);
         dbg.i("importance", &d.importance);
@@ -1553,6 +1574,7 @@ impl CeltEncoder {
                 tf_estimate,
                 self.intensity,
                 equiv_rate,
+                an_info.valid.then_some(an_info.tonality_slope),
             );
             enc.icdf(alloc_trim as usize, &TRIM_ICDF, 7);
             tell = enc.tell_frac() as i32;
@@ -1582,6 +1604,7 @@ impl CeltEncoder {
                 pitch_change,
                 d.max_depth,
                 temporal_vbr,
+                an_info.valid.then_some((an_info.activity, an_info.tonality)),
                 dbg,
             );
             dbg.one("vbr_target_pre", target);
@@ -1628,7 +1651,23 @@ impl CeltEncoder {
         let mut ea = EncAlloc {
             enc: &mut enc,
             prev: self.last_coded_bands as i32,
-            signal_bandwidth: end as i32 - 1,
+            signal_bandwidth: if an_info.valid {
+                let c = ch as i32;
+                let min_bw = if equiv_rate < 32000 * c {
+                    13
+                } else if equiv_rate < 48000 * c {
+                    16
+                } else if equiv_rate < 60000 * c {
+                    18
+                } else if equiv_rate < 80000 * c {
+                    19
+                } else {
+                    20
+                };
+                an_info.bandwidth.max(min_bw)
+            } else {
+                end as i32 - 1
+            },
             intensity: self.intensity,
             dual_stereo,
         };
@@ -1798,6 +1837,7 @@ fn alloc_trim_analysis(
     tf_estimate: f32,
     intensity: i32,
     equiv_rate: i32,
+    tonality_slope: Option<f32>,
 ) -> i32 {
     let mut trim = 5.0f32;
     if equiv_rate < 64000 {
@@ -1841,6 +1881,10 @@ fn alloc_trim_analysis(
     trim -= t;
     trim -= 0.0f32; // surround_trim
     trim -= 2.0f32 * tf_estimate;
+    if let Some(sl) = tonality_slope {
+        let v = 2.0f32 * (sl + 0.05f32);
+        trim -= maxg(-2.0f32, ming(2.0f32, v));
+    }
     let idx = (0.5f32 + trim).floor() as i32;
     idx.clamp(0, 10)
 }
@@ -2077,19 +2121,24 @@ fn compute_vbr(
     pitch_change: bool,
     max_depth: f32,
     temporal_vbr: f32,
+    analysis: Option<(f32, f32)>,
     dbg: &Dbg,
 ) -> i32 {
-    let _ = pitch_change;
     dbg.f("vbr_tvbr", &[temporal_vbr]);
     dbg.f("vbr_tf", &[tf_estimate]);
     dbg.one("vbr_bitrate", bitrate);
-    dbg.one("vbr_tot_boost", tot_boost); // only used together with tonality analysis
+    dbg.one("vbr_tot_boost", tot_boost);
     let coded_bands = if last_coded_bands != 0 { last_coded_bands } else { NB_EBANDS };
     let mut coded_bins = (EBANDS[coded_bands] as i32) << lm;
     if c == 2 {
         coded_bins += (EBANDS[(intensity as usize).min(coded_bands)] as i32) << lm;
     }
     let mut target = base_target;
+    if let Some((activity, _)) = analysis {
+        if activity < 0.4f32 {
+            target -= (((coded_bins << 3) as f32) * (0.4f32 - activity)) as i32;
+        }
+    }
     if c == 2 {
         let csb = (intensity as usize).min(coded_bands);
         let dof = ((EBANDS[csb] as i32) << lm) - csb as i32;
@@ -2103,6 +2152,15 @@ fn compute_vbr(
     // Boost according to dynalloc (minus the average), then the transient boost.
     target += tot_boost - (19 << lm);
     target += ((tf_estimate - 0.044f32) * target as f32) as i32;
+    if let Some((_, tonality)) = analysis {
+        // Tonality boost (compensating for the average).
+        let tonal = maxg(0.0f32, tonality - 0.15f32) - 0.12f32;
+        let mut tonal_target = target + ((((coded_bins << 3) as f32) * 1.2f32) * tonal) as i32;
+        if pitch_change {
+            tonal_target += (((coded_bins << 3) as f32) * 0.8f32) as i32;
+        }
+        target = tonal_target;
+    }
     {
         let bins = (EBANDS[NB_EBANDS - 2] as i32) << lm;
         let mut floor_depth = (((c as i32 * bins) << 3) as f32 * max_depth) as i32;

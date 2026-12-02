@@ -70,8 +70,16 @@ control (CBR shrink / VBR `compute_vbr`), stereo analysis (C = 2).
    24-510 kb/s) and `tests/encoder.rs::vbr_and_cvbr`. Speed: parity at c4
    (238 vs 239x stereo), c0 ~10 % slower than libopus. Analysis-driven VBR terms
    (tonality, activity: complexity >= 7) belong to M5.
-5. Pitch prefilter (complexity >= 5), then tonality analysis (>= 7) for the
-   default complexity 9-10 path. This is the large part.
+5. **Pitch prefilter (c5-6) and tonality analysis (c7) done.** `pitch.rs`
+   (downsample, xcorr search, remove_doubling), `patch_transient_decision`,
+   `analysis.rs` (24 kHz downmix, 480-pt FFT, tbands, features, int8 MLP/GRU,
+   `tonality_get_info`) feeding dynalloc leak boost, alloc trim slope,
+   signalBandwidth, pitch gain ratio and compute_vbr activity/tonality.
+   Byte-identical on c5/c6 sweeps (CBR/VBR/CVBR), analysis dump identical to C,
+   c7 sweep (2 ch x 4 tracks x 7 frame/rate configs x 3 modes) with 0 failures,
+   `tests/encoder.rs::complexity_7_tonality_analysis`.
+   Remaining for the default complexity 9: `secondMdct` (c>=8, transient
+   frames) and theta RDO (c>=8, stereo bands) in bands.c.
 6. SIMD (AVX2) for the proven hot spots only after the scalar path is exact.
 
 Profile libopus (callgrind) before milestone 6 to confirm the hot spots:
