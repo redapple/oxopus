@@ -13,11 +13,29 @@ fn eb(i: usize) -> i32 {
 }
 
 pub fn init_caps(cap: &mut [i32; NB_EBANDS], lm: usize, c: usize) {
-    for i in 0..NB_EBANDS {
-        let n = (eb(i + 1) - eb(i)) << lm;
-        cap[i] = ((CACHE_CAPS[NB_EBANDS * (2 * lm + c - 1) + i] as i32 + 64) * c as i32 * n) >> 2;
-    }
+    *cap = CAPS[2 * lm + c - 1];
 }
+
+/// `cap[]` for each (lm, c), index `2 * lm + c - 1`.
+static CAPS: [[i32; NB_EBANDS]; 8] = {
+    let mut t = [[0i32; NB_EBANDS]; 8];
+    let mut lm = 0;
+    while lm < 4 {
+        let mut c = 1;
+        while c <= 2 {
+            let mut i = 0;
+            while i < NB_EBANDS {
+                let n = ((EBANDS[i + 1] - EBANDS[i]) as i32) << lm;
+                t[2 * lm + c - 1][i] =
+                    ((CACHE_CAPS[NB_EBANDS * (2 * lm + c - 1) + i] as i32 + 64) * c as i32 * n) >> 2;
+                i += 1;
+            }
+            c += 1;
+        }
+        lm += 1;
+    }
+    t
+};
 
 #[inline]
 pub fn get_pulses(i: i32) -> i32 {
