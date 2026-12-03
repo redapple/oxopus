@@ -146,3 +146,35 @@ control (CBR shrink / VBR `compute_vbr`), stereo analysis (C = 2).
 
 Profile libopus (callgrind) before milestone 6 to confirm the hot spots:
 expected PVQ search, pitch cross-correlation, forward MDCT/FFT.
+
+## Next (decided 2026-12-03)
+
+Target: `.opus` files **byte-identical to `opusenc`** (opus-tools, pinned
+alongside libopus 1.6.1), music first. Speech matters too, so SILK and
+hybrid encoding come after CELT parity, not never.
+
+1. **Repeatable sweeps.** `tools/enc_sweep.sh` (configs x real tracks x
+   synthetic signals vs `enc_ref`, first differing packet and symbol);
+   `setup_references.sh` builds `enc_ref`; CI runs the tests with and
+   without `OXOPUS_NO_SIMD`. The 504/560-config sweeps above were run by
+   hand and must be reproducible before anything below.
+2. **Encoder API.** Config/builder returning errors instead of panics,
+   `encode(pcm, &mut [u8]) -> Result<usize>`, bitrate clamping as in
+   `opus_encoder.c`, `reset`, `final_range`, `lookahead`, `Dbg` behind a
+   cfg; Ogg writer moved into the library.
+3. **`OPUS_APPLICATION_AUDIO`, CELT chosen by the mode decision.**
+   Look-ahead / delay compensation buffer, analysis on the look-ahead,
+   automatic bandwidth with hysteresis, automatic mono downmix
+   (`OPUS_AUTO` channels), the Opus-layer mode decision (initially: return
+   `Unsupported` when it picks SILK/hybrid).
+4. **`opusenc` container parity.** Speex resampler for non-48 kHz input
+   (44.1 kHz sources), LPC extrapolation padding at end of stream,
+   OpusHead/OpusTags as opusenc writes them, page flushing and granule
+   positions. Check: `cmp` against `opusenc --comp N --bitrate B`.
+5. **SILK and hybrid encoder** (float SILK encoder, `silk/float/`), so
+   that step 3 no longer needs `Unsupported`: speech and low-bitrate
+   podcasts.
+6. **Speed**, after each step: analysis pipelined one frame ahead on
+   another thread (it depends only on input PCM, so packets stay
+   identical), c0-c3 buffer reuse, the AVX2 list above, PGO.
+7. **Band coder merge** (TODO above), last, with the sweeps as safety net.

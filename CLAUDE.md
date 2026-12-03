@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-`oxopus` is a dependency-free Rust Opus decoder (CELT, SILK and hybrid; mono/stereo; all frame sizes) whose goal is to be **bit-exact with plain-C float libopus** (`-DOPUS_DISABLE_INTRINSICS=ON`, no `FLOAT_APPROX`) while being as fast as FFmpeg's native decoder. Out of scope: PLC/CNG/DTX, multistream. Mode switches without a redundancy frame return `Unsupported`. See `README.md` for status and benchmark tables, `docs/HYBRID_PLAN.md` for the hybrid/SILK plan.
+`oxopus` is a dependency-free Rust Opus decoder (CELT, SILK and hybrid; mono/stereo; all frame sizes) and CELT encoder whose goal is to be **bit-exact with plain-C float libopus** (`-DOPUS_DISABLE_INTRINSICS=ON`, no `FLOAT_APPROX`): decoded samples and encoded packets identical to libopus, the decoder as fast as FFmpeg's native one, the encoder faster than libopus. Out of scope: PLC/CNG/DTX, multistream. Mode switches without a redundancy frame return `Unsupported`. See `README.md` for status and benchmark tables, `docs/HYBRID_PLAN.md` for the hybrid/SILK plan, `docs/ENCODER_PLAN.md` for the encoder (reference config, milestones, next steps).
 
 ## Commands
 
@@ -17,7 +17,12 @@ cargo run --release --bin decode -- in.opus out.f32    # stereo f32le, incl. pre
 cargo run --release --bin bench -- file.opus|file.pkts [reps]   # decode-only throughput; OXOPUS_FAST=1 for fast mode
 cargo run --release --bin dump -- in.opus [out.pkts]       # CELT frame-prefix symbols; writes raw packets
 OXOPUS_NO_SIMD=1 cargo run ...      # force scalar path (must give identical output)
+cargo test --release --test encoder  # encoder packets vs libopus fixtures (tests/data/enc_*.pkts)
+cargo run --release --bin encode -- in.f32 out.opus [bitrate] [cx] [cbr|vbr|cvbr] [ch]   # f32 -> Ogg Opus (CELT only)
+CH=2 CX=9 cargo run --release --bin encbench -- in.f32 [reps]   # encode-only throughput
 ```
+
+Encoder reference: `tools/enc_ref.c` (libopus, RESTRICTED_LOWDELAY, fullband) writes the expected `.pkts`; see `docs/ENCODER_PLAN.md`.
 
 `tools/` holds C/Python harnesses (not built by cargo): `refdec.c` (libopus reference decoder over `.pkts`), `cmp.py a.f32 b.f32` (bit-exact/SNR/first-diff report, needs numpy), `snr.c`, `ogg2pkts.py`, `bench_libopus.c`, `bench_ffmpeg.c`, `enc_*.c` (generate test streams), `gen_silk_tables.*`.
 

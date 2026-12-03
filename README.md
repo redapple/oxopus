@@ -1,11 +1,15 @@
 # oxopus
 
-A contained Opus decoder in Rust, bit-exact with libopus (plain C, float build),
-written as an exercise in building a decoder as fast as FFmpeg's native one for
-offline decoding.
+A contained Opus decoder and CELT encoder in Rust, both bit-exact with libopus
+(plain C, float build): the decoder's output samples and the encoder's packets
+are identical to libopus. Started as an exercise in building a decoder as fast
+as FFmpeg's native one for offline decoding; the encoder is faster than libopus
+at the same settings.
 
-Scope: all three Opus modes (CELT, SILK, hybrid), mono or stereo, all frame
-sizes, including mode switches as libopus encoders produce them.
+Decoder scope: all three Opus modes (CELT, SILK, hybrid), mono or stereo, all
+frame sizes, including mode switches as libopus encoders produce them.
+Encoder scope: CELT only, mono or stereo, 2.5-20 ms, complexity 0-10,
+CBR/VBR/CVBR (see [Encoder](#encoder)).
 Out of scope: packet-loss concealment (PLC/CNG/DTX), multistream.
 
 ## Status
@@ -227,6 +231,51 @@ binary does not apply them either: its output includes the pre-skip samples). `s
 for speed, see above. `cargo build --release` uses fat LTO; use
 `--profile profiling` for a build with debug symbols (perf, callgrind).
 
+## Encoder
+
+A CELT encoder whose packets are **byte-identical** to plain-C float libopus
+v1.6.1 (`opus_encode_float`) in this configuration:
+`OPUS_APPLICATION_RESTRICTED_LOWDELAY` (CELT only), fullband, two channels
+forced for stereo input, 48 kHz f32 input, no FEC/DTX. Covered: mono and
+stereo, 2.5/5/10/20 ms, complexity 0-10 (transient and TF analysis,
+spreading, two-pass coarse energy, pitch prefilter, tonality analysis with
+its MLP, second MDCT, stereo theta RDO), CBR, VBR and constrained VBR,
+16-510 kb/s. Plan, per-milestone verification and speed notes:
+`docs/ENCODER_PLAN.md`.
+
+Encode-only speed against plain-C libopus at the same settings (30 s of
+music, 20 ms, best of 10, ms, lower is better):
+
+| config | oxopus | libopus (plain C) |
+|---|---:|---:|
+| c0 stereo | 79 | 92 |
+| c4 stereo | 114 | 126 |
+| c7 stereo | 159 | 180 |
+| c9 stereo | 209 | 252 |
+
+(c0 and c9 rows include the later rounds in `docs/ENCODER_PLAN.md`; the
+others are from the first round.)
+
+```rust
+use oxopus::encoder::CeltEncoder;
+
+let mut enc = CeltEncoder::with_channels(2);
+enc.complexity = 9;
+enc.vbr = Some(false);                 // None = CBR, Some(true) = constrained VBR
+for frame in pcm.chunks_exact(2 * 960) {    // 20 ms of interleaved stereo f32
+    let packet = enc.encode_packet(frame, 128_000);  // TOC byte included
+}
+```
+
+`cargo run --release --bin encode -- in.f32 out.opus [bitrate] [cx] [cbr|vbr|cvbr] [ch]`
+writes an Ogg Opus file (20 ms frames). Not yet the same as `opusenc`, which
+uses `OPUS_APPLICATION_AUDIO` (look-ahead, automatic bandwidth and mode),
+resamples non-48 kHz input and pads the end of the stream; matching
+`opusenc` output byte for byte is the next encoder goal.
+
+`tests/encoder.rs` checks packets against libopus fixtures in `tests/data/`
+(`enc_*.pkts`, made with `tools/enc_ref.c`).
+
 ## Layout
 
 - `ogg.rs`: minimal Ogg demuxer; `packet.rs`: TOC and frame splitting
@@ -241,9 +290,17 @@ for speed, see above. `cargo build --release` uses fat LTO; use
 - `modes.rs`, `tables.rs`, `pvq_table.rs`: tables generated from libopus sources.
 - Frames of <= 1 byte (DTX or lost packets) decode as silence; libopus would
   run PLC.
+- Encoder: `encoder.rs` (Opus-layer glue, front end, prefilter, transient and
+  tone analysis, dynalloc, energy quantisation, rate control), `enc_bands.rs`
+  (`quant_all_bands` with resynthesis and theta RDO), `range_enc.rs` (range
+  encoder), `pitch.rs` (pitch search), `analysis.rs` and `analysis_tables.rs`
+  (tonality analysis and MLP). Code shared with the decoder lives in `ec.rs`,
+  `energy.rs`, `bands.rs`, `vq.rs`, `mdct.rs`, `mathops.rs` and `tables.rs`.
 - `src/bin/`: `decode` (Ogg or `--raw` packets to f32), `bench` (decode-only
   throughput), `dump` and `rawdump` (symbol dumps for debugging against an
-  instrumented libopus).
+  instrumented libopus), `encode` (f32 to Ogg Opus), `encbench`
+  (encode-only throughput), `encdbg` and `andump` (encoder and analysis
+  dumps in the format of an instrumented libopus).
 
 ## Checking against libopus
 
