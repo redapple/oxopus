@@ -421,10 +421,10 @@ fn compute_theta(
             let (fs, fl);
             if itheta <= qn >> 1 {
                 fs = itheta + 1;
-                fl = itheta * (itheta + 1) >> 1;
+                fl = (itheta * (itheta + 1)) >> 1;
             } else {
                 fs = qn + 1 - itheta;
-                fl = ft - ((qn + 1 - itheta) * (qn + 2 - itheta) >> 1);
+                fl = ft - (((qn + 1 - itheta) * (qn + 2 - itheta)) >> 1);
             }
             ctx.enc.encode(fl as u32, (fl + fs) as u32, ft as u32);
         }
@@ -714,16 +714,16 @@ fn quant_band_stereo(
         if ctx.resynth {
             y2[0] = (-sign) as f32 * x2[1];
             y2[1] = sign as f32 * x2[0];
-            x[0] = mid * x[0];
-            x[1] = mid * x[1];
-            y[0] = side * y[0];
-            y[1] = side * y[1];
+            x[0] *= mid;
+            x[1] *= mid;
+            y[0] *= side;
+            y[1] *= side;
             let tmp = x[0];
             x[0] = tmp - y[0];
-            y[0] = tmp + y[0];
+            y[0] += tmp;
             let tmp = x[1];
             x[1] = tmp - y[1];
-            y[1] = tmp + y[1];
+            y[1] += tmp;
         }
     } else {
         let mut mbits = 0.max(b.min((b - delta) / 2));

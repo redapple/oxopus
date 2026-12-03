@@ -324,7 +324,6 @@ impl OpusDecoder {
         let m = 1usize << lm;
         let n = m * SHORT_MDCT_SIZE;
         let len = dec.storage() as i32;
-        let dec = dec;
 
         let pre = decode_prefix(dec, lm, c, start, end, &mut self.old_band_e);
         let silence = pre.silence;

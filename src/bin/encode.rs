@@ -66,7 +66,7 @@ fn main() {
     let cx: i32 = a.get(4).map(|s| s.parse().unwrap()).unwrap_or(9);
     let mode = a.get(5).map(|s| s.as_str()).unwrap_or("vbr");
     let ch: usize = a.get(6).map(|s| s.parse().unwrap()).unwrap_or(2);
-    let mut pcm: Vec<f32> = raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let mut pcm: Vec<f32> = raw.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
     let total = pcm.len() / ch;
     let frames = total.div_ceil(960);
     pcm.resize(frames * 960 * ch, 0.0);
@@ -101,7 +101,7 @@ fn main() {
     while i < packets.len() {
         let mut j = i;
         let mut nseg = 0;
-        while j < packets.len() && j - i < 50 && nseg + packets[j].len() / 255 + 1 <= 255 {
+        while j < packets.len() && j - i < 50 && nseg + packets[j].len() / 255 < 255 {
             nseg += packets[j].len() / 255 + 1;
             j += 1;
         }

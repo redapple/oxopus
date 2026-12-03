@@ -127,13 +127,13 @@ pub(crate) unsafe fn fill_band(
         ptr::write_bytes(x, 0, n);
         return 0;
     }
-    let cm;
-    if lowband.is_null() {
+    
+    let cm = if lowband.is_null() {
         for j in 0..n {
             *seed = celt_lcg_rand(*seed);
             *x.add(j) = ((*seed as i32) >> 20) as f32;
         }
-        cm = cm_mask;
+        cm_mask
     } else {
         for j in 0..n {
             *seed = celt_lcg_rand(*seed);
@@ -141,8 +141,8 @@ pub(crate) unsafe fn fill_band(
             let tmp = f32::from_bits((1.0f32 / 256.0).to_bits() ^ ((!*seed & 0x8000) << 16));
             *x.add(j) = *lowband.add(j) + tmp;
         }
-        cm = *fill as u32;
-    }
+        *fill as u32
+    };
     renormalise_vector(sl(x, n), gain);
     cm
 }
@@ -201,14 +201,14 @@ fn compute_theta(
             let ft = ((qn >> 1) + 1) * ((qn >> 1) + 1);
             let fm = ctx.dec.decode(ft as u32) as i32;
             let (fs, fl);
-            if fm < ((qn >> 1) * ((qn >> 1) + 1) >> 1) {
+            if fm < (((qn >> 1) * ((qn >> 1) + 1)) >> 1) {
                 itheta = (isqrt32(8 * fm as u32 + 1) as i32 - 1) >> 1;
                 fs = itheta + 1;
-                fl = itheta * (itheta + 1) >> 1;
+                fl = (itheta * (itheta + 1)) >> 1;
             } else {
                 itheta = (2 * (qn + 1) - isqrt32(8 * (ft - fm - 1) as u32 + 1) as i32) >> 1;
                 fs = qn + 1 - itheta;
-                fl = ft - ((qn + 1 - itheta) * (qn + 2 - itheta) >> 1);
+                fl = ft - (((qn + 1 - itheta) * (qn + 2 - itheta)) >> 1);
             }
             ctx.dec.update(fl as u32, (fl + fs) as u32, ft as u32);
         }
@@ -526,7 +526,7 @@ pub(crate) fn stereo_merge(x: &mut [f32], y: &mut [f32], mid: f32) {
     for j in 0..n {
         side += y[j] * y[j];
     }
-    xp = mid * xp;
+    xp *= mid;
     let el = mid * mid + side - 2.0f32 * xp;
     let er = mid * mid + side + 2.0f32 * xp;
     if er < 6e-4f32 || el < 6e-4f32 {
@@ -595,13 +595,13 @@ unsafe fn quant_band_stereo(
         );
         *y2 = (-sign) as f32 * *x2.add(1);
         *y2.add(1) = sign as f32 * *x2;
-        *x = mid * *x;
+        *x *= mid;
         *x.add(1) = mid * *x.add(1);
-        *y = side * *y;
+        *y *= side;
         *y.add(1) = side * *y.add(1);
         let tmp = *x;
         *x = tmp - *y;
-        *y = tmp + *y;
+        *y += tmp;
         let tmp = *x.add(1);
         *x.add(1) = tmp - *y.add(1);
         *y.add(1) = tmp + *y.add(1);
@@ -752,7 +752,7 @@ pub fn quant_all_bands(
             }
             let remaining_bits = total_bits - tell - 1;
             ctx.remaining_bits = remaining_bits;
-            let b = if i + 1 <= coded_bands {
+            let b = if i < coded_bands {
                 let curr_balance = balance / (3.min(coded_bands as i32 - i as i32));
                 0.max(16383.min((remaining_bits + 1).min(pulses[i] + curr_balance)))
             } else {

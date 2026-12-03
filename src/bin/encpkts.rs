@@ -27,7 +27,7 @@ fn main() {
         eprintln!("{}: {e}", a[1]);
         std::process::exit(1)
     });
-    let pcm: Vec<f32> = raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let pcm: Vec<f32> = raw.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
     let mut enc = CeltEncoder::with_channels(ch);
     enc.complexity = cx;
     enc.vbr = match a.get(7).map(|s| s.as_str()) {

@@ -1,0 +1,57 @@
+name: ci
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo clippy --release --all-targets -- -D warnings
+      - run: cargo test --release
+      - run: OXOPUS_NO_SIMD=1 cargo test --release
+
+  aarch64:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --release
+      - run: OXOPUS_NO_SIMD=1 cargo test --release
+
+  aarch64-check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup target add aarch64-unknown-linux-gnu
+      - run: cargo check --release --all-targets --target aarch64-unknown-linux-gnu
+
+  # libm check: mathops.rs and the encoder call the platform exp/log/cos.
+  # A failure here means the results differ from glibc (the reference).
+  other-os:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --release
+
+  sweep-quick:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: references
+          key: references-${{ runner.os }}-${{ hashFiles('tools/setup_references.sh', 'tools/libopus-trace.patch') }}
+      - run: sudo apt-get update && sudo apt-get install -y cmake build-essential
+      - run: tools/setup_references.sh
+      - run: python3 -I tools/gen_signals.py corpus/syn
+      # synthetic inputs only; the real corpus (LibriSpeech, SQAM) is not in CI
+      - run: tools/enc_sweep.sh quick --both

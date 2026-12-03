@@ -283,7 +283,7 @@ impl RangeEncoder {
                 i += 1;
             }
             if fs == 0 {
-                let mut ndi_max = ((32768 - fl + MINP - 1) >> 0) as i32;
+                let mut ndi_max = (32768 - fl + MINP - 1) as i32;
                 ndi_max = (ndi_max - s) >> 1;
                 let di = (val - i).min(ndi_max - 1);
                 fl = (fl as i32 + (2 * di + 1 + s) * MINP as i32) as u32;
@@ -359,7 +359,7 @@ impl RangeEncoder {
 
 #[cfg(test)]
 mod tests {
-    use crate::mathops::ilog;
+    
 use super::*;
     use crate::range::RangeDecoder;
 

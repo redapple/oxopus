@@ -73,7 +73,7 @@ fn tf_decode(
     let mut budget = dec.storage() * 8;
     let mut tell = dec.tell() as u32;
     let mut logp = if transient { 2 } else { 4 };
-    let tf_select_rsv = lm > 0 && tell + logp + 1 <= budget;
+    let tf_select_rsv = lm > 0 && tell + logp < budget;
     budget -= tf_select_rsv as u32;
     let mut tf_changed = 0;
     let mut curr = 0;

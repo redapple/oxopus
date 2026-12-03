@@ -86,7 +86,7 @@ pub fn split(pkt: &[u8]) -> Result<(Toc, Vec<&[u8]>), String> {
         }
         1 => {
             let rest = &pkt[1..];
-            if rest.len() % 2 != 0 {
+            if !rest.len().is_multiple_of(2) {
                 return Err("code 1 with odd length".into());
             }
             let h = rest.len() / 2;

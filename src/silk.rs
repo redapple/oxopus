@@ -256,7 +256,7 @@ fn nlsf_stabilize(nlsf: &mut [i16], ndelta_min: &[i16], l: usize) {
             }
             max_center -= (ndelta_min[idx] as i32) >> 1;
             let center = rshift_round(nlsf[idx - 1] as i32 + nlsf[idx] as i32, 1).clamp(min_center, max_center) as i16;
-            nlsf[idx - 1] = center.wrapping_sub((ndelta_min[idx] >> 1) as i16);
+            nlsf[idx - 1] = center.wrapping_sub(ndelta_min[idx] >> 1);
             nlsf[idx] = nlsf[idx - 1].wrapping_add(ndelta_min[idx]);
         }
         loops += 1;
@@ -357,7 +357,7 @@ fn lpc_fit(a_qout: &mut [i16], a_qin: &mut [i32], qout: u32, qin: u32, d: usize)
     if i == 10 {
         for k in 0..d {
             a_qout[k] = sat16(rshift_round(a_qin[k], qin - qout)) as i16;
-            a_qin[k] = ((a_qout[k] as i32) << (qin - qout)) as i32;
+            a_qin[k] = (a_qout[k] as i32) << (qin - qout);
         }
     } else {
         for k in 0..d {
@@ -1705,7 +1705,7 @@ impl SilkDecoder {
         }
         const S: f32 = 1.0 / 32768.0;
         let (l, r) = (&pcm[0][..n_out], &pcm[1][..n_out]);
-        for (i, o) in out[..2 * n_out].chunks_exact_mut(2).enumerate() {
+        for (i, o) in out[..2 * n_out].as_chunks_mut::<2>().0.iter_mut().enumerate() {
             o[0] = l[i] as f32 * S;
             o[1] = r[i] as f32 * S;
         }
