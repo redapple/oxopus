@@ -389,8 +389,9 @@ pins the LibriSpeech archive and every `orig/*.wav`.
 --release` with and without `OXOPUS_NO_SIMD=1` on Linux x86-64, `cargo test` on
 Linux arm64 (scalar paths on real hardware), `cargo check` for aarch64, the
 quick encoder sweep against libopus (synthetic inputs), and `cargo test` on
-Windows; macOS (Apple silicon) runs on pushes to `main` and by hand (Actions → ci →
-Run workflow), not on PRs, because GitHub's macOS runners are sometimes unavailable.
+Windows; macOS (Apple silicon) has its own workflow (`macos.yml`: pushes to `main`, weekly, and by hand), kept
+apart from `ci.yml` because GitHub's macOS runners are sometimes unavailable and
+would turn the main result red.
 
 **libm:** the decoder and encoder call the platform `exp`/`log`/`cos` (via
 `mathops.rs`). As of 2026-12-03 all fixtures (decoded-sample hashes against

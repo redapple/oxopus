@@ -61,7 +61,7 @@ failed and continue with the phases that don't need it (5, parts of 3, 9).
 
 ## Phase 0: housekeeping (Paul, outside Claude Code)
 
-- [ ] Merge PR #1 (`encoder` → `main`; fast-forward).
+- [x] Merge PR #1 (`encoder` → `main`; fast-forward).
 - [ ] Delete the `renaming` branch (contained in `encoder`).
 - [ ] Rename the GitHub repo to `oxopus`, then run
       `git remote set-url origin https://github.com/redapple/oxopus`.
@@ -385,7 +385,7 @@ over the speech corpus:
 
 | Phase | State |
 |---|---|
-| 0 housekeeping | PR #1 open |
+| 0 housekeeping | done 2026-12-03 (PR #1 merged; repo renamed to oxopus; `renaming`, `encoder`, `plan/*` branches to delete by hand) |
 | 1 references, corpus | done 2026-12-03 (SQAM zip supplied by hand: tech.ebu.ch returns 403 to scripts) |
 | 2 sweeps | done 2026-12-03 (full: 75,244 configs, 0 failures, SIMD 1556 s, scalar 570 s) |
 | 3 CI | done 2026-12-03 (PR #3 green; bit-exact on glibc x86-64/arm64, macOS, Windows) |

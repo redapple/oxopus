@@ -1,0 +1,20 @@
+name: macos
+# Separate from ci.yml: GitHub's macOS runners are sometimes unavailable, and a job
+# that never gets a runner is reported as cancelled, which would turn the main ci
+# result red without any code problem. Re-run this workflow if that happens.
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --release
