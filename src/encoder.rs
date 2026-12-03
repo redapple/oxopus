@@ -326,22 +326,22 @@ impl Frontend {
         pub fn prepare(&mut self, pcm: &[f32], complexity: i32, dbg: &Dbg) -> Prepared {
         let ch = self.ch;
         let n = pcm.len() / ch;
+        // MAX/MIN as libopus writes them (`a > b ? a : b`): a NaN input propagates.
         let maxabs = |s: &[f32]| {
             let (mut mx, mut mn) = (0.0f32, 0.0f32);
             for &v in s {
-                mx = if v > mx { v } else { mx };
-                mn = if v < mn { v } else { mn };
+                mx = if mx > v { mx } else { v };
+                mn = if mn < v { mn } else { v };
             }
             if mx > -mn { mx } else { -mn }
         };
-        let mut sample_max = maxabs(&pcm[..ch * (n - OVERLAP)]);
-        if self.overlap_max > sample_max {
-            sample_max = self.overlap_max;
-        }
+        let sample_max = maxabs(&pcm[..ch * (n - OVERLAP)]);
+        let sample_max = if self.overlap_max > sample_max { self.overlap_max } else { sample_max };
         self.overlap_max = maxabs(&pcm[ch * (n - OVERLAP)..]);
-        if self.overlap_max > sample_max {
-            sample_max = self.overlap_max;
-        }
+        let sample_max = if sample_max > self.overlap_max { sample_max } else { self.overlap_max };
+        // `need_clip` of celt_encode_with_ec: in the float build the threshold is
+        // compared against the unscaled input, so it only triggers for |x| > 65536.
+        let need_clip = sample_max > 65536.0f32;
         let silence = sample_max <= 1.0f32 / (1u32 << 24) as f32;
 
         let mut pre: Vec<Vec<f32>> = Vec::with_capacity(ch);
@@ -350,7 +350,12 @@ impl Frontend {
             p.extend_from_slice(&self.prefilter_mem[c][COMBFILTER_MAXPERIOD - OVERLAP..]);
             let mut mm = self.preemph_mem[c];
             p.extend((0..n).map(|i| {
-                let x = pcm[ch * i + c] * 32768.0f32;
+                let mut x = pcm[ch * i + c] * 32768.0f32;
+                if need_clip {
+                    // MAX32(-65536, MIN32(65536, x)) with libopus' NaN behaviour
+                    let t = if 65536.0f32 < x { 65536.0f32 } else { x };
+                    x = if -65536.0f32 > t { -65536.0f32 } else { t };
+                }
                 let v = x - mm;
                 mm = PREEMPH * x;
                 v
@@ -1260,6 +1265,15 @@ impl CeltEncoder {
         dbg.one("frame", n as i32);
         let mut buf = vec![0.0f32; pcm.len()];
         dc_reject(pcm, &mut buf, &mut self.hp_mem, ch);
+        // opus_encode_native (float API): filters out NaNs and ridiculous signals
+        // by clearing the frame and the high-pass memory.
+        {
+            let sum = crate::mathops::inner_prod(&buf, &buf);
+            if !(sum < 1e9f32) || sum.is_nan() {
+                buf.fill(0.0);
+                self.hp_mem = [0.0; 2];
+            }
+        }
         if ch == 2 && (self.width_q14 < 16384 || width_q14 < 16384) {
             stereo_fade(&mut buf, self.width_q14 as f32 * (1.0f32 / 16384.0f32), width_q14 as f32 * (1.0f32 / 16384.0f32));
             self.width_q14 = width_q14;

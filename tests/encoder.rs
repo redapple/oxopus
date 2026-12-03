@@ -151,3 +151,12 @@ fn complexity_8_to_10_second_mdct_and_theta_rdo() {
     check_rate(s, "tests/data/enc_st_c9_vbr_10ms_64k.pkts", 2, 480, 64000, 9, Some(false));
     check_rate(s, "tests/data/enc_st_c10_cvbr_2.5ms_160k.pkts", 2, 120, 160000, 10, Some(true));
 }
+
+/// NaN, Inf and 3e38 spikes: libopus clears frames whose energy is >= 1e9 or
+/// NaN (after the DC reject) and resets the high-pass memory.
+#[test]
+fn nan_inf_and_huge_input() {
+    let i = "tests/data/enc_bad_inputs.f32";
+    check_rate(i, "tests/data/enc_bad_c5_cvbr_20ms_64k.pkts", 1, 960, 64000, 5, Some(true));
+    check(i, "tests/data/enc_bad_c0_cbr_10ms_32k.pkts", 480, 32000, 0);
+}
