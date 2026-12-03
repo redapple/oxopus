@@ -283,10 +283,40 @@ setting out of range) returns `EncodeError`, never panics. `reset()`,
 are available; `set_trace(true)` prints the symbol trace used by `tools/trace_cmp.py`.
 
 `cargo run --release --bin encode -- in.f32 out.opus [bitrate] [cx] [cbr|vbr|cvbr] [ch]`
-writes an Ogg Opus file (20 ms frames, `oxopus::ogg::write_opus`). Not yet the same as `opusenc`, which
-uses `OPUS_APPLICATION_AUDIO` (look-ahead, automatic bandwidth and mode),
-resamples non-48 kHz input and pads the end of the stream; matching
-`opusenc` output byte for byte is the next encoder goal.
+writes a plain Ogg Opus file from raw f32 (RESTRICTED_LOWDELAY, `oxopus::ogg::write_opus`).
+
+### oxenc: the same files as opusenc
+
+`oxenc [--bitrate KBPS] [--vbr|--cvbr|--hard-cbr] [--comp N] [--serial N] [--max-delay MS] in.wav out.opus`
+writes **the same bytes as `opusenc`** (opus-tools 0.2, libopusenc 0.3, plain-C
+libopus 1.6.1, x86-64) for mono and stereo WAV input (16/24-bit, 32-bit float,
+any sample rate), except the OpusTags page, where oxenc names itself. It ports
+what sits between opusenc and `opus_encode_float`: `OPUS_APPLICATION_AUDIO`
+decisions with libopusenc's 2 s analysis look-ahead, the single-stream
+multistream layer (rate allocation, CBR sizing), the speex resampler at
+quality 5 with libopusenc's full sinc table and SSE summation order, the LPC
+extrapolation that pads the end, granule positions and Ogg page layout
+(`src/oggopus_enc.rs`, `src/resampler.rs`; details in `docs/OPUSENC_NOTES.md`).
+
+`tools/opusenc_sweep.sh full` encodes every SQAM item (44.1 kHz original and a
+48 kHz version, stereo and mono) at 32/64/96/128/192 kb/s × VBR/CVBR/hard CBR ×
+complexity 0/5/10 with both tools and compares every page but OpusTags: 1,800
+files, 0 differences. Where libopus picks SILK or hybrid frames (speech, or
+Strauss at 32 kb/s c10) oxenc stops with exit code 3; the SILK/hybrid encoder is
+Phase 8 (`docs/MODE_REPORT.md`). `opusdec`, FFmpeg (native and libopus) and
+oxopus decode the files.
+
+Wall time against opusenc, SQAM originals (44.1 kHz stereo 16-bit WAV),
+default settings (96 kb/s VBR, complexity 10), best of 5, ms (Xeon @ 2.1 GHz):
+
+| item | seconds | opusenc | oxenc | speed-up |
+|---|---:|---:|---:|---:|
+| 27 castanets | 20 | 209 | 211 | 0.99x |
+| 40 harpsichord | 53 | 576 | 589 | 0.98x |
+| 60 piano (Schubert) | 60 | 761 | 641 | 1.19x |
+| 65 orchestra (Strauss) | 60 | 742 | 657 | 1.13x |
+| 69 ABBA | 33 | 379 | 383 | 0.99x |
+| total | 226 | 2668 | 2480 | 1.08x |
 
 `tests/encoder.rs` checks packets against libopus fixtures in `tests/data/`
 (`enc_*.pkts`, made with `tools/enc_ref.c`).
@@ -381,6 +411,7 @@ tools/enc_sweep.sh full             # 75k configs: all corpus items x c0-c10 x 2
 tools/enc_sweep.sh quick --both     # SIMD, then OXOPUS_NO_SIMD=1
 tools/enc_sweep.sh one in.f32 2 64000 10 20 cvbr
 tools/enc_sweep.sh robust [--long]  # bad_* inputs (and an 11 h stream): no panic, sizes in bounds, decodable
+tools/opusenc_sweep.sh quick|full  # oxenc vs opusenc, whole files (full: 1800 files, ~10 min)
 ```
 
 `oxopus encpkts` and `references/bin/enc_ref` take the same arguments and write

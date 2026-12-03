@@ -1420,10 +1420,23 @@ impl OpusEncoder {
         if pcm.is_empty() || !pcm.len().is_multiple_of(ch) {
             return Err(EncodeError::InvalidPcmLength);
         }
-        let frame = (pcm.len() / ch) as i32;
+        self.encode_float_ahead(pcm, pcm.len() / ch, out)
+    }
+
+    /// Like [`encode_float`](Self::encode_float), but `pcm` holds the frame to
+    /// code (`frame_size` samples per channel) followed by any look-ahead. The
+    /// tonality analysis reads all of it, as libopus does with
+    /// `analysis_frame_size` (libopusenc passes its whole buffer, up to 2 s).
+    pub fn encode_float_ahead(&mut self, pcm_ahead: &[f32], frame_size: usize, out: &mut [u8]) -> Result<usize, EncodeError> {
+        let ch = self.ch;
+        if !pcm_ahead.len().is_multiple_of(ch) || pcm_ahead.len() < frame_size * ch {
+            return Err(EncodeError::InvalidPcmLength);
+        }
+        let frame = frame_size as i32;
         if !matches!(frame, 120 | 240 | 480 | 960) {
             return Err(EncodeError::InvalidFrameSize);
         }
+        let pcm = &pcm_ahead[..frame_size * ch];
         // opus_encode_native: "just avoid insane packet sizes here".
         let mut max_data = out.len().min(1276 * 6) as i32;
         if max_data <= 0 {
@@ -1432,7 +1445,7 @@ impl OpusEncoder {
         // Opus layer: the tonality analysis runs on the raw input at complexity >= 7,
         // before any "too little space" early return.
         self.cur_analysis = if self.complexity >= 7 {
-            self.analysis.run(pcm, frame as usize, ch, self.lsb_depth)
+            self.analysis.run(pcm_ahead, pcm_ahead.len() / ch, frame as usize, ch, self.lsb_depth)
         } else {
             AnalysisInfo::default()
         };

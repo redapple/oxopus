@@ -288,41 +288,48 @@ Goal: packets identical to `opus_encode_float` with `OPUS_APPLICATION_AUDIO`
 Goal: `oxenc [opusenc flags] in.wav out.opus` produces the same file, byte
 for byte, as `opusenc` (pinned opus-tools/libopusenc, plain-C libopus).
 
-- [ ] Read `opus-tools/src/opusenc.c`, `audio-in.c` and
+- [x] Read `opus-tools/src/opusenc.c`, `audio-in.c` and
       `libopusenc/src/*.c`, and write down in `docs/OPUSENC_NOTES.md` every
       behaviour that affects bytes. Check each one in the source; do not
       assume. Known candidates:
-  - [ ] the encoder setup. opusenc goes through libopusenc's multistream
+  - [x] the encoder setup. opusenc goes through libopusenc's multistream
         surround encoder even for mono/stereo (mapping family 0). Confirm
         that the multistream layer is transparent for one stream, or port
         what it adds (per-stream bitrate, surround masks);
-  - [ ] the default bitrate for mono/stereo, VBR mode, complexity 10, 20 ms,
+  - [x] the default bitrate for mono/stereo, VBR mode, complexity 10, 20 ms,
         `--max-delay`, and the comment padding;
-  - [ ] input conversion: 16/24-bit int → float scaling exactly as in
+  - [x] input conversion: 16/24-bit int → float scaling exactly as in
         `audio-in.c`, and the LSB depth passed to the encoder from the
         input's bit depth;
-  - [ ] **resampling** of non-48 kHz input (44.1 kHz is the common case): the
+  - [x] **resampling** of non-48 kHz input (44.1 kHz is the common case): the
         speex resampler bundled in libopusenc, at the quality opusenc sets.
         This is float code, so port it with the same operation order;
-  - [ ] **end of stream:** the LPC-extrapolation padding libopusenc appends,
+  - [x] **end of stream:** the LPC-extrapolation padding libopusenc appends,
         the last-page granule position and end trimming;
-  - [ ] pre-skip (encoder look-ahead + resampler delay);
-  - [ ] OpusHead (input sample rate, output gain 0, mapping);
-  - [ ] OpusTags: the vendor string, `ENCODER=` and `ENCODER_OPTIONS=`
+  - [x] pre-skip (encoder look-ahead + resampler delay);
+  - [x] OpusHead (input sample rate, output gain 0, mapping);
+  - [x] OpusTags: the vendor string, `ENCODER=` and `ENCODER_OPTIONS=`
         tags. For parity, emit the same strings when a `--compat` flag is set
         (default vendor `oxopus ...`); that design choice is Paul's call,
         check with him;
-  - [ ] page layout: packets per page, flush rules, page sizes, CRC.
+  - [x] page layout: packets per page, flush rules, page sizes, CRC.
         Ogg stream serials are random in opusenc, so always compare with
         `--serial 1` (or whatever opusenc's flag is) on both sides.
-- [ ] `src/bin/oxenc.rs` takes the subset of opusenc flags in use:
+- [x] `src/bin/oxenc.rs` takes the subset of opusenc flags in use:
       `--bitrate --vbr/--cvbr/--hard-cbr --comp --framesize --serial
       --downmix-mono --raw*`, and reads WAV 16/24/32f (FLAC/AIFF later).
-- [ ] `tools/opusenc_sweep.sh`: corpus (44.1 and 48 kHz originals) × bitrate
+- [x] `tools/opusenc_sweep.sh`: corpus (44.1 and 48 kHz originals) × bitrate
       {32, 64, 96, 128, 192} × {vbr, cvbr, hard-cbr} × comp {0, 5, 10}, mono
       and stereo, compared with `cmp`. On a mismatch, report whether the
       first difference is in the headers, a page header, or a packet, and
       which packet.
+- Outcome (2026-12-03): `docs/OPUSENC_NOTES.md` has the details. Findings that
+  were not in the candidate list: libopusenc hands the whole 2 s decision buffer
+  to `run_analysis` (`encode_float_ahead`); its resampler is compiled with
+  `RESAMPLE_FULL_SINC_TABLE` and SSE kernels; the multistream layer's rate
+  allocation and CBR sizing. Tags: oxenc always writes its own (Paul's call),
+  so the sweep skips page 1. Not done: `--downmix-mono`, `--raw*`, FLAC/AIFF
+  input, frame sizes other than 20 ms.
 - **Done when:** the sweep reports 0 failures on every item that libopus
   keeps in CELT, the README shows an oxenc vs opusenc speed table (wall
   time, 44.1 kHz input, defaults), and `opusdec` and FFmpeg decode the files.
@@ -405,7 +412,7 @@ over the speech corpus:
 | 4 fuzzing | not started |
 | 5 encoder API | done 2026-12-03 except per-call allocation (see Phase 5); `enc_sweep.sh api` 0 failures |
 | 6 AUDIO application | done 2026-12-03 (PR #7; SILK/hybrid frames return `Unsupported`, see `docs/MODE_REPORT.md`) |
-| 7 opusenc parity | not started |
+| 7 opusenc parity | done 2026-12-03 (`opusenc_sweep.sh full`: 1800 files, 0 differences, 12 SILK/hybrid; oxenc 1.08x opusenc wall time) |
 | 8 SILK/hybrid encoder | not started |
 | 9 speed | not started |
 | 10 band-coder merge | not started |
