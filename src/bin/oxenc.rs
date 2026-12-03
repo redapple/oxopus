@@ -7,6 +7,8 @@
 //! --comp N, --framesize 20, --serial N, --max-delay MS, --comment-padding N,
 //! --quiet.
 
+#![allow(unknown_lints, clippy::chunks_exact_to_as_chunks)] // keep MSRV low
+
 use oxopus::encoder::{EncodeError, RateMode};
 use oxopus::oggopus_enc::{default_bitrate, OggOpusWriter, WriteError, WriterConfig};
 use std::io::{BufWriter, Read};
