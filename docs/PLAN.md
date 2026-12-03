@@ -245,34 +245,37 @@ encoder stays the same.
 Goal: packets identical to `opus_encode_float` with `OPUS_APPLICATION_AUDIO`
 (what `opusenc` uses) whenever libopus picks CELT-only frames.
 
-- [ ] `enc_ref --app audio` (keep `restricted_lowdelay` the default for the
-      existing fixtures). Also add a `--force-mode celt` switch for
-      debugging.
-- [ ] Port the Opus-layer logic from `opus_encoder.c` that RESTRICTED_LOWDELAY
+- [x] `enc_ref app=audio` (default stays RESTRICTED_LOWDELAY for the existing
+      fixtures) and `force=celt` for debugging. A run prints `non-celt N` on stderr
+      when libopus emitted SILK/hybrid packets (e.g. SQAM 63 Verdi, stereo VBR: 96 of 2850 at 16 kb/s, 45 at 24-32 kb/s, none at 48 kb/s).
+- [ ] Port the Opus-layer logic (`src/opus_layer.rs` + `encode_float`; `set_force_celt` mirrors `OPUS_SET_FORCE_MODE`) from `opus_encoder.c` that RESTRICTED_LOWDELAY
       skips. Check each item against v1.6.1 source rather than memory:
-  - [ ] the delay-compensation buffer (`delay_compensation = Fs/250`) and the
+  - [x] the delay-compensation buffer (`delay_compensation = Fs/250`) and the
         look-ahead returned by `lookahead()`;
-  - [ ] `run_analysis` on the look-ahead window (the offsets into
+  - [x] `run_analysis` on the look-ahead window (the offsets into
         `analysis_pcm`);
-  - [ ] `compute_stereo_width`, equivalent-rate computation
+  - [x] `compute_stereo_width`, equivalent-rate computation
         (`compute_equiv_rate`);
-  - [ ] the voice/music estimate and the **mode decision**. While SILK is
+  - [x] the voice/music estimate and the **mode decision**. While SILK is
         missing, if libopus would choose SILK or hybrid, return
         `EncodeError::Unsupported`, and have the sweep skip configs whose
         reference output contains a non-CELT TOC;
-  - [ ] the **automatic bandwidth** decision with its thresholds and
+  - [x] the **automatic bandwidth** decision with its thresholds and
         hysteresis. The CELT encoder must then support end bands below
         fullband (NB 13, WB 17, SWB 19), which is not done today;
-  - [ ] the **automatic stream-channel** decision (stereo ↔ mono with
+  - [x] the **automatic stream-channel** decision (stereo ↔ mono with
         hysteresis) and the mono downmix;
-  - [ ] `lsb_depth` effects (analysis and the CELT noise floor);
-  - [ ] the bitrate/VBR handling that differs from RESTRICTED_LOWDELAY.
-- [ ] Sweep matrix for `--app audio`: all corpus items, c0–c10, 20 ms (plus
+  - [ ] `lsb_depth` effects (analysis and the CELT noise floor): not swept with `app=audio` yet;
+  - [ ] the bitrate/VBR handling that differs from RESTRICTED_LOWDELAY: not swept yet.
+- [ ] Sweep matrix for `--app audio` (`enc_sweep.sh audio`: 6720 configs, `bw`: 10800 incl. forced CELT; both 0 failures; still missing 10 ms, stereo 64-128 kb/s and the (item, bitrate) report): all corpus items, c0–c10, 20 ms (plus
       10 ms), 32–510 kb/s, VBR/CVBR/CBR, mono and stereo. Stereo at
       64–128 kb/s matters most (opusenc's defaults are in that range).
 - **Done when:** 0 failures on every config whose reference output is all
   CELT, and a report lists which (item, bitrate) pairs libopus sends to
   SILK/hybrid. That list is Phase 8's target list.
+- [x] Report: `docs/MODE_REPORT.md` (`tools/mode_report.py`; 20 ms, c10, VBR, all
+      corpus items). All CELT from 64 kb/s up; hybrid at 16–48 kb/s (speech fully,
+      music in a start-up run); SILK at 8–12 kb/s.
 
 ## Phase 7: byte-identical `opusenc` files (~2–3 days, network)
 

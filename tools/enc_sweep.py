@@ -10,7 +10,13 @@ Use through tools/enc_sweep.sh (it builds first). Modes:
                    plus the 12 min speech drift files whole
   api              API edge cases (synthetic inputs): bitrate auto/max/clamped, tiny
                    and huge output buffers (max=), lsb_depth 8..24; all rate modes
-  one IN CH BR CX MS [cbr|vbr|cvbr] [max=N] [lsb=N]    a single config with diagnostics
+  bw               forced bandwidth (bw=nb|wb|swb, CELT end band 13/17/19) and stereo coded as
+                   mono (fc=1): 4
+                   inputs x mono/stereo x c0/c5/c10 x 2.5-20 ms x 6 bitrates x 3 modes
+  audio            OPUS_APPLICATION_AUDIO with every automatic decision (channels, mode,
+                   bandwidth) on real music; frames libopus sends to SILK/hybrid must be
+                   reported as Unsupported at exactly that packet
+  one IN CH BR CX MS [cbr|vbr|cvbr] [max=N] [lsb=N] [bw=..] [app=..]    a single config with diagnostics
   robust [--long]  no-reference checks on the bad_* inputs (and an 11 h stream
                    with --long): no panic, packet sizes in bounds, CBR sizes
                    constant, every packet decodes; also reports whether libopus
@@ -140,6 +146,20 @@ def run_one(c, scalar, use_cache):
     ours = os.path.join(FAILDIR, tag + ".ours.pkts")
     os.makedirs(FAILDIR, exist_ok=True)
     r = subprocess.run([ENCPKTS, c.inp, ours] + c.args(), capture_output=True, env=env, timeout=1800)
+    if "app=audio" in c.extra:
+        # automatic mode decision: libopus may switch to SILK/hybrid, which oxopus
+        # reports as Unsupported (exit 3) at the first such frame; everything before
+        # it must be identical
+        pa = read_pkts(ref)
+        k = next((i for i, p in enumerate(pa) if p and p[0] < 0x80), None)
+        if k is not None:
+            pb = read_pkts(ours) if os.path.exists(ours) else []
+            if r.returncode != 3 or pb != pa[:k]:
+                return "fail", (f"FAIL {tag}: libopus leaves CELT-only at packet {k}; oxopus exit {r.returncode}, "
+                                f"{len(pb)} packets ({'identical prefix' if pb == pa[:k] else 'prefix differs'})\n"
+                                f"  config: in={c.inp} ch={c.ch} br={c.br} cx={c.cx} ms={c.ms} mode={c.mode} {c.extra}\n  reference: {ref}\n  oxopus:    {ours}")
+            os.remove(ours)
+            return "ok", f"non-celt at packet {k}"
     if r.returncode != 0:
         return "fail", f"FAIL {tag}: encpkts exit {r.returncode}: {r.stderr.decode(errors='replace')[-300:]}"
     a, b = open(ref, "rb").read(), open(ours, "rb").read()
@@ -184,6 +204,31 @@ def build_matrix(kind, secs):
                             cfgs.append(Cfg(inp, ch, br, cx, ms, mode, [f"max={mx}"]))
                     for lsb in (8, 12, 16, 20, 24):
                         cfgs.append(Cfg(inp, ch, 64000, cx, ms, mode, [f"lsb={lsb}"]))
+        return cfgs
+    if kind == "bw":
+        names = ["sqam_27_castanets", "sqam_69_abba", "burst", "sweep"]
+        for ch in (1, 2):
+            for inp in music_inputs(names, ch, secs):
+                for cx, ms, br, mode, bw in itertools.product((0, 5, 10), ("2.5", "5", "10", "20"),
+                                                           (12000, 24000, 48000, 64000, 128000, 256000), MODES, ("nb", "wb", "swb")):
+                    cfgs.append(Cfg(inp, ch, br, cx, ms, mode, [f"bw={bw}"]))
+                if ch == 2:  # stereo input coded as mono (fc=1), with and without a forced bandwidth
+                    for cx, ms, br, mode, bw in itertools.product((0, 5, 10), ("2.5", "5", "10", "20"),
+                                                               (12000, 24000, 64000, 128000), MODES, ("fb", "wb", "swb")):
+                        cfgs.append(Cfg(inp, ch, br, cx, ms, mode, ["fc=1", f"bw={bw}"]))
+                # AUDIO application (delay buffer) with the decisions forced to what the CELT-only path needs
+                for cx, ms, br, mode, bw in itertools.product((0, 5, 10), ("2.5", "5", "10", "20"),
+                                                           (12000, 64000, 128000), MODES, ("nb", "swb", "fb")):
+                    for fc in (("fc=1", "fc=2") if ch == 2 else ("",)):
+                        cfgs.append(Cfg(inp, ch, br, cx, ms, mode, ["app=audio", "force=celt", f"bw={bw}"] + ([fc] if fc else [])))
+        return cfgs
+    if kind == "audio":
+        names = ["sqam_27_castanets", "sqam_69_abba", "sqam_60_piano_schubert", "sqam_31_cymbal", "sqam_63_soloists_verdi", "burst", "sweep"]
+        for ch in (1, 2):
+            for inp in music_inputs(names, ch, secs):
+                for cx, ms, br, mode in itertools.product((0, 3, 7, 10), ("2.5", "5", "10", "20"),
+                                                       (8000, 16000, 24000, 32000, 48000, 64000, 96000, 128000, 256000, 510000), MODES):
+                    cfgs.append(Cfg(inp, ch, br, cx, ms, mode, ["app=audio"]))
         return cfgs
     if kind == "quick":
         names = ["sqam_27_castanets", "sqam_69_abba", "burst", "sweep"]
@@ -330,12 +375,12 @@ def main():
         rest = a[6:]
         mode = next((x for x in rest if x in MODES), "cbr")
         cfgs = [Cfg(os.path.abspath(inp), ch, br, cx, ms, mode, [x for x in rest if "=" in x])]
-    elif kind in ("quick", "full", "api"):
+    elif kind in ("quick", "full", "api", "bw", "audio"):
         # quick works with synthetic inputs alone (CI); full needs the real corpus
-        need = "syn" if kind in ("quick", "api") else "f32"
+        need = "syn" if kind in ("quick", "api", "bw") else "f32"
         if not os.path.isdir(os.path.join(CORPUS, need)):
             die("no corpus: run tools/fetch_corpus.sh" + (" or tools/gen_signals.py" if kind == "quick" else ""))
-        cfgs = build_matrix(kind, secs if secs is not None else (10 if kind == "quick" else 3 if kind == "api" else 20))
+        cfgs = build_matrix(kind, secs if secs is not None else (10 if kind == "quick" else 3 if kind in ("api", "bw") else 20))
     else:
         die(__doc__)
     if sample and sample < len(cfgs):

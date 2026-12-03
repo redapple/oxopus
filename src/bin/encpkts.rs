@@ -1,4 +1,4 @@
-//! `encpkts in.f32 out.pkts channels bitrate complexity frame_ms [vbr|cvbr] [max=BYTES] [lsb=BITS]`
+//! `encpkts in.f32 out.pkts channels bitrate complexity frame_ms [vbr|cvbr] [max=BYTES] [lsb=BITS] [bw=nb|wb|swb|fb] [fc=1|2] [app=audio|lowdelay] [force=celt]`
 //!
 //! Same command line and output as `tools/enc_ref.c` (libopus), so the two
 //! `.pkts` files can be compared with `cmp`. Input is 48 kHz interleaved f32le;
@@ -6,7 +6,7 @@
 //! dropped, like enc_ref. Default is CBR; any 7th argument other than `cvbr`
 //! selects VBR. `bitrate` may also be `auto` or `max`; `max=` is the output buffer
 //! size (default 4000, like enc_ref), `lsb=` the input bit depth (default 24).
-use oxopus::encoder::{Bitrate, EncoderConfig, OpusEncoder, RateMode};
+use oxopus::encoder::{Application, Bandwidth, Bitrate, EncoderConfig, OpusEncoder, RateMode};
 use std::io::Write;
 
 fn main() {
@@ -35,6 +35,10 @@ fn main() {
     let pcm: Vec<f32> = raw.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
     let mut rate_mode = RateMode::Cbr;
     let (mut max_bytes, mut lsb) = (4000usize, 24i32);
+    let mut bw = None;
+    let mut force_celt = false;
+    let mut fc = None;
+    let mut app = Application::RestrictedLowDelay;
     for x in &a[7..] {
         match x.as_str() {
             "cvbr" => rate_mode = RateMode::Cvbr,
@@ -42,6 +46,17 @@ fn main() {
             _ => match x.split_once('=') {
                 Some(("max", v)) => max_bytes = v.parse().expect("max="),
                 Some(("lsb", v)) => lsb = v.parse().expect("lsb="),
+                Some(("app", v)) => app = if v == "audio" { Application::Audio } else { Application::RestrictedLowDelay },
+                Some(("fc", v)) => fc = Some(v.parse::<usize>().expect("fc=")),
+                Some(("bw", v)) => {
+                    bw = Some(match v {
+                        "nb" => Bandwidth::Narrowband,
+                        "wb" => Bandwidth::Wideband,
+                        "swb" => Bandwidth::SuperWideband,
+                        _ => Bandwidth::Fullband,
+                    })
+                }
+                _ if x == "force=celt" => force_celt = true,
                 // like enc_ref: any other 7th argument selects VBR
                 _ => rate_mode = RateMode::Vbr,
             },
@@ -52,6 +67,17 @@ fn main() {
         eprintln!("{e}");
         std::process::exit(2)
     });
+    enc.set_application(app);
+    enc.set_force_celt(force_celt);
+    if fc.is_some() {
+        enc.set_force_channels(fc).unwrap_or_else(|e| {
+            eprintln!("{e}");
+            std::process::exit(2)
+        });
+    }
+    if let Some(b) = bw {
+        enc.set_bandwidth(b);
+    }
     let mut buf = vec![0u8; max_bytes];
     let mut out = std::io::BufWriter::new(std::fs::File::create(&a[2]).expect("out"));
     let n = pcm.len() / ch;
@@ -73,10 +99,15 @@ fn main() {
         if want_frames.is_some_and(|w| frames >= w) {
             break;
         }
-        let len = enc.encode_float(&pcm[p * ch..(p + fs) * ch], &mut buf).unwrap_or_else(|e| {
-            eprintln!("encode: {e}");
-            std::process::exit(1)
-        });
+        let len = match enc.encode_float(&pcm[p * ch..(p + fs) * ch], &mut buf) {
+            Ok(len) => len,
+            Err(e) => {
+                eprintln!("encode: {e}");
+                out.flush().unwrap();
+                // exit code 3: libopus would have used SILK/hybrid here (sweeps skip those)
+                std::process::exit(if e == oxopus::encoder::EncodeError::Unsupported { 3 } else { 1 })
+            }
+        };
         out.write_all(&(len as u32).to_le_bytes()).unwrap();
         out.write_all(&buf[..len]).unwrap();
         frames += 1;
