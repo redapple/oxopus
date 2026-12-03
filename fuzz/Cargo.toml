@@ -1,0 +1,49 @@
+# libFuzzer targets (cargo-fuzz, nightly). Standalone package with its own
+# workspace, so the oxopus build stays dependency-free. Target bodies live in
+# src/fuzzing.rs and are shared with the stable `fuzzlite` binary.
+#   cargo install cargo-fuzz && cd fuzz && cargo +nightly fuzz run encode -- -max_total_time=1800
+[package]
+name = "oxopus-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+oxopus = { path = ".." }
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "decode_packet"
+path = "fuzz_targets/decode_packet.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ogg_parse"
+path = "fuzz_targets/ogg_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "encode"
+path = "fuzz_targets/encode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "oggopus"
+path = "fuzz_targets/oggopus.rs"
+test = false
+doc = false
+bench = false

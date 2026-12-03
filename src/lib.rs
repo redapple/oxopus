@@ -28,6 +28,7 @@ pub mod decoder;
 pub(crate) mod ec;
 pub(crate) mod energy;
 pub mod enc_bands;
+pub mod fuzzing;
 pub mod encoder;
 #[cfg(target_arch = "x86_64")]
 pub mod fft_avx2;
