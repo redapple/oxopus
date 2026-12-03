@@ -235,6 +235,8 @@ pub fn exp_rotation(
     spread: usize,
     fast: bool,
 ) {
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = fast;
     const SPREAD_FACTOR: [i32; 3] = [15, 10, 5];
     if 2 * k >= len || spread == 0 {
         return;
@@ -316,6 +318,6 @@ pub fn renormalise_vector(x: &mut [f32], gain: f32) {
     let e = 1e-15f32 + e;
     let g = celt_rsqrt(e) * gain;
     for v in x.iter_mut() {
-        *v = g * *v;
+        *v *= g;
     }
 }

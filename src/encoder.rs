@@ -441,7 +441,7 @@ impl Frontend {
             if pi > mp - 2 {
                 pi = mp - 2;
             }
-            g = 0.7f32 * g;
+            g *= 0.7f32;
             pitch_index = pi;
             gain1 = g;
         } else {
@@ -749,7 +749,7 @@ pub fn dynalloc_analysis(
         // Non-transient CBR/CVBR frames: halve the dynalloc contribution.
         if (vbr.is_none() || vbr == Some(true)) && !is_transient {
             for v in f.iter_mut() {
-                *v = 0.5f32 * *v;
+                *v *= 0.5f32;
             }
         }
         for i in 0..end {
@@ -757,7 +757,7 @@ pub fn dynalloc_analysis(
                 f[i] *= 2.0;
             }
             if i >= 12 {
-                f[i] = 0.5f32 * f[i];
+                f[i] *= 0.5f32;
             }
         }
         if toneishness > 0.98f32 {
@@ -784,7 +784,7 @@ pub fn dynalloc_analysis(
         }
         if let Some(lb) = leak_boost {
             for i in 0..end.min(19) {
-                f[i] = f[i] + (1.0f32 / 64.0f32) * lb[i] as f32;
+                f[i] += (1.0f32 / 64.0f32) * lb[i] as f32;
             }
         }
         let mut tot_boost = 0i32;
@@ -889,7 +889,7 @@ fn quant_coarse_energy_impl(
                 enc.laplace(&mut qi, (model[pi] as u32) << 7, (model[pi + 1] as i32) << 6);
             } else if budget - tell >= 2 {
                 qi = qi.clamp(-1, 1);
-                enc.icdf((2 * qi ^ -((qi < 0) as i32)) as usize, &SMALL_ENERGY_ICDF, 2);
+                enc.icdf(((2 * qi) ^ -((qi < 0) as i32)) as usize, &SMALL_ENERGY_ICDF, 2);
             } else if budget - tell >= 1 {
                 qi = qi.min(0);
                 enc.bit_logp(-qi != 0, 1);
@@ -1298,11 +1298,11 @@ impl CeltEncoder {
             enc.add_nbits_total(t);
         }
         // Prefilter. The C code tests the stale pre-silence `tell` (1).
-        let pf_enabled = nb_available_bytes > 12 * ch as i32 && !silence && 1 + 16 <= total_bits;
+        let pf_enabled = nb_available_bytes > 12 * ch as i32 && !silence && 16 < total_bits;
         let tapset_decision = self.tapset_decision as usize;
         let pf = self.fe.run_prefilter(&mut prep, pf_enabled, self.complexity, nb_available_bytes, &mut self.pf, tapset_decision, an_info.valid.then_some(an_info.max_pitch_ratio));
         if !pf.pf_on {
-            if 1 + 16 <= total_bits {
+            if 16 < total_bits {
                 enc.bit_logp(false, 1);
             }
         } else {
@@ -1362,8 +1362,8 @@ impl CeltEncoder {
             tv
         };
         // Last chance to catch a transient missed by the time-domain analysis.
-        if LM > 0 && enc.tell() + 3 <= total_bits && !is_transient && self.complexity >= 5 {
-            if patch_transient_decision(&band_log_e, &self.old_band_e, start, end, ch) {
+        if LM > 0 && enc.tell() + 3 <= total_bits && !is_transient && self.complexity >= 5
+            && patch_transient_decision(&band_log_e, &self.old_band_e, start, end, ch) {
                 is_transient = true;
                 an = self.fe.transform(&prep.inb, LM, true);
                 band_log_e = an.band_log_e;
@@ -1374,7 +1374,6 @@ impl CeltEncoder {
                 }
                 tf_estimate = 0.2f32;
             }
-        }
         if LM > 0 && enc.tell() + 3 <= total_bits {
             enc.bit_logp(is_transient, 3);
         }
@@ -1487,7 +1486,7 @@ impl CeltEncoder {
             let mut budget = (enc.storage() * 8) as i32;
             let mut tell = enc.tell();
             let mut logp = if is_transient { 2 } else { 4 };
-            let tf_select_rsv = LM > 0 && tell + logp + 1 <= budget;
+            let tf_select_rsv = LM > 0 && tell + logp < budget;
             budget -= tf_select_rsv as i32;
             let (mut curr, mut tf_changed) = (0i32, 0usize);
             for i in start..end {
@@ -1729,7 +1728,7 @@ impl CeltEncoder {
             &mut enc,
             LM as i32,
             alloc.coded_bands,
-            self.complexity as i32,
+            self.complexity,
             &mut self.rng,
         );
         if anti_collapse_rsv > 0 {
@@ -1829,11 +1828,11 @@ fn stereo_analysis(x: &[f32], lm: usize, n0: usize) -> bool {
             let r = x[n0 + j];
             let m = l + r;
             let s = l - r;
-            sum_lr = sum_lr + (l.abs() + r.abs());
-            sum_ms = sum_ms + (m.abs() + s.abs());
+            sum_lr += l.abs() + r.abs();
+            sum_ms += m.abs() + s.abs();
         }
     }
-    sum_ms = 0.707107f32 * sum_ms;
+    sum_ms *= 0.707107f32;
     let mut thetas = 13;
     // We don't need thetas for lower bands with LM<=1.
     if lm <= 1 {
@@ -1875,7 +1874,7 @@ fn alloc_trim_analysis(
         for i in 0..8 {
             sum += band(i);
         }
-        sum = 0.125f32 * sum;
+        sum *= 0.125f32;
         sum = ming(1.0f32, sum.abs());
         let mut min_xc = sum;
         for i in 8..intensity.max(8) as usize {

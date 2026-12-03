@@ -206,8 +206,8 @@ fn bfly5(f: &mut [Cpx], fstride: usize, m: usize, n: usize, mm: usize) {
             let s10 = csub(s1, s4);
             let s8 = cadd(s2, s3);
             let s9 = csub(s2, s3);
-            f[o0].r = f[o0].r + (s7.r + s8.r);
-            f[o0].i = f[o0].i + (s7.i + s8.i);
+            f[o0].r += s7.r + s8.r;
+            f[o0].i += s7.i + s8.i;
             let s5 = Cpx {
                 r: s0.r + (s7.r * ya.r + s8.r * yb.r),
                 i: s0.i + (s7.i * ya.r + s8.i * yb.r),

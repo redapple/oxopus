@@ -158,7 +158,7 @@ script, so every later change is checked the same way.
 
 ## Phase 3: CI (~0.5 day; can run in parallel with Phase 2)
 
-- [ ] Add `.github/workflows/ci.yml`:
+- [x] Add `.github/workflows/ci.yml`:
   - **linux-x86_64**: `cargo test --release`, then again with
     `OXOPUS_NO_SIMD=1`. Clippy with crate-level
     `#![allow(clippy::excessive_precision, clippy::approx_constant)]` and a
@@ -175,8 +175,10 @@ script, so every later change is checked the same way.
   - **sweep-quick**: builds the references (cache `references/` keyed on
     the hash of `setup_references.sh`) and runs `enc_sweep.sh quick`. Synthetic
     inputs only, unless the corpus can be cached too.
-- [ ] Run `rustfmt --check` only if the tree is already formatted; do not
+- [x] Run `rustfmt --check` only if the tree is already formatted; do not
       reformat the whole repo in this phase.
+- Notes: the tree is not rustfmt-clean, so no fmt job. Clippy is `-D warnings`; crate-level allows in `src/lib.rs` cover table precision and NaN-sensitive patterns (manual_clamp, eq_op, neg_cmp_op_on_partial_ord), which must not be rewritten. `sweep-quick` runs on synthetic inputs only (`enc_sweep.py quick` no longer needs `corpus/f32`).
+- Result: green on PR #3 (linux, aarch64 on a real arm64 runner, aarch64-check, macOS, Windows, sweep-quick). All fixtures bit-exact on glibc, macOS and Windows; no libm port needed. Written in the README.
 - **Done when:** CI is green on a PR. The macOS/Windows outcome is written in
   the README.
 
@@ -386,7 +388,7 @@ over the speech corpus:
 | 0 housekeeping | PR #1 open |
 | 1 references, corpus | done 2026-12-03 (SQAM zip supplied by hand: tech.ebu.ch returns 403 to scripts) |
 | 2 sweeps | done 2026-12-03 (full: 75,244 configs, 0 failures, SIMD 1556 s, scalar 570 s) |
-| 3 CI | not started |
+| 3 CI | done 2026-12-03 (PR #3 green; bit-exact on glibc x86-64/arm64, macOS, Windows) |
 | 4 fuzzing | not started |
 | 5 encoder API | not started |
 | 6 AUDIO application | not started |

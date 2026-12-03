@@ -247,7 +247,7 @@ fn downmix_and_resample(x: &[f32], y: &mut [f32], s: &mut [f32; 3], subframe: us
     downmix_float(x, &mut tmp, subframe, offset, 0, c);
     if c == 2 {
         for v in tmp.iter_mut() {
-            *v = 0.5f32 * *v;
+            *v *= 0.5f32;
         }
     }
     let mut ret = resampler_down2_hp(s, y, &tmp, subframe);
@@ -516,6 +516,8 @@ impl TonalityAnalysis {
             let boost = max32(0.0, leakage_to[b] - band_log2[b]) + max32(0.0, band_log2[b] - (leakage_from[b] + LEAKAGE_OFFSET));
             info.leak_boost[b] = 255.min(((0.5f64 + (64.0f32 * boost) as f64).floor()) as i32) as u8;
         }
+        // empty with the current constants (libopus keeps the loop)
+        #[allow(clippy::reversed_empty_ranges)]
         for b in NB_TBANDS + 1..LEAK_BANDS {
             info.leak_boost[b] = 0;
         }
@@ -561,7 +563,7 @@ impl TonalityAnalysis {
             if e * 1e9f32 > max_e && (em > 3.0f32 * noise_floor * width || e > noise_floor * width) {
                 bandwidth = b as i32 + 1;
             }
-            is_masked[b] = e < (if self.prev_bandwidth >= b as i32 + 1 { 0.01f32 } else { 0.05f32 }) * bandwidth_mask;
+            is_masked[b] = e < (if self.prev_bandwidth > b as i32 { 0.01f32 } else { 0.05f32 }) * bandwidth_mask;
             bandwidth_mask = max32(0.05f32 * bandwidth_mask, e);
         }
         {

@@ -382,3 +382,19 @@ noise, sweep, impulses, denormals, L/R edge cases, and `bad_*` NaN/Inf inputs
 for robustness checks only). `OXOPUS_MUSIC_DIR=dir` adds your own tracks. SQAM is "not for
 commercial use", so nothing from `corpus/` is committed. `tools/corpus.sha256`
 pins the LibriSpeech archive and every `orig/*.wav`.
+
+### Continuous integration and platforms
+
+`.github/workflows/ci.yml` runs on every PR: clippy (`-D warnings`), `cargo test
+--release` with and without `OXOPUS_NO_SIMD=1` on Linux x86-64, `cargo test` on
+Linux arm64 (scalar paths on real hardware), `cargo check` for aarch64, the
+quick encoder sweep against libopus (synthetic inputs), and `cargo test` on
+Windows; macOS (Apple silicon) runs on pushes to `main` and by hand (Actions → ci →
+Run workflow), not on PRs, because GitHub's macOS runners are sometimes unavailable.
+
+**libm:** the decoder and encoder call the platform `exp`/`log`/`cos` (via
+`mathops.rs`). As of 2026-12-03 all fixtures (decoded-sample hashes against
+libopus, encoded packets against `enc_ref`) pass unchanged on glibc (Linux
+x86-64 and arm64), macOS and Windows, so no correctly-rounded replacements are
+needed for these tests. The fixtures cover a small set of streams; the 75k
+config sweep is run on Linux only.

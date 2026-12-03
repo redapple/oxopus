@@ -163,8 +163,8 @@ pub fn pitch_downsample(x: &[&[f32]], x_lp: &mut [f32], len: usize) {
     celt_lpc4(&mut lpc, &ac);
     let mut tmp = 1.0f32;
     for l in lpc.iter_mut() {
-        tmp = 0.9f32 * tmp;
-        *l = *l * tmp;
+        tmp *= 0.9f32;
+        *l *= tmp;
     }
     let c1 = 0.8f32;
     let lpc2 = [lpc[0] + 0.8f32, lpc[1] + c1 * lpc[0], lpc[2] + c1 * lpc[1], lpc[3] + c1 * lpc[2], c1 * lpc[3]];

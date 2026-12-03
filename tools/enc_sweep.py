@@ -312,8 +312,10 @@ def main():
         inp, ch, br, cx, ms = a[1], int(a[2]), int(a[3]), int(a[4]), a[5]
         cfgs = [Cfg(os.path.abspath(inp), ch, br, cx, ms, a[6] if len(a) > 6 else "cbr")]
     elif kind in ("quick", "full"):
-        if not os.path.isdir(os.path.join(CORPUS, "f32")):
-            die("no corpus: run tools/fetch_corpus.sh")
+        # quick works with synthetic inputs alone (CI); full needs the real corpus
+        need = "syn" if kind == "quick" else "f32"
+        if not os.path.isdir(os.path.join(CORPUS, need)):
+            die("no corpus: run tools/fetch_corpus.sh" + (" or tools/gen_signals.py" if kind == "quick" else ""))
         cfgs = build_matrix(kind, secs if secs is not None else (10 if kind == "quick" else 20))
     else:
         die(__doc__)

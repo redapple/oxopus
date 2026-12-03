@@ -1,3 +1,4 @@
+#![allow(clippy::chunks_exact_to_as_chunks)] // keep MSRV low
 //! Encoder regression: packets must be byte-identical with plain-C float
 //! libopus (`tools/enc_ref.c`, RESTRICTED_LOWDELAY, CBR). Expected `.pkts`
 //! come from libopus, never from this encoder.

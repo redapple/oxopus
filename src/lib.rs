@@ -1,3 +1,18 @@
+#![allow(
+    // Table constants must match libopus digit for digit, even past f32 precision.
+    clippy::excessive_precision,
+    clippy::approx_constant,
+    // Ports mirror libopus loop structure; NaN-propagating compares and
+    // min/max/clamp patterns must not be rewritten (bit-exact on NaN input).
+    clippy::manual_clamp,
+    clippy::eq_op,
+    clippy::neg_cmp_op_on_partial_ord,
+    clippy::unnecessary_min_or_max,
+    clippy::needless_range_loop,
+    clippy::too_many_arguments,
+    clippy::explicit_counter_loop
+)]
+
 //! A contained Opus decoder (CELT, SILK and hybrid; mono or stereo), bit-exact
 //! with plain-C float libopus. Output is always 48 kHz interleaved stereo f32.
 //!
