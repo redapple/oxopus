@@ -33,14 +33,9 @@ jobs:
 
   # libm check: mathops.rs and the encoder call the platform exp/log/cos.
   # A failure here means the results differ from glibc (the reference).
-  other-os:
-    strategy:
-      fail-fast: false
-      matrix:
-        # macOS runners are sometimes unavailable (capacity) and a job that never gets a
-        # runner shows as cancelled, so PRs skip macOS; it runs on main and by hand.
-        os: ${{ fromJSON(github.event_name == 'pull_request' && '["windows-latest"]' || '["windows-latest","macos-latest"]') }}
-    runs-on: ${{ matrix.os }}
+  # macOS lives in macos.yml: its runners are sometimes unavailable.
+  windows:
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - run: cargo test --release
