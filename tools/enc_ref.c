@@ -11,7 +11,7 @@
  * output buffer size passed as max_data_bytes (default 4000), lsb= the input
  * bit depth (OPUS_SET_LSB_DEPTH, default 24). app=audio leaves bandwidth, signal
  * type and channels to the encoder like opusenc does (default app: RESTRICTED_LOWDELAY,
- * fullband, forced channels); bw= forces the bandwidth (lowdelay only); force=celt is a debugging switch (OPUS_SET_FORCE_MODE).
+ * fullband, forced channels); bw=/fc= force bandwidth/channels (lowdelay: fullband/stereo by default); force=celt is a debugging switch (OPUS_SET_FORCE_MODE).
  * The count of non-CELT packets (TOC < 0x80) is printed on stderr when not zero.
  */
 #include <stdio.h>
@@ -26,7 +26,7 @@ int main(int argc, char **argv) {
   int bitrate = !strcmp(argv[4], "auto") ? OPUS_AUTO : !strcmp(argv[4], "max") ? OPUS_BITRATE_MAX : atoi(argv[4]);
   int maxb = 4000, lsb = 24;
   double ms = atof(argv[6]);
-  int fc = 2, bw = OPUS_BANDWIDTH_FULLBAND, vbr = 0, cvbr = 0, app = OPUS_APPLICATION_RESTRICTED_LOWDELAY, force_celt = 0;
+  int fc = -1, bw = -1, vbr = 0, cvbr = 0, app = OPUS_APPLICATION_RESTRICTED_LOWDELAY, force_celt = 0;
   for (int i = 7; i < argc; i++) {
     if (!strncmp(argv[i], "max=", 4)) maxb = atoi(argv[i] + 4);
     else if (!strncmp(argv[i], "lsb=", 4)) lsb = atoi(argv[i] + 4);
@@ -51,17 +51,17 @@ int main(int argc, char **argv) {
   opus_encoder_ctl(e, OPUS_SET_VBR(vbr));
   opus_encoder_ctl(e, OPUS_SET_VBR_CONSTRAINT(cvbr));
   /* app=audio mirrors opusenc: bandwidth, signal type and channel count are left to the encoder */
-  if (app == OPUS_APPLICATION_RESTRICTED_LOWDELAY) {
-    opus_encoder_ctl(e, OPUS_SET_BANDWIDTH(bw));
-    opus_encoder_ctl(e, OPUS_SET_MAX_BANDWIDTH(OPUS_BANDWIDTH_FULLBAND));
-  }
+  if (app == OPUS_APPLICATION_RESTRICTED_LOWDELAY && bw < 0) bw = OPUS_BANDWIDTH_FULLBAND;
+  if (app == OPUS_APPLICATION_RESTRICTED_LOWDELAY && fc < 0) fc = 2;
+  if (bw >= 0) opus_encoder_ctl(e, OPUS_SET_BANDWIDTH(bw));
+  if (app == OPUS_APPLICATION_RESTRICTED_LOWDELAY) opus_encoder_ctl(e, OPUS_SET_MAX_BANDWIDTH(OPUS_BANDWIDTH_FULLBAND));
   if (force_celt) opus_encoder_ctl(e, 11002 /* OPUS_SET_FORCE_MODE */, 1002 /* MODE_CELT_ONLY */);
   opus_encoder_ctl(e, OPUS_SET_SIGNAL(OPUS_AUTO));
   opus_encoder_ctl(e, OPUS_SET_INBAND_FEC(0));
   opus_encoder_ctl(e, OPUS_SET_DTX(0));
   opus_encoder_ctl(e, OPUS_SET_LSB_DEPTH(lsb));
   opus_encoder_ctl(e, OPUS_SET_PACKET_LOSS_PERC(0));
-  if (ch == 2 && app == OPUS_APPLICATION_RESTRICTED_LOWDELAY) opus_encoder_ctl(e, OPUS_SET_FORCE_CHANNELS(fc));
+  if (ch == 2 && fc > 0) opus_encoder_ctl(e, OPUS_SET_FORCE_CHANNELS(fc));
   FILE *o = fopen(argv[2], "wb");
   unsigned char *buf = malloc(maxb > 0 ? maxb : 1);
   long frames = 0, non_celt = 0;

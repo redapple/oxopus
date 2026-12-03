@@ -199,6 +199,11 @@ def build_matrix(kind, secs):
                     for cx, ms, br, mode, bw in itertools.product((0, 5, 10), ("2.5", "5", "10", "20"),
                                                                (12000, 24000, 64000, 128000), MODES, ("fb", "wb", "swb")):
                         cfgs.append(Cfg(inp, ch, br, cx, ms, mode, ["fc=1", f"bw={bw}"]))
+                # AUDIO application (delay buffer) with the decisions forced to what the CELT-only path needs
+                for cx, ms, br, mode, bw in itertools.product((0, 5, 10), ("2.5", "5", "10", "20"),
+                                                           (12000, 64000, 128000), MODES, ("nb", "swb", "fb")):
+                    for fc in (("fc=1", "fc=2") if ch == 2 else ("",)):
+                        cfgs.append(Cfg(inp, ch, br, cx, ms, mode, ["app=audio", "force=celt", f"bw={bw}"] + ([fc] if fc else [])))
         return cfgs
     if kind == "quick":
         names = ["sqam_27_castanets", "sqam_69_abba", "burst", "sweep"]

@@ -1143,6 +1143,20 @@ impl std::fmt::Display for EncodeError {
 
 impl std::error::Error for EncodeError {}
 
+/// `OPUS_APPLICATION_*`. `RestrictedLowDelay` is CELT-only with no look-ahead
+/// delay compensation; `Audio` adds the Opus layer's 4 ms delay buffer and,
+/// as it is ported (docs/PLAN.md Phase 6), the automatic mode, bandwidth and
+/// channel decisions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Application {
+    RestrictedLowDelay,
+    Audio,
+}
+
+/// Samples of the Opus-layer delay compensation (`Fs/250`) and of its delay buffer (`Fs/100`).
+const DELAY_COMP: usize = 192;
+const ENCODER_BUFFER: usize = 480;
+
 /// Coded audio bandwidth (`OPUS_BANDWIDTH_*`). `Auto` lets the encoder pick it
 /// (fullband while the automatic decision is not ported, see docs/PLAN.md
 /// Phase 6).
@@ -1247,6 +1261,9 @@ pub struct OpusEncoder {
     complexity: i32,
     bitrate: Bitrate,
     lsb_depth: i32,
+    application: Application,
+    /// `st->delay_buffer`: the last `ENCODER_BUFFER` input samples (after DC rejection), interleaved.
+    delay_buf: Vec<f32>,
     bandwidth: Bandwidth,
     /// `st->bandwidth` after the last full frame (never `Auto`).
     last_bw: Bandwidth,
@@ -1297,6 +1314,11 @@ impl OpusEncoder {
         };
     }
 
+    /// Selects the application; call it before the first frame (libopus refuses a change later).
+    pub fn set_application(&mut self, application: Application) {
+        self.application = application;
+    }
+
     /// Forces the number of coded channels of a stereo input (`OPUS_SET_FORCE_CHANNELS`):
     /// `Some(1)` codes the downmix as mono.
     pub fn set_force_channels(&mut self, channels: Option<usize>) -> Result<(), EncodeError> {
@@ -1337,7 +1359,7 @@ impl OpusEncoder {
 
     /// Clears the coding state (like `OPUS_RESET_STATE`), keeping the settings.
     pub fn reset(&mut self) {
-        let (bitrate, complexity, vbr, lsb, trace, bw, fc) = (self.bitrate, self.complexity, self.vbr, self.lsb_depth, self.dbg.on, self.bandwidth, self.force_ch);
+        let (bitrate, complexity, vbr, lsb, trace, bw, fc, app) = (self.bitrate, self.complexity, self.vbr, self.lsb_depth, self.dbg.on, self.bandwidth, self.force_ch, self.application);
         *self = Self::build(self.ch);
         self.bitrate = bitrate;
         self.complexity = complexity;
@@ -1345,6 +1367,7 @@ impl OpusEncoder {
         self.lsb_depth = lsb;
         self.bandwidth = bw;
         self.force_ch = fc;
+        self.application = app;
         self.dbg.on = trace;
     }
 
@@ -1357,7 +1380,10 @@ impl OpusEncoder {
     /// Samples (48 kHz) of look-ahead the stream carries: the value for the
     /// Ogg `pre-skip` field (`OPUS_GET_LOOKAHEAD`).
     pub fn lookahead(&self) -> usize {
-        120
+        match self.application {
+            Application::RestrictedLowDelay => 120,
+            Application::Audio => 120 + DELAY_COMP,
+        }
     }
 
     /// Encodes one frame (`pcm`: interleaved 48 kHz f32 in [-1, 1], 120, 240,
@@ -1539,6 +1565,8 @@ impl OpusEncoder {
             complexity: 9,
             bitrate: Bitrate::Auto,
             lsb_depth: 24,
+            application: Application::RestrictedLowDelay,
+            delay_buf: vec![0.0; ENCODER_BUFFER * ch],
             bandwidth: Bandwidth::Auto,
             last_bw: Bandwidth::Fullband,
             mode_celt: false,
@@ -1600,6 +1628,21 @@ impl OpusEncoder {
                 buf.fill(0.0);
                 self.hp_mem = [0.0; 2];
             }
+        }
+        if self.application == Application::Audio {
+            // opus_encode_frame_native: the CELT frame is the input delayed by
+            // `delay_compensation`; the delay buffer keeps the most recent samples.
+            let mut pb = vec![0.0f32; (DELAY_COMP + n) * cc];
+            pb[..DELAY_COMP * cc].copy_from_slice(&self.delay_buf[(ENCODER_BUFFER - DELAY_COMP) * cc..]);
+            pb[DELAY_COMP * cc..].copy_from_slice(&buf);
+            if ENCODER_BUFFER > n + DELAY_COMP {
+                let keep = (ENCODER_BUFFER - n - DELAY_COMP) * cc;
+                self.delay_buf.copy_within(n * cc..n * cc + keep, 0);
+                self.delay_buf[keep..].copy_from_slice(&pb);
+            } else {
+                self.delay_buf.copy_from_slice(&pb[(n + DELAY_COMP - ENCODER_BUFFER) * cc..]);
+            }
+            buf.copy_from_slice(&pb[..n * cc]);
         }
         if cc == 2 && (self.width_q14 < 16384 || width_q14 < 16384) {
             stereo_fade(&mut buf, self.width_q14 as f32 * (1.0f32 / 16384.0f32), width_q14 as f32 * (1.0f32 / 16384.0f32));

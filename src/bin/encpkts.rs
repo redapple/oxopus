@@ -1,4 +1,4 @@
-//! `encpkts in.f32 out.pkts channels bitrate complexity frame_ms [vbr|cvbr] [max=BYTES] [lsb=BITS] [bw=nb|wb|swb|fb] [fc=1|2]`
+//! `encpkts in.f32 out.pkts channels bitrate complexity frame_ms [vbr|cvbr] [max=BYTES] [lsb=BITS] [bw=nb|wb|swb|fb] [fc=1|2] [app=audio|lowdelay] [force=celt]`
 //!
 //! Same command line and output as `tools/enc_ref.c` (libopus), so the two
 //! `.pkts` files can be compared with `cmp`. Input is 48 kHz interleaved f32le;
@@ -6,7 +6,7 @@
 //! dropped, like enc_ref. Default is CBR; any 7th argument other than `cvbr`
 //! selects VBR. `bitrate` may also be `auto` or `max`; `max=` is the output buffer
 //! size (default 4000, like enc_ref), `lsb=` the input bit depth (default 24).
-use oxopus::encoder::{Bandwidth, Bitrate, EncoderConfig, OpusEncoder, RateMode};
+use oxopus::encoder::{Application, Bandwidth, Bitrate, EncoderConfig, OpusEncoder, RateMode};
 use std::io::Write;
 
 fn main() {
@@ -37,6 +37,7 @@ fn main() {
     let (mut max_bytes, mut lsb) = (4000usize, 24i32);
     let mut bw = None;
     let mut fc = None;
+    let mut app = Application::RestrictedLowDelay;
     for x in &a[7..] {
         match x.as_str() {
             "cvbr" => rate_mode = RateMode::Cvbr,
@@ -44,6 +45,7 @@ fn main() {
             _ => match x.split_once('=') {
                 Some(("max", v)) => max_bytes = v.parse().expect("max="),
                 Some(("lsb", v)) => lsb = v.parse().expect("lsb="),
+                Some(("app", v)) => app = if v == "audio" { Application::Audio } else { Application::RestrictedLowDelay },
                 Some(("fc", v)) => fc = Some(v.parse::<usize>().expect("fc=")),
                 Some(("bw", v)) => {
                     bw = Some(match v {
@@ -53,6 +55,7 @@ fn main() {
                         _ => Bandwidth::Fullband,
                     })
                 }
+                _ if x == "force=celt" => {} // oxopus only codes CELT frames so far
                 // like enc_ref: any other 7th argument selects VBR
                 _ => rate_mode = RateMode::Vbr,
             },
@@ -63,6 +66,7 @@ fn main() {
         eprintln!("{e}");
         std::process::exit(2)
     });
+    enc.set_application(app);
     if fc.is_some() {
         enc.set_force_channels(fc).unwrap_or_else(|e| {
             eprintln!("{e}");
