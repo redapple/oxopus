@@ -27,12 +27,13 @@ CH=2 CX=9 cargo run --release --bin encbench -- in.f32 [reps]   # encode-only th
 ```bash
 tools/enc_sweep.sh quick             # ~10 s: encoder packets vs libopus, 432 configs (run before every commit)
 tools/enc_sweep.sh quick --both      # SIMD then OXOPUS_NO_SIMD=1
+tools/enc_sweep.sh api [--both]      # ~13.5k API edge configs (tiny/huge max_data_bytes, bitrate auto/max/clamped, lsb_depth); run when touching encode_float
 tools/enc_sweep.sh full [--sample N] # release gate, ~75k configs (hours); one IN CH BR CX MS [mode] for a single config
 tools/enc_sweep.sh robust [--long]   # NaN/Inf/huge inputs (+11 h stream): no panic, sane sizes, decodable
 tools/trace_cmp.py c.trace r.trace   # first differing tag between libopus-trace and oxopus dumps
 ```
 
-Encoder reference: `tools/enc_ref.c` (libopus, RESTRICTED_LOWDELAY, fullband) writes the expected `.pkts`; see `docs/ENCODER_PLAN.md`.
+Encoder reference: `tools/enc_ref.c` (libopus, RESTRICTED_LOWDELAY, fullband; options `max=BYTES lsb=BITS`, bitrate `auto|max`) writes the expected `.pkts`; see `docs/ENCODER_PLAN.md`. Public encoder API: `OpusEncoder::new(EncoderConfig)` / `encode_float(pcm, out) -> Result<usize, EncodeError>` mirrors `opus_encode_float` incl. `max_data_bytes` handling (`encoder.rs`); the bins use only that.
 
 `tools/` holds C/Python harnesses (not built by cargo): `refdec.c` (libopus reference decoder over `.pkts`), `cmp.py a.f32 b.f32` (bit-exact/SNR/first-diff report, needs numpy), `snr.c`, `ogg2pkts.py`, `bench_libopus.c`, `bench_ffmpeg.c`, `enc_*.c` (generate test streams), `gen_silk_tables.*`.
 

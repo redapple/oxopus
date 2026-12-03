@@ -323,7 +323,7 @@ impl Frontend {
     }
 
     /// Time-domain stage. `pcm` is the dc-rejected interleaved frame.
-        pub fn prepare(&mut self, pcm: &[f32], complexity: i32, dbg: &Dbg) -> Prepared {
+        pub fn prepare(&mut self, pcm: &[f32], complexity: i32, lsb_depth: i32, dbg: &Dbg) -> Prepared {
         let ch = self.ch;
         let n = pcm.len() / ch;
         // MAX/MIN as libopus writes them (`a > b ? a : b`): a NaN input propagates.
@@ -342,7 +342,7 @@ impl Frontend {
         // `need_clip` of celt_encode_with_ec: in the float build the threshold is
         // compared against the unscaled input, so it only triggers for |x| > 65536.
         let need_clip = sample_max > 65536.0f32;
-        let silence = sample_max <= 1.0f32 / (1u32 << 24) as f32;
+        let silence = sample_max <= 1.0f32 / (1u32 << lsb_depth) as f32;
 
         let mut pre: Vec<Vec<f32>> = Vec::with_capacity(ch);
         for c in 0..ch {
@@ -643,6 +643,7 @@ pub fn dynalloc_analysis(
     tone_freq: f32,
     toneishness: f32,
     vbr: Option<bool>,
+    lsb_depth: i32,
     leak_boost: Option<&[u8; 19]>,
 ) -> Dynalloc {
     use crate::modes::LOGN;
@@ -658,7 +659,7 @@ pub fn dynalloc_analysis(
     let mut noise_floor = [0.0f32; NB];
     for i in 0..end {
         let ii = (i + 5) as f32;
-        noise_floor[i] = 0.0625f32 * (LOGN[i] as f32) + 0.5f32 + ((9 - 24) as f32) - EMEANS[i]
+        noise_floor[i] = 0.0625f32 * (LOGN[i] as f32) + 0.5f32 + ((9 - lsb_depth) as f32) - EMEANS[i]
             + 0.0062f32 * ii * ii;
     }
     for c in 0..ch {
@@ -1079,8 +1080,88 @@ fn spreading_decision(
     }
 }
 
-/// Persistent CELT encoder state (mono or stereo, CBR).
-pub struct CeltEncoder {
+/// Bitrate setting, like `OPUS_SET_BITRATE`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bitrate {
+    /// libopus default: `60 * frame_rate + 48000 * channels` bit/s.
+    Auto,
+    /// 1.5 Mbit/s, i.e. as many bytes as the output buffer allows.
+    Max,
+    /// Target in bit/s, clamped to 500..=750000 per channel like libopus.
+    Bits(i32),
+}
+
+/// Rate control, like `OPUS_SET_VBR` / `OPUS_SET_VBR_CONSTRAINT`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RateMode {
+    /// Hard CBR: every packet has the same size (padded if needed).
+    Cbr,
+    /// Unconstrained VBR.
+    Vbr,
+    /// Constrained VBR (libopus default).
+    Cvbr,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EncodeError {
+    InvalidChannels,
+    InvalidComplexity,
+    InvalidBitrate,
+    InvalidLsbDepth,
+    /// The PCM slice is empty or not a multiple of the channel count.
+    InvalidPcmLength,
+    /// Only 2.5, 5, 10 and 20 ms frames are supported.
+    InvalidFrameSize,
+    /// The output buffer is empty.
+    BufferTooSmall,
+}
+
+impl std::fmt::Display for EncodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            EncodeError::InvalidChannels => "channels must be 1 or 2",
+            EncodeError::InvalidComplexity => "complexity must be 0..=10",
+            EncodeError::InvalidBitrate => "bitrate must be positive",
+            EncodeError::InvalidLsbDepth => "lsb_depth must be 8..=24",
+            EncodeError::InvalidPcmLength => "pcm length is zero or not a multiple of the channel count",
+            EncodeError::InvalidFrameSize => "frame size must be 120, 240, 480 or 960 samples per channel",
+            EncodeError::BufferTooSmall => "output buffer is empty",
+        })
+    }
+}
+
+impl std::error::Error for EncodeError {}
+
+/// Encoder settings; `Default` matches a fresh libopus encoder (stereo, auto
+/// bitrate, complexity 9, constrained VBR, 24-bit input).
+#[derive(Clone, Copy, Debug)]
+pub struct EncoderConfig {
+    pub channels: usize,
+    pub bitrate: Bitrate,
+    pub complexity: i32,
+    pub rate_mode: RateMode,
+    /// Significant bits of the input (`OPUS_SET_LSB_DEPTH`), 8..=24.
+    pub lsb_depth: i32,
+}
+
+impl Default for EncoderConfig {
+    fn default() -> Self {
+        EncoderConfig { channels: 2, bitrate: Bitrate::Auto, complexity: 9, rate_mode: RateMode::Cvbr, lsb_depth: 24 }
+    }
+}
+
+/// `bits_to_bitrate` / `bitrate_to_bits` of celt.h at 48 kHz.
+fn bits_to_bitrate(bits: i32, frame: i32) -> i32 {
+    bits * (6 * 48000 / frame) / 6
+}
+fn bitrate_to_bits(bitrate: i32, frame: i32) -> i32 {
+    bitrate * 6 / (6 * 48000 / frame)
+}
+
+/// Persistent CELT encoder state (mono or stereo), the equivalent of a libopus
+/// `OpusEncoder` created with `OPUS_APPLICATION_RESTRICTED_LOWDELAY`, fullband
+/// (CELT-only, no look-ahead delay compensation, no FEC/DTX).
+pub struct OpusEncoder {
     ch: usize,
     hp_mem: [f32; 2],
     fe: Frontend,
@@ -1104,7 +1185,7 @@ pub struct CeltEncoder {
     rng: u32,
     pf: PfState,
     /// `None` = CBR, `Some(constrained)` = VBR / CVBR.
-    pub vbr: Option<bool>,
+    vbr: Option<bool>,
     analysis: TonalityAnalysis,
     cur_analysis: AnalysisInfo,
     spec_avg: f32,
@@ -1112,27 +1193,225 @@ pub struct CeltEncoder {
     vbr_drift: i32,
     vbr_offset: i32,
     vbr_count: i32,
-    pub complexity: i32,
-    pub dbg: Dbg,
+    complexity: i32,
+    bitrate: Bitrate,
+    lsb_depth: i32,
+    /// `st->mode == MODE_CELT_ONLY`: false until the first full frame (libopus
+    /// starts in MODE_HYBRID), which only matters for the TOC of the
+    /// "too little space" frames.
+    mode_celt: bool,
+    final_range: u32,
+    dbg: Dbg,
 }
 
-impl Default for CeltEncoder {
-    fn default() -> Self {
-        Self::new()
+impl OpusEncoder {
+    /// Creates an encoder; fails if a setting is out of range.
+    pub fn new(cfg: EncoderConfig) -> Result<Self, EncodeError> {
+        if cfg.channels != 1 && cfg.channels != 2 {
+            return Err(EncodeError::InvalidChannels);
+        }
+        let mut e = Self::build(cfg.channels);
+        e.set_complexity(cfg.complexity)?;
+        e.set_bitrate(cfg.bitrate)?;
+        e.set_rate_mode(cfg.rate_mode);
+        e.set_lsb_depth(cfg.lsb_depth)?;
+        Ok(e)
     }
-}
 
-impl CeltEncoder {
-    /// Mono encoder.
-    pub fn new() -> Self {
-        Self::with_channels(1)
+    pub fn set_complexity(&mut self, complexity: i32) -> Result<(), EncodeError> {
+        if !(0..=10).contains(&complexity) {
+            return Err(EncodeError::InvalidComplexity);
+        }
+        self.complexity = complexity;
+        Ok(())
     }
 
-    /// Encoder for `ch` (1 or 2) interleaved channels, always coded as `ch`
-    /// channels (no mono downmix at low rate).
-    pub fn with_channels(ch: usize) -> Self {
-        assert!(ch == 1 || ch == 2);
-        CeltEncoder {
+    pub fn set_bitrate(&mut self, bitrate: Bitrate) -> Result<(), EncodeError> {
+        self.bitrate = match bitrate {
+            Bitrate::Bits(b) if b <= 0 => return Err(EncodeError::InvalidBitrate),
+            Bitrate::Bits(b) => Bitrate::Bits(b.clamp(500, 750_000 * self.ch as i32)),
+            other => other,
+        };
+        Ok(())
+    }
+
+    pub fn set_rate_mode(&mut self, mode: RateMode) {
+        self.vbr = match mode {
+            RateMode::Cbr => None,
+            RateMode::Vbr => Some(false),
+            RateMode::Cvbr => Some(true),
+        };
+    }
+
+    pub fn set_lsb_depth(&mut self, depth: i32) -> Result<(), EncodeError> {
+        if !(8..=24).contains(&depth) {
+            return Err(EncodeError::InvalidLsbDepth);
+        }
+        self.lsb_depth = depth;
+        Ok(())
+    }
+
+    /// Prints the symbol/value trace of every stage to stderr in the format of
+    /// the instrumented libopus (see `tools/trace_cmp.py`). Off by default.
+    pub fn set_trace(&mut self, on: bool) {
+        self.dbg.on = on;
+    }
+
+    /// Clears the coding state (like `OPUS_RESET_STATE`), keeping the settings.
+    pub fn reset(&mut self) {
+        let (bitrate, complexity, vbr, lsb, trace) = (self.bitrate, self.complexity, self.vbr, self.lsb_depth, self.dbg.on);
+        *self = Self::build(self.ch);
+        self.bitrate = bitrate;
+        self.complexity = complexity;
+        self.vbr = vbr;
+        self.lsb_depth = lsb;
+        self.dbg.on = trace;
+    }
+
+    /// Final range coder state of the last packet (`OPUS_GET_FINAL_RANGE`);
+    /// the decoder reproduces it, which makes it a cheap integrity check.
+    pub fn final_range(&self) -> u32 {
+        self.final_range
+    }
+
+    /// Samples (48 kHz) of look-ahead the stream carries: the value for the
+    /// Ogg `pre-skip` field (`OPUS_GET_LOOKAHEAD`).
+    pub fn lookahead(&self) -> usize {
+        120
+    }
+
+    /// Encodes one frame (`pcm`: interleaved 48 kHz f32 in [-1, 1], 120, 240,
+    /// 480 or 960 samples per channel) into `out` and returns the packet size
+    /// (TOC byte included), like `opus_encode_float`: `out.len()` is
+    /// `max_data_bytes`, so a short buffer lowers the bitrate and, if it is too
+    /// short to code anything, produces the same TOC-only/padded "PLC" packets.
+    pub fn encode_float(&mut self, pcm: &[f32], out: &mut [u8]) -> Result<usize, EncodeError> {
+        let ch = self.ch;
+        if pcm.is_empty() || !pcm.len().is_multiple_of(ch) {
+            return Err(EncodeError::InvalidPcmLength);
+        }
+        let frame = (pcm.len() / ch) as i32;
+        if !matches!(frame, 120 | 240 | 480 | 960) {
+            return Err(EncodeError::InvalidFrameSize);
+        }
+        // opus_encode_native: "just avoid insane packet sizes here".
+        let mut max_data = out.len().min(1276 * 6) as i32;
+        if max_data <= 0 {
+            return Err(EncodeError::BufferTooSmall);
+        }
+        let frame_rate = 48000 / frame;
+        // user_bitrate_to_bitrate
+        let user = match self.bitrate {
+            Bitrate::Auto => 60 * frame_rate + 48000 * ch as i32,
+            Bitrate::Max => 1_500_000,
+            Bitrate::Bits(b) => b,
+        };
+        let mut bitrate = user.min(bits_to_bitrate(max_data * 8, frame));
+        let vbr = self.vbr.is_some();
+        if !vbr {
+            let cbr_bytes = ((bitrate_to_bits(bitrate, frame) + 4) / 8).min(max_data);
+            bitrate = bits_to_bitrate(cbr_bytes * 8, frame);
+            max_data = cbr_bytes.max(1);
+        }
+        let toc_mode = |this: &Self| -> u8 {
+            // gen_toc() with the previous frame's mode (HYBRID until the first
+            // full frame), fullband, `frame_rate > 100` forces CELT.
+            let period = (400 / frame_rate).trailing_zeros() as u8; // 20 ms: 3, 2.5 ms: 0
+            let celt = this.mode_celt || frame_rate > 100;
+            let toc = if celt { 0x80 | (3 << 5) | (period << 3) } else { 0x60 | (1 << 4) | ((period - 2) << 3) };
+            toc | ((ch == 2) as u8) << 2
+        };
+        if max_data < 3 || bitrate < 3 * frame_rate * 8 {
+            // Too little space to code anything useful: a TOC-only packet,
+            // zero-padded to max_data in CBR (opus_packet_pad of a 1-byte code 0
+            // packet becomes a code 3 packet with padding).
+            self.final_range = 0;
+            out[0] = toc_mode(self);
+            if vbr || max_data == 1 {
+                return Ok(1);
+            }
+            let n = max_data as usize;
+            out[0] |= 3;
+            out[1] = 1;
+            if n > 2 {
+                out[1] |= 0x40;
+                let pad = n - 2;
+                let n255 = (pad - 1) / 255;
+                for b in &mut out[2..2 + n255] {
+                    *b = 255;
+                }
+                out[2 + n255] = (pad - 255 * n255 - 1) as u8;
+                out[3 + n255..n].fill(0);
+            }
+            return Ok(n);
+        }
+        // Opus layer: the tonality analysis runs on the raw input at complexity >= 7.
+        self.cur_analysis = if self.complexity >= 7 {
+            self.analysis.run(pcm, frame as usize, ch, self.lsb_depth)
+        } else {
+            AnalysisInfo::default()
+        };
+        // Opus layer: stereo width reduction at low equivalent rates
+        // (compute_equiv_rate, CELT-only).
+        let mut equiv = bitrate;
+        if frame_rate > 50 {
+            equiv -= (40 * ch as i32 + 20) * (frame_rate - 50);
+        }
+        if !vbr {
+            equiv -= equiv / 12;
+        }
+        equiv = equiv * (90 + self.complexity) / 100;
+        if self.complexity < 5 {
+            equiv = equiv * 9 / 10;
+        }
+        let width = if equiv > 32000 {
+            16384
+        } else if equiv < 16000 {
+            0
+        } else {
+            16384 - 2048 * (32000 - equiv) / (equiv - 14000)
+        };
+        // opus_encode_frame_native: the CELT frame gets max_data_bytes - 1 bytes
+        // (at most 1275), the TOC takes the first byte.
+        let nb_compr = (max_data.min(1276) - 1) as usize;
+        let payload = if vbr {
+            // celt_encoder_ctl(OPUS_SET_BITRATE) caps the rate at 750000 per channel
+            self.encode_core(pcm, nb_compr, width, Some(bitrate.min(750_000 * ch as i32)))
+        } else {
+            self.encode_core(pcm, nb_compr, width, None)
+        };
+        self.mode_celt = true;
+        self.final_range = self.rng;
+        let toc = toc_mode(self);
+        let len = payload.len() + 1;
+        out[0] = toc;
+        out[1..len].copy_from_slice(&payload);
+        if !vbr && max_data as usize > len {
+            // CELT frames are at most 1275 bytes: a larger CBR packet is padded
+            // (opus_packet_pad: code 0 -> code 3 with zero padding).
+            let total = max_data as usize;
+            let pad = total - (len - 1) - 2;
+            if pad == 0 {
+                out[0] = toc | 3;
+                out.copy_within(1..len, 2);
+                out[1] = 1;
+            } else {
+                let n255 = (pad - 1) / 255;
+                let head = 2 + n255 + 1;
+                out.copy_within(1..len, head);
+                out[0] = toc | 3;
+                out[1] = 1 | 0x40;
+                out[2..2 + n255].fill(255);
+                out[2 + n255] = (pad - 255 * n255 - 1) as u8;
+                out[head + len - 1..total].fill(0);
+            }
+            return Ok(total);
+        }
+        Ok(len)
+    }
+
+    fn build(ch: usize) -> Self {
+        OpusEncoder {
             ch,
             hp_mem: [0.0; 2],
             fe: Frontend::new(ch),
@@ -1152,7 +1431,7 @@ impl CeltEncoder {
             consec_transient: 0,
             rng: 0,
             pf: PfState { period: 0, gain: 0.0, tapset: 0 },
-            vbr: None,
+            vbr: Some(true),
             analysis: TonalityAnalysis::new(),
             cur_analysis: AnalysisInfo::default(),
             spec_avg: 0.0,
@@ -1160,72 +1439,18 @@ impl CeltEncoder {
             vbr_drift: 0,
             vbr_offset: 0,
             vbr_count: 0,
-            complexity: 0,
-            dbg: Dbg::from_env(),
+            complexity: 9,
+            bitrate: Bitrate::Auto,
+            lsb_depth: 24,
+            mode_celt: false,
+            final_range: 0,
+            dbg: Dbg { on: false },
         }
     }
 
-    /// Encodes one frame (48 kHz, [-1, 1], interleaved) into a complete Opus
-    /// packet (TOC + payload) at `bitrate` bit/s, CBR.
-    pub fn encode_packet(&mut self, pcm: &[f32], bitrate: i32) -> Vec<u8> {
-        let frame = (pcm.len() / self.ch) as i64;
-        let vbr = self.vbr.is_some();
-        // Opus layer: the tonality analysis runs on the raw input at complexity >= 7.
-        self.cur_analysis = if self.complexity >= 7 {
-            self.analysis.run(pcm, frame as usize, self.ch, 24)
-        } else {
-            AnalysisInfo::default()
-        };
-        // opus_encode_native: cbr_bytes = (bitrate_to_bits() + 4) / 8, the TOC
-        // takes one byte of it.
-        let bits = (bitrate as i64 * 6 / (6 * 48000 / frame)) as i32;
-        let cbr_bytes = ((bits + 4) / 8) as usize;
-        // Opus layer: stereo width reduction at low equivalent rates
-        // (compute_equiv_rate, CELT-only).
-        let frame_rate = (48000 / frame) as i32;
-        let mut equiv = bitrate;
-        if frame_rate > 50 {
-            equiv -= (40 * self.ch as i32 + 20) * (frame_rate - 50);
-        }
-        if !vbr {
-            equiv -= equiv / 12;
-        }
-        equiv = equiv * (90 + self.complexity) / 100;
-        if self.complexity < 5 {
-            equiv = equiv * 9 / 10;
-        }
-        let width = if equiv > 32000 {
-            16384
-        } else if equiv < 16000 {
-            0
-        } else {
-            16384 - 2048 * (32000 - equiv) / (equiv - 14000)
-        };
-        let payload = if vbr {
-            self.encode_core(pcm, 0, width, Some(bitrate))
-        } else {
-            self.encode_core(pcm, cbr_bytes - 1, width, None)
-        };
-        let mut out = Vec::with_capacity(payload.len() + 1);
-        out.push(((28 + (frame / 120).trailing_zeros() as u8) << 3) | ((self.ch == 2) as u8) << 2); // CELT FB, one frame
-        out.extend_from_slice(&payload);
-        out
-    }
-
-    /// Encodes one frame into `nbytes` payload bytes (CBR), no stereo width
-    /// reduction.
-    pub fn encode_frame(&mut self, pcm: &[f32], nbytes: usize) -> Vec<u8> {
-        self.encode_frame_width(pcm, nbytes, 16384)
-    }
-
-    /// `encode_frame` with the Opus layer's target stereo width (Q14).
-    pub fn encode_frame_width(&mut self, pcm: &[f32], nbytes: usize, width_q14: i32) -> Vec<u8> {
-        self.cur_analysis = AnalysisInfo::default();
-        self.encode_core(pcm, nbytes, width_q14, None)
-    }
 
     /// Frame encoder. CBR: `nbytes` payload bytes. VBR (`vbr_bitrate` set):
-    /// `nbytes` is ignored; the size comes from `compute_vbr` and the reservoir.
+    /// `nbytes` is the cap; the size comes from `compute_vbr` and the reservoir.
     fn encode_core(&mut self, pcm: &[f32], nbytes: usize, width_q14: i32, vbr_bitrate: Option<i32>) -> Vec<u8> {
         let ch = self.ch;
         let an_info = self.cur_analysis;
@@ -1235,16 +1460,16 @@ impl CeltEncoder {
         let LM = lm;
         let end = NB_EBANDS;
         let start = 0usize;
-        // Byte budget. VBR starts from the 1275-byte cap inside the 3999-byte
-        // buffer the Opus layer hands to CELT (4000-byte output), and is cut
-        // down by the CVBR bound, by silence, and finally by the VBR target.
+        // Byte budget. VBR starts from the cap the Opus layer hands to CELT
+        // (`nbytes`, at most 1275) and is cut down by the CVBR bound, by
+        // silence, and finally by the VBR target.
         let constrained = self.vbr.unwrap_or(false);
         let (mut nb_compressed, storage, vbr_rate, effective_bytes, equiv_rate) = if let Some(bitrate) = vbr_bitrate {
             let vbr_rate = ((bitrate as i64 * 6 / (6 * 48000 / n as i64)) as i32) << 3;
-            let nbc = 1275i32;
+            let nbc = nbytes as i32;
             let ov = (40 * ch as i32 + 20) * ((400 >> LM) - 50);
             let eq = ((nbc * 8 * 50) << (3 - LM)).min(i32::MAX) - ov;
-            (nbc, 3999usize, vbr_rate, vbr_rate >> 6, eq.min(bitrate - ov))
+            (nbc, nbytes, vbr_rate, vbr_rate >> 6, eq.min(bitrate - ov))
         } else {
             let ov = (40 * ch as i32 + 20) * ((400 >> LM) - 50);
             (nbytes as i32, nbytes, 0, nbytes as i32, ((nbytes as i32 * 8 * 50) << (3 - LM)) - ov)
@@ -1278,7 +1503,7 @@ impl CeltEncoder {
             stereo_fade(&mut buf, self.width_q14 as f32 * (1.0f32 / 16384.0f32), width_q14 as f32 * (1.0f32 / 16384.0f32));
             self.width_q14 = width_q14;
         }
-        let mut prep = self.fe.prepare(&buf, self.complexity, dbg);
+        let mut prep = self.fe.prepare(&buf, self.complexity, self.lsb_depth, dbg);
         let silence = prep.silence;
         let mut tf_estimate = prep.tf_estimate;
         let mut enc = RangeEncoder::new(storage);
@@ -1388,6 +1613,7 @@ impl CeltEncoder {
             prep.tone_freq,
             prep.toneishness,
             if vbr_rate > 0 { self.vbr } else { None },
+            self.lsb_depth,
             an_info.valid.then_some(&an_info.leak_boost),
         );
         dbg.i("offsets", &d.offsets);

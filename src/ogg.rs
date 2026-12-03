@@ -66,3 +66,118 @@ pub fn parse(data: &[u8]) -> Result<OggOpus, String> {
     packets.drain(..2);
     Ok(OggOpus { head, packets })
 }
+
+const fn crc_table() -> [u32; 256] {
+    let mut t = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut r = (i as u32) << 24;
+        let mut k = 0;
+        while k < 8 {
+            r = if r & 0x8000_0000 != 0 { (r << 1) ^ 0x04C1_1DB7 } else { r << 1 };
+            k += 1;
+        }
+        t[i] = r;
+        i += 1;
+    }
+    t
+}
+
+static CRC: [u32; 256] = crc_table();
+
+/// Ogg page writer for one logical stream (RFC 3533).
+pub struct OggWriter {
+    out: Vec<u8>,
+    seq: u32,
+    serial: u32,
+}
+
+impl OggWriter {
+    pub fn new(serial: u32) -> Self {
+        OggWriter { out: Vec::new(), seq: 0, serial }
+    }
+
+    /// Appends one page holding `packets` (whole packets, at most 255 lacing
+    /// segments in total). `flags`: 0x01 continued, 0x02 first page, 0x04 last page.
+    pub fn page(&mut self, packets: &[&[u8]], granule: i64, flags: u8) {
+        let mut segs = Vec::new();
+        for p in packets {
+            let mut l = p.len();
+            while l >= 255 {
+                segs.push(255u8);
+                l -= 255;
+            }
+            segs.push(l as u8);
+        }
+        assert!(segs.len() <= 255, "too many lacing segments for one page");
+        let start = self.out.len();
+        let h = &mut self.out;
+        h.extend_from_slice(b"OggS");
+        h.push(0);
+        h.push(flags);
+        h.extend_from_slice(&granule.to_le_bytes());
+        h.extend_from_slice(&self.serial.to_le_bytes());
+        h.extend_from_slice(&self.seq.to_le_bytes());
+        h.extend_from_slice(&[0; 4]);
+        h.push(segs.len() as u8);
+        h.extend_from_slice(&segs);
+        for p in packets {
+            h.extend_from_slice(p);
+        }
+        let mut c = 0u32;
+        for &b in &h[start..] {
+            c = (c << 8) ^ CRC[((c >> 24) as u8 ^ b) as usize];
+        }
+        h[start + 22..start + 26].copy_from_slice(&c.to_le_bytes());
+        self.seq += 1;
+    }
+
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.out
+    }
+}
+
+/// Builds a complete Ogg Opus file (RFC 7845) from equally long packets:
+/// OpusHead (channel mapping family 0), OpusTags (only the vendor string) and
+/// audio pages of up to 50 packets. `frame_samples` is the packet duration at
+/// 48 kHz, `total_samples` the number of real input samples per channel (the
+/// last page's granule position trims the padding of the final frame).
+#[allow(clippy::too_many_arguments)]
+pub fn write_opus(
+    packets: &[Vec<u8>],
+    frame_samples: usize,
+    channels: u8,
+    pre_skip: u16,
+    input_sample_rate: u32,
+    total_samples: u64,
+    vendor: &str,
+    serial: u32,
+) -> Vec<u8> {
+    let mut o = OggWriter::new(serial);
+    let mut head = b"OpusHead".to_vec();
+    head.extend_from_slice(&[1, channels]);
+    head.extend_from_slice(&pre_skip.to_le_bytes());
+    head.extend_from_slice(&input_sample_rate.to_le_bytes());
+    head.extend_from_slice(&[0, 0, 0]);
+    o.page(&[&head], 0, 0x02);
+    let mut tags = b"OpusTags".to_vec();
+    tags.extend_from_slice(&(vendor.len() as u32).to_le_bytes());
+    tags.extend_from_slice(vendor.as_bytes());
+    tags.extend_from_slice(&0u32.to_le_bytes());
+    o.page(&[&tags], 0, 0);
+    let mut i = 0;
+    while i < packets.len() {
+        let mut j = i;
+        let mut nseg = 0;
+        while j < packets.len() && j - i < 50 && nseg + packets[j].len() / 255 < 255 {
+            nseg += packets[j].len() / 255 + 1;
+            j += 1;
+        }
+        let last = j == packets.len();
+        let granule = if last { total_samples as i64 + pre_skip as i64 } else { (j * frame_samples) as i64 };
+        let refs: Vec<&[u8]> = packets[i..j].iter().map(|p| &p[..]).collect();
+        o.page(&refs, granule, if last { 0x04 } else { 0 });
+        i = j;
+    }
+    o.into_bytes()
+}
