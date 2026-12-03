@@ -36,6 +36,7 @@ fn main() {
     let mut rate_mode = RateMode::Cbr;
     let (mut max_bytes, mut lsb) = (4000usize, 24i32);
     let mut bw = None;
+    let mut force_celt = false;
     let mut fc = None;
     let mut app = Application::RestrictedLowDelay;
     for x in &a[7..] {
@@ -55,7 +56,7 @@ fn main() {
                         _ => Bandwidth::Fullband,
                     })
                 }
-                _ if x == "force=celt" => {} // oxopus only codes CELT frames so far
+                _ if x == "force=celt" => force_celt = true,
                 // like enc_ref: any other 7th argument selects VBR
                 _ => rate_mode = RateMode::Vbr,
             },
@@ -67,6 +68,7 @@ fn main() {
         std::process::exit(2)
     });
     enc.set_application(app);
+    enc.set_force_celt(force_celt);
     if fc.is_some() {
         enc.set_force_channels(fc).unwrap_or_else(|e| {
             eprintln!("{e}");
@@ -97,10 +99,15 @@ fn main() {
         if want_frames.is_some_and(|w| frames >= w) {
             break;
         }
-        let len = enc.encode_float(&pcm[p * ch..(p + fs) * ch], &mut buf).unwrap_or_else(|e| {
-            eprintln!("encode: {e}");
-            std::process::exit(1)
-        });
+        let len = match enc.encode_float(&pcm[p * ch..(p + fs) * ch], &mut buf) {
+            Ok(len) => len,
+            Err(e) => {
+                eprintln!("encode: {e}");
+                out.flush().unwrap();
+                // exit code 3: libopus would have used SILK/hybrid here (sweeps skip those)
+                std::process::exit(if e == oxopus::encoder::EncodeError::Unsupported { 3 } else { 1 })
+            }
+        };
         out.write_all(&(len as u32).to_le_bytes()).unwrap();
         out.write_all(&buf[..len]).unwrap();
         frames += 1;

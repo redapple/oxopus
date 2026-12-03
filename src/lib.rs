@@ -34,6 +34,7 @@ pub mod fft_avx2;
 pub mod mathops;
 pub mod mdct;
 pub mod modes;
+pub mod opus_layer;
 pub mod ogg;
 pub mod packet;
 pub mod pitch;

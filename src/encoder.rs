@@ -1125,6 +1125,10 @@ pub enum EncodeError {
     InvalidFrameSize,
     /// The output buffer is empty.
     BufferTooSmall,
+    /// libopus would code this frame as SILK or hybrid, which is not ported yet
+    /// (docs/PLAN.md Phase 8). The encoder state is unspecified afterwards:
+    /// call `reset()`.
+    Unsupported,
 }
 
 impl std::fmt::Display for EncodeError {
@@ -1137,6 +1141,7 @@ impl std::fmt::Display for EncodeError {
             EncodeError::InvalidPcmLength => "pcm length is zero or not a multiple of the channel count",
             EncodeError::InvalidFrameSize => "frame size must be 120, 240, 480 or 960 samples per channel",
             EncodeError::BufferTooSmall => "output buffer is empty",
+            EncodeError::Unsupported => "libopus would code this frame as SILK or hybrid, which is not supported yet",
         })
     }
 }
@@ -1165,6 +1170,8 @@ pub enum Bandwidth {
     Auto,
     /// 4 kHz (CELT end band 13).
     Narrowband,
+    /// 6 kHz; CELT codes it as wideband.
+    Mediumband,
     /// 8 kHz (end band 17); also what libopus uses for mediumband in CELT.
     Wideband,
     /// 12 kHz (end band 19).
@@ -1178,7 +1185,7 @@ impl Bandwidth {
     fn end_band(self) -> usize {
         match self {
             Bandwidth::Narrowband => 13,
-            Bandwidth::Wideband => 17,
+            Bandwidth::Mediumband | Bandwidth::Wideband => 17,
             Bandwidth::SuperWideband => 19,
             Bandwidth::Auto | Bandwidth::Fullband => 21,
         }
@@ -1186,7 +1193,7 @@ impl Bandwidth {
     fn toc_bits(self) -> u8 {
         match self {
             Bandwidth::Narrowband => 0,
-            Bandwidth::Wideband => 1,
+            Bandwidth::Mediumband | Bandwidth::Wideband => 1,
             Bandwidth::SuperWideband => 2,
             Bandwidth::Auto | Bandwidth::Fullband => 3,
         }
@@ -1228,6 +1235,8 @@ pub struct OpusEncoder {
     stream_ch: usize,
     /// `OPUS_SET_FORCE_CHANNELS` (stereo input only; `None` = auto, which is stereo until the automatic decision is ported).
     force_ch: Option<usize>,
+    /// `OPUS_SET_FORCE_MODE(MODE_CELT_ONLY)`: skips the automatic CELT/SILK/hybrid decision.
+    force_celt: bool,
     hp_mem: [f32; 2],
     fe: Frontend,
     old_band_e: [f32; 2 * NB_EBANDS],
@@ -1267,6 +1276,16 @@ pub struct OpusEncoder {
     bandwidth: Bandwidth,
     /// `st->bandwidth` after the last full frame (never `Auto`).
     last_bw: Bandwidth,
+    /// Bandwidth coded in the frame being encoded.
+    cur_bw: Bandwidth,
+    /// `st->auto_bandwidth`.
+    auto_bw: Bandwidth,
+    /// `st->first`: no frame coded yet.
+    first: bool,
+    /// `st->voice_ratio` (-1 unknown) and `st->detected_bandwidth`.
+    voice_ratio: i32,
+    detected_bw: Option<Bandwidth>,
+    width_mem: crate::opus_layer::StereoWidth,
     /// `st->mode == MODE_CELT_ONLY`: false until the first full frame (libopus
     /// starts in MODE_HYBRID), which only matters for the TOC of the
     /// "too little space" frames.
@@ -1328,6 +1347,11 @@ impl OpusEncoder {
         }
         self.force_ch = channels;
         Ok(())
+    }
+
+    /// Forces CELT-only coding (`OPUS_SET_FORCE_MODE`), whatever the signal and rate.
+    pub fn set_force_celt(&mut self, on: bool) {
+        self.force_celt = on;
     }
 
     /// Forces the coded bandwidth (`OPUS_SET_BANDWIDTH`); `Auto` for now means fullband.
@@ -1405,6 +1429,44 @@ impl OpusEncoder {
         if max_data <= 0 {
             return Err(EncodeError::BufferTooSmall);
         }
+        // Opus layer: the tonality analysis runs on the raw input at complexity >= 7,
+        // before any "too little space" early return.
+        self.cur_analysis = if self.complexity >= 7 {
+            self.analysis.run(pcm, frame as usize, ch, self.lsb_depth)
+        } else {
+            AnalysisInfo::default()
+        };
+        // `voice_ratio` is kept through digitally silent frames.
+        let is_silence = {
+            let mut mx = 0.0f32;
+            let mut mn = 0.0f32;
+            for &v in pcm {
+                mx = if mx > v { mx } else { v };
+                mn = if mn < v { mn } else { v };
+            }
+            let m = if mx > -mn { mx } else { -mn };
+            m <= 1.0f32 / (1u32 << self.lsb_depth) as f32
+        };
+        if !is_silence {
+            self.voice_ratio = -1;
+        }
+        // compute_stereo_width also advances its state on frames that end up TOC-only
+        let stereo_w = if self.application == Application::Audio && ch == 2 && self.force_ch != Some(1) {
+            self.width_mem.update(pcm, frame as usize)
+        } else {
+            0.0
+        };
+        self.detected_bw = None;
+        if self.cur_analysis.valid {
+            let a = &self.cur_analysis;
+            let prob = if self.first {
+                a.music_prob
+            } else {
+                a.music_prob_max // prev_mode is CELT-only after the first frame
+            };
+            self.voice_ratio = (0.5f64 + (100.0f32 * (1.0f32 - prob)) as f64).floor() as i32;
+            self.detected_bw = crate::opus_layer::detected_bandwidth(true, a.bandwidth);
+        }
         let frame_rate = 48000 / frame;
         // user_bitrate_to_bitrate
         let user = match self.bitrate {
@@ -1458,31 +1520,48 @@ impl OpusEncoder {
             }
             return Ok(n);
         }
-        // Stream channels of this frame (`st->stream_channels`), applied after the
-        // TOC-only early return above, which reports the previous frame's.
-        let sc = match self.force_ch {
-            Some(c) if ch == 2 => c,
-            _ => ch,
-        };
-        // Opus layer: the tonality analysis runs on the raw input at complexity >= 7.
-        self.cur_analysis = if self.complexity >= 7 {
-            self.analysis.run(pcm, frame as usize, ch, self.lsb_depth)
+        // Stream channels, bandwidth and (for AUDIO) mode of this frame. The
+        // TOC-only early return above reports the previous frame's.
+        use crate::opus_layer::{self as ol, EquivMode};
+        let (sc, cur_bw);
+        if self.application == Application::Audio {
+            let w = stereo_w;
+            let voice_est = ol::voice_estimate(self.voice_ratio);
+            let fr = frame_rate;
+            let mut equiv = ol::compute_equiv_rate(bitrate, ch as i32, fr, vbr, EquivMode::Unknown, self.complexity);
+            sc = match self.force_ch {
+                Some(c) if ch == 2 => c,
+                _ if ch == 2 => ol::stream_channels(equiv, voice_est, self.stream_ch),
+                _ => ch,
+            };
+            equiv = ol::compute_equiv_rate(bitrate, sc as i32, fr, vbr, EquivMode::Unknown, self.complexity);
+            if !self.force_celt && !ol::mode_is_celt(equiv, voice_est, w, !self.first, max_data, frame) {
+                return Err(EncodeError::Unsupported);
+            }
+            let equiv_celt = ol::compute_equiv_rate(bitrate, sc as i32, fr, vbr, EquivMode::Celt, self.complexity);
+            let (auto, bw) = ol::bandwidth(
+                equiv_celt,
+                voice_est,
+                ch == 2 && self.force_ch != Some(1),
+                self.first,
+                self.auto_bw,
+                self.bandwidth,
+                self.detected_bw,
+                sc as i32,
+            );
+            self.auto_bw = auto;
+            cur_bw = bw;
         } else {
-            AnalysisInfo::default()
-        };
+            sc = match self.force_ch {
+                Some(c) if ch == 2 => c,
+                _ => ch,
+            };
+            cur_bw = self.bandwidth_now();
+        }
+        self.cur_bw = cur_bw;
         // Opus layer: stereo width reduction at low equivalent rates
         // (compute_equiv_rate, CELT-only).
-        let mut equiv = bitrate;
-        if frame_rate > 50 {
-            equiv -= (40 * sc as i32 + 20) * (frame_rate - 50);
-        }
-        if !vbr {
-            equiv -= equiv / 12;
-        }
-        equiv = equiv * (90 + self.complexity) / 100;
-        if self.complexity < 5 {
-            equiv = equiv * 9 / 10;
-        }
+        let equiv = ol::compute_equiv_rate(bitrate, sc as i32, frame_rate, vbr, EquivMode::Celt, self.complexity);
         let width = if equiv > 32000 {
             16384
         } else if equiv < 16000 {
@@ -1502,7 +1581,8 @@ impl OpusEncoder {
         };
         self.mode_celt = true;
         self.final_range = self.rng;
-        self.last_bw = self.bandwidth_now();
+        self.last_bw = cur_bw;
+        self.first = false;
         let toc = toc_mode(self);
         let len = payload.len() + 1;
         out[0] = toc;
@@ -1536,6 +1616,7 @@ impl OpusEncoder {
             ch,
             stream_ch: ch,
             force_ch: None,
+            force_celt: false,
             hp_mem: [0.0; 2],
             fe: Frontend::new(ch),
             old_band_e: [0.0; 2 * NB_EBANDS],
@@ -1569,6 +1650,12 @@ impl OpusEncoder {
             delay_buf: vec![0.0; ENCODER_BUFFER * ch],
             bandwidth: Bandwidth::Auto,
             last_bw: Bandwidth::Fullband,
+            cur_bw: Bandwidth::Fullband,
+            auto_bw: Bandwidth::Fullband,
+            first: true,
+            voice_ratio: -1,
+            detected_bw: None,
+            width_mem: Default::default(),
             mode_celt: false,
             final_range: 0,
             dbg: Dbg { on: false },
@@ -1588,7 +1675,7 @@ impl OpusEncoder {
         let lm: usize = match n { 120 => 0, 240 => 1, 480 => 2, 960 => 3, _ => panic!("bad frame size") };
         #[allow(non_snake_case)]
         let LM = lm;
-        let end = self.bandwidth_now().end_band();
+        let end = self.cur_bw.end_band();
         let start = 0usize;
         // Byte budget. VBR starts from the cap the Opus layer hands to CELT
         // (`nbytes`, at most 1275) and is cut down by the CVBR bound, by
@@ -1667,12 +1754,14 @@ impl OpusEncoder {
             let t = total_bits - enc.tell();
             enc.add_nbits_total(t);
         }
-        // Prefilter. The C code tests the stale pre-silence `tell` (1).
+        // Prefilter: `tell` is 1 here unless silence moved it to the payload end.
         let pf_enabled = nb_available_bytes > 12 * ch as i32 && !silence && 16 < total_bits;
         let tapset_decision = self.tapset_decision as usize;
         let pf = self.fe.run_prefilter(&mut prep, pf_enabled, self.complexity, nb_available_bytes, &mut self.pf, tapset_decision, an_info.valid.then_some(an_info.max_pitch_ratio));
         if !pf.pf_on {
-            if 16 < total_bits {
+            // C: `tell` is reset to the whole payload after a silence flag, so
+            // no postfilter flag follows it (matters for the final `rng`).
+            if !silence && 16 < total_bits {
                 enc.bit_logp(false, 1);
             }
         } else {
