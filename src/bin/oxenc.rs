@@ -1,0 +1,193 @@
+//! `oxenc [options] in.wav out.opus`: encodes like opusenc (opus-tools 0.2 on
+//! libopusenc 0.3) and writes the same Ogg Opus bytes, except the OpusTags
+//! page, which names oxopus. WAV input: 16/24-bit PCM, 32-bit float; mono or
+//! stereo; any sample rate (resampled to 48 kHz like opusenc).
+//!
+//! Options (subset of opusenc's): --bitrate KBPS, --vbr, --cvbr, --hard-cbr,
+//! --comp N, --framesize 20, --serial N, --max-delay MS, --comment-padding N,
+//! --quiet.
+
+use oxopus::encoder::RateMode;
+use oxopus::oggopus_enc::{default_bitrate, OggOpusWriter, WriterConfig};
+use std::io::{BufWriter, Read};
+use std::process::exit;
+
+struct Wav {
+    rate: u32,
+    channels: usize,
+    /// Bits used for `OPUS_SET_LSB_DEPTH` (opusenc's `samplesize`).
+    samplesize: i32,
+    samples: Vec<f32>,
+}
+
+fn u16le(b: &[u8]) -> u16 {
+    u16::from_le_bytes([b[0], b[1]])
+}
+fn u32le(b: &[u8]) -> u32 {
+    u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+}
+
+/// The subset of opus-tools' `wav_open`/`wav_read`/`wav_ieee_read` oxenc needs.
+fn read_wav(data: &[u8]) -> Result<Wav, String> {
+    if data.len() < 12 || &data[..4] != b"RIFF" || &data[8..12] != b"WAVE" {
+        return Err("not a RIFF/WAVE file".into());
+    }
+    let mut pos = 12;
+    let mut fmt: Option<(u16, usize, u32, u16, u16)> = None; // format, channels, rate, bits, validbits
+    while pos + 8 <= data.len() {
+        let id = &data[pos..pos + 4];
+        let len = u32le(&data[pos + 4..]) as usize;
+        let body = pos + 8;
+        if id == b"fmt " {
+            let b = &data[body..body + len.min(data.len() - body)];
+            if b.len() < 16 {
+                return Err("short fmt chunk".into());
+            }
+            let mut format = u16le(b);
+            let channels = u16le(&b[2..]) as usize;
+            let rate = u32le(&b[4..]);
+            let bits = u16le(&b[14..]);
+            let mut valid = bits;
+            if format == 0xfffe {
+                if b.len() < 40 {
+                    return Err("short WAVE_FORMAT_EXTENSIBLE chunk".into());
+                }
+                let v = u16le(&b[18..]);
+                if v >= 1 && v <= bits {
+                    valid = v;
+                }
+                format = u16le(&b[24..]);
+            }
+            if format == 3 {
+                valid = 24;
+            }
+            fmt = Some((format, channels, rate, bits, valid));
+        } else if id == b"data" {
+            let (format, channels, rate, bits, valid) = fmt.ok_or("data before fmt")?;
+            let ok = (format == 1 && (bits == 16 || bits == 24)) || (format == 3 && bits == 32);
+            if !ok {
+                return Err(format!("unsupported WAV format {format}, {bits} bits"));
+            }
+            if channels != 1 && channels != 2 {
+                return Err(format!("{channels} channels: only mono and stereo are supported"));
+            }
+            let bytes = (bits / 8) as usize;
+            let avail = data.len() - body;
+            let plausible = len > channels * bytes * 4 && len < (1usize << 31) - 65536;
+            let n = if plausible { len.min(avail) } else { avail } / (bytes * channels);
+            let raw = &data[body..body + n * bytes * channels];
+            let samples: Vec<f32> = match bits {
+                16 => raw.chunks_exact(2).map(|s| i16::from_le_bytes([s[0], s[1]]) as f32 / 32768.0).collect(),
+                24 => raw.chunks_exact(3).map(|s| ((i32::from_le_bytes([0, s[0], s[1], s[2]]) >> 8) as f32) / 8388608.0).collect(),
+                _ => raw.chunks_exact(4).map(|s| f32::from_le_bytes([s[0], s[1], s[2], s[3]])).collect(),
+            };
+            return Ok(Wav { rate, channels, samplesize: valid as i32, samples });
+        }
+        pos = body + len + (len & 1);
+    }
+    Err("no data chunk".into())
+}
+
+fn usage() -> ! {
+    eprintln!("usage: oxenc [--bitrate KBPS] [--vbr|--cvbr|--hard-cbr] [--comp N] [--serial N] [--max-delay MS] [--comment-padding N] [--quiet] in.wav out.opus");
+    exit(2)
+}
+
+fn main() {
+    let mut args = std::env::args().skip(1);
+    let mut bitrate: Option<i32> = None;
+    let mut mode = RateMode::Vbr;
+    let mut comp = 10;
+    let mut serial: Option<u32> = None;
+    let mut max_delay = 48000u64;
+    let mut padding = 512usize;
+    let mut files = Vec::new();
+    while let Some(a) = args.next() {
+        let mut val = |name: &str| args.next().unwrap_or_else(|| {
+            eprintln!("{name} needs a value");
+            usage()
+        });
+        match a.as_str() {
+            // opusenc: (opus_int32)(atof(optarg)*1000.)
+            "--bitrate" => bitrate = Some((val("--bitrate").parse::<f64>().unwrap_or_else(|_| usage()) * 1000.0) as i32),
+            "--vbr" => mode = RateMode::Vbr,
+            "--cvbr" => mode = RateMode::Cvbr,
+            "--hard-cbr" => mode = RateMode::Cbr,
+            "--comp" => comp = val("--comp").parse().unwrap_or_else(|_| usage()),
+            "--serial" => serial = Some(val("--serial").parse::<i64>().unwrap_or_else(|_| usage()) as u32),
+            "--max-delay" => max_delay = (val("--max-delay").parse::<f64>().unwrap_or_else(|_| usage()) * 48.0).floor() as u64,
+            "--comment-padding" => padding = val("--comment-padding").parse().unwrap_or_else(|_| usage()),
+            "--framesize" => {
+                if val("--framesize") != "20" {
+                    eprintln!("only --framesize 20 is supported");
+                    exit(2);
+                }
+            }
+            "--quiet" => {}
+            s if s.starts_with("--") => {
+                eprintln!("unknown option {s}");
+                usage()
+            }
+            _ => files.push(a),
+        }
+    }
+    if files.len() != 2 {
+        usage();
+    }
+    let mut data = Vec::new();
+    let res = if files[0] == "-" { std::io::stdin().read_to_end(&mut data) } else { std::fs::File::open(&files[0]).and_then(|mut f| f.read_to_end(&mut data)) };
+    if let Err(e) = res {
+        eprintln!("{}: {e}", files[0]);
+        exit(1);
+    }
+    let wav = read_wav(&data).unwrap_or_else(|e| {
+        eprintln!("{}: {e}", files[0]);
+        exit(1)
+    });
+    if !(100..=768_000).contains(&wav.rate) {
+        eprintln!("unsupported sample rate {} Hz", wav.rate);
+        exit(1);
+    }
+    let ch = wav.channels;
+    let bitrate = bitrate.unwrap_or_else(|| default_bitrate(wav.rate, ch));
+    if bitrate > 1_024_000 * ch as i32 || bitrate < 500 {
+        eprintln!("bitrate {bitrate} bits/sec is out of range");
+        exit(1);
+    }
+    let cfg = WriterConfig {
+        rate: wav.rate,
+        channels: ch,
+        bitrate: bitrate.min(256_000 * ch as i32),
+        rate_mode: mode,
+        complexity: comp,
+        lsb_depth: wav.samplesize.clamp(8, 24),
+        serial: serial.unwrap_or_else(|| {
+            let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
+            (t ^ (std::process::id() as u64).rotate_left(17)) as u32 & 0x7fff_ffff
+        }),
+        muxing_delay: max_delay,
+        comment_padding: padding,
+        vendor: format!("oxopus {}", env!("CARGO_PKG_VERSION")),
+        comments: vec![format!("ENCODER=oxenc {}", env!("CARGO_PKG_VERSION"))],
+    };
+    let out = std::fs::File::create(&files[1]).unwrap_or_else(|e| {
+        eprintln!("{}: {e}", files[1]);
+        exit(1)
+    });
+    let run = || -> Result<(), Box<dyn std::error::Error>> {
+        let mut w = OggOpusWriter::new(BufWriter::new(out), cfg)?;
+        // opusenc reads and writes 960 frames per call; the result does not
+        // depend on the chunking, but keep it anyway.
+        for chunk in wav.samples.chunks(960 * ch) {
+            w.write_float(chunk)?;
+        }
+        w.write_float(&[])?;
+        let mut bw = w.finish()?;
+        std::io::Write::flush(&mut bw)?;
+        Ok(())
+    };
+    if let Err(e) = run() {
+        eprintln!("oxenc: {e}");
+        exit(1);
+    }
+}

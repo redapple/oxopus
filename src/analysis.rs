@@ -307,8 +307,10 @@ impl TonalityAnalysis {
 
     /// `run_analysis` for one packet of `frame_size` samples per channel
     /// (48 kHz, interleaved `pcm`, `c` channels, one frame per packet).
-    pub fn run(&mut self, pcm: &[f32], frame_size: usize, c: usize, lsb_depth: i32) -> AnalysisInfo {
-        let mut analysis_frame_size = (frame_size - (frame_size & 1)) as i32;
+    /// `analysis_frame_size` samples per channel of `pcm` are available (the frame
+    /// plus look-ahead); `frame_size` of them are coded now.
+    pub fn run(&mut self, pcm: &[f32], analysis_frame_size: usize, frame_size: usize, c: usize, lsb_depth: i32) -> AnalysisInfo {
+        let mut analysis_frame_size = (analysis_frame_size - (analysis_frame_size & 1)) as i32;
         analysis_frame_size = analysis_frame_size.min(((DETECT_SIZE - 5) * 48000 / 50) as i32);
         let mut pcm_len = analysis_frame_size - self.analysis_offset;
         let mut offset = self.analysis_offset;

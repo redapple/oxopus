@@ -14,7 +14,7 @@ fn main() {
     let ch: usize = std::env::var("CH").ok().and_then(|s| s.parse().ok()).unwrap_or(1);
     let mut t = TonalityAnalysis::new();
     for f in 0..pcm.len() / (n * ch) {
-        let i = t.run(&pcm[f * n * ch..(f + 1) * n * ch], n, ch, 24);
+        let i = t.run(&pcm[f * n * ch..(f + 1) * n * ch], n, n, ch, 24);
         println!("an_valid: {}", i.valid as i32);
         if i.valid {
             println!("an_tonality: {}", hexf(i.tonality));
