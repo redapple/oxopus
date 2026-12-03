@@ -24,10 +24,11 @@ mkdir -p "$C/dl" "$C/orig" "$C/f32" "$C/syn"
 FF=(ffmpeg -nostdin -loglevel error -y -bitexact)
 
 # --- LibriSpeech -----------------------------------------------------------
+# OXOPUS_SKIP_SPEECH=1 skips this part (e.g. when www.openslr.org is not reachable).
 LS_URL=https://www.openslr.org/resources/12/dev-clean.tar.gz
 LS_TGZ="$C/dl/dev-clean.tar.gz"
 LS_SUM=$(awk '$2=="dev-clean.tar.gz"{print $1}' "$ROOT/tools/corpus.sha256")
-if [ ! -f "$C/orig/speech_long.wav" ]; then
+if [ -z "${OXOPUS_SKIP_SPEECH:-}" ] && [ ! -f "$C/orig/speech_long.wav" ]; then
   [ -f "$LS_TGZ" ] || curl -fL --retry 3 "$LS_URL" -o "$LS_TGZ" || { echo "FAILED host: www.openslr.org" >&2; exit 1; }
   if [ -n "$LS_SUM" ]; then echo "$LS_SUM  $LS_TGZ" | sha256sum -c --quiet - || { echo "checksum mismatch: $LS_TGZ" >&2; exit 1; }
   else echo "note: no checksum pinned for dev-clean.tar.gz; got $(sha256sum "$LS_TGZ" | cut -d' ' -f1)" >&2; fi
