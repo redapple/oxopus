@@ -71,21 +71,21 @@ failed and continue with the phases that don't need it (5, parts of 3, 9).
 
 Goal: one command gives every reference binary and every test input.
 
-- [ ] Extend `tools/setup_references.sh`. Everything links the same
+- [x] Extend `tools/setup_references.sh`. Everything links the same
       plain-C `libopus.a` (`-DOPUS_DISABLE_INTRINSICS=ON`,
       `-DOPUS_FLOAT_APPROX=OFF`); a SIMD libopus would produce different bytes.
-  - [ ] Build `enc_ref` and `enc_bench` into `references/bin` (today they are
+  - [x] Build `enc_ref` and `enc_bench` into `references/bin` (today they are
         built by hand).
-  - [ ] Clone `xiph/ogg`, `xiph/libopusenc`, `xiph/opusfile` and
+  - [x] Clone `xiph/ogg`, `xiph/libopusenc`, `xiph/opusfile` and
         `xiph/opus-tools` at pinned release tags. Record the exact tags and
         commits at the top of the script.
-  - [ ] Build `opusenc` and `opusdec` against those, statically linked to the
+  - [x] Build `opusenc` and `opusdec` against those, statically linked to the
         plain-C libopus (not a system libopus). Check with
         `opusenc --version` (it reports the libopus version) and `ldd`.
-  - [ ] Build an **instrumented** libopus variant (a separate build directory)
+  - [x] Build an **instrumented** libopus variant (a separate build directory)
         with the symbol trace that `encdbg`/`andump` compare against. Commit
         the patch as `tools/libopus-trace.patch` so it can be reproduced.
-- [ ] Add `tools/fetch_corpus.sh`. It downloads into `corpus/` (add it to
+- [x] Add `tools/fetch_corpus.sh`. It downloads into `corpus/` (add it to
       `.gitignore`), checks a sha256 list committed in
       `tools/corpus.sha256`, and writes:
   - `corpus/orig/*.wav` (the original 44.1 kHz/48 kHz 16/24-bit WAVs, which
@@ -97,7 +97,7 @@ Goal: one command gives every reference binary and every test input.
     harpsichord, pitch pipe, speech-on-music, orchestra, pop, bass. Speech:
     about 6 LibriSpeech `dev-clean` utterances, plus one long
     (>10 min) concatenation for drift tests.
-- [ ] Add `tools/gen_signals.py` (numpy, fixed seeds) that writes to
+- [x] Add `tools/gen_signals.py` (numpy, fixed seeds) that writes to
       `corpus/syn/`:
   - silence, DC offset, a -0.1 dBFS full-scale square wave, 2.0 amplitude
     (clipping), white and pink noise, log sweep 20 Hz–24 kHz, impulse train,
@@ -110,6 +110,15 @@ Goal: one command gives every reference binary and every test input.
 - **Done when:** a clean environment runs both scripts and gets every
   binary and every file. The second run takes under 10 s. The README's
   "Checking against references" section documents both scripts.
+
+Deviations (2026-12-03): the xiph tools come from sha256-pinned release
+tarballs (no autotools in the environment), with a compat define for the
+`__opus_check_*` macros that libopus 1.6 renamed. `gen_signals.py` is pure
+Python (no numpy). `libopus-trace.patch` was recreated, because the earlier
+instrumentation was never committed; `tools/trace_cmp.py` compares traces. SQAM
+comes from a zip downloaded by hand, so the pitch-pipe and speech-on-music
+items are not in the set. Spot check on 4 SQAM items x 3 configs: 12/12
+byte-identical to `enc_ref`.
 
 ## Phase 2: repeatable encoder sweeps (~1 day, network)
 
@@ -374,7 +383,7 @@ over the speech corpus:
 | Phase | State |
 |---|---|
 | 0 housekeeping | PR #1 open |
-| 1 references, corpus | not started |
+| 1 references, corpus | done 2026-12-03 (SQAM zip supplied by hand: tech.ebu.ch returns 403 to scripts) |
 | 2 sweeps | not started |
 | 3 CI | not started |
 | 4 fuzzing | not started |

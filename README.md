@@ -329,3 +329,34 @@ installed), libopus and the other Rust decoders and checks their accuracy
 `dump file.opus packets.bin` prints one line per frame and writes
 length-prefixed packets. The instrumented libopus harness prints the same
 format with `OPUS_DUMP=1`; the outputs must be byte-identical.
+
+## References and corpus
+
+```
+tools/setup_references.sh                   # ~2 min first time, ~2 s after
+OXOPUS_SQAM_ZIP=/path/TECH3253_SQAM_FLAC.zip tools/fetch_corpus.sh
+```
+
+`setup_references.sh` builds into `references/bin`, all against one plain-C
+libopus 1.6.1 (`-DOPUS_DISABLE_INTRINSICS=ON`, no `FLOAT_APPROX`):
+`refdec`, `enc_ref`, `enc_bench`, `opusenc`/`opusdec` (opus-tools 0.2,
+libopusenc 0.2.1, opusfile 0.12, libogg 1.3.5 from sha256-pinned tarballs;
+`opusenc --version` must say libopus 1.6.1) and `enc_ref_trace`, a libopus
+with `tools/libopus-trace.patch` that prints intermediate encoder and
+analysis values when `OPUS_DBG` is set. To find where an encoder diverges:
+
+```
+OPUS_DBG=1 references/bin/enc_ref_trace in.f32 /dev/null 2 64000 10 20 cvbr 2> c.trace
+OXOPUS_DBG=1 CH=2 CX=10 VBR=cvbr target/release/encdbg in.f32 0 0 o.pkts 960 64000 2> r.trace
+tools/trace_cmp.py c.trace r.trace          # first differing tag/frame/element
+```
+
+`fetch_corpus.sh` fills the gitignored `corpus/`: `orig/*.wav` (6 LibriSpeech
+utterances, a 12 min speech concatenation, 10 EBU SQAM music items, at most 60 s
+each), `f32/*_m|_s.f32` (48 kHz mono and stereo, converted with ffmpeg) and
+`syn/*.f32` (`tools/gen_signals.py`: silence, DC, full-scale square, clipping,
+noise, sweep, impulses, denormals, L/R edge cases, and `bad_*` NaN/Inf inputs
+for robustness checks only). The EBU zip must be downloaded by hand (the site
+refuses scripts); `OXOPUS_MUSIC_DIR=dir` adds your own tracks. SQAM is "not for
+commercial use", so nothing from `corpus/` is committed. `tools/corpus.sha256`
+pins the LibriSpeech archive and every `orig/*.wav`.
