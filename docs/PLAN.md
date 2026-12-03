@@ -248,7 +248,7 @@ Goal: packets identical to `opus_encode_float` with `OPUS_APPLICATION_AUDIO`
 - [x] `enc_ref app=audio` (default stays RESTRICTED_LOWDELAY for the existing
       fixtures) and `force=celt` for debugging. A run prints `non-celt N` on stderr
       when libopus emitted SILK/hybrid packets (e.g. SQAM 63 Verdi, stereo VBR: 96 of 2850 at 16 kb/s, 45 at 24-32 kb/s, none at 48 kb/s).
-- [ ] Port the Opus-layer logic (`src/opus_layer.rs` + `encode_float`; `set_force_celt` mirrors `OPUS_SET_FORCE_MODE`) from `opus_encoder.c` that RESTRICTED_LOWDELAY
+- [x] Port the Opus-layer logic (`src/opus_layer.rs` + `encode_float`; `set_force_celt` mirrors `OPUS_SET_FORCE_MODE`) from `opus_encoder.c` that RESTRICTED_LOWDELAY
       skips. Check each item against v1.6.1 source rather than memory:
   - [x] the delay-compensation buffer (`delay_compensation = Fs/250`) and the
         look-ahead returned by `lookahead()`;
@@ -265,9 +265,15 @@ Goal: packets identical to `opus_encode_float` with `OPUS_APPLICATION_AUDIO`
         fullband (NB 13, WB 17, SWB 19), which is not done today;
   - [x] the **automatic stream-channel** decision (stereo ↔ mono with
         hysteresis) and the mono downmix;
-  - [ ] `lsb_depth` effects (analysis and the CELT noise floor): not swept with `app=audio` yet;
-  - [ ] the bitrate/VBR handling that differs from RESTRICTED_LOWDELAY: not swept yet.
-- [ ] Sweep matrix for `--app audio` (`enc_sweep.sh audio`: 6720 configs, `bw`: 10800 incl. forced CELT; both 0 failures; still missing 10 ms, stereo 64-128 kb/s and the (item, bitrate) report): all corpus items, c0–c10, 20 ms (plus
+  - [x] `lsb_depth` effects (analysis and the CELT noise floor): `enc_sweep.sh audio-api`;
+  - [x] the bitrate/VBR handling that differs from RESTRICTED_LOWDELAY (auto/max/clamped
+        bitrate, tiny and huge `max_data_bytes`; TOC-only packets keep the previous mode,
+        HYBRID at start): `enc_sweep.sh audio-api`, 10,530 configs.
+- [x] Sweep matrix for `--app audio`: `audio` (6,720 configs, 7 items, c0/3/7/10, 2.5–20 ms,
+      8–510 kb/s), `audio-music` (2,160: every SQAM item at full length, c0/5/8/10, 10 and 20 ms,
+      stereo 64–160 kb/s, mono 48–96 kb/s), `audio-api` and `bw`; all 0 failures. Found and
+      fixed: the final range after silence frames, and `energyError` (libopus clears it every
+      frame, so bands above a narrower `end` do not bias a later wider frame). Planned: all corpus items, c0–c10, 20 ms (plus
       10 ms), 32–510 kb/s, VBR/CVBR/CBR, mono and stereo. Stereo at
       64–128 kb/s matters most (opusenc's defaults are in that range).
 - **Done when:** 0 failures on every config whose reference output is all
@@ -398,7 +404,7 @@ over the speech corpus:
 | 3 CI | done 2026-12-03 (PR #3 green; bit-exact on glibc x86-64/arm64, macOS, Windows) |
 | 4 fuzzing | not started |
 | 5 encoder API | done 2026-12-03 except per-call allocation (see Phase 5); `enc_sweep.sh api` 0 failures |
-| 6 AUDIO application | not started |
+| 6 AUDIO application | done 2026-12-03 (PR #7; SILK/hybrid frames return `Unsupported`, see `docs/MODE_REPORT.md`) |
 | 7 opusenc parity | not started |
 | 8 SILK/hybrid encoder | not started |
 | 9 speed | not started |
