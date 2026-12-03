@@ -76,7 +76,7 @@ control (CBR shrink / VBR `compute_vbr`), stereo analysis (C = 2).
    `tonality_get_info`) feeding dynalloc leak boost, alloc trim slope,
    signalBandwidth, pitch gain ratio and compute_vbr activity/tonality.
    Byte-identical on c5/c6 sweeps (CBR/VBR/CVBR), analysis dump identical to C,
-   c7 sweep (2 ch x 4 tracks x 7 frame/rate configs x 3 modes) with 0 failures,
+   c7 sweep with 0 failures (now covered by `tools/enc_sweep.sh full`),
    `tests/encoder.rs::complexity_7_tonality_analysis`.
 6. **Complexity 8-10 done.** `secondMdct` (long-block energies for the dynalloc
    analysis on transient frames) and the stereo theta RDO. The RDO needs the
@@ -86,8 +86,7 @@ control (CBR shrink / VBR `compute_vbr`), stereo analysis (C = 2).
    (`theta_round` -1/+1, weighted distortion, range coder snapshot). The
    second snapshot must save the bytes from the offset *before* the first
    trial (libopus `nstart_bytes`), otherwise the front bytes stay from the
-   wrong trial. Byte-identical on a 504-config sweep per mode (c8, c9, c10;
-   CBR/VBR/CVBR; mono+stereo) and
+   wrong trial. Byte-identical across c8, c9, c10 (CBR/VBR/CVBR; mono+stereo) and
    `tests/encoder.rs::complexity_8_to_10_second_mdct_and_theta_rdo`.
    C complexity >= 9 adds nothing at the CELT layer.
 7. **Speed, first round done** (bit-exact, scalar fallback kept; 30 s of
@@ -153,3 +152,7 @@ Target: `.opus` files byte-identical to `opusenc`, music first, then SILK and
 hybrid encoding for speech. The phased plan (sweeps, CI, fuzzing, API,
 `AUDIO` application, opusenc parity, SILK/hybrid, speed, band-coder merge)
 lives in `docs/PLAN.md`.
+
+## Sweep gate
+
+`tools/enc_sweep.sh full` replaces the hand-run sweeps: 75,244 configs (corpus x ch x c0-c10 x 2.5/5/10/20 ms x 10 bitrates x CBR/VBR/CVBR), 0 failures against libopus 1.6.1 plain C. Runtime on a 24-thread dev box with a warm reference cache: 1556 s SIMD, 570 s scalar (`--scalar`). `robust --long` (NaN/Inf/huge inputs and an 11 h stereo stream, 1,980,000 packets) also passes. `quick` (432 configs, ~10 s) runs before each commit.

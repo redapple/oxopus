@@ -125,10 +125,10 @@ byte-identical to `enc_ref`.
 Goal: the hand-run "504/560-config" sweeps in `ENCODER_PLAN.md` become one
 script, so every later change is checked the same way.
 
-- [ ] Add `src/bin/encpkts.rs`: the same command line as `enc_ref`
+- [x] Add `src/bin/encpkts.rs`: the same command line as `enc_ref`
       (`in.f32 out.pkts ch bitrate cx frame_ms [vbr|cvbr]`), writing the same
       `.pkts` format.
-- [ ] Add `tools/enc_sweep.sh [quick|full|ARGS]`:
+- [x] Add `tools/enc_sweep.sh [quick|full|ARGS]`:
   - builds once, then runs (input × ch × complexity × frame size × bitrate ×
     rate mode) in parallel (`xargs -P$(nproc)`), comparing `.pkts` files
     with `cmp`;
@@ -143,14 +143,15 @@ script, so every later change is checked the same way.
     mono and stereo;
   - runs once more under `OXOPUS_NO_SIMD=1` (`--scalar`);
   - finishes with a summary line `N configs, F failures, T s`.
-- [ ] Robustness checks (no reference needed). For each `syn/bad_*` input
+- [x] Robustness checks (no reference needed). For each `syn/bad_*` input
       and an 11-hour stereo stream (concatenated corpus), the encoder must
       not panic. Packet lengths must stay within the CBR/VBR bounds, and the
       decoder must decode every packet. For NaN/Inf, check what libopus does
       (`enc_ref`); matching packets is the goal, and if libopus itself is
       undefined there, document that instead.
-- [ ] Record the full-sweep size and runtime in `ENCODER_PLAN.md`, replacing
+- [x] Record the full-sweep size and runtime in `ENCODER_PLAN.md`, replacing
       the hand-run numbers.
+- Deviations: `quick` is 432 configs (~10 s); `full` is 75,244 configs; `encpkts` also takes `ENCPKTS_HOURS` for the long stream. Found and fixed: NaN/Inf/huge float input (energy guard, clipping, NaN-propagating max), fixture `tests/data/enc_bad_*`.
 - **Done when:** `enc_sweep.sh full` reports 0 failures with SIMD and with
   scalar. Any failure it finds is fixed in this phase, with a small
   regression fixture added to `tests/data/`.
@@ -384,7 +385,7 @@ over the speech corpus:
 |---|---|
 | 0 housekeeping | PR #1 open |
 | 1 references, corpus | done 2026-12-03 (SQAM zip supplied by hand: tech.ebu.ch returns 403 to scripts) |
-| 2 sweeps | not started |
+| 2 sweeps | done 2026-12-03 (full: 75,244 configs, 0 failures, SIMD 1556 s, scalar 570 s) |
 | 3 CI | not started |
 | 4 fuzzing | not started |
 | 5 encoder API | not started |
