@@ -334,8 +334,14 @@ format with `OPUS_DUMP=1`; the outputs must be byte-identical.
 
 ```
 tools/setup_references.sh                   # ~2 min first time, ~2 s after
-OXOPUS_SQAM_ZIP=/path/TECH3253_SQAM_FLAC.zip tools/fetch_corpus.sh
+tools/fetch_corpus.sh
 ```
+
+**Manual step:** the EBU SQAM music set cannot be fetched by script (tech.ebu.ch
+returns 403). Download "SQAM FLAC" (`TECH3253_SQAM_FLAC.zip`, 167 MB) from
+<https://tech.ebu.ch/publications/sqamcd> and save it as
+`corpus/dl/TECH3253_SQAM_FLAC.zip` (or set `OXOPUS_SQAM_ZIP`) before running
+`fetch_corpus.sh`. Without it the corpus has speech and synthetic signals only.
 
 `setup_references.sh` builds into `references/bin`, all against one plain-C
 libopus 1.6.1 (`-DOPUS_DISABLE_INTRINSICS=ON`, no `FLOAT_APPROX`):
@@ -356,7 +362,6 @@ utterances, a 12 min speech concatenation, 10 EBU SQAM music items, at most 60 s
 each), `f32/*_m|_s.f32` (48 kHz mono and stereo, converted with ffmpeg) and
 `syn/*.f32` (`tools/gen_signals.py`: silence, DC, full-scale square, clipping,
 noise, sweep, impulses, denormals, L/R edge cases, and `bad_*` NaN/Inf inputs
-for robustness checks only). The EBU zip must be downloaded by hand (the site
-refuses scripts); `OXOPUS_MUSIC_DIR=dir` adds your own tracks. SQAM is "not for
+for robustness checks only). `OXOPUS_MUSIC_DIR=dir` adds your own tracks. SQAM is "not for
 commercial use", so nothing from `corpus/` is committed. `tools/corpus.sha256`
 pins the LibriSpeech archive and every `orig/*.wav`.

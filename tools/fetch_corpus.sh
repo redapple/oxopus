@@ -48,8 +48,9 @@ if [ ! -f "$C/orig/speech_long.wav" ]; then
 fi
 
 # --- music (SQAM zip and/or local files) -------------------------------------
-# SQAM: TECH3253_SQAM_FLAC.zip (download it by hand from tech.ebu.ch, then
-# OXOPUS_SQAM_ZIP=/path/to/it or put it at corpus/dl/TECH3253_SQAM_FLAC.zip).
+# SQAM: MANUAL DOWNLOAD. Get TECH3253_SQAM_FLAC.zip from tech.ebu.ch
+# (https://tech.ebu.ch/publications/sqamcd) and put it at
+# corpus/dl/TECH3253_SQAM_FLAC.zip, or point OXOPUS_SQAM_ZIP at it.
 # Items (track numbers, titles from the FLAC tags): 11 double-bass, 27 castanets,
 # 31 cymbal, 35 glockenspiel, 40 harpsichord, 60 piano (Schubert), 63 soloists
 # (Verdi), 65 orchestra (R. Strauss), 69 ABBA, 70 Eddie Rabbitt (pop). EBU SQAM
@@ -73,7 +74,12 @@ if [ -d "$C/dl/sqam" ]; then
   done
 fi
 if [ -z "$(find "$C/orig" \( -name "music_*.wav" -o -name "sqam_*.wav" \) -print -quit)" ]; then
-  echo "warning: no music in corpus/orig (no SQAM zip, OXOPUS_MUSIC_DIR not set)" >&2
+  cat >&2 <<MSG
+warning: no music in corpus/orig. Download the EBU SQAM FLAC set by hand (the
+site blocks scripts): https://tech.ebu.ch/publications/sqamcd -> "SQAM FLAC",
+save it as corpus/dl/TECH3253_SQAM_FLAC.zip (or set OXOPUS_SQAM_ZIP=...), or set
+OXOPUS_MUSIC_DIR to a folder of your own tracks, then rerun this script.
+MSG
 fi
 
 # --- f32 versions of every original -------------------------------------------
