@@ -1,6 +1,7 @@
 name: ci
 on:
   pull_request:
+  workflow_dispatch:
   push:
     branches: [main]
 
@@ -36,11 +37,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        # macOS runners are sometimes unavailable (capacity) and a job that never gets a
+        # runner shows as cancelled, so PRs skip macOS; it runs on main and by hand.
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["windows-latest"]' || '["windows-latest","macos-latest"]') }}
     runs-on: ${{ matrix.os }}
-    # GitHub's macOS runners are sometimes unavailable (capacity); that must not block merges.
-    # A real test failure still shows red on the job.
-    continue-on-error: ${{ matrix.os == 'macos-latest' }}
     steps:
       - uses: actions/checkout@v4
       - run: cargo test --release
