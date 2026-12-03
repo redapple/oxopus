@@ -1,0 +1,386 @@
+# Work plan for Claude Code
+
+The working plan for oxopus after the CELT encoder landed (PR #1). Each phase
+is a self-contained piece of work for one or more Claude Code sessions. Work
+through the phases in order unless a phase says it can run in parallel, and
+tick the boxes as items land.
+
+Background: `README.md` (status, speed tables), `docs/ENCODER_PLAN.md`
+(encoder milestones, what was tried), `docs/HYBRID_PLAN.md` (decoder SILK and
+hybrid work), `CLAUDE.md` (commands, invariants).
+
+**Goal decided 2026-12-03:** `.opus` files **byte-identical to `opusenc`**
+(opus-tools, built against plain-C libopus 1.6.1), music first. Speech
+matters too (podcasts), so SILK and hybrid encoding follow CELT parity.
+
+## Ground rules for every session
+
+- **Bit-exactness is the contract** (see CLAUDE.md "Invariants"). A change
+  that alters any decoded sample or any encoded byte is a bug, unless it is
+  behind `set_fast(true)`.
+- Before every commit run `cargo test --release` and
+  `OXOPUS_NO_SIMD=1 cargo test --release`. Once Phase 2 is in, also run
+  `tools/enc_sweep.sh quick`.
+- **Speed must not regress.** For hot-path changes, compare `bench` (decoder)
+  and `encbench` (encoder) before and after. Interleave the runs, take the best
+  of at least 5, and record the numbers in the commit message.
+- **Branches:** use one branch per phase (`plan/p2-sweeps`, ...). Never push
+  to `main`. Open a PR with
+  `gh api repos/redapple/celtdec/pulls -f title=... -f head=... -f base=main -F body=@file`
+  (the `gh` GraphQL commands are blocked in cloud sessions). Small, focused
+  commits, in the repo's existing message style.
+- **Expected outputs come from the C reference, never from oxopus:**
+  `refdec` for the decoder, `enc_ref` for packets, `opusenc` for files.
+- When a phase is done, update its status here, in `docs/ENCODER_PLAN.md` and
+  in the README tables.
+
+## Environment: network access
+
+The tests in Phases 1–4 and 6–8 need the C references and a test corpus
+downloaded into the gitignored `references/` and `corpus/`. Give the Claude
+Code environment network access, either full access or an allowlist with:
+
+| What | Hosts |
+|---|---|
+| libopus, opus-tools, libopusenc, libogg, opusfile, flac (git clones) | `github.com`, `codeload.github.com` |
+| release tarballs (fallback) | `downloads.xiph.org`, `ftp.osuosl.org` |
+| Rust tooling (`cargo install cargo-fuzz`, rustup targets) | `crates.io`, `index.crates.io`, `static.crates.io`, `static.rust-lang.org` |
+| apt packages (cmake, pkg-config, autotools, libflac-dev, ffmpeg dev headers) | the distro mirrors |
+| music corpus: EBU SQAM | `tech.ebu.ch` (check the current download URL when you run it) |
+| speech corpus: LibriSpeech `dev-clean` subset | `openslr.org`, `us.openslr.org` |
+
+Optional: add a `SessionStart` hook in `.claude/settings.json` that runs
+`tools/setup_references.sh && tools/fetch_corpus.sh`. Both must be idempotent
+and fast on a second run: skip work when the pinned commit and the checksums
+already match.
+
+If a host is unreachable, do not work around the proxy. Report which host
+failed and continue with the phases that don't need it (5, parts of 3, 9).
+
+---
+
+## Phase 0: housekeeping (Paul, outside Claude Code)
+
+- [ ] Merge PR #1 (`encoder` → `main`; fast-forward).
+- [ ] Delete the `renaming` branch (contained in `encoder`).
+- [ ] Rename the GitHub repo to `oxopus`, then run
+      `git remote set-url origin https://github.com/redapple/oxopus`.
+- [ ] Give the Claude Code environment network access (table above).
+
+## Phase 1: references and corpus (~0.5 day, network)
+
+Goal: one command gives every reference binary and every test input.
+
+- [ ] Extend `tools/setup_references.sh`. Everything links the same
+      plain-C `libopus.a` (`-DOPUS_DISABLE_INTRINSICS=ON`,
+      `-DOPUS_FLOAT_APPROX=OFF`); a SIMD libopus would produce different bytes.
+  - [ ] Build `enc_ref` and `enc_bench` into `references/bin` (today they are
+        built by hand).
+  - [ ] Clone `xiph/ogg`, `xiph/libopusenc`, `xiph/opusfile` and
+        `xiph/opus-tools` at pinned release tags. Record the exact tags and
+        commits at the top of the script.
+  - [ ] Build `opusenc` and `opusdec` against those, statically linked to the
+        plain-C libopus (not a system libopus). Check with
+        `opusenc --version` (it reports the libopus version) and `ldd`.
+  - [ ] Build an **instrumented** libopus variant (a separate build directory)
+        with the symbol trace that `encdbg`/`andump` compare against. Commit
+        the patch as `tools/libopus-trace.patch` so it can be reproduced.
+- [ ] Add `tools/fetch_corpus.sh`. It downloads into `corpus/` (add it to
+      `.gitignore`), checks a sha256 list committed in
+      `tools/corpus.sha256`, and writes:
+  - `corpus/orig/*.wav` (the original 44.1 kHz/48 kHz 16/24-bit WAVs, which
+    are the input for `opusenc` parity),
+  - `corpus/f32/*.f32` (48 kHz interleaved f32le, mono and stereo versions,
+    which are the input for `enc_ref`/`enc_sweep`). Convert with a
+    deterministic tool (sox or Python), never with oxopus itself.
+  - Music: about 8 EBU SQAM items, picked for coverage: castanets, glockenspiel,
+    harpsichord, pitch pipe, speech-on-music, orchestra, pop, bass. Speech:
+    about 6 LibriSpeech `dev-clean` utterances, plus one long
+    (>10 min) concatenation for drift tests.
+- [ ] Add `tools/gen_signals.py` (numpy, fixed seeds) that writes to
+      `corpus/syn/`:
+  - silence, DC offset, a -0.1 dBFS full-scale square wave, 2.0 amplitude
+    (clipping), white and pink noise, log sweep 20 Hz–24 kHz, impulse train,
+    a -90 dBFS tone, denormal-range noise,
+  - identical L=R stereo, L=-R stereo, hard-panned L-only stereo,
+  - 1 s silence → loud transient → silence.
+  
+  Keep NaN/Inf inputs separate (`syn/bad_*.f32`); they are for the
+  robustness checks, not for parity.
+- **Done when:** a clean environment runs both scripts and gets every
+  binary and every file. The second run takes under 10 s. The README's
+  "Checking against references" section documents both scripts.
+
+## Phase 2: repeatable encoder sweeps (~1 day, network)
+
+Goal: the hand-run "504/560-config" sweeps in `ENCODER_PLAN.md` become one
+script, so every later change is checked the same way.
+
+- [ ] Add `src/bin/encpkts.rs`: the same command line as `enc_ref`
+      (`in.f32 out.pkts ch bitrate cx frame_ms [vbr|cvbr]`), writing the same
+      `.pkts` format.
+- [ ] Add `tools/enc_sweep.sh [quick|full|ARGS]`:
+  - builds once, then runs (input × ch × complexity × frame size × bitrate ×
+    rate mode) in parallel (`xargs -P$(nproc)`), comparing `.pkts` files
+    with `cmp`;
+  - on a mismatch, prints the config, the first differing packet index and
+    byte offset, and a ready-to-paste `encdbg` command that compares symbol
+    traces with the instrumented libopus;
+  - `quick` (under 2 min, for CI and before each commit): 2 real items,
+    2 synthetic, c0/c5/c10, 2.5 and 20 ms, 3 bitrates, all 3 rate modes,
+    mono and stereo;
+  - `full` (the release gate): all corpus items, c0–c10, 2.5/5/10/20 ms,
+    {12, 24, 32, 48, 64, 96, 128, 192, 256, 510} kb/s, CBR/VBR/CVBR,
+    mono and stereo;
+  - runs once more under `OXOPUS_NO_SIMD=1` (`--scalar`);
+  - finishes with a summary line `N configs, F failures, T s`.
+- [ ] Robustness checks (no reference needed). For each `syn/bad_*` input
+      and an 11-hour stereo stream (concatenated corpus), the encoder must
+      not panic. Packet lengths must stay within the CBR/VBR bounds, and the
+      decoder must decode every packet. For NaN/Inf, check what libopus does
+      (`enc_ref`); matching packets is the goal, and if libopus itself is
+      undefined there, document that instead.
+- [ ] Record the full-sweep size and runtime in `ENCODER_PLAN.md`, replacing
+      the hand-run numbers.
+- **Done when:** `enc_sweep.sh full` reports 0 failures with SIMD and with
+  scalar. Any failure it finds is fixed in this phase, with a small
+  regression fixture added to `tests/data/`.
+
+## Phase 3: CI (~0.5 day; can run in parallel with Phase 2)
+
+- [ ] Add `.github/workflows/ci.yml`:
+  - **linux-x86_64**: `cargo test --release`, then again with
+    `OXOPUS_NO_SIMD=1`. Clippy with crate-level
+    `#![allow(clippy::excessive_precision, clippy::approx_constant)]` and a
+    comment that the table constants must match libopus digit for digit.
+    Fix the other lints.
+  - **aarch64**: `cargo check --target aarch64-unknown-linux-gnu`. If a
+    runner is available, also `cargo test` on `ubuntu-24.04-arm`.
+  - **macOS and Windows**: `cargo test --release`. This is the libm check:
+    the trigonometric and exponential code in `mathops.rs` and the encoder
+    call the platform `exp`/`log`/`cos`. If hashes or packets differ, record
+    the first divergence. Then decide between documenting "bit-exact on
+    glibc" and porting correctly-rounded `exp`/`log`/`cos` (glibc's results
+    are the reference).
+  - **sweep-quick**: builds the references (cache `references/` keyed on
+    the hash of `setup_references.sh`) and runs `enc_sweep.sh quick`. Synthetic
+    inputs only, unless the corpus can be cached too.
+- [ ] Run `rustfmt --check` only if the tree is already formatted; do not
+      reformat the whole repo in this phase.
+- **Done when:** CI is green on a PR. The macOS/Windows outcome is written in
+  the README.
+
+## Phase 4: fuzzing (~0.5 day + background runs)
+
+- [ ] Add a `fuzz/` crate (cargo-fuzz, its own workspace) with these targets:
+  - `decode_packet`: arbitrary bytes in, no panic, output length matches the
+    TOC.
+  - `ogg_parse`: arbitrary bytes, no panic.
+  - `encode`: an arbitrary config (ch, complexity, frame size, bitrate, rate
+    mode) plus arbitrary f32 frames in, no panic, valid packet out. Every
+    packet must decode, and the decoder's final range must equal the
+    encoder's.
+- [ ] Optional: a differential decoder target linking plain-C libopus through
+      `cc` in the fuzz crate (output must be identical, or both reject).
+- [ ] Run each target for 30 min. Every crash gets a fix and a regression
+      test in `tests/`.
+- **Done when:** 30 min per target without findings, and the fuzz commands
+  are listed in CLAUDE.md.
+
+## Phase 5: encoder API (~1 day, no network needed)
+
+Goal: an API that is safe for production callers. Everything else in the
+encoder stays the same.
+
+- [ ] `OpusEncoder::new(EncoderConfig) -> Result<Self, EncodeError>` with
+      these fields:
+  - `channels`,
+  - `application` (`RestrictedLowDelay` now, `Audio` in Phase 6),
+  - `bitrate` (`Auto` / `Bits(i32)` / `Max`),
+  - `complexity`,
+  - `rate_mode` (`Cbr` / `Vbr` / `Cvbr`),
+  - `frame_size`,
+  - `lsb_depth` (8–24; the code currently hard-codes 24),
+  - `bandwidth` (`Auto` / forced),
+  - `force_channels`.
+  
+  Keep `CeltEncoder` as a deprecated thin alias for one release.
+- [ ] `encode_float(&mut self, pcm: &[f32], out: &mut [u8]) -> Result<usize, EncodeError>`,
+      matching `opus_encode_float`: `max_data_bytes` comes from `out.len()`,
+      and bitrate is clamped as in `opus_encoder.c`
+      (`user_bitrate_to_bitrate`, the 1275-byte limit). Return errors for a
+      wrong PCM length, an unsupported frame size or channel count, or a too
+      small buffer. No panics on caller input.
+- [ ] Add `reset()`, `final_range()` and `lookahead()`. Move `Dbg` behind
+      `#[cfg(feature = "trace")]` (`encdbg`/`andump` enable it) so it is no
+      longer a public field and no longer reads an env var per encoder.
+- [ ] Reuse internal buffers, so there is no allocation per `encode_float`
+      call. This is also the "buffer reuse" item for c0–c3 speed.
+- [ ] Move the Ogg writer from `bin/encode.rs` into `ogg.rs` (`OggWriter`:
+      OpusHead, OpusTags, pages, granule positions, end trimming).
+- [ ] `enc_ref` gains `max_data_bytes` and `lsb_depth` arguments. Add
+      fixtures for extreme bitrates (1, 500, 600 000, `Max`), a small
+      `max_data_bytes`, and `lsb_depth` 16.
+- **Done when:** the tests and `enc_sweep.sh full` pass, `encbench` is
+  unchanged or faster, and the README usage example uses the new API.
+
+## Phase 6: `OPUS_APPLICATION_AUDIO`, CELT frames (~3 days, network)
+
+Goal: packets identical to `opus_encode_float` with `OPUS_APPLICATION_AUDIO`
+(what `opusenc` uses) whenever libopus picks CELT-only frames.
+
+- [ ] `enc_ref --app audio` (keep `restricted_lowdelay` the default for the
+      existing fixtures). Also add a `--force-mode celt` switch for
+      debugging.
+- [ ] Port the Opus-layer logic from `opus_encoder.c` that RESTRICTED_LOWDELAY
+      skips. Check each item against v1.6.1 source rather than memory:
+  - [ ] the delay-compensation buffer (`delay_compensation = Fs/250`) and the
+        look-ahead returned by `lookahead()`;
+  - [ ] `run_analysis` on the look-ahead window (the offsets into
+        `analysis_pcm`);
+  - [ ] `compute_stereo_width`, equivalent-rate computation
+        (`compute_equiv_rate`);
+  - [ ] the voice/music estimate and the **mode decision**. While SILK is
+        missing, if libopus would choose SILK or hybrid, return
+        `EncodeError::Unsupported`, and have the sweep skip configs whose
+        reference output contains a non-CELT TOC;
+  - [ ] the **automatic bandwidth** decision with its thresholds and
+        hysteresis. The CELT encoder must then support end bands below
+        fullband (NB 13, WB 17, SWB 19), which is not done today;
+  - [ ] the **automatic stream-channel** decision (stereo ↔ mono with
+        hysteresis) and the mono downmix;
+  - [ ] `lsb_depth` effects (analysis and the CELT noise floor);
+  - [ ] the bitrate/VBR handling that differs from RESTRICTED_LOWDELAY.
+- [ ] Sweep matrix for `--app audio`: all corpus items, c0–c10, 20 ms (plus
+      10 ms), 32–510 kb/s, VBR/CVBR/CBR, mono and stereo. Stereo at
+      64–128 kb/s matters most (opusenc's defaults are in that range).
+- **Done when:** 0 failures on every config whose reference output is all
+  CELT, and a report lists which (item, bitrate) pairs libopus sends to
+  SILK/hybrid. That list is Phase 8's target list.
+
+## Phase 7: byte-identical `opusenc` files (~2–3 days, network)
+
+Goal: `oxenc [opusenc flags] in.wav out.opus` produces the same file, byte
+for byte, as `opusenc` (pinned opus-tools/libopusenc, plain-C libopus).
+
+- [ ] Read `opus-tools/src/opusenc.c`, `audio-in.c` and
+      `libopusenc/src/*.c`, and write down in `docs/OPUSENC_NOTES.md` every
+      behaviour that affects bytes. Check each one in the source; do not
+      assume. Known candidates:
+  - [ ] the encoder setup. opusenc goes through libopusenc's multistream
+        surround encoder even for mono/stereo (mapping family 0). Confirm
+        that the multistream layer is transparent for one stream, or port
+        what it adds (per-stream bitrate, surround masks);
+  - [ ] the default bitrate for mono/stereo, VBR mode, complexity 10, 20 ms,
+        `--max-delay`, and the comment padding;
+  - [ ] input conversion: 16/24-bit int → float scaling exactly as in
+        `audio-in.c`, and the LSB depth passed to the encoder from the
+        input's bit depth;
+  - [ ] **resampling** of non-48 kHz input (44.1 kHz is the common case): the
+        speex resampler bundled in libopusenc, at the quality opusenc sets.
+        This is float code, so port it with the same operation order;
+  - [ ] **end of stream:** the LPC-extrapolation padding libopusenc appends,
+        the last-page granule position and end trimming;
+  - [ ] pre-skip (encoder look-ahead + resampler delay);
+  - [ ] OpusHead (input sample rate, output gain 0, mapping);
+  - [ ] OpusTags: the vendor string, `ENCODER=` and `ENCODER_OPTIONS=`
+        tags. For parity, emit the same strings when a `--compat` flag is set
+        (default vendor `oxopus ...`); that design choice is Paul's call,
+        check with him;
+  - [ ] page layout: packets per page, flush rules, page sizes, CRC.
+        Ogg stream serials are random in opusenc, so always compare with
+        `--serial 1` (or whatever opusenc's flag is) on both sides.
+- [ ] `src/bin/oxenc.rs` takes the subset of opusenc flags in use:
+      `--bitrate --vbr/--cvbr/--hard-cbr --comp --framesize --serial
+      --downmix-mono --raw*`, and reads WAV 16/24/32f (FLAC/AIFF later).
+- [ ] `tools/opusenc_sweep.sh`: corpus (44.1 and 48 kHz originals) × bitrate
+      {32, 64, 96, 128, 192} × {vbr, cvbr, hard-cbr} × comp {0, 5, 10}, mono
+      and stereo, compared with `cmp`. On a mismatch, report whether the
+      first difference is in the headers, a page header, or a packet, and
+      which packet.
+- **Done when:** the sweep reports 0 failures on every item that libopus
+  keeps in CELT, the README shows an oxenc vs opusenc speed table (wall
+  time, 44.1 kHz input, defaults), and `opusdec` and FFmpeg decode the files.
+
+## Phase 8: SILK and hybrid encoder (~3–4 weeks, network)
+
+Goal: remove `Unsupported` from Phase 6, so that speech, podcasts and
+low-bitrate content are byte-identical too. Port the libopus **float** SILK
+encoder (`silk/float/*`, `silk/enc_API.c`, `silk/encode_*`, NSQ,
+`silk/control_*`), reusing the decoder's `silk.rs` tables and helpers where
+the code is identical (put shared code in one place, as with CELT).
+
+Ladder, each step gated by `enc_ref --force-mode` fixtures and a sweep
+over the speech corpus:
+- [ ] S1: range-coded SILK frame writer and the side info, checked by
+      decoding our packets with `refdec`.
+- [ ] S2: SILK-only, mono, WB, 20 ms, fixed bitrate, complexity 0 → 10:
+      VAD, pitch analysis, LPC/NLSF quantisation, LTP, noise shaping, NSQ
+      and delayed-decision NSQ (which complexity uses which, from
+      `control_codec.c`).
+- [ ] S3: NB/MB, 10/40/60 ms frames, and the encoder-side resampler
+      (downsamplers; the decoder only ported the upsamplers).
+- [ ] S4: stereo (mid/side prediction, `stereo_LR_to_MS`).
+- [ ] S5: hybrid SWB/FB. That means the SILK/CELT bit split
+      (`compute_silk_rate_for_hybrid`), CELT starting at band 17 on the same
+      range coder, and the hybrid stereo width.
+- [ ] S6: mode transitions: redundancy frames (CELT↔SILK), state resets,
+      and the transition delays in `opus_encoder.c`.
+- [ ] S7: `--app audio` without forced mode, plus the full `opusenc_sweep.sh`
+      on speech and music, including 24–48 kb/s.
+- Out of scope unless asked: FEC/LBRR (opusenc's default packet-loss
+  setting is 0, which disables it; verify), DTX, 80–120 ms frames.
+- **Done when:** both sweeps (`enc_sweep.sh` with modes, `opusenc_sweep.sh`)
+  report 0 failures on music and speech.
+
+## Phase 9: speed (ongoing, after each phase above)
+
+- [ ] **Triage `perf-experiments`** (decoder; 3 commits based before the
+      encoder): rebase onto `main`, check bit-exactness, benchmark each commit
+      separately (interleaved, best of N). Keep what wins. Record what loses
+      in the README's "tried" notes, then delete the branch.
+- [ ] **Run the tonality analysis on another thread.** It depends only on the
+      input PCM, never on encoder decisions, so a worker can run
+      `run_analysis` for frame n+1 while frame n is encoded, and packets stay
+      identical. Expect about 10% wall time at c7+. Keep it opt-in
+      (`set_threads(2)`), with the single-thread path as the default and
+      reference.
+- [ ] **c0–c3** (at parity with libopus today): profile with
+      `cargo build --profile profiling` + perf, then try the open AVX2 items
+      from `ENCODER_PLAN.md` (pre-emphasis, `haar1`, `pitch_downsample`,
+      `spreading_decision`, `exp_rotation` strides 2–3,
+      `deinterleave_hadamard`).
+- [ ] **PGO** (cargo-pgo, network for the install): measure decoder and
+      encoder. If it wins more than 3%, document a `make pgo`-style recipe.
+- [ ] **Whole-frame `#[target_feature(enable = "avx2,bmi2,lzcnt")]`**
+      multiversioning of the decode and encode loops, *without* FMA (so the
+      output stays bit-exact): range coder `lzcnt`, CWRS.
+- [ ] Once Phase 7 is done, profile `oxenc` against `opusenc` end to end
+      (the resampler and Ogg writing included).
+
+## Phase 10: merge the band coders (last)
+
+- [ ] One generic `quant_partition`/`quant_band`/`quant_band_stereo` for
+      both encoder and decoder (the open item in CLAUDE.md "Decoder/encoder
+      shared code"). Go step by step, and run the full decoder tests and
+      `enc_sweep.sh full` after each step. Decoder speed (currently about
+      1140× realtime on the reference track) must not drop. If a generic
+      version costs speed, keep the two ports and write down why.
+
+---
+
+## Status
+
+| Phase | State |
+|---|---|
+| 0 housekeeping | PR #1 open |
+| 1 references, corpus | not started |
+| 2 sweeps | not started |
+| 3 CI | not started |
+| 4 fuzzing | not started |
+| 5 encoder API | not started |
+| 6 AUDIO application | not started |
+| 7 opusenc parity | not started |
+| 8 SILK/hybrid encoder | not started |
+| 9 speed | not started |
+| 10 band-coder merge | not started |
