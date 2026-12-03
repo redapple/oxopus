@@ -2209,6 +2209,9 @@ impl OpusEncoder {
             bits_left,
             &mut enc,
         );
+        // C clears the whole array (OPUS_CLEAR after quant_fine_energy), so bands
+        // at or above `end` carry no stale error into a later wider frame.
+        self.energy_error = [0.0; 2 * NB_EBANDS];
         for c in 0..ch {
             for i in start..end {
                 let e = error[i + c * NB_EBANDS];
