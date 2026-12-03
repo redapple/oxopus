@@ -357,6 +357,23 @@ OXOPUS_DBG=1 CH=2 CX=10 VBR=cvbr target/release/encdbg in.f32 0 0 o.pkts 960 640
 tools/trace_cmp.py c.trace r.trace          # first differing tag/frame/element
 ```
 
+### Encoder sweeps
+
+```
+tools/enc_sweep.sh quick            # 432 configs, ~10 s
+tools/enc_sweep.sh full             # 75k configs: all corpus items x c0-c10 x 2.5/5/10/20 ms
+                                    #   x 10 bitrates (12-510 kb/s) x CBR/VBR/CVBR x mono/stereo
+tools/enc_sweep.sh quick --both     # SIMD, then OXOPUS_NO_SIMD=1
+tools/enc_sweep.sh one in.f32 2 64000 10 20 cvbr
+tools/enc_sweep.sh robust [--long]  # bad_* inputs (and an 11 h stream): no panic, sizes in bounds, decodable
+```
+
+`oxopus encpkts` and `references/bin/enc_ref` take the same arguments and write
+the same `.pkts` format; the sweep runs both in parallel and compares bytes. A
+failure prints the config, the first differing packet and byte, and the
+`enc_ref_trace` / `encdbg` / `trace_cmp.py` commands to localise it; libopus
+packets are cached in `corpus/refcache`.
+
 `fetch_corpus.sh` fills the gitignored `corpus/`: `orig/*.wav` (6 LibriSpeech
 utterances, a 12 min speech concatenation, 10 EBU SQAM music items, at most 60 s
 each), `f32/*_m|_s.f32` (48 kHz mono and stereo, converted with ffmpeg) and

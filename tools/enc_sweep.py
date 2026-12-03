@@ -1,0 +1,326 @@
+#!/usr/bin/env python3
+"""Encoder parity sweeps: oxopus `encpkts` vs libopus `enc_ref`, byte for byte.
+
+Use through tools/enc_sweep.sh (it builds first). Modes:
+
+  quick            ~2 min: 2 music + 2 synthetic inputs (first 10 s), c0/c5/c10,
+                   2.5 and 20 ms, 24/64/128 kb/s, CBR/VBR/CVBR, mono + stereo
+  full             release gate: every corpus item (first 20 s) x c0-c10 x
+                   2.5/5/10/20 ms x 10 bitrates x 3 rate modes x mono/stereo,
+                   plus the 12 min speech drift files whole
+  one IN CH BR CX MS [cbr|vbr|cvbr]    a single config with diagnostics
+  robust [--long]  no-reference checks on the bad_* inputs (and an 11 h stream
+                   with --long): no panic, packet sizes in bounds, CBR sizes
+                   constant, every packet decodes; also reports whether libopus
+                   produces the same bytes
+
+Options: --scalar (OXOPUS_NO_SIMD=1), --both (SIMD then scalar), --sample N
+(deterministic random subset of the matrix), --secs S (input cap, 0 = whole),
+--jobs N, --no-cache (recompute libopus packets), --seed K.
+
+Reference packets are cached in corpus/refcache keyed by input, arguments and
+the enc_ref binary; they come from libopus only. On a mismatch the config, the
+first differing packet and byte, and ready-to-paste trace commands are printed
+and the artifacts are kept in target/sweep-fail/.
+"""
+import concurrent.futures as cf
+import hashlib
+import itertools
+import os
+import random
+import struct
+import subprocess
+import sys
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CORPUS = os.path.join(ROOT, "corpus")
+BIN = os.path.join(ROOT, "references", "bin")
+ENC_REF = os.path.join(BIN, "enc_ref")
+ENCPKTS = os.path.join(ROOT, "target", "release", "encpkts")
+FAILDIR = os.path.join(ROOT, "target", "sweep-fail")
+MODES = ("cbr", "vbr", "cvbr")
+
+
+def die(msg):
+    print(msg, file=sys.stderr)
+    sys.exit(2)
+
+
+def read_pkts(path):
+    d = open(path, "rb").read()
+    out, o = [], 0
+    while o + 4 <= len(d):
+        n = struct.unpack_from("<I", d, o)[0]
+        out.append(d[o + 4:o + 4 + n])
+        o += 4 + n
+    return out
+
+
+def sha(path):
+    h = hashlib.sha1()
+    with open(path, "rb") as f:
+        h.update(f.read())
+    return h.hexdigest()
+
+
+def truncated(path, ch, secs):
+    """First `secs` seconds of a 48 kHz f32 file, cached under corpus/trunc."""
+    if not secs:
+        return path
+    nbytes = secs * 48000 * ch * 4
+    if os.path.getsize(path) <= nbytes:
+        return path
+    d = os.path.join(CORPUS, "trunc")
+    os.makedirs(d, exist_ok=True)
+    out = os.path.join(d, f"{os.path.basename(path)[:-4]}_{secs}s.f32")
+    if not os.path.exists(out) or os.path.getsize(out) != nbytes:
+        with open(path, "rb") as f, open(out + ".tmp", "wb") as g:
+            g.write(f.read(nbytes))
+        os.replace(out + ".tmp", out)
+    return out
+
+
+class Cfg:
+    def __init__(self, inp, ch, br, cx, ms, mode):
+        self.inp, self.ch, self.br, self.cx, self.ms, self.mode = inp, ch, br, cx, ms, mode
+
+    def args(self):
+        a = [str(self.ch), str(self.br), str(self.cx), str(self.ms)]
+        return a + ([] if self.mode == "cbr" else [self.mode])
+
+    def name(self):
+        return f"{os.path.basename(self.inp)[:-4]}_ch{self.ch}_c{self.cx}_{self.ms}ms_{self.br}_{self.mode}"
+
+    def fs(self):
+        return int(48000 * float(self.ms) / 1000.0 + 0.5)
+
+
+_ref_id = None
+
+
+def ref_packets(c, use_cache):
+    global _ref_id
+    if _ref_id is None:
+        _ref_id = sha(ENC_REF)[:12]
+    st = os.stat(c.inp)
+    key = hashlib.sha1(f"{c.inp}|{st.st_size}|{st.st_mtime_ns}|{c.args()}|{_ref_id}".encode()).hexdigest()
+    d = os.path.join(CORPUS, "refcache")
+    os.makedirs(d, exist_ok=True)
+    p = os.path.join(d, key + ".pkts")
+    if use_cache and os.path.exists(p):
+        return p, True
+    r = subprocess.run([ENC_REF, c.inp, p + ".tmp"] + c.args(), capture_output=True, timeout=1800)
+    if r.returncode != 0:
+        return None, False
+    os.replace(p + ".tmp", p)
+    return p, True
+
+
+def trace_cmds(c, ref, ours):
+    m = "" if c.mode == "cbr" else " " + c.mode
+    vbr = "" if c.mode == "cbr" else f"VBR={c.mode} "
+    return (f"  OPUS_DBG=1 {BIN}/enc_ref_trace {c.inp} /dev/null {' '.join(c.args())} > /tmp/c.out 2> /tmp/c.trace\n"
+            f"  OXOPUS_DBG=1 CH={c.ch} CX={c.cx} {vbr}{ROOT}/target/release/encdbg {c.inp} 0 0 /dev/null {c.fs()} {c.br} 2> /tmp/r.trace\n"
+            f"  {ROOT}/tools/trace_cmp.py /tmp/c.trace /tmp/r.trace")
+
+
+def run_one(c, scalar, use_cache):
+    env = dict(os.environ)
+    if scalar:
+        env["OXOPUS_NO_SIMD"] = "1"
+    ref, _ = ref_packets(c, use_cache)
+    if ref is None:
+        return "skip", f"{c.name()}: libopus rejected the config"
+    tag = c.name() + ("_scalar" if scalar else "")
+    ours = os.path.join(FAILDIR, tag + ".ours.pkts")
+    os.makedirs(FAILDIR, exist_ok=True)
+    r = subprocess.run([ENCPKTS, c.inp, ours] + c.args(), capture_output=True, env=env, timeout=1800)
+    if r.returncode != 0:
+        return "fail", f"FAIL {tag}: encpkts exit {r.returncode}: {r.stderr.decode(errors='replace')[-300:]}"
+    a, b = open(ref, "rb").read(), open(ours, "rb").read()
+    if a == b:
+        os.remove(ours)
+        return "ok", ""
+    pa, pb = read_pkts(ref), read_pkts(ours)
+    idx = next((i for i in range(min(len(pa), len(pb))) if pa[i] != pb[i]), min(len(pa), len(pb)))
+    off = ""
+    if idx < min(len(pa), len(pb)):
+        x, y = pa[idx], pb[idx]
+        o = next((k for k in range(min(len(x), len(y))) if x[k] != y[k]), min(len(x), len(y)))
+        off = f", byte {o} (ref {len(x)} B, oxopus {len(y)} B)"
+    msg = (f"FAIL {tag}{' [scalar]' if scalar else ''}: packets {len(pa)}/{len(pb)}, first difference at packet {idx}{off}\n"
+           f"  config: in={c.inp} ch={c.ch} br={c.br} cx={c.cx} ms={c.ms} mode={c.mode}\n"
+           f"  reference: {ref}\n  oxopus:    {ours}\n" + trace_cmds(c, ref, ours))
+    return "fail", msg
+
+
+def music_inputs(names, ch, secs):
+    out = []
+    for n in names:
+        p = os.path.join(CORPUS, "f32", f"{n}_{'m' if ch == 1 else 's'}.f32")
+        if not os.path.exists(p):
+            p = os.path.join(CORPUS, "syn", f"{n}_{'m' if ch == 1 else 's'}.f32")
+        if os.path.exists(p):
+            out.append(truncated(p, ch, secs))
+    return out
+
+
+def build_matrix(kind, secs):
+    cfgs = []
+    if kind == "quick":
+        names = ["sqam_27_castanets", "sqam_69_abba", "burst", "sweep"]
+        for ch in (1, 2):
+            for inp in music_inputs(names, ch, secs):
+                for cx, ms, br, mode in itertools.product((0, 5, 10), ("2.5", "20"), (24000, 64000, 128000), MODES):
+                    cfgs.append(Cfg(inp, ch, br, cx, ms, mode))
+    else:
+        f32 = sorted(f[:-6] for f in os.listdir(os.path.join(CORPUS, "f32")) if f.endswith("_m.f32") and "speech_long" not in f)
+        syn = sorted(f[:-6] for f in os.listdir(os.path.join(CORPUS, "syn")) if f.endswith("_m.f32") and not f.startswith("bad_"))
+        stereo_only = ["lr_same", "lr_neg", "hard_left"]
+        for ch in (1, 2):
+            names = f32 + syn + (stereo_only if ch == 2 else [])
+            for inp in music_inputs(names, ch, secs):
+                for cx, ms, br, mode in itertools.product(range(11), ("2.5", "5", "10", "20"),
+                                                          (12000, 24000, 32000, 48000, 64000, 96000, 128000, 192000, 256000, 510000), MODES):
+                    cfgs.append(Cfg(inp, ch, br, cx, ms, mode))
+        for ch in (1, 2):  # drift: 12 minutes, whole file
+            p = os.path.join(CORPUS, "f32", f"speech_long_{'m' if ch == 1 else 's'}.f32")
+            if os.path.exists(p):
+                cfgs.append(Cfg(p, ch, 64000, 10, "20", "cvbr"))
+                cfgs.append(Cfg(p, ch, 32000, 5, "20", "vbr"))
+    return cfgs
+
+
+def sweep(cfgs, scalar_modes, jobs, use_cache):
+    total_fail = total = skipped = 0
+    t0 = time.time()
+    if os.path.isdir(FAILDIR):  # artifacts of earlier runs
+        for f in os.listdir(FAILDIR):
+            os.remove(os.path.join(FAILDIR, f))
+    for scalar in scalar_modes:
+        print(f"== {len(cfgs)} configs, {'scalar' if scalar else 'SIMD'}", flush=True)
+        with cf.ThreadPoolExecutor(jobs) as ex:
+            futs = [ex.submit(run_one, c, scalar, use_cache) for c in cfgs]
+            done = 0
+            for f in cf.as_completed(futs):
+                st, msg = f.result()
+                done += 1
+                total += 1
+                if st == "fail":
+                    total_fail += 1
+                    print(msg, flush=True)
+                elif st == "skip":
+                    skipped += 1
+                if done % 500 == 0:
+                    print(f"   {done}/{len(cfgs)} ({total_fail} failures)", flush=True)
+    print(f"{total} configs, {total_fail} failures, {skipped} skipped (libopus rejected), {time.time() - t0:.0f} s")
+    return total_fail
+
+
+def robust(long_run, jobs):
+    bad = 0
+    syn = os.path.join(CORPUS, "syn")
+    inputs = sorted(os.path.join(syn, f) for f in os.listdir(syn) if f.startswith("bad_") and f.endswith("_m.f32"))
+    bench = os.path.join(ROOT, "target", "release", "bench")  # panics on any decode error
+    tmp = os.path.join(ROOT, "target", "robust")
+    os.makedirs(tmp, exist_ok=True)
+
+    def check(inp, ch, br, cx, ms, mode):
+        c = Cfg(inp, ch, br, cx, ms, mode)
+        name = c.name()
+        out = os.path.join(tmp, name + ".pkts")
+        r = subprocess.run([ENCPKTS, inp, out] + c.args(), capture_output=True, timeout=1800)
+        if r.returncode != 0:
+            return f"FAIL {name}: encpkts exit {r.returncode} {r.stderr.decode(errors='replace')[-200:]!r}"
+        pk = read_pkts(out)
+        if not pk:
+            return f"FAIL {name}: no packets"
+        sizes = {len(p) for p in pk}
+        if min(sizes) < 1 or max(sizes) > 1275:
+            return f"FAIL {name}: packet size out of bounds {min(sizes)}..{max(sizes)}"
+        if mode == "cbr" and len(sizes) != 1:
+            return f"FAIL {name}: CBR packet sizes vary: {sorted(sizes)[:5]}"
+        d = subprocess.run([bench, out, "1"], capture_output=True, timeout=1800)
+        if d.returncode != 0:
+            return f"FAIL {name}: decoder rejected our packets: {d.stderr.decode(errors='replace')[-200:]!r}"
+        # parity is informational: libopus behaviour on NaN/Inf is implementation specific
+        ref, _ = ref_packets(c, True)
+        par = "libopus rejected" if ref is None else ("same bytes as libopus" if open(ref, "rb").read() == open(out, "rb").read() else "differs from libopus")
+        return f"ok   {name}: {len(pk)} packets, sizes {min(sizes)}..{max(sizes)}, {par}"
+
+    jobs_l = [(i, 1, br, cx, "20", m) for i in inputs for br in (24000, 64000) for cx in (0, 10) for m in MODES]
+    with cf.ThreadPoolExecutor(jobs) as ex:
+        for f in ex.map(lambda a: check(*a), jobs_l):
+            print(f)
+            bad += f.startswith("FAIL")
+    if long_run:
+        print("== 11 h stereo stream (corpus looped), c5 VBR 64k, 20 ms")
+        src = os.path.join(CORPUS, "f32", "speech_long_s.f32")
+        out = os.path.join(tmp, "long11h.pkts")
+        env = dict(os.environ, ENCPKTS_HOURS="11")
+        t = time.time()
+        r = subprocess.run([ENCPKTS, src, out, "2", "64000", "5", "20", "vbr"], capture_output=True, env=env)
+        if r.returncode != 0:
+            print("FAIL 11h: encpkts exit", r.returncode, r.stderr.decode(errors="replace")[-300:])
+            bad += 1
+        else:
+            pk = read_pkts(out)
+            sizes = [len(p) for p in pk]
+            expect = 11 * 3600 * 50
+            ok = min(sizes) >= 1 and max(sizes) <= 1275 and len(pk) == expect
+            print(("ok   " if ok else "FAIL ") + f"11h: {len(pk)} packets (expected {expect}), sizes {min(sizes)}..{max(sizes)}, {time.time() - t:.0f} s")
+            bad += not ok
+            d = subprocess.run([bench, out, "1"], capture_output=True)
+            print(("ok   " if d.returncode == 0 else "FAIL ") + "11h: decode " + d.stdout.decode(errors="replace").strip()[-120:])
+            bad += d.returncode != 0
+            os.remove(out)
+    print(f"robust: {bad} failures")
+    return bad
+
+
+def main():
+    a = sys.argv[1:]
+    if not a:
+        die(__doc__)
+
+    def opt(name, default=None, cast=str):
+        if name in a:
+            i = a.index(name)
+            v = cast(a[i + 1])
+            del a[i:i + 2]
+            return v
+        return default
+
+    def flag(name):
+        if name in a:
+            a.remove(name)
+            return True
+        return False
+
+    scalar, both, nocache = flag("--scalar"), flag("--both"), flag("--no-cache")
+    sample, seed = opt("--sample", 0, int), opt("--seed", 1, int)
+    secs, jobs = opt("--secs", None, int), opt("--jobs", os.cpu_count(), int)
+    long_run = flag("--long")
+    kind = a[0]
+    for p in (ENC_REF, ENCPKTS):
+        if not os.path.exists(p):
+            die(f"missing {p} (run tools/setup_references.sh and cargo build --release)")
+    if kind == "robust":
+        sys.exit(1 if robust(long_run, jobs) else 0)
+    if kind == "one":
+        inp, ch, br, cx, ms = a[1], int(a[2]), int(a[3]), int(a[4]), a[5]
+        cfgs = [Cfg(os.path.abspath(inp), ch, br, cx, ms, a[6] if len(a) > 6 else "cbr")]
+    elif kind in ("quick", "full"):
+        if not os.path.isdir(os.path.join(CORPUS, "f32")):
+            die("no corpus: run tools/fetch_corpus.sh")
+        cfgs = build_matrix(kind, secs if secs is not None else (10 if kind == "quick" else 20))
+    else:
+        die(__doc__)
+    if sample and sample < len(cfgs):
+        cfgs = random.Random(seed).sample(cfgs, sample)
+    modes = [False, True] if both else [scalar]
+    sys.exit(1 if sweep(cfgs, modes, jobs, not nocache) else 0)
+
+
+main()

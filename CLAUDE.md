@@ -24,6 +24,14 @@ cargo run --release --bin encode -- in.f32 out.opus [bitrate] [cx] [cbr|vbr|cvbr
 CH=2 CX=9 cargo run --release --bin encbench -- in.f32 [reps]   # encode-only throughput
 ```
 
+```bash
+tools/enc_sweep.sh quick             # ~10 s: encoder packets vs libopus, 432 configs (run before every commit)
+tools/enc_sweep.sh quick --both      # SIMD then OXOPUS_NO_SIMD=1
+tools/enc_sweep.sh full [--sample N] # release gate, ~75k configs (hours); one IN CH BR CX MS [mode] for a single config
+tools/enc_sweep.sh robust [--long]   # NaN/Inf/huge inputs (+11 h stream): no panic, sane sizes, decodable
+tools/trace_cmp.py c.trace r.trace   # first differing tag between libopus-trace and oxopus dumps
+```
+
 Encoder reference: `tools/enc_ref.c` (libopus, RESTRICTED_LOWDELAY, fullband) writes the expected `.pkts`; see `docs/ENCODER_PLAN.md`.
 
 `tools/` holds C/Python harnesses (not built by cargo): `refdec.c` (libopus reference decoder over `.pkts`), `cmp.py a.f32 b.f32` (bit-exact/SNR/first-diff report, needs numpy), `snr.c`, `ogg2pkts.py`, `bench_libopus.c`, `bench_ffmpeg.c`, `enc_*.c` (generate test streams), `gen_silk_tables.*`.
