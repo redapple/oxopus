@@ -40,9 +40,20 @@ pub fn bitexact_cos(x: i16) -> i16 {
     (1 + x2) as i16
 }
 
+/// `EC_ILOG`: number of bits needed to represent `x` (0 for 0).
 #[inline]
-fn ilog(x: u32) -> i32 {
+pub fn ilog(x: u32) -> i32 {
     32 - x.leading_zeros() as i32
+}
+
+/// `celt_inner_prod` (float build): one sequential sum, `min(len)` terms.
+#[inline]
+pub fn inner_prod(x: &[f32], y: &[f32]) -> f32 {
+    let mut xy = 0.0f32;
+    for (&a, &b) in x.iter().zip(y) {
+        xy += a * b;
+    }
+    xy
 }
 
 pub fn bitexact_log2tan(isin: i32, icos: i32) -> i32 {
@@ -71,4 +82,16 @@ pub fn isqrt32(mut val: u32) -> u32 {
         }
     }
     g
+}
+
+/// `floorf(x) as i32` (saturating, NaN -> 0) without the libm call: the
+/// baseline x86-64 target has no `roundss`, so `f32::floor` is a function call.
+#[inline(always)]
+pub fn floor_i32(x: f32) -> i32 {
+    let t = x as i32;
+    if (t as f32) > x {
+        t.saturating_sub(1)
+    } else {
+        t
+    }
 }

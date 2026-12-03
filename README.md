@@ -1,11 +1,15 @@
-# celtdec
+# oxopus
 
-A contained Opus decoder in Rust, bit-exact with libopus (plain C, float build),
-written as an exercise in building a decoder as fast as FFmpeg's native one for
-offline decoding.
+A contained Opus decoder and CELT encoder in Rust, both bit-exact with libopus
+(plain C, float build): the decoder's output samples and the encoder's packets
+are identical to libopus. Started as an exercise in building a decoder as fast
+as FFmpeg's native one for offline decoding; the encoder is faster than libopus
+at the same settings.
 
-Scope: all three Opus modes (CELT, SILK, hybrid), mono or stereo, all frame
-sizes, including mode switches as libopus encoders produce them.
+Decoder scope: all three Opus modes (CELT, SILK, hybrid), mono or stereo, all
+frame sizes, including mode switches as libopus encoders produce them.
+Encoder scope: CELT only, mono or stereo, 2.5-20 ms, complexity 0-10,
+CBR/VBR/CVBR (see [Encoder](#encoder)).
 Out of scope: packet-loss concealment (PLC/CNG/DTX), multistream.
 
 ## Status
@@ -32,9 +36,9 @@ encoded with libopus at complexity 10; total decode time, best of 3 per track:
 
 | decoder | 64 kbps | 128 kbps | bit-exact with libopus |
 |---|---|---|---|
-| celtdec, AVX2, fast mode (`set_fast(true)`) | 3374 ms | 4931 ms | no (139–142 dB SNR, ≤ 1 LSB at 16 bit on 0.02–0.08% of samples) |
+| oxopus, AVX2, fast mode (`set_fast(true)`) | 3374 ms | 4931 ms | no (139–142 dB SNR, ≤ 1 LSB at 16 bit on 0.02–0.08% of samples) |
 | FFmpeg native (libavcodec master) | 3418 ms | 4953 ms | no (≈53 dB SNR) |
-| celtdec, AVX2 (default) | 3615 ms | 5178 ms | **yes, all 22 decodes** |
+| oxopus, AVX2 (default) | 3615 ms | 5178 ms | **yes, all 22 decodes** |
 | libopus pure C | 4620 ms | 6214 ms | reference |
 
 Fast mode and FFmpeg are on par (within measurement noise; each wins on
@@ -46,17 +50,22 @@ single input flatters fast mode; prefer the table above:
 
 | decoder | time | × realtime | bit-exact with libopus |
 |---|---|---|---|
-| celtdec, AVX2, fast mode | ~371 ms | ~1080× | no |
+| oxopus, AVX2, fast mode | ~371 ms | ~1080× | no |
 | FFmpeg native | ~381 ms | ~1050× | no |
-| celtdec, AVX2 (default) | ~398–403 ms | ~1000× | yes |
+| oxopus, AVX2 (default) | ~398–403 ms | ~1000× | yes |
 | libopus + redapple AVX2 series | ~416–418 ms | ~960× | yes (vs its own scalar) |
-| celtdec, scalar (`CELTDEC_NO_SIMD=1`) | ~501 ms | ~800× | yes |
+| oxopus, scalar (`OXOPUS_NO_SIMD=1`) | ~501 ms | ~800× | yes |
 | libopus pure C | ~519–527 ms | ~765× | reference |
 
-All SIMD in celtdec keeps output bit-identical: each vector lane performs the
+All SIMD in oxopus keeps output bit-identical: each vector lane performs the
 same float operations, in the same order, as the scalar code (no FMA).
 Vectorised: FFT butterflies, IMDCT rotations and TDAC mirror, comb
 postfilter, spreading rotations with stride ≥ 4, band scaling.
+
+Mono frames are synthesized once (IMDCT and postfilter on one channel, then
+copied) while both channels' state is identical, about 10% faster on mono
+CELT and still bit-exact; after a stereo frame the full two-channel path runs
+until the next reset.
 
 What remains is mostly serial by construction: CWRS pulse decoding
 (each dimension depends on the previous one), the stride-1 spreading
@@ -64,7 +73,7 @@ rotation and the de-emphasis IIR. Together they are ~40% of the cycles.
 Evaluating those two recurrences as blocked parallel scans was tried first
 and gained only ~1%; FMA (below) is what pays off.
 
-**Fast mode** (`CeltDecoder::set_fast(true)`, needs AVX2 + FMA) drops
+**Fast mode** (`OpusDecoder::set_fast(true)`, needs AVX2 + FMA) drops
 bit-exactness the way FFmpeg does: the spreading rotation and de-emphasis
 recurrences use fused multiply-adds, halving their per-step latency. That is
 5–10% faster than exact mode and on par with FFmpeg, at ~140 dB SNR against
@@ -109,7 +118,7 @@ Regression streams: `tests/data/silk_*.pkts`, `tests/data/hyb_*.pkts`.
 
 Speed (one core, best of 5; 10 min of the BBC podcast, 987 s for the speech):
 
-| stream | celtdec | libopus C | libopus SIMD | FFmpeg |
+| stream | oxopus | libopus C | libopus SIMD | FFmpeg |
 |---|---|---|---|---|
 | hybrid stereo FB 20 ms 32k | 775 ms | 1168 ms | 1191 ms | 904 ms |
 | hybrid stereo FB 10 ms 48k | 912 ms | 1309 ms | 1395 ms | 1061 ms |
@@ -134,12 +143,12 @@ send redundancy, so this only shows up after packet loss).
 
 Core i7-1370P (13th gen), one core. libavcodec 60.31 / FFmpeg 6.1 from the
 distribution (not master), `tools/bench_ffmpeg.c`; libopus is plain C built
-from source with `-DOPUS_DISABLE_INTRINSICS=ON`. celtdec built with fat LTO
+from source with `-DOPUS_DISABLE_INTRINSICS=ON`. oxopus built with fat LTO
 and `codegen-units=1`. Best of 8 (best of 30 for the short streams),
 interleaved runs, range over 3 rounds. The 6 min track is a 60 s music clip
 looped 6x, encoded with `opusenc --comp 10`.
 
-| stream | celtdec | celtdec fast | FFmpeg 6.1 | libopus C |
+| stream | oxopus | oxopus fast | FFmpeg 6.1 | libopus C |
 |---|---|---|---|---|
 | CELT music 64k, 6 min | 239-258 ms | 218-224 ms | 226-240 ms | 300-312 ms |
 | CELT music 128k, 6 min | 332-341 ms | 319-329 ms | 332-351 ms | 408-420 ms |
@@ -163,7 +172,7 @@ core, interleaved, best of 5 for the 6 min tracks and best of 30 for the rest;
 all decoders write stereo 48 kHz). Symphonia has no Opus decoder yet (its
 `symphonia-codec-opus` crate is an empty placeholder).
 
-| stream | celtdec | opus-rs | oxideav-opus | FFmpeg 6.1 | libopus C |
+| stream | oxopus | opus-rs | oxideav-opus | FFmpeg 6.1 | libopus C |
 |---|---|---|---|---|---|
 | CELT music 64k, 6 min | 244-249 ms | 349-354 | 917-965 | 236-241 | 306-312 |
 | CELT music 128k, 6 min | 335-341 | 452-468 | 1079-1089 | 322-338 | 390-407 |
@@ -172,13 +181,13 @@ all decoders write stereo 48 kHz). Symphonia has no Opus decoder yet (its
 | SILK mono WB 20 ms | 1.9-2.1 | 2.9-3.1 | 3.5-3.8 | 3.0-3.3 | 2.5-2.8 |
 | SILK stereo WB 20 ms | 7.4-7.5 | 11.6-12.2 | 14.6-14.9 | 9.8-10.0 | 9.9-10.2 |
 
-Accuracy against plain-C libopus (float output): celtdec is bit-identical on
+Accuracy against plain-C libopus (float output): oxopus is bit-identical on
 every stream. opus-rs is close but not bit-exact (77-89% identical samples on
 CELT and hybrid, 148-184 dB SNR; SILK-only mostly identical). oxideav-opus
 outputs 16-bit PCM, so on CELT and hybrid it sits at 70-110 dB against the
 float reference (identical on most SILK-only streams). Neither Rust crate
 was tuned or profiled by us; both implement PLC and multistream, which
-celtdec does not. The harness adds a small per-packet cost to the two crates
+oxopus does not. The harness adds a small per-packet cost to the two crates
 (allocation, i16 to f32 conversion, output copy), not enough to explain the gaps.
 
 ### CELT vs FFmpeg at low bitrates (2026-12-02)
@@ -187,7 +196,7 @@ Folding noise picks a random +-1/256 sign per coefficient; that branch was
 ~20% of all mispredicts on low-bitrate music. Making it a sign-bit XOR gave
 3-6%. Alternating runs on 10 min of the BBC podcast (best of 3 x 3):
 
-| stream | celtdec | FFmpeg |
+| stream | oxopus | FFmpeg |
 |---|---|---|
 | FFmpeg-encoded 32k (CELT + hybrid) | 500 ms | 512 ms |
 | CELT stereo 64k 20 ms | 626 ms | 626 ms |
@@ -203,11 +212,11 @@ hardware (callgrind's branch model overstates those mispredicts).
 ## Usage
 
 ```rust
-use celtdec::{decoder::CeltDecoder, ogg};
+use oxopus::{decoder::OpusDecoder, ogg};
 
 let file = std::fs::read("in.opus").unwrap();
 let opus = ogg::parse(&file).unwrap();    // returns Err on truncated/corrupt Ogg
-let mut dec = CeltDecoder::new();         // decodes CELT, SILK and hybrid
+let mut dec = OpusDecoder::new();         // decodes CELT, SILK and hybrid
 let mut pcm = Vec::new();                 // 48 kHz interleaved stereo f32
 for packet in &opus.packets {
     dec.decode_packet(packet, &mut pcm).unwrap(); // on Err nothing is appended
@@ -222,6 +231,51 @@ binary does not apply them either: its output includes the pre-skip samples). `s
 for speed, see above. `cargo build --release` uses fat LTO; use
 `--profile profiling` for a build with debug symbols (perf, callgrind).
 
+## Encoder
+
+A CELT encoder whose packets are **byte-identical** to plain-C float libopus
+v1.6.1 (`opus_encode_float`) in this configuration:
+`OPUS_APPLICATION_RESTRICTED_LOWDELAY` (CELT only), fullband, two channels
+forced for stereo input, 48 kHz f32 input, no FEC/DTX. Covered: mono and
+stereo, 2.5/5/10/20 ms, complexity 0-10 (transient and TF analysis,
+spreading, two-pass coarse energy, pitch prefilter, tonality analysis with
+its MLP, second MDCT, stereo theta RDO), CBR, VBR and constrained VBR,
+16-510 kb/s. Plan, per-milestone verification and speed notes:
+`docs/ENCODER_PLAN.md`.
+
+Encode-only speed against plain-C libopus at the same settings (30 s of
+music, 20 ms, best of 10, ms, lower is better):
+
+| config | oxopus | libopus (plain C) |
+|---|---:|---:|
+| c0 stereo | 79 | 92 |
+| c4 stereo | 114 | 126 |
+| c7 stereo | 159 | 180 |
+| c9 stereo | 209 | 252 |
+
+(c0 and c9 rows include the later rounds in `docs/ENCODER_PLAN.md`; the
+others are from the first round.)
+
+```rust
+use oxopus::encoder::CeltEncoder;
+
+let mut enc = CeltEncoder::with_channels(2);
+enc.complexity = 9;
+enc.vbr = Some(false);                 // None = CBR, Some(true) = constrained VBR
+for frame in pcm.chunks_exact(2 * 960) {    // 20 ms of interleaved stereo f32
+    let packet = enc.encode_packet(frame, 128_000);  // TOC byte included
+}
+```
+
+`cargo run --release --bin encode -- in.f32 out.opus [bitrate] [cx] [cbr|vbr|cvbr] [ch]`
+writes an Ogg Opus file (20 ms frames). Not yet the same as `opusenc`, which
+uses `OPUS_APPLICATION_AUDIO` (look-ahead, automatic bandwidth and mode),
+resamples non-48 kHz input and pads the end of the stream; matching
+`opusenc` output byte for byte is the next encoder goal.
+
+`tests/encoder.rs` checks packets against libopus fixtures in `tests/data/`
+(`enc_*.pkts`, made with `tools/enc_ref.c`).
+
 ## Layout
 
 - `ogg.rs`: minimal Ogg demuxer; `packet.rs`: TOC and frame splitting
@@ -229,16 +283,24 @@ for speed, see above. `cargo build --release` uses fat LTO; use
   switches, redundancy frames), CELT frame decode, postfilter, de-emphasis.
 - CELT: `range.rs` range decoder; `celt.rs` frame prefix; `rate.rs`
   allocation; `vq.rs` PVQ/CWRS; `bands.rs` band decoding; `mdct.rs` kiss FFT +
-  IMDCT; `fft_avx2.rs` AVX2 kernels (runtime-detected; `CELTDEC_NO_SIMD=1`
+  IMDCT; `fft_avx2.rs` AVX2 kernels (runtime-detected; `OXOPUS_NO_SIMD=1`
   forces the scalar path).
 - SILK: `silk.rs` (decoder, resampler, stereo, AVX2 kernels), `silk_tables.rs`
   (generated by `tools/gen_silk_tables.sh`).
 - `modes.rs`, `tables.rs`, `pvq_table.rs`: tables generated from libopus sources.
 - Frames of <= 1 byte (DTX or lost packets) decode as silence; libopus would
   run PLC.
+- Encoder: `encoder.rs` (Opus-layer glue, front end, prefilter, transient and
+  tone analysis, dynalloc, energy quantisation, rate control), `enc_bands.rs`
+  (`quant_all_bands` with resynthesis and theta RDO), `range_enc.rs` (range
+  encoder), `pitch.rs` (pitch search), `analysis.rs` and `analysis_tables.rs`
+  (tonality analysis and MLP). Code shared with the decoder lives in `ec.rs`,
+  `energy.rs`, `bands.rs`, `vq.rs`, `mdct.rs`, `mathops.rs` and `tables.rs`.
 - `src/bin/`: `decode` (Ogg or `--raw` packets to f32), `bench` (decode-only
   throughput), `dump` and `rawdump` (symbol dumps for debugging against an
-  instrumented libopus).
+  instrumented libopus), `encode` (f32 to Ogg Opus), `encbench`
+  (encode-only throughput), `encdbg` and `andump` (encoder and analysis
+  dumps in the format of an instrumented libopus).
 
 ## Checking against libopus
 
@@ -260,7 +322,7 @@ cmp out.f32 ref.f32                                   # must be identical
 references/bin/snr out.f32 ref.f32                    # or an SNR report
 ```
 
-`tools/compare.sh in.pkts` times celtdec, FFmpeg (if its dev headers are
+`tools/compare.sh in.pkts` times oxopus, FFmpeg (if its dev headers are
 installed), libopus and the other Rust decoders and checks their accuracy
 (see "Versus other pure-Rust decoders").
 

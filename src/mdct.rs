@@ -389,3 +389,124 @@ pub fn mdct_backward(input: &[f32], in_off: usize, out: &mut [f32], shift: usize
         }
     }
 }
+
+/// `clt_mdct_forward_c` (float build): `input` holds `n2 + overlap` samples of
+/// one block; `out` receives `n2` coefficients interleaved with `stride`.
+pub fn mdct_forward(input: &[f32], out: &mut [f32], shift: usize, stride: usize) {
+    // Scratch is sized to the transform (n2 floats, n4 complex values): the
+    // short-block transforms would otherwise zero 7.5 KB per call.
+    match shift {
+        0 => mdct_forward_n::<960, 480>(input, out, shift, stride),
+        1 => mdct_forward_n::<480, 240>(input, out, shift, stride),
+        2 => mdct_forward_n::<240, 120>(input, out, shift, stride),
+        _ => mdct_forward_n::<120, 60>(input, out, shift, stride),
+    }
+}
+
+fn mdct_forward_n<const N2: usize, const N4: usize>(input: &[f32], out: &mut [f32], shift: usize, stride: usize) {
+    let overlap = WINDOW.len();
+    let mut n = 1920usize;
+    let mut trig_off = 0usize;
+    for _ in 0..shift {
+        n >>= 1;
+        trig_off += n;
+    }
+    let trig = &MDCT_TRIG[trig_off..];
+    let n2 = n >> 1;
+    let n4 = n >> 2;
+    let st = fft_state(shift);
+    debug_assert_eq!(st.nfft, n4);
+    let scale = [FFT0_SCALE, FFT1_SCALE, FFT2_SCALE, FFT3_SCALE][shift];
+    debug_assert!(n2 == N2 && n4 == N4);
+    let mut f = [0f32; N2];
+    let mut f2 = [Cpx::default(); N4];
+    let half = overlap >> 1;
+    // Window, shuffle, fold. [a, b, c, d] -> (-d-cR, -b+aR) ...
+    {
+        let x = |i: isize| input[i as usize];
+        let mut xp1 = half as isize;
+        let mut xp2 = (n2 - 1 + half) as isize;
+        let (n2i, mut yp) = (n2 as isize, 0usize);
+        let mut wp1 = half;
+        let mut wp2 = half - 1;
+        let mut i = 0usize;
+        while i < (overlap + 3) >> 2 {
+            f[yp] = x(xp1 + n2i) * WINDOW[wp2] + x(xp2) * WINDOW[wp1];
+            f[yp + 1] = x(xp1) * WINDOW[wp1] - x(xp2 - n2i) * WINDOW[wp2];
+            yp += 2;
+            xp1 += 2;
+            xp2 -= 2;
+            wp1 += 2;
+            wp2 = wp2.wrapping_sub(2);
+            i += 1;
+        }
+        let mut wp1 = 0usize;
+        let mut wp2 = overlap - 1;
+        while i < n4 - ((overlap + 3) >> 2) {
+            f[yp] = x(xp2);
+            f[yp + 1] = x(xp1);
+            yp += 2;
+            xp1 += 2;
+            xp2 -= 2;
+            i += 1;
+        }
+        while i < n4 {
+            f[yp] = -(x(xp1 - n2i) * WINDOW[wp1]) + x(xp2) * WINDOW[wp2];
+            f[yp + 1] = x(xp1) * WINDOW[wp2] + x(xp2 + n2i) * WINDOW[wp1];
+            yp += 2;
+            xp1 += 2;
+            xp2 -= 2;
+            wp1 += 2;
+            wp2 = wp2.wrapping_sub(2);
+            i += 1;
+        }
+    }
+    // Pre-rotation
+    #[allow(unused_mut)]
+    let mut pre_start = 0usize;
+    #[cfg(target_arch = "x86_64")]
+    if crate::fft_avx2::available() {
+        // SAFETY: f2 is repr(C) Cpx (2 f32 each); bit-reversed indices are < n4.
+        pre_start = unsafe {
+            crate::fft_avx2::mdct_fwd_pre_rotate(&f, trig, st.bitrev, f2.as_mut_ptr() as *mut f32, n4, scale)
+        };
+    }
+    for i in pre_start..n4 {
+        let (t0, t1) = (trig[2 * i + 1], trig[2 * i]);
+        let (re, im) = (f[2 * i], f[2 * i + 1]);
+        let yr = re * t0 - im * t1;
+        let yi = im * t0 + re * t1;
+        f2[st.bitrev[i] as usize] = Cpx { r: yr * scale, i: yi * scale };
+    }
+    fft_impl(&st, &mut f2[..n4]);
+    // Post-rotation
+    #[allow(unused_mut)]
+    let mut post_start = 0usize;
+    #[cfg(target_arch = "x86_64")]
+    if stride == 1 && crate::fft_avx2::available() {
+        // SAFETY: Cpx is repr(C) of two f32; `out` holds at least n2 floats.
+        let f2f = unsafe { std::slice::from_raw_parts(f2.as_ptr() as *const f32, 2 * n4) };
+        post_start = unsafe { crate::fft_avx2::mdct_fwd_post_rotate(f2f, trig, out, n2, n4) };
+    }
+    let mut yp1 = 2 * stride * post_start;
+    let mut yp2 = stride * (n2 - 1) - 2 * stride * post_start;
+    for i in post_start..n4 - post_start {
+        let (t0, t1) = (trig[2 * i + 1], trig[2 * i]);
+        let fp = f2[i];
+        out[yp1] = fp.i * t1 - fp.r * t0;
+        out[yp2] = fp.r * t1 + fp.i * t0;
+        yp1 += 2 * stride;
+        yp2 = yp2.wrapping_sub(2 * stride);
+    }
+}
+
+/// `opus_fft_c` on the 480-point FFT of the 48 kHz mode (`kfft[0]`), used by
+/// the tonality analysis. `input` and `out` hold 480 points.
+pub fn opus_fft480(input: &[Cpx], out: &mut [Cpx]) {
+    let st = fft_state(0);
+    for i in 0..st.nfft {
+        let r = st.bitrev[i] as usize;
+        out[r] = Cpx { r: FFT0_SCALE * input[i].r, i: FFT0_SCALE * input[i].i };
+    }
+    fft_impl(&st, &mut out[..st.nfft]);
+}

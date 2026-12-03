@@ -18,12 +18,12 @@ fn at(r: *const u32, k: usize) -> u32 {
 }
 
 #[inline]
-fn pvq_u(n: usize, k: usize) -> u32 {
+pub(crate) fn pvq_u(n: usize, k: usize) -> u32 {
     at(row(n.min(k)), n.max(k))
 }
 
 #[inline]
-fn pvq_v(n: usize, k: usize) -> u32 {
+pub(crate) fn pvq_v(n: usize, k: usize) -> u32 {
     pvq_u(n, k).wrapping_add(pvq_u(n, k + 1))
 }
 
@@ -115,9 +115,44 @@ fn decode_pulses(y: &mut [i32], n: usize, k: usize, dec: &mut RangeDecoder) -> f
     cwrsi(n, k, idx, y)
 }
 
+/// `exp_rotation1` for stride 1. Both passes are serial recurrences; keeping
+/// the carried value in a register (instead of re-reading what the previous
+/// step just stored) takes the store-forwarding latency off the critical path.
+/// Same operations in the same order as the generic loops.
+fn exp_rotation1_stride1(x: &mut [f32], c: f32, s: f32) {
+    let ms = -s;
+    let len = x.len();
+    if len <= 1 {
+        return;
+    }
+    // Forward: x[i+1] = c*x[i+1] + s*x[i]' (x[i]' = new value), x[i] from the old pair.
+    let mut x1 = x[0];
+    for i in 0..len - 1 {
+        let x2 = x[i + 1];
+        x[i] = c * x1 + ms * x2;
+        x1 = c * x2 + s * x1;
+    }
+    x[len - 1] = x1;
+    if len < 3 {
+        return;
+    }
+    // Backward from i = len - 3: the carried value is the freshly written x[i+1].
+    let mut x2 = x[len - 2];
+    for i in (0..=len - 3).rev() {
+        let x1 = x[i];
+        x[i + 1] = c * x2 + s * x1;
+        x2 = c * x1 + ms * x2;
+    }
+    x[0] = x2;
+}
+
 fn exp_rotation1(x: &mut [f32], len: usize, stride: usize, c: f32, s: f32) {
     let ms = -s;
     if len <= stride {
+        return;
+    }
+    if stride == 1 {
+        exp_rotation1_stride1(&mut x[..len], c, s);
         return;
     }
     #[allow(unused_mut)]

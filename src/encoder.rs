@@ -1,0 +1,2206 @@
+//! CELT-only Opus encoder, byte-identical with plain-C float libopus
+//! (`OPUS_APPLICATION_RESTRICTED_LOWDELAY`, see docs/ENCODER_PLAN.md).
+//!
+//! Work in progress: milestone 1 (mono, complexity 0, CBR, 20 ms).
+
+use crate::analysis::{AnalysisInfo, TonalityAnalysis};
+use crate::energy::{coarse_params, coarse_update, fine_offset, finalise_offset};
+use crate::mathops::{celt_sqrt, floor_i32, inner_prod};
+use crate::bands::haar1_slice;
+use crate::mdct::mdct_forward;
+use crate::modes::{PREEMPH, WINDOW};
+use crate::tables::{COMBFILTER_MAXPERIOD, COMBFILTER_MINPERIOD, EBANDS, EMEANS, NB_EBANDS, OVERLAP};
+
+/// `celt_log2` of the plain float build: `(float)(1.4426950408889634*log(x))`.
+#[inline]
+pub fn celt_log2(x: f32) -> f32 {
+    (1.442695040888963387f64 * (x as f64).ln()) as f32
+}
+
+/// Debug dump of intermediate values in the format of the instrumented
+/// libopus (`OPUS_DBG`): one `tag: hex hex ...` line per value group.
+pub struct Dbg {
+    on: bool,
+}
+
+impl Dbg {
+    pub fn from_env() -> Self {
+        Dbg { on: std::env::var_os("OXOPUS_DBG").is_some() }
+    }
+    pub fn f(&self, tag: &str, v: &[f32]) {
+        if !self.on {
+            return;
+        }
+        let mut s = String::with_capacity(tag.len() + 2 + v.len() * 9);
+        s.push_str(tag);
+        s.push(':');
+        for x in v {
+            s.push_str(&format!(" {:08x}", x.to_bits()));
+        }
+        eprintln!("{s}");
+    }
+    pub fn i(&self, tag: &str, v: &[i32]) {
+        if !self.on {
+            return;
+        }
+        let mut s = format!("{tag}:");
+        for x in v {
+            s.push_str(&format!(" {x}"));
+        }
+        eprintln!("{s}");
+    }
+    pub fn one(&self, tag: &str, v: i32) {
+        if self.on {
+            eprintln!("{tag}: {v}");
+        }
+    }
+}
+
+/// `dc_reject` (float build): 3 Hz high-pass on 48 kHz interleaved input,
+/// one memory per channel.
+pub fn dc_reject(input: &[f32], out: &mut [f32], hp_mem: &mut [f32; 2], ch: usize) {
+    let coef: f32 = 6.3f32 * 3.0f32 / 48000.0f32;
+    let coef2: f32 = 1.0f32 - coef;
+    const VERY_SMALL: f32 = 1e-30;
+    for c in 0..ch {
+        let mut m0 = hp_mem[c];
+        let mut k = c;
+        while k < input.len() {
+            let x = input[k];
+            out[k] = x - m0;
+            m0 = coef * x + VERY_SMALL + coef2 * m0;
+            k += ch;
+        }
+        hp_mem[c] = m0;
+    }
+}
+
+/// `compute_band_energies` (float build) for one channel, `lm` = log2(M).
+pub fn compute_band_energies(x: &[f32], band_e: &mut [f32], end: usize, lm: usize) {
+    for i in 0..end {
+        let lo = (EBANDS[i] as usize) << lm;
+        let hi = (EBANDS[i + 1] as usize) << lm;
+        let mut xy = 0.0f32;
+        for &v in &x[lo..hi] {
+            xy += v * v;
+        }
+        band_e[i] = celt_sqrt(1e-27f32 + xy);
+    }
+}
+
+/// `amp2Log2` (float build) for one channel.
+pub fn amp2_log2(eff_end: usize, end: usize, band_e: &[f32], band_log_e: &mut [f32]) {
+    for i in 0..eff_end {
+        band_log_e[i] = celt_log2(band_e[i]) - EMEANS[i];
+    }
+    for v in &mut band_log_e[eff_end..end] {
+        *v = -14.0;
+    }
+}
+
+/// `normalise_bands` (float build) for one channel.
+pub fn normalise_bands(freq: &[f32], x: &mut [f32], band_e: &[f32], end: usize, lm: usize) {
+    for i in 0..end {
+        let g = 1.0f32 / (1e-27f32 + band_e[i]);
+        for j in (EBANDS[i] as usize) << lm..(EBANDS[i + 1] as usize) << lm {
+            x[j] = freq[j] * g;
+        }
+    }
+}
+
+/// Front-end output of one frame; channels back to back.
+pub struct Analysis {
+    pub freq: Vec<f32>,
+    pub band_e: [f32; 2 * NB_EBANDS],
+    pub band_log_e: [f32; 2 * NB_EBANDS],
+    pub x: Vec<f32>,
+}
+
+/// Result of the time-domain stage (pre-emphasis, tone, transient).
+pub struct Prepared {
+    /// One buffer of `OVERLAP + n` samples per channel.
+    pub inb: Vec<Vec<f32>>,
+    pub silence: bool,
+    pub is_transient: bool,
+    pub tf_estimate: f32,
+    pub tf_chan: usize,
+    pub tone_freq: f32,
+    pub toneishness: f32,
+}
+
+/// `tone_lpc` (float build). Returns None on failure.
+fn tone_lpc(x: &[f32], delay: usize) -> Option<[f32; 2]> {
+    let len = x.len();
+    let (mut r00, mut r01, mut r02) = (0.0f32, 0.0f32, 0.0f32);
+    for i in 0..len - 2 * delay {
+        r00 += x[i] * x[i];
+        r01 += x[i] * x[i + delay];
+        r02 += x[i] * x[i + 2 * delay];
+    }
+    let mut edges = 0.0f32;
+    for i in 0..delay {
+        edges += x[len + i - 2 * delay] * x[len + i - 2 * delay] - x[i] * x[i];
+    }
+    let r11 = r00 + edges;
+    let mut edges = 0.0f32;
+    for i in 0..delay {
+        edges += x[len + i - delay] * x[len + i - delay] - x[i + delay] * x[i + delay];
+    }
+    let r22 = r11 + edges;
+    let mut edges = 0.0f32;
+    for i in 0..delay {
+        edges += x[len + i - 2 * delay] * x[len + i - delay] - x[i] * x[i + delay];
+    }
+    let r12 = r01 + edges;
+    let (r00n, r01n, r11n, r02n, r12n) = (r00 + r22, r01 + r12, 2.0f32 * r11, 2.0f32 * r02, r12 + r01);
+    let (r00, r01, r11, r02, r12) = (r00n, r01n, r11n, r02n, r12n);
+    let den = r00 * r11 - r01 * r01;
+    if den < 0.001f32 * (r00 * r11) {
+        return None;
+    }
+    let num1 = r02 * r11 - r01 * r12;
+    let l1 = if num1 >= den {
+        1.0f32
+    } else if num1 <= -den {
+        -1.0f32
+    } else {
+        num1 / den
+    };
+    let num0 = r00 * r12 - r02 * r01;
+    let l0 = if 0.5f32 * num0 >= den {
+        1.999999f32
+    } else if 0.5f32 * num0 <= -den {
+        -1.999999f32
+    } else {
+        num0 / den
+    };
+    Some([l0, l1])
+}
+
+/// `tone_detect` (float build, mono). Returns (freq, toneishness).
+pub fn tone_detect(inb: &[f32]) -> (f32, f32) {
+    let mut delay = 1usize;
+    let mut r = tone_lpc(inb, delay);
+    while delay <= 16 {
+        let again = match r {
+            None => true,
+            Some(l) => l[0] > 1.0f32 && l[1] < 0.0,
+        };
+        if !again {
+            break;
+        }
+        delay *= 2;
+        r = tone_lpc(inb, delay);
+    }
+    if let Some(l) = r {
+        let t = (l[0] * l[0]) as f64 + 3.999999f64 * l[1] as f64;
+        if t < 0.0 {
+            let freq = ((0.5f32 * l[0]) as f64).acos() / delay as f64;
+            return (freq as f32, -l[1]);
+        }
+    }
+    (-1.0, 0.0)
+}
+
+/// Per-channel part of `transient_analysis`: the (non-negative) `unmask`
+/// metric, for `C` channels in lock-step. Each channel keeps exactly the
+/// scalar operation order; running the channels (and the high-pass and energy
+/// stages) side by side only gives the CPU independent recurrences to overlap.
+fn transient_unmask<const C: usize>(chs: [&[f32]; C]) -> [i32; C] {
+    const INV_TABLE: [u8; 128] = [
+        255, 255, 156, 110, 86, 70, 59, 51, 45, 40, 37, 33, 31, 28, 26, 25, 23, 22, 21, 20, 19, 18, 17, 16, 16, 15,
+        15, 14, 13, 13, 12, 12, 12, 12, 11, 11, 11, 10, 10, 10, 9, 9, 9, 9, 9, 9, 8, 8, 8, 8, 8, 7, 7, 7, 7, 7, 7, 6,
+        6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 4, 4, 4, 4, 4, 4, 4, 4, 4,
+        4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 2,
+    ];
+    let len = chs[0].len();
+    let forward_decay = 0.0625f32;
+    let len2 = len / 2;
+    let mut tmp = [Vec::with_capacity(len2), Vec::with_capacity(len2)];
+    let (mut mem0, mut mem1) = ([0.0f32; C], [0.0f32; C]);
+    let mut mean = [0.0f32; C];
+    let mut memf = [0.0f32; C];
+    // High-pass (y = x[i] + mem0 ...) and the pairwise energy with its
+    // forward-masking recursion. The first 12 filtered samples are zeroed.
+    for i in 0..len2 {
+        for c in 0..C {
+            let mut y = [0.0f32; 2];
+            for k in 0..2 {
+                let x = chs[c][2 * i + k];
+                y[k] = mem0[c] + x;
+                let mem00 = mem0[c];
+                mem0[c] = mem0[c] - x + 0.5f32 * mem1[c];
+                mem1[c] = x - mem00;
+            }
+            if 2 * i < 12 {
+                y = [0.0, 0.0];
+            }
+            let x2 = y[0] * y[0] + y[1] * y[1];
+            mean[c] += x2;
+            memf[c] = x2 + (1.0f32 - forward_decay) * memf[c];
+            tmp[c].push(forward_decay * memf[c]);
+        }
+    }
+    let mut memb = [0.0f32; C];
+    let mut max_e = [0.0f32; C];
+    for i in (0..len2).rev() {
+        for c in 0..C {
+            memb[c] = tmp[c][i] + 0.875f32 * memb[c];
+            tmp[c][i] = 0.125f32 * memb[c];
+            max_e[c] = maxg(max_e[c], 0.125f32 * memb[c]);
+        }
+    }
+    let mut out = [0i32; C];
+    for c in 0..C {
+        let m = (((mean[c] * max_e[c]) as f64 * 0.5f64) * len2 as f64).sqrt() as f32;
+        let norm = len2 as f32 / (1e-15f32 + m);
+        let mut unmask: i32 = 0;
+        let mut i = 12;
+        while i < len2 - 5 {
+            let v = ((64.0f32 * norm * (tmp[c][i] + 1e-15f32)) as f64).floor();
+            let id = v.min(127.0).max(0.0) as i32;
+            unmask += INV_TABLE[id as usize] as i32;
+            i += 4;
+        }
+        out[c] = 64 * unmask * 4 / (6 * (len2 as i32 - 17));
+    }
+    out
+}
+
+/// `transient_analysis` (float build, no weak transients). Returns
+/// (is_transient, tf_estimate, tf_chan).
+pub fn transient_analysis(chs: &[Vec<f32>], tone_freq: f32, toneishness: f32) -> (bool, f32, usize) {
+    let mut mask_metric: i32 = 0;
+    let mut tf_chan = 0usize;
+    let unmasks = if chs.len() == 2 {
+        let u = transient_unmask([&chs[0][..], &chs[1][..]]);
+        [u[0], u[1]]
+    } else {
+        [transient_unmask([&chs[0][..]])[0], 0]
+    };
+    for c in 0..chs.len() {
+        let unmask = unmasks[c];
+        if unmask > mask_metric {
+            tf_chan = c;
+            mask_metric = unmask;
+        }
+    }
+    let mut is_transient = mask_metric > 200;
+    if toneishness > 0.98f32 && tone_freq < 0.026f32 {
+        is_transient = false;
+        mask_metric = 0;
+    }
+    let tf_max = maxg(0.0, ((27 * mask_metric) as f64).sqrt() as f32 - 42.0f32);
+    let tfm = if 163.0f32 < tf_max { 163.0f32 } else { tf_max };
+    let v = ((0.0069f64 as f32 * tfm) as f64 - 0.139f64).max(0.0);
+    (is_transient, v.sqrt() as f32, tf_chan)
+}
+
+/// CELT front end (one or two channels).
+pub struct Frontend {
+    ch: usize,
+    preemph_mem: [f32; 2],
+    in_mem: [[f32; OVERLAP]; 2],
+    prefilter_mem: [Vec<f32>; 2],
+    overlap_max: f32,
+}
+
+impl Default for Frontend {
+    fn default() -> Self {
+        Self::new(1)
+    }
+}
+
+impl Frontend {
+    pub fn new(ch: usize) -> Self {
+        Frontend {
+            ch,
+            preemph_mem: [0.0; 2],
+            in_mem: [[0.0; OVERLAP]; 2],
+            prefilter_mem: [vec![0.0; COMBFILTER_MAXPERIOD], vec![0.0; COMBFILTER_MAXPERIOD]],
+            overlap_max: 0.0,
+        }
+    }
+
+    /// Time-domain stage. `pcm` is the dc-rejected interleaved frame.
+        pub fn prepare(&mut self, pcm: &[f32], complexity: i32, dbg: &Dbg) -> Prepared {
+        let ch = self.ch;
+        let n = pcm.len() / ch;
+        let maxabs = |s: &[f32]| {
+            let (mut mx, mut mn) = (0.0f32, 0.0f32);
+            for &v in s {
+                mx = if v > mx { v } else { mx };
+                mn = if v < mn { v } else { mn };
+            }
+            if mx > -mn { mx } else { -mn }
+        };
+        let mut sample_max = maxabs(&pcm[..ch * (n - OVERLAP)]);
+        if self.overlap_max > sample_max {
+            sample_max = self.overlap_max;
+        }
+        self.overlap_max = maxabs(&pcm[ch * (n - OVERLAP)..]);
+        if self.overlap_max > sample_max {
+            sample_max = self.overlap_max;
+        }
+        let silence = sample_max <= 1.0f32 / (1u32 << 24) as f32;
+
+        let mut pre: Vec<Vec<f32>> = Vec::with_capacity(ch);
+        for c in 0..ch {
+            let mut p = Vec::with_capacity(n + OVERLAP);
+            p.extend_from_slice(&self.prefilter_mem[c][COMBFILTER_MAXPERIOD - OVERLAP..]);
+            let mut mm = self.preemph_mem[c];
+            p.extend((0..n).map(|i| {
+                let x = pcm[ch * i + c] * 32768.0f32;
+                let v = x - mm;
+                mm = PREEMPH * x;
+                v
+            }));
+            self.preemph_mem[c] = mm;
+            pre.push(p);
+        }
+        let (tone_freq, mut toneishness) = if ch == 2 {
+            let sum: Vec<f32> = pre[0].iter().zip(&pre[1]).map(|(a, b)| a + b).collect();
+            tone_detect(&sum)
+        } else {
+            tone_detect(&pre[0])
+        };
+        let (mut is_transient, mut tf_estimate, mut tf_chan) = (false, 0.0f32, 0usize);
+        if complexity >= 1 {
+            let (t, e, c) = transient_analysis(&pre, tone_freq, toneishness);
+            is_transient = t;
+            tf_estimate = e;
+            tf_chan = c;
+        }
+        let lim = 1.0f32 - tf_estimate;
+        toneishness = if toneishness < lim { toneishness } else { lim };
+        dbg.f("tone", &[tone_freq]);
+        dbg.f("toneish", &[toneishness]);
+        let all: Vec<f32> = pre.iter().flatten().copied().collect();
+        dbg.f("in", &all);
+        Prepared { inb: pre, silence, is_transient, tf_estimate, tf_chan, tone_freq, toneishness }
+    }
+
+    /// `run_prefilter` (tone branch and no-pitch branch; the complexity >= 5
+    /// pitch search is not ported). Converts `prep.inb` into the filtered MDCT
+    /// input and updates the history.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_prefilter(
+        &mut self,
+        prep: &mut Prepared,
+        enabled: bool,
+        complexity: i32,
+        nb_available_bytes: i32,
+        st: &mut PfState,
+        prefilter_tapset: usize,
+        max_pitch_ratio: Option<f32>,
+    ) -> PfResult {
+        let ch = self.ch;
+        let n = prep.inb[0].len() - OVERLAP;
+        let max_period = COMBFILTER_MAXPERIOD;
+        let mut pre: Vec<Vec<f32>> = Vec::with_capacity(ch);
+        for c in 0..ch {
+            let mut p = Vec::with_capacity(n + max_period);
+            p.extend_from_slice(&self.prefilter_mem[c]);
+            p.extend_from_slice(&prep.inb[c][OVERLAP..]);
+            pre.push(p);
+        }
+        let (pitch_index, mut gain1): (i32, f32);
+        if enabled && prep.toneishness > 0.99f32 {
+            let mut tone_freq = prep.tone_freq;
+            let mut multiple = 1i32;
+            if tone_freq >= 3.1416f32 {
+                tone_freq = 3.141593f32 - tone_freq;
+            }
+            while tone_freq >= multiple as f32 * 0.39f32 {
+                multiple += 1;
+            }
+            if tone_freq > 0.006148f32 {
+                let v = (0.5f64 + 2.0f32 as f64 * std::f64::consts::PI * multiple as f64 / tone_freq as f64).floor();
+                pitch_index = (v as i32).min(max_period as i32 - 2);
+            } else {
+                pitch_index = 15;
+            }
+            gain1 = 0.75f32;
+        } else if enabled && complexity >= 5 {
+            let min_period = COMBFILTER_MINPERIOD as i32;
+            let mp = max_period as i32;
+            let half = (max_period + n) >> 1;
+            let mut pitch_buf = vec![0.0f32; half];
+            {
+                let chs: Vec<&[f32]> = pre.iter().map(|v| &v[..]).collect();
+                crate::pitch::pitch_downsample(&chs, &mut pitch_buf, half);
+            }
+            let mut pi = crate::pitch::pitch_search(&pitch_buf[(max_period >> 1)..], &pitch_buf, n, (mp - 3 * min_period) as usize);
+            pi = mp - pi;
+            let mut g = crate::pitch::remove_doubling(&pitch_buf, mp, min_period, n as i32, &mut pi, st.period, st.gain);
+            if pi > mp - 2 {
+                pi = mp - 2;
+            }
+            g = 0.7f32 * g;
+            pitch_index = pi;
+            gain1 = g;
+        } else {
+            gain1 = 0.0;
+            pitch_index = 15;
+        }
+        if let Some(r) = max_pitch_ratio {
+            gain1 *= r;
+        }
+        let mut pf_threshold = 0.2f32;
+        if (pitch_index - st.period).abs() * 10 > pitch_index {
+            pf_threshold += 0.2f32;
+            if prep.tf_estimate > 0.98f32 {
+                gain1 = 0.0;
+            }
+        }
+        if nb_available_bytes < 25 {
+            pf_threshold += 0.1f32;
+        }
+        if nb_available_bytes < 35 {
+            pf_threshold += 0.1f32;
+        }
+        if st.gain > 0.4f32 {
+            pf_threshold -= 0.1f32;
+        }
+        if st.gain > 0.55f32 {
+            pf_threshold -= 0.1f32;
+        }
+        pf_threshold = maxg(pf_threshold, 0.2f32);
+        let (mut pf_on, mut qg);
+        if gain1 < pf_threshold {
+            gain1 = 0.0;
+            pf_on = false;
+            qg = 0;
+        } else {
+            if (gain1 - st.gain).abs() < 0.1f32 {
+                gain1 = st.gain;
+            }
+            qg = ((0.5f32 + gain1 * 32.0f32 / 3.0f32) as f64).floor() as i32 - 1;
+            qg = qg.clamp(0, 7);
+            gain1 = 0.09375f32 * (qg + 1) as f32;
+            pf_on = true;
+        }
+        st.period = st.period.max(15);
+        let mut outs: Vec<Vec<f32>> = Vec::with_capacity(ch);
+        let (mut before, mut after) = ([0.0f32; 2], [0.0f32; 2]);
+        for c in 0..ch {
+            let mut inb = vec![0.0f32; n + OVERLAP];
+            inb[..OVERLAP].copy_from_slice(&self.in_mem[c]);
+            before[c] = before_sum(&pre[c][max_period..]);
+            // shortMdctSize - overlap == 0: only the overlap part is filtered.
+            comb_filter_oop(
+                &mut inb[OVERLAP..],
+                &pre[c],
+                max_period,
+                st.period,
+                pitch_index,
+                n,
+                -st.gain,
+                -gain1,
+                st.tapset,
+                prefilter_tapset,
+            );
+            after[c] = before_sum(&inb[OVERLAP..]);
+            outs.push(inb);
+        }
+        let cancel_pitch = if ch == 2 {
+            let g = 0.25f32 * gain1;
+            let thresh0 = g * before[0] + 0.01f32 * before[1];
+            let thresh1 = g * before[1] + 0.01f32 * before[0];
+            let mut cancel = false;
+            if after[0] - before[0] > thresh0 || after[1] - before[1] > thresh1 {
+                cancel = true;
+            }
+            if before[0] - after[0] < thresh0 && before[1] - after[1] < thresh1 {
+                cancel = true;
+            }
+            cancel
+        } else {
+            after[0] > before[0]
+        };
+        if cancel_pitch {
+            for c in 0..ch {
+                let inb = &mut outs[c];
+                inb[OVERLAP..].copy_from_slice(&pre[c][max_period..]);
+                comb_filter_oop(
+                    &mut inb[OVERLAP..],
+                    &pre[c],
+                    max_period,
+                    st.period,
+                    pitch_index,
+                    OVERLAP,
+                    -st.gain,
+                    -0.0,
+                    st.tapset,
+                    prefilter_tapset,
+                );
+            }
+            gain1 = 0.0;
+            pf_on = false;
+            qg = 0;
+        }
+        for c in 0..ch {
+            self.in_mem[c].copy_from_slice(&outs[c][n..n + OVERLAP]);
+            // prefilter_mem <- last max_period samples of [mem, frame]
+            self.prefilter_mem[c].copy_from_slice(&pre[c][n..n + max_period]);
+        }
+        prep.inb = outs;
+        PfResult { pf_on, pitch_index, gain1, qg }
+    }
+
+    /// Frequency-domain stage for `lm` and short/long blocks.
+    pub fn transform(&self, inb: &[Vec<f32>], lm: usize, short: bool) -> Analysis {
+        let ch = self.ch;
+        let n = inb[0].len() - OVERLAP;
+        let m = 1usize << lm;
+        let mut freq = vec![0.0f32; ch * n];
+        let mut band_e = [0.0f32; 2 * NB_EBANDS];
+        let mut band_log_e = [0.0f32; 2 * NB_EBANDS];
+        let mut x = vec![0.0f32; ch * n];
+        for c in 0..ch {
+            let f = &mut freq[c * n..(c + 1) * n];
+            if short {
+                for b in 0..m {
+                    mdct_forward(&inb[c][b * 120..], &mut f[b..], 3, m);
+                }
+            } else {
+                mdct_forward(&inb[c], f, 3 - lm, 1);
+            }
+            compute_band_energies(f, &mut band_e[c * NB_EBANDS..], NB_EBANDS, lm);
+            amp2_log2(NB_EBANDS, NB_EBANDS, &band_e[c * NB_EBANDS..], &mut band_log_e[c * NB_EBANDS..]);
+            normalise_bands(f, &mut x[c * n..(c + 1) * n], &band_e[c * NB_EBANDS..], NB_EBANDS, lm);
+        }
+        let _ = WINDOW.len();
+        Analysis { freq, band_e, band_log_e, x }
+    }
+}
+
+fn median_of_5(x: &[f32]) -> f32 {
+    let t2 = x[2];
+    let (mut t0, mut t1) = if x[0] > x[1] { (x[1], x[0]) } else { (x[0], x[1]) };
+    let (mut t3, mut t4) = if x[3] > x[4] { (x[4], x[3]) } else { (x[3], x[4]) };
+    if t0 > t3 {
+        std::mem::swap(&mut t0, &mut t3);
+        std::mem::swap(&mut t1, &mut t4);
+    }
+    let min = |a: f32, b: f32| if a < b { a } else { b };
+    if t2 > t1 {
+        if t1 < t3 { min(t2, t3) } else { min(t4, t1) }
+    } else if t2 < t3 {
+        min(t1, t3)
+    } else {
+        min(t2, t4)
+    }
+}
+
+fn median_of_3(x: &[f32]) -> f32 {
+    let (t0, t1) = if x[0] > x[1] { (x[1], x[0]) } else { (x[0], x[1]) };
+    let t2 = x[2];
+    if t1 < t2 {
+        t1
+    } else if t0 < t2 {
+        t2
+    } else {
+        t0
+    }
+}
+
+#[inline]
+fn maxg(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+#[inline]
+fn ming(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
+}
+
+/// Output of `dynalloc_analysis`.
+pub struct Dynalloc {
+    pub offsets: [i32; NB_EBANDS],
+    pub importance: [i32; NB_EBANDS],
+    pub spread_weight: [i32; NB_EBANDS],
+    pub max_depth: f32,
+    pub tot_boost: i32,
+}
+
+/// `dynalloc_analysis` for CBR, no surround mask / analysis info,
+/// `lsb_depth` 24. `band_log_e*` and `old_band_e` hold `ch` channels back to
+/// back (`NB_EBANDS` apiece).
+#[allow(clippy::too_many_arguments)]
+pub fn dynalloc_analysis(
+    ch: usize,
+    band_log_e: &[f32],
+    band_log_e2: &[f32],
+    old_band_e: &[f32],
+    lm: usize,
+    effective_bytes: i32,
+    is_transient: bool,
+    tone_freq: f32,
+    toneishness: f32,
+    vbr: Option<bool>,
+    leak_boost: Option<&[u8; 19]>,
+) -> Dynalloc {
+    use crate::modes::LOGN;
+    const NB: usize = NB_EBANDS;
+    let end = NB;
+    let mut d = Dynalloc {
+        offsets: [0; NB_EBANDS],
+        importance: [0; NB_EBANDS],
+        spread_weight: [0; NB_EBANDS],
+        max_depth: -31.9f32,
+        tot_boost: 0,
+    };
+    let mut noise_floor = [0.0f32; NB];
+    for i in 0..end {
+        let ii = (i + 5) as f32;
+        noise_floor[i] = 0.0625f32 * (LOGN[i] as f32) + 0.5f32 + ((9 - 24) as f32) - EMEANS[i]
+            + 0.0062f32 * ii * ii;
+    }
+    for c in 0..ch {
+        for i in 0..end {
+            d.max_depth = maxg(d.max_depth, band_log_e[c * NB + i] - noise_floor[i]);
+        }
+    }
+    {
+        let mut mask = [0.0f32; NB];
+        let mut sig = [0.0f32; NB];
+        for i in 0..end {
+            mask[i] = band_log_e[i] - noise_floor[i];
+        }
+        if ch == 2 {
+            for i in 0..end {
+                mask[i] = maxg(mask[i], band_log_e[NB + i] - noise_floor[i]);
+            }
+        }
+        sig[..end].copy_from_slice(&mask[..end]);
+        for i in 1..end {
+            mask[i] = maxg(mask[i], mask[i - 1] - 2.0f32);
+        }
+        for i in (0..end - 1).rev() {
+            mask[i] = maxg(mask[i], mask[i + 1] - 3.0f32);
+        }
+        for i in 0..end {
+            let smr = sig[i] - maxg(maxg(0.0, d.max_depth - 12.0f32), mask[i]);
+            let shift = ((-((0.5f32 + smr) as f64).floor() as i32).max(0)).min(5);
+            d.spread_weight[i] = 32 >> shift;
+        }
+    }
+    if effective_bytes >= 30 + 5 * lm as i32 {
+        let mut follower = [0.0f32; 2 * NB];
+        let mut last = 0usize;
+        for c in 0..ch {
+            let mut b3v = [0.0f32; NB];
+            b3v.copy_from_slice(&band_log_e2[c * NB..c * NB + end]);
+            if lm == 0 {
+                for i in 0..8 {
+                    b3v[i] = maxg(band_log_e2[c * NB + i], old_band_e[c * NB + i]);
+                }
+            }
+            let b3 = &b3v[..];
+            let f = &mut follower[c * NB..(c + 1) * NB];
+            f[0] = b3[0];
+            for i in 1..end {
+                if b3[i] > b3[i - 1] + 0.5f32 {
+                    last = i;
+                }
+                f[i] = ming(f[i - 1] + 1.5f32, b3[i]);
+            }
+            for i in (0..last).rev() {
+                f[i] = ming(f[i], ming(f[i + 1] + 2.0f32, b3[i]));
+            }
+            let offset = 1.0f32;
+            for i in 2..end - 2 {
+                f[i] = maxg(f[i], median_of_5(&b3[i - 2..]) - offset);
+            }
+            let tmp = median_of_3(&b3[0..]) - offset;
+            f[0] = maxg(f[0], tmp);
+            f[1] = maxg(f[1], tmp);
+            let tmp = median_of_3(&b3[end - 3..]) - offset;
+            f[end - 2] = maxg(f[end - 2], tmp);
+            f[end - 1] = maxg(f[end - 1], tmp);
+            for i in 0..end {
+                f[i] = maxg(f[i], noise_floor[i]);
+            }
+        }
+        if ch == 2 {
+            for i in 0..end {
+                // Consider 24 dB "cross-talk".
+                follower[NB + i] = maxg(follower[NB + i], follower[i] - 4.0f32);
+                follower[i] = maxg(follower[i], follower[NB + i] - 4.0f32);
+                follower[i] = 0.5f32
+                    * (maxg(0.0, band_log_e[i] - follower[i]) + maxg(0.0, band_log_e[NB + i] - follower[NB + i]));
+            }
+        } else {
+            for i in 0..end {
+                follower[i] = maxg(0.0, band_log_e[i] - follower[i]);
+            }
+        }
+        let f = &mut follower[..NB];
+        // surround_dynalloc is all zero: max(follower, 0) is a no-op here.
+        for i in 0..end {
+            d.importance[i] =
+                floor_i32(0.5f32 + 13.0f32 * crate::mathops::celt_exp2(ming(f[i], 4.0f32)));
+        }
+        // Non-transient CBR/CVBR frames: halve the dynalloc contribution.
+        if (vbr.is_none() || vbr == Some(true)) && !is_transient {
+            for v in f.iter_mut() {
+                *v = 0.5f32 * *v;
+            }
+        }
+        for i in 0..end {
+            if i < 8 {
+                f[i] *= 2.0;
+            }
+            if i >= 12 {
+                f[i] = 0.5f32 * f[i];
+            }
+        }
+        if toneishness > 0.98f32 {
+            let freq_bin = (0.5f64 + (tone_freq * 120.0f32) as f64 / std::f64::consts::PI).floor() as i32;
+            let eb = |i: usize| EBANDS[i] as i32;
+            for i in 0..end {
+                if freq_bin >= eb(i) && freq_bin <= eb(i + 1) {
+                    f[i] += 2.0f32;
+                }
+                if freq_bin >= eb(i) - 1 && freq_bin <= eb(i + 1) + 1 {
+                    f[i] += 1.0f32;
+                }
+                if freq_bin >= eb(i) - 2 && freq_bin <= eb(i + 1) + 2 {
+                    f[i] += 1.0f32;
+                }
+                if freq_bin >= eb(i) - 3 && freq_bin <= eb(i + 1) + 3 {
+                    f[i] += 0.5f32;
+                }
+            }
+            if freq_bin >= eb(end) {
+                f[end - 1] += 2.0f32;
+                f[end - 2] += 1.0f32;
+            }
+        }
+        if let Some(lb) = leak_boost {
+            for i in 0..end.min(19) {
+                f[i] = f[i] + (1.0f32 / 64.0f32) * lb[i] as f32;
+            }
+        }
+        let mut tot_boost = 0i32;
+        for i in 0..end {
+            f[i] = ming(f[i], 4.0f32);
+            let width = (ch as i32 * (EBANDS[i + 1] - EBANDS[i]) as i32) << lm;
+            let (boost, boost_bits);
+            if width < 6 {
+                boost = f[i] as i32;
+                boost_bits = (boost * width) << 3;
+            } else if width > 48 {
+                boost = (f[i] * 8.0f32) as i32;
+                boost_bits = ((boost * width) << 3) / 8;
+            } else {
+                boost = (f[i] * width as f32 / 6.0f32) as i32;
+                boost_bits = (boost * 6) << 3;
+            }
+            // CBR and non-transient CVBR frames: limit dynalloc to 2/3 of the bits.
+            let limit = vbr.is_none() || (vbr == Some(true) && !is_transient);
+            if limit && (tot_boost + boost_bits) >> 3 >> 3 > 2 * effective_bytes / 3 {
+                let cap = (2 * effective_bytes / 3) << 3 << 3;
+                d.offsets[i] = cap - tot_boost;
+                tot_boost = cap;
+                break;
+            } else {
+                d.offsets[i] = boost;
+                tot_boost += boost_bits;
+            }
+        }
+        d.tot_boost = tot_boost;
+    } else {
+        d.importance = [13; NB_EBANDS];
+    }
+    d
+}
+
+use crate::range_enc::RangeEncoder;
+use crate::tables::{
+    PRED_COEF, SMALL_ENERGY_ICDF, SPREAD_ICDF, TF_SELECT_TABLE, TRIM_ICDF,
+};
+
+/// `loss_distortion` (float build), `c` channels back to back.
+fn loss_distortion(e_bands: &[f32], old: &[f32], start: usize, end: usize, c: usize) -> f32 {
+    let mut dist = 0.0f32;
+    for ch in 0..c {
+        for i in start..end {
+            let d = e_bands[i + ch * NB_EBANDS] - old[i + ch * NB_EBANDS];
+            dist += d * d;
+        }
+    }
+    if dist < 200.0 { dist } else { 200.0 }
+}
+
+/// `quant_coarse_energy_impl` (float build), no LFE.
+#[allow(clippy::too_many_arguments)]
+fn quant_coarse_energy_impl(
+    c: usize,
+    start: usize,
+    end: usize,
+    e_bands: &[f32],
+    old: &mut [f32],
+    budget: i32,
+    error: &mut [f32],
+    enc: &mut RangeEncoder,
+    lm: usize,
+    intra: bool,
+    max_decay: f32,
+) -> i32 {
+    let mut badness = 0;
+    let mut prev = [0.0f32; 2];
+    if enc.tell() + 3 <= budget {
+        enc.bit_logp(intra, 3);
+    }
+    let (model, coef, beta) = coarse_params(lm, intra);
+    for i in start..end {
+        for ch in 0..c {
+            let k = i + ch * NB_EBANDS;
+            let x = e_bands[k];
+            let old_e = maxg(-9.0f32, old[k]);
+            let f = x - coef * old_e - prev[ch];
+            let mut qi = floor_i32(0.5f32 + f);
+            let decay_bound = maxg(-28.0f32, old[k]) - max_decay;
+            if qi < 0 && x < decay_bound {
+                qi += (decay_bound - x) as i32;
+                if qi > 0 {
+                    qi = 0;
+                }
+            }
+            let qi0 = qi;
+            let tell = enc.tell();
+            let bits_left = budget - tell - 3 * c as i32 * (end - i) as i32;
+            if i != start && bits_left < 30 {
+                if bits_left < 24 {
+                    qi = qi.min(1);
+                }
+                if bits_left < 16 {
+                    qi = qi.max(-1);
+                }
+            }
+            if budget - tell >= 15 {
+                let pi = 2 * i.min(20);
+                enc.laplace(&mut qi, (model[pi] as u32) << 7, (model[pi + 1] as i32) << 6);
+            } else if budget - tell >= 2 {
+                qi = qi.clamp(-1, 1);
+                enc.icdf((2 * qi ^ -((qi < 0) as i32)) as usize, &SMALL_ENERGY_ICDF, 2);
+            } else if budget - tell >= 1 {
+                qi = qi.min(0);
+                enc.bit_logp(-qi != 0, 1);
+            } else {
+                qi = -1;
+            }
+            error[k] = f - qi as f32;
+            badness += (qi0 - qi).abs();
+            let q = qi as f32;
+            old[k] = coarse_update(old_e, &mut prev[ch], q, coef, beta);
+        }
+    }
+    badness
+}
+
+fn l1_metric(tmp: &[f32], lm: i32, bias: f32) -> f32 {
+    let mut l1 = 0.0f32;
+    for &v in tmp {
+        l1 += v.abs();
+    }
+    // When in doubt, prefer good freq resolution.
+    l1 + (lm as f32 * bias) * l1
+}
+
+/// `tf_analysis` (mono, tf_chan = 0). Returns tf_select.
+#[allow(clippy::too_many_arguments)]
+fn tf_analysis(
+    len: usize,
+    is_transient: bool,
+    tf_res: &mut [i32],
+    lambda: i32,
+    x: &[f32],
+    lm: usize,
+    tf_estimate: f32,
+    importance: &[i32],
+) -> i32 {
+    let m1 = -0.25f32;
+    let m2 = 0.5f32 - tf_estimate;
+    let bias = 0.04f32 * if m1 > m2 { m1 } else { m2 };
+    let lmi = lm as i32;
+    let it = is_transient as usize;
+    let mut metric = [0i32; NB_EBANDS];
+    let mut tmp = [0.0f32; 176];
+    let mut tmp_1 = [0.0f32; 176];
+    for i in 0..len {
+        let bw = (EBANDS[i + 1] - EBANDS[i]) as usize;
+        let n = bw << lm;
+        let narrow = bw == 1;
+        tmp[..n].copy_from_slice(&x[(EBANDS[i] as usize) << lm..][..n]);
+        let mut l1 = l1_metric(&tmp[..n], if is_transient { lmi } else { 0 }, bias);
+        let mut best_l1 = l1;
+        let mut best_level = 0i32;
+        if is_transient && !narrow {
+            tmp_1[..n].copy_from_slice(&tmp[..n]);
+            haar1_slice(&mut tmp_1[..n], n >> lm, 1 << lm);
+            l1 = l1_metric(&tmp_1[..n], lmi + 1, bias);
+            if l1 < best_l1 {
+                best_l1 = l1;
+                best_level = -1;
+            }
+        }
+        let kmax = lmi + (!(is_transient || narrow)) as i32;
+        for k in 0..kmax {
+            let b = if is_transient { lmi - k - 1 } else { k + 1 };
+            haar1_slice(&mut tmp[..n], n >> k, 1 << k);
+            l1 = l1_metric(&tmp[..n], b, bias);
+            if l1 < best_l1 {
+                best_l1 = l1;
+                best_level = k + 1;
+            }
+        }
+        metric[i] = if is_transient { 2 * best_level } else { -2 * best_level };
+        if narrow && (metric[i] == 0 || metric[i] == -2 * lmi) {
+            metric[i] -= 1;
+        }
+    }
+    let t = |sel: usize, f: usize| TF_SELECT_TABLE[lm][4 * it + 2 * sel + f] as i32;
+    let mut selcost = [0i32; 2];
+    for sel in 0..2 {
+        let mut cost0 = importance[0] * (metric[0] - 2 * t(sel, 0)).abs();
+        let mut cost1 =
+            importance[0] * (metric[0] - 2 * t(sel, 1)).abs() + if is_transient { 0 } else { lambda };
+        for i in 1..len {
+            let curr0 = cost0.min(cost1 + lambda);
+            let curr1 = (cost0 + lambda).min(cost1);
+            cost0 = curr0 + importance[i] * (metric[i] - 2 * t(sel, 0)).abs();
+            cost1 = curr1 + importance[i] * (metric[i] - 2 * t(sel, 1)).abs();
+        }
+        selcost[sel] = cost0.min(cost1);
+    }
+    let tf_select = (selcost[1] < selcost[0] && is_transient) as usize;
+    let mut cost0 = importance[0] * (metric[0] - 2 * t(tf_select, 0)).abs();
+    let mut cost1 =
+        importance[0] * (metric[0] - 2 * t(tf_select, 1)).abs() + if is_transient { 0 } else { lambda };
+    let mut path0 = [0i32; NB_EBANDS];
+    let mut path1 = [0i32; NB_EBANDS];
+    for i in 1..len {
+        let (from0, from1) = (cost0, cost1 + lambda);
+        let curr0 = if from0 < from1 { path0[i] = 0; from0 } else { path0[i] = 1; from1 };
+        let (from0, from1) = (cost0 + lambda, cost1);
+        let curr1 = if from0 < from1 { path1[i] = 0; from0 } else { path1[i] = 1; from1 };
+        cost0 = curr0 + importance[i] * (metric[i] - 2 * t(tf_select, 0)).abs();
+        cost1 = curr1 + importance[i] * (metric[i] - 2 * t(tf_select, 1)).abs();
+    }
+    tf_res[len - 1] = if cost0 < cost1 { 0 } else { 1 };
+    for i in (0..len - 1).rev() {
+        tf_res[i] = if tf_res[i + 1] == 1 { path1[i + 1] } else { path0[i + 1] };
+    }
+    tf_select as i32
+}
+
+/// `spreading_decision` (mono, C = 1).
+#[allow(clippy::too_many_arguments)]
+fn spreading_decision(
+    c: usize,
+    x: &[f32],
+    average: &mut i32,
+    last_decision: i32,
+    hf_average: &mut i32,
+    tapset_decision: &mut i32,
+    update_hf: bool,
+    end: usize,
+    lm: usize,
+    spread_weight: &[i32],
+) -> i32 {
+    let m = 1usize << lm;
+    let n0 = x.len() / c;
+    if m * (EBANDS[end] - EBANDS[end - 1]) as usize <= 8 {
+        return 0;
+    }
+    let mut sum = 0i32;
+    let mut nb_bands = 0i32;
+    let mut hf_sum = 0i32;
+    for ch in 0..c {
+        for i in 0..end {
+            let n = m * (EBANDS[i + 1] - EBANDS[i]) as usize;
+            if n <= 8 {
+                continue;
+            }
+            let mut tcount = [0i32; 3];
+            for &v in &x[ch * n0 + m * EBANDS[i] as usize..][..n] {
+                let x2n = (v * v) * n as f32;
+                if x2n < 0.25f32 {
+                    tcount[0] += 1;
+                }
+                if x2n < 0.0625f32 {
+                    tcount[1] += 1;
+                }
+                if x2n < 0.015625f32 {
+                    tcount[2] += 1;
+                }
+            }
+            if i > NB_EBANDS - 4 {
+                hf_sum += (32 * (tcount[1] + tcount[0])) / n as i32;
+            }
+            let ni = n as i32;
+            let tmp = (2 * tcount[2] >= ni) as i32 + (2 * tcount[1] >= ni) as i32 + (2 * tcount[0] >= ni) as i32;
+            sum += tmp * spread_weight[i];
+            nb_bands += spread_weight[i];
+        }
+    }
+    if update_hf {
+        if hf_sum != 0 {
+            hf_sum /= c as i32 * (4 + end as i32 - NB_EBANDS as i32);
+        }
+        *hf_average = (*hf_average + hf_sum) >> 1;
+        hf_sum = *hf_average;
+        if *tapset_decision == 2 {
+            hf_sum += 4;
+        } else if *tapset_decision == 0 {
+            hf_sum -= 4;
+        }
+        *tapset_decision = if hf_sum > 22 { 2 } else if hf_sum > 18 { 1 } else { 0 };
+    }
+    let mut sum = (sum << 8) / nb_bands;
+    sum = (sum + *average) >> 1;
+    *average = sum;
+    sum = (3 * sum + (((3 - last_decision) << 7) + 64) + 2) >> 2;
+    if sum < 80 {
+        3
+    } else if sum < 256 {
+        2
+    } else if sum < 384 {
+        1
+    } else {
+        0
+    }
+}
+
+/// Persistent CELT encoder state (mono or stereo, CBR).
+pub struct CeltEncoder {
+    ch: usize,
+    hp_mem: [f32; 2],
+    fe: Frontend,
+    old_band_e: [f32; 2 * NB_EBANDS],
+    old_log_e: [f32; 2 * NB_EBANDS],
+    old_log_e2: [f32; 2 * NB_EBANDS],
+    energy_error: [f32; 2 * NB_EBANDS],
+    delayed_intra: f32,
+    spread_decision: i32,
+    tonal_average: i32,
+    hf_average: i32,
+    tapset_decision: i32,
+    intensity: i32,
+    stereo_saving: f32,
+    /// `hybrid_stereo_width_Q14` of the Opus layer (stereo width reduction).
+    width_q14: i32,
+    last_coded_bands: usize,
+    consec_transient: i32,
+    /// `st->rng`: final range coder state of the previous frame; seeds the
+    /// folding noise of the resynthesising (complexity >= 8 stereo) band coder.
+    rng: u32,
+    pf: PfState,
+    /// `None` = CBR, `Some(constrained)` = VBR / CVBR.
+    pub vbr: Option<bool>,
+    analysis: TonalityAnalysis,
+    cur_analysis: AnalysisInfo,
+    spec_avg: f32,
+    vbr_reservoir: i32,
+    vbr_drift: i32,
+    vbr_offset: i32,
+    vbr_count: i32,
+    pub complexity: i32,
+    pub dbg: Dbg,
+}
+
+impl Default for CeltEncoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CeltEncoder {
+    /// Mono encoder.
+    pub fn new() -> Self {
+        Self::with_channels(1)
+    }
+
+    /// Encoder for `ch` (1 or 2) interleaved channels, always coded as `ch`
+    /// channels (no mono downmix at low rate).
+    pub fn with_channels(ch: usize) -> Self {
+        assert!(ch == 1 || ch == 2);
+        CeltEncoder {
+            ch,
+            hp_mem: [0.0; 2],
+            fe: Frontend::new(ch),
+            old_band_e: [0.0; 2 * NB_EBANDS],
+            old_log_e: [-28.0; 2 * NB_EBANDS],
+            old_log_e2: [-28.0; 2 * NB_EBANDS],
+            energy_error: [0.0; 2 * NB_EBANDS],
+            delayed_intra: 1.0,
+            spread_decision: 2,
+            tonal_average: 256,
+            hf_average: 0,
+            tapset_decision: 0,
+            intensity: 0,
+            stereo_saving: 0.0,
+            width_q14: 16384,
+            last_coded_bands: 0,
+            consec_transient: 0,
+            rng: 0,
+            pf: PfState { period: 0, gain: 0.0, tapset: 0 },
+            vbr: None,
+            analysis: TonalityAnalysis::new(),
+            cur_analysis: AnalysisInfo::default(),
+            spec_avg: 0.0,
+            vbr_reservoir: 0,
+            vbr_drift: 0,
+            vbr_offset: 0,
+            vbr_count: 0,
+            complexity: 0,
+            dbg: Dbg::from_env(),
+        }
+    }
+
+    /// Encodes one frame (48 kHz, [-1, 1], interleaved) into a complete Opus
+    /// packet (TOC + payload) at `bitrate` bit/s, CBR.
+    pub fn encode_packet(&mut self, pcm: &[f32], bitrate: i32) -> Vec<u8> {
+        let frame = (pcm.len() / self.ch) as i64;
+        let vbr = self.vbr.is_some();
+        // Opus layer: the tonality analysis runs on the raw input at complexity >= 7.
+        self.cur_analysis = if self.complexity >= 7 {
+            self.analysis.run(pcm, frame as usize, self.ch, 24)
+        } else {
+            AnalysisInfo::default()
+        };
+        // opus_encode_native: cbr_bytes = (bitrate_to_bits() + 4) / 8, the TOC
+        // takes one byte of it.
+        let bits = (bitrate as i64 * 6 / (6 * 48000 / frame)) as i32;
+        let cbr_bytes = ((bits + 4) / 8) as usize;
+        // Opus layer: stereo width reduction at low equivalent rates
+        // (compute_equiv_rate, CELT-only).
+        let frame_rate = (48000 / frame) as i32;
+        let mut equiv = bitrate;
+        if frame_rate > 50 {
+            equiv -= (40 * self.ch as i32 + 20) * (frame_rate - 50);
+        }
+        if !vbr {
+            equiv -= equiv / 12;
+        }
+        equiv = equiv * (90 + self.complexity) / 100;
+        if self.complexity < 5 {
+            equiv = equiv * 9 / 10;
+        }
+        let width = if equiv > 32000 {
+            16384
+        } else if equiv < 16000 {
+            0
+        } else {
+            16384 - 2048 * (32000 - equiv) / (equiv - 14000)
+        };
+        let payload = if vbr {
+            self.encode_core(pcm, 0, width, Some(bitrate))
+        } else {
+            self.encode_core(pcm, cbr_bytes - 1, width, None)
+        };
+        let mut out = Vec::with_capacity(payload.len() + 1);
+        out.push(((28 + (frame / 120).trailing_zeros() as u8) << 3) | ((self.ch == 2) as u8) << 2); // CELT FB, one frame
+        out.extend_from_slice(&payload);
+        out
+    }
+
+    /// Encodes one frame into `nbytes` payload bytes (CBR), no stereo width
+    /// reduction.
+    pub fn encode_frame(&mut self, pcm: &[f32], nbytes: usize) -> Vec<u8> {
+        self.encode_frame_width(pcm, nbytes, 16384)
+    }
+
+    /// `encode_frame` with the Opus layer's target stereo width (Q14).
+    pub fn encode_frame_width(&mut self, pcm: &[f32], nbytes: usize, width_q14: i32) -> Vec<u8> {
+        self.cur_analysis = AnalysisInfo::default();
+        self.encode_core(pcm, nbytes, width_q14, None)
+    }
+
+    /// Frame encoder. CBR: `nbytes` payload bytes. VBR (`vbr_bitrate` set):
+    /// `nbytes` is ignored; the size comes from `compute_vbr` and the reservoir.
+    fn encode_core(&mut self, pcm: &[f32], nbytes: usize, width_q14: i32, vbr_bitrate: Option<i32>) -> Vec<u8> {
+        let ch = self.ch;
+        let an_info = self.cur_analysis;
+        let n = pcm.len() / ch;
+        let lm: usize = match n { 120 => 0, 240 => 1, 480 => 2, 960 => 3, _ => panic!("bad frame size") };
+        #[allow(non_snake_case)]
+        let LM = lm;
+        let end = NB_EBANDS;
+        let start = 0usize;
+        // Byte budget. VBR starts from the 1275-byte cap inside the 3999-byte
+        // buffer the Opus layer hands to CELT (4000-byte output), and is cut
+        // down by the CVBR bound, by silence, and finally by the VBR target.
+        let constrained = self.vbr.unwrap_or(false);
+        let (mut nb_compressed, storage, vbr_rate, effective_bytes, equiv_rate) = if let Some(bitrate) = vbr_bitrate {
+            let vbr_rate = ((bitrate as i64 * 6 / (6 * 48000 / n as i64)) as i32) << 3;
+            let nbc = 1275i32;
+            let ov = (40 * ch as i32 + 20) * ((400 >> LM) - 50);
+            let eq = ((nbc * 8 * 50) << (3 - LM)).min(i32::MAX) - ov;
+            (nbc, 3999usize, vbr_rate, vbr_rate >> 6, eq.min(bitrate - ov))
+        } else {
+            let ov = (40 * ch as i32 + 20) * ((400 >> LM) - 50);
+            (nbytes as i32, nbytes, 0, nbytes as i32, ((nbytes as i32 * 8 * 50) << (3 - LM)) - ov)
+        };
+        let mut nb_available_bytes = nb_compressed;
+        let mut shrink_to: Option<usize> = None;
+        if vbr_rate > 0 && constrained {
+            let max_allowed = ((vbr_rate + vbr_rate - self.vbr_reservoir) >> 6).max(2).min(nb_available_bytes);
+            if max_allowed < nb_available_bytes {
+                nb_compressed = max_allowed;
+                nb_available_bytes = max_allowed;
+                shrink_to = Some(max_allowed as usize);
+            }
+        }
+        let mut total_bits = nb_compressed * 8;
+        let mut effective_bytes = effective_bytes;
+        let dbg = &self.dbg;
+        dbg.one("frame", n as i32);
+        let mut buf = vec![0.0f32; pcm.len()];
+        dc_reject(pcm, &mut buf, &mut self.hp_mem, ch);
+        if ch == 2 && (self.width_q14 < 16384 || width_q14 < 16384) {
+            stereo_fade(&mut buf, self.width_q14 as f32 * (1.0f32 / 16384.0f32), width_q14 as f32 * (1.0f32 / 16384.0f32));
+            self.width_q14 = width_q14;
+        }
+        let mut prep = self.fe.prepare(&buf, self.complexity, dbg);
+        let silence = prep.silence;
+        let mut tf_estimate = prep.tf_estimate;
+        let mut enc = RangeEncoder::new(storage);
+        if let Some(sz) = shrink_to {
+            enc.shrink(sz);
+        }
+        enc.bit_logp(silence, 15); // silence flag
+        if silence {
+            if vbr_rate > 0 {
+                nb_compressed = nb_compressed.min(2);
+                effective_bytes = nb_compressed;
+                total_bits = nb_compressed * 8;
+                nb_available_bytes = 2;
+                enc.shrink(nb_compressed as usize);
+            }
+            let t = total_bits - enc.tell();
+            enc.add_nbits_total(t);
+        }
+        // Prefilter. The C code tests the stale pre-silence `tell` (1).
+        let pf_enabled = nb_available_bytes > 12 * ch as i32 && !silence && 1 + 16 <= total_bits;
+        let tapset_decision = self.tapset_decision as usize;
+        let pf = self.fe.run_prefilter(&mut prep, pf_enabled, self.complexity, nb_available_bytes, &mut self.pf, tapset_decision, an_info.valid.then_some(an_info.max_pitch_ratio));
+        if !pf.pf_on {
+            if 1 + 16 <= total_bits {
+                enc.bit_logp(false, 1);
+            }
+        } else {
+            enc.bit_logp(true, 1);
+            let pi = pf.pitch_index + 1;
+            let octave = (32 - (pi as u32).leading_zeros()) as i32 - 5;
+            enc.uint(octave as u32, 6);
+            enc.bits((pi - (16 << octave)) as u32, (4 + octave) as u32);
+            enc.bits(pf.qg as u32, 3);
+            enc.icdf(tapset_decision, &[2, 1, 0], 2);
+        }
+        let pitch_change = (pf.gain1 > 0.4f32 || self.pf.gain > 0.4f32)
+            && (!an_info.valid || an_info.tonality as f64 > 0.3)
+            && (pf.pitch_index as f64 > 1.26 * self.pf.period as f64 || (pf.pitch_index as f64) < 0.79 * self.pf.period as f64);
+        let mut is_transient = prep.is_transient;
+        let mut transient_got_disabled = false;
+        if LM > 0 && enc.tell() + 3 <= total_bits {
+            // short blocks iff transient
+        } else {
+            is_transient = false;
+            transient_got_disabled = true;
+        }
+        let an = self.fe.transform(&prep.inb, LM, is_transient);
+        dbg.f("freq", &an.freq);
+        dbg.f("bandE", &an.band_e[..ch * NB_EBANDS]);
+        dbg.f("bandLogE", &an.band_log_e[..ch * NB_EBANDS]);
+        dbg.f("X", &an.x);
+        let mut an = an;
+        let mut band_log_e = an.band_log_e;
+        let mut band_log_e2 = band_log_e;
+        // Complexity >= 8: on transient frames the dynalloc analysis compares
+        // against the energies of a second, long-block MDCT (`secondMdct`).
+        if is_transient && self.complexity >= 8 {
+            let long = self.fe.transform(&prep.inb, LM, false);
+            band_log_e2 = long.band_log_e;
+            for c in 0..ch {
+                for i in 0..end {
+                    band_log_e2[NB_EBANDS * c + i] += 0.5f32 * LM as f32;
+                }
+            }
+        }
+        // Temporal VBR (float build: the shifts are identities).
+        let temporal_vbr = {
+            let mut follow = -10.0f32;
+            let mut frame_avg = 0.0f32;
+            let offset = if is_transient { 0.5f32 * LM as f32 } else { 0.0 };
+            for i in start..end {
+                follow = maxg(follow - 1.0f32, band_log_e[i] - offset);
+                if ch == 2 {
+                    follow = maxg(follow, band_log_e[i + NB_EBANDS] - offset);
+                }
+                frame_avg += follow;
+            }
+            frame_avg /= (end - start) as f32;
+            let tv = ming(3.0f32, maxg(-1.5f32, frame_avg - self.spec_avg));
+            self.spec_avg += 0.02f32 * tv;
+            tv
+        };
+        // Last chance to catch a transient missed by the time-domain analysis.
+        if LM > 0 && enc.tell() + 3 <= total_bits && !is_transient && self.complexity >= 5 {
+            if patch_transient_decision(&band_log_e, &self.old_band_e, start, end, ch) {
+                is_transient = true;
+                an = self.fe.transform(&prep.inb, LM, true);
+                band_log_e = an.band_log_e;
+                for c in 0..ch {
+                    for i in 0..end {
+                        band_log_e2[NB_EBANDS * c + i] += 0.5f32 * LM as f32;
+                    }
+                }
+                tf_estimate = 0.2f32;
+            }
+        }
+        if LM > 0 && enc.tell() + 3 <= total_bits {
+            enc.bit_logp(is_transient, 3);
+        }
+        let d = dynalloc_analysis(
+            ch,
+            &band_log_e,
+            &band_log_e2,
+            &self.old_band_e,
+            LM,
+            effective_bytes,
+            is_transient,
+            prep.tone_freq,
+            prep.toneishness,
+            if vbr_rate > 0 { self.vbr } else { None },
+            an_info.valid.then_some(&an_info.leak_boost),
+        );
+        dbg.i("offsets", &d.offsets);
+        dbg.i("importance", &d.importance);
+        dbg.i("spread_weight", &d.spread_weight);
+        dbg.f("maxDepth", &[d.max_depth]);
+        dbg.one("tot_boost", d.tot_boost);
+        let mut tf_res = [0i32; NB_EBANDS];
+        let mut tf_select = 0;
+        let enable_tf = effective_bytes >= 15 * ch as i32 && self.complexity >= 2 && prep.toneishness < 0.98f32;
+        if enable_tf {
+            let lambda = 80.max(20480 / effective_bytes + 2);
+            tf_select = tf_analysis(
+                end,
+                is_transient,
+                &mut tf_res,
+                lambda,
+                &an.x[prep.tf_chan * n..(prep.tf_chan + 1) * n],
+                LM,
+                tf_estimate,
+                &d.importance,
+            );
+        } else {
+            for v in tf_res.iter_mut() {
+                *v = is_transient as i32;
+            }
+        }
+        for c in 0..ch {
+            for i in start..end {
+                let k = i + c * NB_EBANDS;
+                if (band_log_e[k] - self.old_band_e[k]).abs() < 2.0f32 {
+                    band_log_e[k] -= 0.25f32 * self.energy_error[k];
+                }
+            }
+        }
+        // quant_coarse_energy (optionally two-pass for complexity >= 4)
+        let mut error = [0.0f32; 2 * NB_EBANDS];
+        {
+            let mut two_pass = self.complexity >= 4;
+            let mut intra = !two_pass
+                && self.delayed_intra > (2 * ch * (end - start)) as f32
+                && nb_available_bytes > (end - start) as i32 * ch as i32;
+            let new_distortion = loss_distortion(&band_log_e, &self.old_band_e, start, end, ch);
+            if enc.tell() + 3 > total_bits {
+                two_pass = false;
+                intra = false;
+            }
+            let mut max_decay = 16.0f32;
+            if end - start > 10 {
+                let m = 0.125f32 * nb_available_bytes as f32;
+                max_decay = if max_decay < m { max_decay } else { m };
+            }
+            let start_state = enc.clone();
+            let mut old_intra = self.old_band_e;
+            let mut error_intra = [0.0f32; 2 * NB_EBANDS];
+            let mut badness1 = 0;
+            if two_pass || intra {
+                badness1 = quant_coarse_energy_impl(
+                    ch, start, end, &band_log_e, &mut old_intra, total_bits,
+                    &mut error_intra, &mut enc, LM, true, max_decay,
+                );
+            }
+            if !intra {
+                let intra_state = enc.clone();
+                let tell_intra = enc.tell_frac();
+                enc = start_state;
+                let badness2 = quant_coarse_energy_impl(
+                    ch, start, end, &band_log_e, &mut self.old_band_e, total_bits,
+                    &mut error, &mut enc, LM, false, max_decay,
+                );
+                // loss_rate is 0, so intra_bias is 0.
+                if two_pass
+                    && (badness1 < badness2
+                        || (badness1 == badness2 && enc.tell_frac() as i32 > tell_intra as i32))
+                {
+                    enc = intra_state;
+                    self.old_band_e = old_intra;
+                    error = error_intra;
+                    intra = true;
+                }
+            } else {
+                self.old_band_e = old_intra;
+                error = error_intra;
+            }
+            if intra {
+                self.delayed_intra = new_distortion;
+            } else {
+                self.delayed_intra =
+                    (PRED_COEF[LM] * PRED_COEF[LM]) * self.delayed_intra + new_distortion;
+            }
+        }
+        dbg.f("oldBandE", &self.old_band_e);
+        dbg.f("error", &error);
+        // tf_encode
+        {
+            let mut budget = (enc.storage() * 8) as i32;
+            let mut tell = enc.tell();
+            let mut logp = if is_transient { 2 } else { 4 };
+            let tf_select_rsv = LM > 0 && tell + logp + 1 <= budget;
+            budget -= tf_select_rsv as i32;
+            let (mut curr, mut tf_changed) = (0i32, 0usize);
+            for i in start..end {
+                if tell + logp <= budget {
+                    enc.bit_logp((tf_res[i] ^ curr) != 0, logp as u32);
+                    tell = enc.tell();
+                    curr = tf_res[i];
+                    tf_changed |= curr as usize;
+                } else {
+                    tf_res[i] = curr;
+                }
+                logp = if is_transient { 4 } else { 5 };
+            }
+            let t = &TF_SELECT_TABLE[LM];
+            let it = is_transient as usize;
+            let mut sel = tf_select;
+            if tf_select_rsv && t[4 * it + tf_changed] != t[4 * it + 2 + tf_changed] {
+                enc.bit_logp(sel != 0, 1);
+            } else {
+                sel = 0;
+            }
+            for v in tf_res.iter_mut().take(end).skip(start) {
+                *v = t[4 * it + 2 * sel as usize + *v as usize] as i32;
+            }
+        }
+        dbg.i("tf_res", &tf_res);
+        dbg.one("tf_select", tf_select);
+        // Spread decision: complexity 0 -> SPREAD_NONE.
+        if enc.tell() + 4 <= total_bits {
+            self.spread_decision = if is_transient || self.complexity < 3 || nb_available_bytes < 10 * ch as i32 {
+                if self.complexity == 0 { 0 } else { 2 }
+            } else {
+                spreading_decision(
+                    ch,
+                    &an.x,
+                    &mut self.tonal_average,
+                    self.spread_decision,
+                    &mut self.hf_average,
+                    &mut self.tapset_decision,
+                    pf.pf_on && !is_transient,
+                    end,
+                    LM,
+                    &d.spread_weight,
+                )
+            };
+            enc.icdf(self.spread_decision as usize, &SPREAD_ICDF, 5);
+        } else {
+            self.spread_decision = 2;
+        }
+        dbg.one("spread", self.spread_decision);
+        let mut cap = [0i32; NB_EBANDS];
+        crate::rate::init_caps(&mut cap, LM, ch);
+        dbg.i("cap", &cap);
+        // Dynalloc coding
+        let mut offsets = d.offsets;
+        let mut dynalloc_logp = 6i32;
+        let total_bits_f = total_bits << 3;
+        let mut total_boost = 0i32;
+        let mut tell = enc.tell_frac() as i32;
+        for i in start..end {
+            let width = (ch as i32 * (EBANDS[i + 1] - EBANDS[i]) as i32) << LM;
+            let quanta = (width << 3).min((6 << 3).max(width));
+            let mut loop_logp = dynalloc_logp;
+            let mut boost = 0i32;
+            let mut j = 0i32;
+            while tell + (loop_logp << 3) < total_bits_f - total_boost && boost < cap[i] {
+                let flag = j < offsets[i];
+                enc.bit_logp(flag, loop_logp as u32);
+                tell = enc.tell_frac() as i32;
+                if !flag {
+                    break;
+                }
+                boost += quanta;
+                total_boost += quanta;
+                loop_logp = 1;
+                j += 1;
+            }
+            if j > 0 {
+                dynalloc_logp = (dynalloc_logp - 1).max(2);
+            }
+            offsets[i] = boost;
+        }
+        dbg.i("offsets_final", &offsets);
+        let mut dual_stereo = false;
+        if ch == 2 {
+            const THRESH: [f32; 21] = [
+                1., 2., 3., 4., 5., 6., 7., 8., 16., 24., 36., 44., 50., 56., 62., 67., 72., 79., 88., 106., 134.,
+            ];
+            const HYST: [f32; 21] = [1., 1., 1., 1., 1., 1., 1., 2., 2., 2., 2., 2., 2., 2., 3., 3., 4., 5., 6., 8., 8.];
+            // Always use MS for 2.5 ms frames until we can do a better analysis.
+            if LM != 0 {
+                dual_stereo = stereo_analysis(&an.x, LM, n);
+            }
+            self.intensity = hysteresis_decision((equiv_rate / 1000) as f32, &THRESH, &HYST, self.intensity);
+            self.intensity = self.intensity.max(start as i32).min(end as i32);
+        }
+        // Allocation trim
+        let mut alloc_trim = 5i32;
+        if tell + (6 << 3) <= total_bits_f - total_boost {
+            alloc_trim = alloc_trim_analysis(
+                ch,
+                &an.x,
+                &band_log_e,
+                end,
+                LM,
+                n,
+                &mut self.stereo_saving,
+                tf_estimate,
+                self.intensity,
+                equiv_rate,
+                an_info.valid.then_some(an_info.tonality_slope),
+            );
+            enc.icdf(alloc_trim as usize, &TRIM_ICDF, 7);
+            tell = enc.tell_frac() as i32;
+            dbg.one("alloc_trim", alloc_trim);
+            dbg.one("tell_after_trim", tell);
+        }
+        // Variable bitrate: pick the final size of this frame.
+        if vbr_rate > 0 {
+            let min_allowed = ((tell + total_boost + (1 << 6) - 1) >> 6) + 2;
+            let lm_diff = 3 - LM as i32;
+            nb_compressed = nb_compressed.min(1275 >> (3 - LM));
+            let mut base_target = vbr_rate - ((40 * ch as i32 + 20) << 3);
+            if constrained {
+                base_target += self.vbr_offset >> lm_diff;
+            }
+            let mut target = compute_vbr(
+                base_target,
+                LM,
+                equiv_rate,
+                self.last_coded_bands,
+                ch,
+                self.intensity,
+                constrained,
+                self.stereo_saving,
+                d.tot_boost,
+                tf_estimate,
+                pitch_change,
+                d.max_depth,
+                temporal_vbr,
+                an_info.valid.then_some((an_info.activity, an_info.tonality)),
+                dbg,
+            );
+            dbg.one("vbr_target_pre", target);
+            dbg.one("vbr_base", base_target);
+            dbg.one("vbr_tell", tell);
+            dbg.one("vbr_minallowed", min_allowed);
+            // The current offset is removed from the target and the space used
+            // so far is added.
+            target += tell;
+            let mut nb_avail = (target + (1 << 5)) >> 6;
+            nb_avail = nb_avail.max(min_allowed).min(nb_compressed);
+            let mut delta = target - vbr_rate;
+            target = nb_avail << 6;
+            if silence {
+                nb_avail = 2;
+                target = (2 * 8) << 3;
+                delta = 0;
+            }
+            let alpha = if self.vbr_count < 970 {
+                self.vbr_count += 1;
+                1.0f32 / (self.vbr_count + 20) as f32
+            } else {
+                0.001f32
+            };
+            if constrained {
+                self.vbr_reservoir += target - vbr_rate;
+                self.vbr_drift += (alpha * ((delta * (1 << lm_diff)) - self.vbr_offset - self.vbr_drift) as f32) as i32;
+                self.vbr_offset = -self.vbr_drift;
+                if self.vbr_reservoir < 0 {
+                    // Under the minimum: increase the rate, unless coding silence.
+                    let adjust = (-self.vbr_reservoir) / (8 << 3);
+                    nb_avail += if silence { 0 } else { adjust };
+                    self.vbr_reservoir = 0;
+                }
+            }
+            nb_compressed = nb_compressed.min(nb_avail);
+            enc.shrink(nb_compressed as usize);
+        }
+        let nbytes = nb_compressed as usize;
+        // Bit allocation
+        let mut bits = ((nbytes as i32) << 3 << 3) - enc.tell_frac() as i32 - 1;
+        let anti_collapse_rsv = if is_transient && LM >= 2 && bits >= ((LM as i32 + 2) << 3) { 1 << 3 } else { 0 };
+        bits -= anti_collapse_rsv;
+        let mut ea = EncAlloc {
+            enc: &mut enc,
+            prev: self.last_coded_bands as i32,
+            signal_bandwidth: if an_info.valid {
+                let c = ch as i32;
+                let min_bw = if equiv_rate < 32000 * c {
+                    13
+                } else if equiv_rate < 48000 * c {
+                    16
+                } else if equiv_rate < 60000 * c {
+                    18
+                } else if equiv_rate < 80000 * c {
+                    19
+                } else {
+                    20
+                };
+                an_info.bandwidth.max(min_bw)
+            } else {
+                end as i32 - 1
+            },
+            intensity: self.intensity,
+            dual_stereo,
+        };
+        let alloc = crate::rate::compute_allocation(start, end, &offsets, &cap, alloc_trim, bits, ch, LM, &mut ea);
+        self.intensity = alloc.intensity;
+        let dual_stereo = alloc.dual_stereo;
+        dbg.i("pulses", &alloc.pulses);
+        dbg.i("fine_quant", &alloc.fine_quant);
+        dbg.i("fine_priority", &alloc.fine_priority);
+        dbg.one("balance", alloc.balance);
+        dbg.one("codedBands", alloc.coded_bands as i32);
+        dbg.one("bits", bits);
+        if self.last_coded_bands != 0 {
+            let lcb = self.last_coded_bands;
+            self.last_coded_bands = (lcb + 1).min((lcb.max(1) - 1).max(alloc.coded_bands));
+        } else {
+            self.last_coded_bands = alloc.coded_bands;
+        }
+        quant_fine_energy(ch, start, end, &mut self.old_band_e, &mut error, &alloc.fine_quant, &mut enc);
+        let mut x = an.x;
+        crate::enc_bands::quant_all_bands(
+            ch,
+            start,
+            end,
+            &mut x,
+            &an.band_e,
+            &alloc.pulses,
+            is_transient,
+            self.spread_decision as usize,
+            dual_stereo,
+            self.intensity,
+            &tf_res,
+            (nbytes as i32) * (8 << 3) - anti_collapse_rsv,
+            alloc.balance,
+            &mut enc,
+            LM as i32,
+            alloc.coded_bands,
+            self.complexity as i32,
+            &mut self.rng,
+        );
+        if anti_collapse_rsv > 0 {
+            enc.bits((self.consec_transient < 2) as u32, 1);
+        }
+        let bits_left = (nbytes * 8) as i32 - enc.tell();
+        quant_energy_finalise(
+            ch,
+            start,
+            end,
+            &mut self.old_band_e,
+            &mut error,
+            &alloc.fine_quant,
+            &alloc.fine_priority,
+            bits_left,
+            &mut enc,
+        );
+        for c in 0..ch {
+            for i in start..end {
+                let e = error[i + c * NB_EBANDS];
+                self.energy_error[i + c * NB_EBANDS] = maxg(-0.5f32, ming(0.5f32, e));
+            }
+        }
+        if silence {
+            self.old_band_e = [-28.0; 2 * NB_EBANDS];
+        }
+        self.pf.period = pf.pitch_index;
+        self.pf.gain = pf.gain1;
+        self.pf.tapset = tapset_decision;
+        // State updates (non-transient frame).
+        if !is_transient {
+            self.old_log_e2 = self.old_log_e;
+            self.old_log_e = self.old_band_e;
+        } else {
+            for i in 0..2 * NB_EBANDS {
+                self.old_log_e[i] = ming(self.old_log_e[i], self.old_band_e[i]);
+            }
+        }
+        if is_transient || transient_got_disabled {
+            self.consec_transient += 1;
+        } else {
+            self.consec_transient = 0;
+        }
+        self.rng = enc.rng();
+        enc.done();
+        enc.bytes()[..nbytes].to_vec()
+    }
+}
+
+/// `stereo_fade` (float build, 48 kHz): narrows the stereo image, fading from
+/// width `g1` to `g2` over the overlap and holding `g2` afterwards.
+fn stereo_fade(buf: &mut [f32], g1: f32, g2: f32) {
+    let frame = buf.len() / 2;
+    let g1 = 1.0f32 - g1;
+    let g2 = 1.0f32 - g2;
+    for i in 0..frame {
+        let diff0 = 0.5f32 * (buf[2 * i] - buf[2 * i + 1]);
+        let g = if i < OVERLAP {
+            let w = WINDOW[i];
+            let w = w * w;
+            (w * g2) + (1.0f32 - w) * g1
+        } else {
+            g2
+        };
+        let diff = g * diff0;
+        buf[2 * i] -= diff;
+        buf[2 * i + 1] += diff;
+    }
+}
+
+/// `hysteresis_decision` (float build).
+fn hysteresis_decision(val: f32, thresholds: &[f32], hysteresis: &[f32], prev: i32) -> i32 {
+    let n = thresholds.len() as i32;
+    let mut i = 0i32;
+    while i < n {
+        if val < thresholds[i as usize] {
+            break;
+        }
+        i += 1;
+    }
+    if i > prev && val < thresholds[prev as usize] + hysteresis[prev as usize] {
+        i = prev;
+    }
+    if i < prev && val > thresholds[prev as usize - 1] - hysteresis[prev as usize - 1] {
+        i = prev;
+    }
+    i
+}
+
+/// `stereo_analysis` (float build): true selects L/R ("dual stereo").
+fn stereo_analysis(x: &[f32], lm: usize, n0: usize) -> bool {
+    const EPSILON: f32 = 1e-15f32;
+    let (mut sum_lr, mut sum_ms) = (EPSILON, EPSILON);
+    for i in 0..13 {
+        for j in (EBANDS[i] as usize) << lm..(EBANDS[i + 1] as usize) << lm {
+            let l = x[j];
+            let r = x[n0 + j];
+            let m = l + r;
+            let s = l - r;
+            sum_lr = sum_lr + (l.abs() + r.abs());
+            sum_ms = sum_ms + (m.abs() + s.abs());
+        }
+    }
+    sum_ms = 0.707107f32 * sum_ms;
+    let mut thetas = 13;
+    // We don't need thetas for lower bands with LM<=1.
+    if lm <= 1 {
+        thetas -= 8;
+    }
+    let e13 = (EBANDS[13] as i32) << (lm + 1);
+    (e13 + thetas) as f32 * sum_ms > e13 as f32 * sum_lr
+}
+
+/// `alloc_trim_analysis` (float build), no analysis info, no surround.
+#[allow(clippy::too_many_arguments)]
+fn alloc_trim_analysis(
+    c: usize,
+    x: &[f32],
+    band_log_e: &[f32],
+    end: usize,
+    lm: usize,
+    n0: usize,
+    stereo_saving: &mut f32,
+    tf_estimate: f32,
+    intensity: i32,
+    equiv_rate: i32,
+    tonality_slope: Option<f32>,
+) -> i32 {
+    let mut trim = 5.0f32;
+    if equiv_rate < 64000 {
+        trim = 4.0f32;
+    } else if equiv_rate < 80000 {
+        let frac = (equiv_rate - 64000) >> 10;
+        trim = 4.0f32 + (1.0f32 / 16.0f32) * frac as f32;
+    }
+    if c == 2 {
+        let band = |i: usize| {
+            let lo = (EBANDS[i] as usize) << lm;
+            let hi = (EBANDS[i + 1] as usize) << lm;
+            inner_prod(&x[lo..hi], &x[n0 + lo..n0 + hi])
+        };
+        let mut sum = 0.0f32;
+        for i in 0..8 {
+            sum += band(i);
+        }
+        sum = 0.125f32 * sum;
+        sum = ming(1.0f32, sum.abs());
+        let mut min_xc = sum;
+        for i in 8..intensity.max(8) as usize {
+            min_xc = ming(min_xc, band(i).abs());
+        }
+        min_xc = ming(1.0f32, min_xc.abs());
+        let log_xc = celt_log2(1.001f32 - sum * sum);
+        let log_xc2 = maxg(0.5f32 * log_xc, celt_log2(1.001f32 - min_xc * min_xc));
+        trim += maxg(-4.0f32, 0.75f32 * log_xc);
+        *stereo_saving = ming(*stereo_saving + 0.25f32, -(0.5f32 * log_xc2));
+    }
+    let mut diff = 0.0f32;
+    for ch in 0..c {
+        for i in 0..end - 1 {
+            diff += band_log_e[i + ch * NB_EBANDS] * (2 + 2 * i as i32 - end as i32) as f32;
+        }
+    }
+    diff /= (c * (end - 1)) as f32;
+    let t = (diff + 1.0f32) / 6.0f32;
+    let t = if t < 2.0 { t } else { 2.0 };
+    let t = if t > -2.0 { t } else { -2.0 };
+    trim -= t;
+    trim -= 0.0f32; // surround_trim
+    trim -= 2.0f32 * tf_estimate;
+    if let Some(sl) = tonality_slope {
+        let v = 2.0f32 * (sl + 0.05f32);
+        trim -= maxg(-2.0f32, ming(2.0f32, v));
+    }
+    let idx = floor_i32(0.5f32 + trim);
+    idx.clamp(0, 10)
+}
+
+/// Encoder side of the allocation symbols (`encode=1` branches of rate.c).
+pub struct EncAlloc<'a> {
+    pub enc: &'a mut RangeEncoder,
+    pub prev: i32,
+    pub signal_bandwidth: i32,
+    pub intensity: i32,
+    pub dual_stereo: bool,
+}
+
+impl crate::rate::AllocIo for EncAlloc<'_> {
+    fn skip(&mut self, j: usize, coded_bands: usize, start: usize, band_bits: i32, band_width: i32, lm: i32) -> bool {
+        let depth_threshold = if coded_bands > 17 {
+            if (j as i32) < self.prev { 7 } else { 9 }
+        } else {
+            0
+        };
+        if coded_bands <= start + 2
+            || (band_bits > ((depth_threshold * band_width) << lm << 3) >> 4 && j as i32 <= self.signal_bandwidth)
+        {
+            self.enc.bit_logp(true, 1);
+            true
+        } else {
+            self.enc.bit_logp(false, 1);
+            false
+        }
+    }
+    fn intensity(&mut self, intensity: &mut i32, coded_bands: usize, start: usize) {
+        *intensity = (*intensity).min(coded_bands as i32);
+        self.enc.uint((*intensity - start as i32) as u32, (coded_bands + 1 - start) as u32);
+    }
+    fn dual_stereo(&mut self, dual_stereo: &mut bool) {
+        self.enc.bit_logp(*dual_stereo, 1);
+    }
+    fn intensity_in(&self) -> i32 {
+        self.intensity
+    }
+    fn dual_stereo_in(&self) -> bool {
+        self.dual_stereo
+    }
+}
+
+/// `quant_fine_energy` (float build), mono, `prev_quant == NULL`.
+/// `quant_fine_energy` (float build), `prev_quant == NULL`, `c` channels.
+pub fn quant_fine_energy(
+    c: usize,
+    start: usize,
+    end: usize,
+    old: &mut [f32],
+    error: &mut [f32],
+    extra_quant: &[i32],
+    enc: &mut RangeEncoder,
+) {
+    for i in start..end {
+        let eq = extra_quant[i];
+        if eq <= 0 {
+            continue;
+        }
+        let extra = 1i32 << eq;
+        if enc.tell() + c as i32 * eq > (enc.storage() * 8) as i32 {
+            continue;
+        }
+        for ch in 0..c {
+            let k = i + ch * NB_EBANDS;
+            let mut q2 = floor_i32((error[k] * 1.0f32 + 0.5f32) * extra as f32);
+            if q2 > extra - 1 {
+                q2 = extra - 1;
+            }
+            if q2 < 0 {
+                q2 = 0;
+            }
+            enc.bits(q2 as u32, eq as u32);
+            let offset = fine_offset(q2, eq);
+            old[k] += offset;
+            error[k] -= offset;
+        }
+    }
+}
+
+/// `quant_energy_finalise` (float build), `c` channels.
+#[allow(clippy::too_many_arguments)]
+pub fn quant_energy_finalise(
+    c: usize,
+    start: usize,
+    end: usize,
+    old: &mut [f32],
+    error: &mut [f32],
+    fine_quant: &[i32],
+    fine_priority: &[i32],
+    mut bits_left: i32,
+    enc: &mut RangeEncoder,
+) {
+    for prio in 0..2 {
+        let mut i = start;
+        while i < end && bits_left >= c as i32 {
+            if fine_quant[i] >= 8 || fine_priority[i] != prio {
+                i += 1;
+                continue;
+            }
+            for ch in 0..c {
+                let k = i + ch * NB_EBANDS;
+                let q2 = if error[k] < 0.0 { 0 } else { 1 };
+                enc.bits(q2 as u32, 1);
+                let offset = finalise_offset(q2, fine_quant[i]);
+                old[k] += offset;
+                error[k] -= offset;
+                bits_left -= 1;
+            }
+            i += 1;
+        }
+    }
+}
+
+fn before_sum(x: &[f32]) -> f32 {
+    let mut s = 0.0f32;
+    for v in x {
+        s += v.abs();
+    }
+    s
+}
+
+/// Prefilter state carried between frames.
+pub struct PfState {
+    pub period: i32,
+    pub gain: f32,
+    pub tapset: usize,
+}
+
+pub struct PfResult {
+    pub pf_on: bool,
+    pub pitch_index: i32,
+    pub gain1: f32,
+    pub qg: i32,
+}
+
+/// Out-of-place `comb_filter`: `y[..n]` from `x[xoff..]` (history before `xoff`).
+#[allow(clippy::too_many_arguments)]
+fn comb_filter_oop(
+    y: &mut [f32],
+    x: &[f32],
+    xoff: usize,
+    t0: i32,
+    t1: i32,
+    n: usize,
+    g0: f32,
+    g1: f32,
+    tapset0: usize,
+    tapset1: usize,
+) {
+    use crate::tables::COMB_GAINS as GAINS;
+    let mut overlap = OVERLAP.min(n);
+    if g0 == 0.0 && g1 == 0.0 {
+        y[..n].copy_from_slice(&x[xoff..xoff + n]);
+        return;
+    }
+    let t0 = t0.max(15) as isize;
+    let t1 = t1.max(15) as isize;
+    let g00 = g0 * GAINS[tapset0][0];
+    let g01 = g0 * GAINS[tapset0][1];
+    let g02 = g0 * GAINS[tapset0][2];
+    let g10 = g1 * GAINS[tapset1][0];
+    let g11 = g1 * GAINS[tapset1][1];
+    let g12 = g1 * GAINS[tapset1][2];
+    let xi = |i: isize| x[(xoff as isize + i) as usize];
+    let mut x1 = xi(-t1 + 1);
+    let mut x2 = xi(-t1);
+    let mut x3 = xi(-t1 - 1);
+    let mut x4 = xi(-t1 - 2);
+    if g0 == g1 && t0 == t1 && tapset0 == tapset1 {
+        overlap = 0;
+    }
+    let mut i = 0usize;
+    while i < overlap {
+        let ii = i as isize;
+        let x0 = xi(ii - t1 + 2);
+        let f = WINDOW[i] * WINDOW[i];
+        y[i] = xi(ii)
+            + ((1.0f32 - f) * g00) * xi(ii - t0)
+            + ((1.0f32 - f) * g01) * (xi(ii - t0 + 1) + xi(ii - t0 - 1))
+            + ((1.0f32 - f) * g02) * (xi(ii - t0 + 2) + xi(ii - t0 - 2))
+            + (f * g10) * x2
+            + (f * g11) * (x1 + x3)
+            + (f * g12) * (x0 + x4);
+        x4 = x3;
+        x3 = x2;
+        x2 = x1;
+        x1 = x0;
+        i += 1;
+    }
+    if g1 == 0.0 {
+        let rest = n - overlap;
+        y[overlap..n].copy_from_slice(&x[xoff + overlap..xoff + overlap + rest]);
+        return;
+    }
+    let mut x4 = xi(i as isize - t1 - 2);
+    let mut x3 = xi(i as isize - t1 - 1);
+    let mut x2 = xi(i as isize - t1);
+    let mut x1 = xi(i as isize - t1 + 1);
+    for k in i..n {
+        let kk = k as isize;
+        let x0 = xi(kk - t1 + 2);
+        y[k] = xi(kk) + g10 * x2 + g11 * (x1 + x3) + g12 * (x0 + x4);
+        x4 = x3;
+        x3 = x2;
+        x2 = x1;
+        x1 = x0;
+    }
+}
+
+/// `compute_vbr` (float build, no analysis info, no surround mask, no LFE).
+#[allow(clippy::too_many_arguments)]
+fn compute_vbr(
+    base_target: i32,
+    lm: usize,
+    bitrate: i32,
+    last_coded_bands: usize,
+    c: usize,
+    intensity: i32,
+    constrained: bool,
+    stereo_saving: f32,
+    tot_boost: i32,
+    tf_estimate: f32,
+    pitch_change: bool,
+    max_depth: f32,
+    temporal_vbr: f32,
+    analysis: Option<(f32, f32)>,
+    dbg: &Dbg,
+) -> i32 {
+    dbg.f("vbr_tvbr", &[temporal_vbr]);
+    dbg.f("vbr_tf", &[tf_estimate]);
+    dbg.one("vbr_bitrate", bitrate);
+    dbg.one("vbr_tot_boost", tot_boost);
+    let coded_bands = if last_coded_bands != 0 { last_coded_bands } else { NB_EBANDS };
+    let mut coded_bins = (EBANDS[coded_bands] as i32) << lm;
+    if c == 2 {
+        coded_bins += (EBANDS[(intensity as usize).min(coded_bands)] as i32) << lm;
+    }
+    let mut target = base_target;
+    if let Some((activity, _)) = analysis {
+        if activity < 0.4f32 {
+            target -= (((coded_bins << 3) as f32) * (0.4f32 - activity)) as i32;
+        }
+    }
+    if c == 2 {
+        let csb = (intensity as usize).min(coded_bands);
+        let dof = ((EBANDS[csb] as i32) << lm) - csb as i32;
+        // Maximum fraction of the bits we can save if the signal is mono.
+        let max_frac = (0.8f32 * dof as f32) / coded_bins as f32;
+        let saving = ming(stereo_saving, 1.0f32);
+        let a = max_frac * target as f32;
+        let b = (saving - 0.1f32) * ((dof << 3) as f32);
+        target -= (if a < b { a } else { b }) as i32;
+    }
+    // Boost according to dynalloc (minus the average), then the transient boost.
+    target += tot_boost - (19 << lm);
+    target += ((tf_estimate - 0.044f32) * target as f32) as i32;
+    if let Some((_, tonality)) = analysis {
+        // Tonality boost (compensating for the average).
+        let tonal = maxg(0.0f32, tonality - 0.15f32) - 0.12f32;
+        let mut tonal_target = target + ((((coded_bins << 3) as f32) * 1.2f32) * tonal) as i32;
+        if pitch_change {
+            tonal_target += (((coded_bins << 3) as f32) * 0.8f32) as i32;
+        }
+        target = tonal_target;
+    }
+    {
+        let bins = (EBANDS[NB_EBANDS - 2] as i32) << lm;
+        let mut floor_depth = (((c as i32 * bins) << 3) as f32 * max_depth) as i32;
+        floor_depth = floor_depth.max(target >> 2);
+        target = target.min(floor_depth);
+    }
+    if constrained {
+        target = base_target + (0.67f32 * (target - base_target) as f32) as i32;
+    }
+    if tf_estimate < 0.2f32 {
+        let amount = 0.0000031f32 * (0.max(32000.min(96000 - bitrate))) as f32;
+        let tvbr_factor = temporal_vbr * amount;
+        target += (tvbr_factor * target as f32) as i32;
+    }
+    dbg.one("vbr_pre_double", target);
+    target.min(2 * base_target)
+}
+
+/// `patch_transient_decision`.
+fn patch_transient_decision(new_e: &[f32], old_e: &[f32], start: usize, end: usize, c: usize) -> bool {
+    let mut spread_old = [0.0f32; 26];
+    if c == 1 {
+        spread_old[start] = old_e[start];
+        for i in start + 1..end {
+            spread_old[i] = maxg(spread_old[i - 1] - 1.0f32, old_e[i]);
+        }
+    } else {
+        spread_old[start] = maxg(old_e[start], old_e[start + NB_EBANDS]);
+        for i in start + 1..end {
+            spread_old[i] = maxg(spread_old[i - 1] - 1.0f32, maxg(old_e[i], old_e[i + NB_EBANDS]));
+        }
+    }
+    for i in (start..end - 1).rev() {
+        spread_old[i] = maxg(spread_old[i], spread_old[i + 1] - 1.0f32);
+    }
+    let mut mean_diff = 0.0f32;
+    for ch in 0..c {
+        for i in start.max(2)..end - 1 {
+            let x1 = maxg(0.0, new_e[i + ch * NB_EBANDS]);
+            let x2 = maxg(0.0, spread_old[i]);
+            mean_diff += maxg(0.0, x1 - x2);
+        }
+    }
+    mean_diff /= (c * (end - 1 - start.max(2))) as f32;
+    mean_diff > 1.0f32
+}

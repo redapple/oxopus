@@ -1,5 +1,5 @@
 [package]
-name = "celtdec"
+name = "oxopus"
 version = "0.1.0"
 edition = "2021"
 description = "Contained Opus decoder (CELT, SILK, hybrid), bit-exact with libopus"

@@ -80,7 +80,7 @@ pub fn plans() -> &'static Plans {
 pub fn available() -> bool {
     static A: OnceLock<bool> = OnceLock::new();
     *A.get_or_init(|| {
-        std::arch::is_x86_feature_detected!("avx2") && std::env::var_os("CELTDEC_NO_SIMD").is_none()
+        std::arch::is_x86_feature_detected!("avx2") && std::env::var_os("OXOPUS_NO_SIMD").is_none()
     })
 }
 
@@ -377,6 +377,70 @@ pub unsafe fn mdct_post_rotate(yp: &mut [f32], trig: &[f32], n2: usize, n4: usiz
         let yi1 = _mm256_sub_ps(_mm256_mul_ps(re1, u0), _mm256_mul_ps(im1, u1));
         interleave_store(f, yr0, reverse8(yi1));
         interleave_store(b, yr1, reverse8(yi0));
+        i += 8;
+    }
+    i
+}
+
+/// Forward-MDCT pre-rotation (`yr = re*t0 - im*t1`, `yi = im*t0 + re*t1`, then
+/// `* scale`) with bit-reversed stores into `f2` (interleaved re/im). Returns
+/// the number of complex values done (multiple of 8).
+#[target_feature(enable = "avx2")]
+pub unsafe fn mdct_fwd_pre_rotate(f: &[f32], trig: &[f32], bitrev: &[i16], f2: *mut f32, n4: usize, scale: f32) -> usize {
+    assert!(f.len() >= 2 * n4 && trig.len() >= 2 * n4 && bitrev.len() >= n4);
+    let sc = _mm256_set1_ps(scale);
+    let mut i = 0;
+    while i + 8 <= n4 {
+        let (re, im) = deint(f.as_ptr().add(2 * i));
+        let (t1, t0) = deint(trig.as_ptr().add(2 * i));
+        let yr = _mm256_mul_ps(_mm256_sub_ps(_mm256_mul_ps(re, t0), _mm256_mul_ps(im, t1)), sc);
+        let yi = _mm256_mul_ps(_mm256_add_ps(_mm256_mul_ps(im, t0), _mm256_mul_ps(re, t1)), sc);
+        let lo = _mm256_unpacklo_ps(yr, yi);
+        let hi = _mm256_unpackhi_ps(yr, yi);
+        let q = [
+            _mm256_castps256_ps128(lo),
+            _mm256_castps256_ps128(hi),
+            _mm256_extractf128_ps(lo, 1),
+            _mm256_extractf128_ps(hi, 1),
+        ];
+        for (k, v) in q.iter().enumerate() {
+            let r0 = *bitrev.get_unchecked(i + 2 * k) as usize;
+            let r1 = *bitrev.get_unchecked(i + 2 * k + 1) as usize;
+            debug_assert!(r0 < n4 && r1 < n4);
+            _mm_storel_pd(f2.add(2 * r0) as *mut f64, _mm_castps_pd(*v));
+            _mm_storeh_pd(f2.add(2 * r1) as *mut f64, _mm_castps_pd(*v));
+        }
+        i += 8;
+    }
+    i
+}
+
+/// Forward-MDCT post-rotation for `stride == 1`: `out[2i] = im*t1 - re*t0`,
+/// `out[n2-1-2i] = re*t1 + im*t0`. Works on front/back blocks of 8 complex
+/// values; returns `start`, the number of complex values done at each end
+/// (the caller finishes `start..n4-start` in scalar code).
+#[target_feature(enable = "avx2")]
+pub unsafe fn mdct_fwd_post_rotate(f2: &[f32], trig: &[f32], out: &mut [f32], n2: usize, n4: usize) -> usize {
+    assert!(f2.len() >= n2 && trig.len() >= n2 && out.len() >= n2 && n2 == 2 * n4);
+    let o = out.as_mut_ptr();
+    let rot = |i: usize| {
+        let (re, im) = deint(f2.as_ptr().add(2 * i));
+        let (t1, t0) = deint(trig.as_ptr().add(2 * i));
+        (
+            _mm256_sub_ps(_mm256_mul_ps(im, t1), _mm256_mul_ps(re, t0)),
+            _mm256_add_ps(_mm256_mul_ps(re, t1), _mm256_mul_ps(im, t0)),
+        )
+    };
+    let mut i = 0;
+    while i + 8 <= n4 {
+        let j = n4 - 8 - i;
+        if i > j || (j != i && j - i < 8) {
+            break;
+        }
+        let (a1, a2) = rot(i);
+        let (b1, b2) = rot(j);
+        interleave_store(o.add(2 * i), a1, reverse8(b2));
+        interleave_store(o.add(2 * j), b1, reverse8(a2));
         i += 8;
     }
     i

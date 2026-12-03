@@ -23,8 +23,8 @@ fn main() {
         errs = 0;
         let t = Instant::now();
         match which.as_str() {
-            "celtdec" => {
-                let mut d = celtdec::decoder::CeltDecoder::new();
+            "oxopus" => {
+                let mut d = oxopus::decoder::OpusDecoder::new();
                 for p in &pk { if d.decode_packet(p, &mut pcm).is_err() { errs += 1; } }
             }
             "opusrs" => {

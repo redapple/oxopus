@@ -1,6 +1,6 @@
 //! Decodes an Ogg Opus file (or length-prefixed raw packets with --raw) to
 //! interleaved stereo f32le, including pre-skip, like the libopus harness.
-use celtdec::{decoder::CeltDecoder, ogg};
+use oxopus::{decoder::OpusDecoder, ogg};
 use std::io::Write;
 
 fn main() {
@@ -20,14 +20,14 @@ fn main() {
     } else {
         ogg::parse(&data).expect("ogg").packets
     };
-    let mut dec = CeltDecoder::new();
+    let mut dec = OpusDecoder::new();
     dec.set_fast(args.iter().any(|a| a == "--fast"));
     let mut pcm = Vec::with_capacity(packets.len() * 1920);
     for (idx, p) in packets.iter().enumerate() {
         let before = pcm.len();
         if let Err(e) = dec.decode_packet(p, &mut pcm) {
             // Match the harness: a failed packet becomes silence.
-            if let Ok((toc, frames)) = celtdec::packet::split(p) {
+            if let Ok((toc, frames)) = oxopus::packet::split(p) {
                 pcm.truncate(before);
                 pcm.resize(before + 2 * toc.frame_size * frames.len(), 0.0);
             }

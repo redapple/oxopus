@@ -2,7 +2,7 @@
 //! no FLOAT_APPROX). Hashes are FNV-1a over the f32le output of
 //! `opus_decode_float` on a stereo 48 kHz decoder (tools/refdec.c).
 
-use celtdec::{decoder::CeltDecoder, ogg};
+use oxopus::{decoder::OpusDecoder, ogg};
 
 fn fnv1a(pcm: &[f32]) -> u64 {
     let mut h = 0xcbf29ce484222325u64;
@@ -17,7 +17,7 @@ fn fnv1a(pcm: &[f32]) -> u64 {
 fn check(name: &str, samples: usize, expect: u64) {
     let data = std::fs::read(format!("{}/tests/data/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap();
     let ogg = ogg::parse(&data).unwrap();
-    let mut dec = CeltDecoder::new();
+    let mut dec = OpusDecoder::new();
     let mut pcm = Vec::new();
     for p in &ogg.packets {
         dec.decode_packet(p, &mut pcm).unwrap();
@@ -44,7 +44,7 @@ fn wideband_160k_60ms_code3() {
 /// Length-prefixed raw packets (u32le length + payload), see tools/ogg2pkts.py.
 fn check_pkts(name: &str, samples: usize, expect: u64) {
     let data = std::fs::read(format!("{}/tests/data/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap();
-    let mut dec = CeltDecoder::new();
+    let mut dec = OpusDecoder::new();
     let mut pcm = Vec::new();
     let mut p = 0;
     while p + 4 <= data.len() {
@@ -91,7 +91,7 @@ fn fast_mode_close_to_exact() {
     ))
     .unwrap();
     let ogg = ogg::parse(&data).unwrap();
-    let (mut e, mut f) = (CeltDecoder::new(), CeltDecoder::new());
+    let (mut e, mut f) = (OpusDecoder::new(), OpusDecoder::new());
     f.set_fast(true);
     let (mut pe, mut pf) = (Vec::new(), Vec::new());
     for p in &ogg.packets {
@@ -139,11 +139,11 @@ fn malformed_input_is_rejected() {
         let _ = ogg::parse(&data[..cut]);
     }
     // Implicit-length frames over 1275 bytes (code 0, code 2 second frame).
-    assert!(celtdec::packet::split(&vec![0u8; 1277]).is_err());
+    assert!(oxopus::packet::split(&vec![0u8; 1277]).is_err());
     let mut p = vec![0x02u8, 1];
     p.resize(2 + 1 + 1276, 0);
-    assert!(celtdec::packet::split(&p).is_err());
-    assert!(celtdec::packet::split(&vec![0u8; 1276]).is_ok());
+    assert!(oxopus::packet::split(&p).is_err());
+    assert!(oxopus::packet::split(&vec![0u8; 1276]).is_ok());
 }
 
 /// `decode_packet_into` produces the same samples as `decode_packet`, and
@@ -151,7 +151,7 @@ fn malformed_input_is_rejected() {
 #[test]
 fn decode_packet_into_matches_vec_api() {
     let data = std::fs::read(format!("{}/tests/data/silk_stereo_fec20.pkts", env!("CARGO_MANIFEST_DIR"))).unwrap();
-    let (mut a, mut b) = (CeltDecoder::new(), CeltDecoder::new());
+    let (mut a, mut b) = (OpusDecoder::new(), OpusDecoder::new());
     let (mut va, mut buf) = (Vec::new(), vec![0f32; 2 * 5760]);
     let mut p = 0;
     while p + 4 <= data.len() {
@@ -165,5 +165,32 @@ fn decode_packet_into_matches_vec_api() {
         p += 4 + n;
     }
     let mut tiny = [0f32; 8];
-    assert!(CeltDecoder::new().decode_packet_into(&data[4..4 + 40], &mut tiny).is_err());
+    assert!(OpusDecoder::new().decode_packet_into(&data[4..4 + 40], &mut tiny).is_err());
+}
+
+/// A mono frame is synthesized once while both channels' state is identical.
+/// Mono -> stereo -> mono -> hybrid-mono must still match the two-channel path.
+#[test]
+fn mono_shortcut_matches_two_channel_path() {
+    let dir = format!("{}/tests/data", env!("CARGO_MANIFEST_DIR"));
+    let mono = ogg::parse(&std::fs::read(format!("{dir}/mono24_5ms.opus")).unwrap()).unwrap().packets;
+    let stereo = ogg::parse(&std::fs::read(format!("{dir}/stereo64.opus")).unwrap()).unwrap().packets;
+    let mut stream: Vec<&[u8]> = Vec::new();
+    stream.extend(mono[..150].iter().map(|p| &p[..]));
+    stream.extend(stereo[..40].iter().map(|p| &p[..]));
+    stream.extend(mono[150..300].iter().map(|p| &p[..]));
+    stream.extend(stereo[40..60].iter().map(|p| &p[..]));
+    stream.extend(mono[300..450].iter().map(|p| &p[..]));
+    let run = |shortcut: bool| {
+        let mut dec = OpusDecoder::new();
+        dec.set_mono_shortcut(shortcut);
+        let mut pcm = Vec::new();
+        for p in &stream {
+            dec.decode_packet(p, &mut pcm).unwrap();
+        }
+        pcm
+    };
+    let (a, b) = (run(true), run(false));
+    assert!(a.len() > 100_000);
+    assert_eq!(fnv1a(&a), fnv1a(&b), "mono shortcut changed the output");
 }
