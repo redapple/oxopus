@@ -329,3 +329,56 @@ installed), libopus and the other Rust decoders and checks their accuracy
 `dump file.opus packets.bin` prints one line per frame and writes
 length-prefixed packets. The instrumented libopus harness prints the same
 format with `OPUS_DUMP=1`; the outputs must be byte-identical.
+
+## References and corpus
+
+```
+tools/setup_references.sh                   # ~2 min first time, ~2 s after
+tools/fetch_corpus.sh
+```
+
+**Manual step:** the EBU SQAM music set cannot be fetched by script (tech.ebu.ch
+returns 403). Download "SQAM FLAC" (`TECH3253_SQAM_FLAC.zip`, 167 MB) from
+<https://tech.ebu.ch/publications/sqamcd> and save it as
+`corpus/dl/TECH3253_SQAM_FLAC.zip` (or set `OXOPUS_SQAM_ZIP`) before running
+`fetch_corpus.sh`. Without it the corpus has speech and synthetic signals only.
+
+`setup_references.sh` builds into `references/bin`, all against one plain-C
+libopus 1.6.1 (`-DOPUS_DISABLE_INTRINSICS=ON`, no `FLOAT_APPROX`):
+`refdec`, `enc_ref`, `enc_bench`, `opusenc`/`opusdec` (opus-tools 0.2,
+libopusenc 0.2.1, opusfile 0.12, libogg 1.3.5 from sha256-pinned tarballs;
+`opusenc --version` must say libopus 1.6.1) and `enc_ref_trace`, a libopus
+with `tools/libopus-trace.patch` that prints intermediate encoder and
+analysis values when `OPUS_DBG` is set. To find where an encoder diverges:
+
+```
+OPUS_DBG=1 references/bin/enc_ref_trace in.f32 /dev/null 2 64000 10 20 cvbr 2> c.trace
+OXOPUS_DBG=1 CH=2 CX=10 VBR=cvbr target/release/encdbg in.f32 0 0 o.pkts 960 64000 2> r.trace
+tools/trace_cmp.py c.trace r.trace          # first differing tag/frame/element
+```
+
+### Encoder sweeps
+
+```
+tools/enc_sweep.sh quick            # 432 configs, ~10 s
+tools/enc_sweep.sh full             # 75k configs: all corpus items x c0-c10 x 2.5/5/10/20 ms
+                                    #   x 10 bitrates (12-510 kb/s) x CBR/VBR/CVBR x mono/stereo
+tools/enc_sweep.sh quick --both     # SIMD, then OXOPUS_NO_SIMD=1
+tools/enc_sweep.sh one in.f32 2 64000 10 20 cvbr
+tools/enc_sweep.sh robust [--long]  # bad_* inputs (and an 11 h stream): no panic, sizes in bounds, decodable
+```
+
+`oxopus encpkts` and `references/bin/enc_ref` take the same arguments and write
+the same `.pkts` format; the sweep runs both in parallel and compares bytes. A
+failure prints the config, the first differing packet and byte, and the
+`enc_ref_trace` / `encdbg` / `trace_cmp.py` commands to localise it; libopus
+packets are cached in `corpus/refcache`.
+
+`fetch_corpus.sh` fills the gitignored `corpus/`: `orig/*.wav` (6 LibriSpeech
+utterances, a 12 min speech concatenation, 10 EBU SQAM music items, at most 60 s
+each), `f32/*_m|_s.f32` (48 kHz mono and stereo, converted with ffmpeg) and
+`syn/*.f32` (`tools/gen_signals.py`: silence, DC, full-scale square, clipping,
+noise, sweep, impulses, denormals, L/R edge cases, and `bad_*` NaN/Inf inputs
+for robustness checks only). `OXOPUS_MUSIC_DIR=dir` adds your own tracks. SQAM is "not for
+commercial use", so nothing from `corpus/` is committed. `tools/corpus.sha256`
+pins the LibriSpeech archive and every `orig/*.wav`.

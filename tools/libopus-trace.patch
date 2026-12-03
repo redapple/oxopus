@@ -1,0 +1,143 @@
+diff -ruN a/celt/celt_encoder.c b/celt/celt_encoder.c
+--- a/celt/celt_encoder.c
++++ b/celt/celt_encoder.c
+@@ -49,6 +49,18 @@
+ #include "float_cast.h"
+ #include <stdarg.h>
+ #include "celt_lpc.h"
++/* oxopus trace: with OPUS_DBG set, dump intermediate values to stderr as
++   `tag: hex hex ...` (floats as IEEE bits, ints decimal). See tools/trace_cmp.py. */
++#include <stdio.h>
++#include <string.h>
++#include <stdlib.h>
++static int oxo_dbg_on(void){static int on=-1;if(on<0)on=getenv("OPUS_DBG")!=NULL;return on;}
++static void oxo_f(const char*t,const float*v,int n){int i;if(!oxo_dbg_on())return;fprintf(stderr,"%s:",t);for(i=0;i<n;i++){unsigned u;memcpy(&u,&v[i],4);fprintf(stderr," %08x",u);}fputc('\n',stderr);}
++static void oxo_i(const char*t,const int*v,int n){int i;if(!oxo_dbg_on())return;fprintf(stderr,"%s:",t);for(i=0;i<n;i++)fprintf(stderr," %d",v[i]);fputc('\n',stderr);}
++#define OXO_F1(t,x) do{float _v=(float)(x);oxo_f(t,&_v,1);}while(0)
++#define OXO_X(X) do{if(oxo_dbg_on()){int c_,i_;float*t_=(float*)calloc(C*N,sizeof(float));for(c_=0;c_<C;c_++)for(i_=0;i_<(eBands[effEnd]<<LM);i_++)t_[c_*N+i_]=(float)X[c_*N+i_];oxo_f("X",t_,C*N);free(t_);}}while(0)
++#define OXO_I1(t,x) do{int _v=(int)(x);oxo_i(t,&_v,1);}while(0)
++
+ #include "vq.h"
+ 
+ 
+@@ -1619,6 +1631,7 @@
+    nbEBands = mode->nbEBands;
+    eBands = mode->eBands;
+ 
++   OXO_F1("vbr_tvbr",temporal_vbr);OXO_F1("vbr_tf",tf_estimate);OXO_I1("vbr_bitrate",bitrate);OXO_I1("vbr_tot_boost",tot_boost);
+    coded_bands = lastCodedBands ? lastCodedBands : nbEBands;
+    coded_bins = eBands[coded_bands]<<LM;
+    if (C==2)
+@@ -1709,6 +1722,7 @@
+       target += (opus_int32)MULT16_32_Q15(tvbr_factor, target);
+    }
+ 
++   OXO_I1("vbr_pre_double",target);
+    /* Don't allow more than doubling the rate */
+    target = IMIN(2*base_target, target);
+ 
+@@ -2031,6 +2045,7 @@
+             &tf_estimate, &tf_chan, allow_weak_transients, &weak_transient, tone_freq, toneishness);
+    }
+    toneishness = MIN32(toneishness, QCONST32(1.f, 29)-SHL32(tf_estimate, 15));
++   OXO_F1("tone",tone_freq);OXO_F1("toneish",toneishness);oxo_f("in",(const float*)in,CC*(N+overlap));OXO_I1("frame",N);
+    /* Find pitch period and gain */
+    {
+       int enabled;
+@@ -2238,6 +2253,7 @@
+ 
+    /* Band normalisation */
+    normalise_bands(mode, freq, X, bandE, effEnd, C, M);
++   oxo_f("freq",(const float*)freq,C*N);oxo_f("bandE",(const float*)bandE,C*nbEBands);oxo_f("bandLogE",(const float*)bandLogE,C*nbEBands);OXO_X(X);
+ 
+    enable_tf_analysis = effectiveBytes>=15*C && !hybrid && st->complexity>=2 && !st->lfe && toneishness < QCONST32(.98f, 29);
+ 
+@@ -2249,6 +2265,7 @@
+          st->lsb_depth, mode->logN, isTransient, st->vbr, st->constrained_vbr,
+          eBands, LM, effectiveBytes, &tot_boost, st->lfe, surround_dynalloc, &st->analysis, importance, spread_weight, tone_freq, toneishness ARG_QEXT(qext_scale));
+ 
++   oxo_i("offsets",offsets,nbEBands);oxo_i("importance",importance,nbEBands);oxo_i("spread_weight",spread_weight,nbEBands);OXO_F1("maxDepth",maxDepth);OXO_I1("tot_boost",tot_boost);
+    ALLOC(tf_res, nbEBands, int);
+    /* Disable variable tf resolution for hybrid and at very low bitrate */
+    if (enable_tf_analysis)
+@@ -2298,6 +2315,7 @@
+          &st->delayedIntra, st->complexity >= 4, st->loss_rate, st->lfe);
+ 
+    tf_encode(start, end, isTransient, tf_res, LM, tf_select, enc);
++   oxo_f("oldBandE",(const float*)oldBandE,C*nbEBands);oxo_f("error",(const float*)error,C*nbEBands);oxo_i("tf_res",tf_res,nbEBands);OXO_I1("tf_select",tf_select);
+ 
+    if (ec_tell(enc)+4<=total_bits)
+    {
+@@ -2350,8 +2368,10 @@
+    /* For LFE, everything interesting is in the first band */
+    if (st->lfe)
+       offsets[0] = IMIN(8, effectiveBytes/3);
++   OXO_I1("spread",st->spread_decision);
+    ALLOC(cap, nbEBands, int);
+    init_caps(mode,cap,LM,C);
++   oxo_i("cap",cap,nbEBands);
+ 
+    dynalloc_logp = 6;
+    total_bits<<=BITRES;
+@@ -2388,6 +2408,7 @@
+       offsets[i] = boost;
+    }
+ 
++   oxo_i("offsets_final",offsets,nbEBands);
+    if (C==2)
+    {
+       static const opus_val16 intensity_thresholds[21]=
+@@ -2419,6 +2440,7 @@
+       }
+       ec_enc_icdf(enc, alloc_trim, trim_icdf, 7);
+       tell = ec_tell_frac(enc);
++      OXO_I1("alloc_trim",alloc_trim);OXO_I1("tell_after_trim",tell);
+    }
+ 
+    /* In VBR mode the frame size must not be reduced so much that it would
+@@ -2473,6 +2495,7 @@
+         if (tf_estimate > QCONST16(.7f,14))
+            target = IMAX(target, 50<<BITRES);
+      }
++     OXO_I1("vbr_target_pre",target);OXO_I1("vbr_base",base_target);OXO_I1("vbr_tell",tell);OXO_I1("vbr_minallowed",min_allowed);
+      /* The current offset is removed from the target and the space used
+         so far is added*/
+      target=target+tell;
+@@ -2631,6 +2654,7 @@
+    else
+       st->lastCodedBands = codedBands;
+ 
++   oxo_i("pulses",pulses,nbEBands);oxo_i("fine_quant",fine_quant,nbEBands);oxo_i("fine_priority",fine_priority,nbEBands);OXO_I1("balance",balance);OXO_I1("codedBands",codedBands);OXO_I1("bits",bits);
+    quant_fine_energy(mode, start, end, oldBandE, error, NULL, fine_quant, enc, C);
+    OPUS_CLEAR(energyError, nbEBands*CC);
+ #ifdef ENABLE_QEXT
+diff -ruN a/src/analysis.c b/src/analysis.c
+--- a/src/analysis.c
++++ b/src/analysis.c
+@@ -43,6 +43,8 @@
+ #include "quant_bands.h"
+ #include "analysis.h"
+ #include "mlp.h"
++#include <stdlib.h>
++#include <string.h>
+ #include "stack_alloc.h"
+ #include "float_cast.h"
+ 
+@@ -977,6 +979,17 @@
+    }
+ 
+    tonality_get_info(analysis, analysis_info, frame_size);
++   if (getenv("OPUS_DBG")) {
++      const AnalysisInfo *i_=analysis_info; int k_;
++      printf("an_valid: %d\n", i_->valid);
++      if (i_->valid) {
++#define OXO_H(t,x) do{float v_=(float)(x);unsigned u_;memcpy(&u_,&v_,4);printf(t ": %08x\n",u_);}while(0)
++         OXO_H("an_tonality",i_->tonality);OXO_H("an_slope",i_->tonality_slope);OXO_H("an_noisiness",i_->noisiness);
++         OXO_H("an_activity",i_->activity);OXO_H("an_mprob",i_->music_prob);OXO_H("an_mpmin",i_->music_prob_min);
++         OXO_H("an_mpmax",i_->music_prob_max);printf("an_bw: %d\n",i_->bandwidth);OXO_H("an_actp",i_->activity_probability);
++         OXO_H("an_mpr",i_->max_pitch_ratio);printf("an_leak:");for(k_=0;k_<LEAK_BANDS;k_++)printf(" %d",i_->leak_boost[k_]);printf("\n");
++      }
++   }
+ }
+ 
+ #endif /* DISABLE_FLOAT_API */
