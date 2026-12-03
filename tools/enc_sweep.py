@@ -10,7 +10,9 @@ Use through tools/enc_sweep.sh (it builds first). Modes:
                    plus the 12 min speech drift files whole
   api              API edge cases (synthetic inputs): bitrate auto/max/clamped, tiny
                    and huge output buffers (max=), lsb_depth 8..24; all rate modes
-  one IN CH BR CX MS [cbr|vbr|cvbr] [max=N] [lsb=N]    a single config with diagnostics
+  bw               forced bandwidth (bw=nb|wb|swb, CELT end band 13/17/19): 4
+                   inputs x mono/stereo x c0/c5/c10 x 2.5-20 ms x 6 bitrates x 3 modes
+  one IN CH BR CX MS [cbr|vbr|cvbr] [max=N] [lsb=N] [bw=..] [app=..]    a single config with diagnostics
   robust [--long]  no-reference checks on the bad_* inputs (and an 11 h stream
                    with --long): no panic, packet sizes in bounds, CBR sizes
                    constant, every packet decodes; also reports whether libopus
@@ -185,6 +187,14 @@ def build_matrix(kind, secs):
                     for lsb in (8, 12, 16, 20, 24):
                         cfgs.append(Cfg(inp, ch, 64000, cx, ms, mode, [f"lsb={lsb}"]))
         return cfgs
+    if kind == "bw":
+        names = ["sqam_27_castanets", "sqam_69_abba", "burst", "sweep"]
+        for ch in (1, 2):
+            for inp in music_inputs(names, ch, secs):
+                for cx, ms, br, mode, bw in itertools.product((0, 5, 10), ("2.5", "5", "10", "20"),
+                                                           (12000, 24000, 48000, 64000, 128000, 256000), MODES, ("nb", "wb", "swb")):
+                    cfgs.append(Cfg(inp, ch, br, cx, ms, mode, [f"bw={bw}"]))
+        return cfgs
     if kind == "quick":
         names = ["sqam_27_castanets", "sqam_69_abba", "burst", "sweep"]
         for ch in (1, 2):
@@ -330,12 +340,12 @@ def main():
         rest = a[6:]
         mode = next((x for x in rest if x in MODES), "cbr")
         cfgs = [Cfg(os.path.abspath(inp), ch, br, cx, ms, mode, [x for x in rest if "=" in x])]
-    elif kind in ("quick", "full", "api"):
+    elif kind in ("quick", "full", "api", "bw"):
         # quick works with synthetic inputs alone (CI); full needs the real corpus
-        need = "syn" if kind in ("quick", "api") else "f32"
+        need = "syn" if kind in ("quick", "api", "bw") else "f32"
         if not os.path.isdir(os.path.join(CORPUS, need)):
             die("no corpus: run tools/fetch_corpus.sh" + (" or tools/gen_signals.py" if kind == "quick" else ""))
-        cfgs = build_matrix(kind, secs if secs is not None else (10 if kind == "quick" else 3 if kind == "api" else 20))
+        cfgs = build_matrix(kind, secs if secs is not None else (10 if kind == "quick" else 3 if kind in ("api", "bw") else 20))
     else:
         die(__doc__)
     if sample and sample < len(cfgs):

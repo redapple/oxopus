@@ -1,4 +1,4 @@
-//! `encpkts in.f32 out.pkts channels bitrate complexity frame_ms [vbr|cvbr] [max=BYTES] [lsb=BITS]`
+//! `encpkts in.f32 out.pkts channels bitrate complexity frame_ms [vbr|cvbr] [max=BYTES] [lsb=BITS] [bw=nb|wb|swb|fb]`
 //!
 //! Same command line and output as `tools/enc_ref.c` (libopus), so the two
 //! `.pkts` files can be compared with `cmp`. Input is 48 kHz interleaved f32le;
@@ -6,7 +6,7 @@
 //! dropped, like enc_ref. Default is CBR; any 7th argument other than `cvbr`
 //! selects VBR. `bitrate` may also be `auto` or `max`; `max=` is the output buffer
 //! size (default 4000, like enc_ref), `lsb=` the input bit depth (default 24).
-use oxopus::encoder::{Bitrate, EncoderConfig, OpusEncoder, RateMode};
+use oxopus::encoder::{Bandwidth, Bitrate, EncoderConfig, OpusEncoder, RateMode};
 use std::io::Write;
 
 fn main() {
@@ -35,6 +35,7 @@ fn main() {
     let pcm: Vec<f32> = raw.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
     let mut rate_mode = RateMode::Cbr;
     let (mut max_bytes, mut lsb) = (4000usize, 24i32);
+    let mut bw = None;
     for x in &a[7..] {
         match x.as_str() {
             "cvbr" => rate_mode = RateMode::Cvbr,
@@ -42,6 +43,14 @@ fn main() {
             _ => match x.split_once('=') {
                 Some(("max", v)) => max_bytes = v.parse().expect("max="),
                 Some(("lsb", v)) => lsb = v.parse().expect("lsb="),
+                Some(("bw", v)) => {
+                    bw = Some(match v {
+                        "nb" => Bandwidth::Narrowband,
+                        "wb" => Bandwidth::Wideband,
+                        "swb" => Bandwidth::SuperWideband,
+                        _ => Bandwidth::Fullband,
+                    })
+                }
                 // like enc_ref: any other 7th argument selects VBR
                 _ => rate_mode = RateMode::Vbr,
             },
@@ -52,6 +61,9 @@ fn main() {
         eprintln!("{e}");
         std::process::exit(2)
     });
+    if let Some(b) = bw {
+        enc.set_bandwidth(b);
+    }
     let mut buf = vec![0u8; max_bytes];
     let mut out = std::io::BufWriter::new(std::fs::File::create(&a[2]).expect("out"));
     let n = pcm.len() / ch;

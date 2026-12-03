@@ -554,7 +554,7 @@ impl Frontend {
     }
 
     /// Frequency-domain stage for `lm` and short/long blocks.
-    pub fn transform(&self, inb: &[Vec<f32>], lm: usize, short: bool) -> Analysis {
+    pub fn transform(&self, inb: &[Vec<f32>], lm: usize, short: bool, end: usize) -> Analysis {
         let ch = self.ch;
         let n = inb[0].len() - OVERLAP;
         let m = 1usize << lm;
@@ -571,9 +571,9 @@ impl Frontend {
             } else {
                 mdct_forward(&inb[c], f, 3 - lm, 1);
             }
-            compute_band_energies(f, &mut band_e[c * NB_EBANDS..], NB_EBANDS, lm);
-            amp2_log2(NB_EBANDS, NB_EBANDS, &band_e[c * NB_EBANDS..], &mut band_log_e[c * NB_EBANDS..]);
-            normalise_bands(f, &mut x[c * n..(c + 1) * n], &band_e[c * NB_EBANDS..], NB_EBANDS, lm);
+            compute_band_energies(f, &mut band_e[c * NB_EBANDS..], end, lm);
+            amp2_log2(end, end, &band_e[c * NB_EBANDS..], &mut band_log_e[c * NB_EBANDS..]);
+            normalise_bands(f, &mut x[c * n..(c + 1) * n], &band_e[c * NB_EBANDS..], end, lm);
         }
         let _ = WINDOW.len();
         Analysis { freq, band_e, band_log_e, x }
@@ -645,10 +645,10 @@ pub fn dynalloc_analysis(
     vbr: Option<bool>,
     lsb_depth: i32,
     leak_boost: Option<&[u8; 19]>,
+    end: usize,
 ) -> Dynalloc {
     use crate::modes::LOGN;
     const NB: usize = NB_EBANDS;
-    let end = NB;
     let mut d = Dynalloc {
         offsets: [0; NB_EBANDS],
         importance: [0; NB_EBANDS],
@@ -696,7 +696,7 @@ pub fn dynalloc_analysis(
         let mut last = 0usize;
         for c in 0..ch {
             let mut b3v = [0.0f32; NB];
-            b3v.copy_from_slice(&band_log_e2[c * NB..c * NB + end]);
+            b3v[..end].copy_from_slice(&band_log_e2[c * NB..c * NB + end]);
             if lm == 0 {
                 for i in 0..8 {
                     b3v[i] = maxg(band_log_e2[c * NB + i], old_band_e[c * NB + i]);
@@ -1132,6 +1132,42 @@ impl std::fmt::Display for EncodeError {
 
 impl std::error::Error for EncodeError {}
 
+/// Coded audio bandwidth (`OPUS_BANDWIDTH_*`). `Auto` lets the encoder pick it
+/// (fullband while the automatic decision is not ported, see docs/PLAN.md
+/// Phase 6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bandwidth {
+    Auto,
+    /// 4 kHz (CELT end band 13).
+    Narrowband,
+    /// 8 kHz (end band 17); also what libopus uses for mediumband in CELT.
+    Wideband,
+    /// 12 kHz (end band 19).
+    SuperWideband,
+    /// 20 kHz (end band 21).
+    Fullband,
+}
+
+impl Bandwidth {
+    /// CELT end band and the bandwidth field of the TOC byte (0..=3).
+    fn end_band(self) -> usize {
+        match self {
+            Bandwidth::Narrowband => 13,
+            Bandwidth::Wideband => 17,
+            Bandwidth::SuperWideband => 19,
+            Bandwidth::Auto | Bandwidth::Fullband => 21,
+        }
+    }
+    fn toc_bits(self) -> u8 {
+        match self {
+            Bandwidth::Narrowband => 0,
+            Bandwidth::Wideband => 1,
+            Bandwidth::SuperWideband => 2,
+            Bandwidth::Auto | Bandwidth::Fullband => 3,
+        }
+    }
+}
+
 /// Encoder settings; `Default` matches a fresh libopus encoder (stereo, auto
 /// bitrate, complexity 9, constrained VBR, 24-bit input).
 #[derive(Clone, Copy, Debug)]
@@ -1196,6 +1232,9 @@ pub struct OpusEncoder {
     complexity: i32,
     bitrate: Bitrate,
     lsb_depth: i32,
+    bandwidth: Bandwidth,
+    /// `st->bandwidth` after the last full frame (never `Auto`).
+    last_bw: Bandwidth,
     /// `st->mode == MODE_CELT_ONLY`: false until the first full frame (libopus
     /// starts in MODE_HYBRID), which only matters for the TOC of the
     /// "too little space" frames.
@@ -1243,6 +1282,19 @@ impl OpusEncoder {
         };
     }
 
+    /// Forces the coded bandwidth (`OPUS_SET_BANDWIDTH`); `Auto` for now means fullband.
+    pub fn set_bandwidth(&mut self, bandwidth: Bandwidth) {
+        self.bandwidth = bandwidth;
+    }
+
+    /// The bandwidth coded in this frame: the forced one, else fullband.
+    fn bandwidth_now(&self) -> Bandwidth {
+        match self.bandwidth {
+            Bandwidth::Auto => Bandwidth::Fullband,
+            b => b,
+        }
+    }
+
     pub fn set_lsb_depth(&mut self, depth: i32) -> Result<(), EncodeError> {
         if !(8..=24).contains(&depth) {
             return Err(EncodeError::InvalidLsbDepth);
@@ -1259,12 +1311,13 @@ impl OpusEncoder {
 
     /// Clears the coding state (like `OPUS_RESET_STATE`), keeping the settings.
     pub fn reset(&mut self) {
-        let (bitrate, complexity, vbr, lsb, trace) = (self.bitrate, self.complexity, self.vbr, self.lsb_depth, self.dbg.on);
+        let (bitrate, complexity, vbr, lsb, trace, bw) = (self.bitrate, self.complexity, self.vbr, self.lsb_depth, self.dbg.on, self.bandwidth);
         *self = Self::build(self.ch);
         self.bitrate = bitrate;
         self.complexity = complexity;
         self.vbr = vbr;
         self.lsb_depth = lsb;
+        self.bandwidth = bw;
         self.dbg.on = trace;
     }
 
@@ -1318,7 +1371,14 @@ impl OpusEncoder {
             // full frame), fullband, `frame_rate > 100` forces CELT.
             let period = (400 / frame_rate).trailing_zeros() as u8; // 20 ms: 3, 2.5 ms: 0
             let celt = this.mode_celt || frame_rate > 100;
-            let toc = if celt { 0x80 | (3 << 5) | (period << 3) } else { 0x60 | (1 << 4) | ((period - 2) << 3) };
+            // TOC-only packets carry the bandwidth of the previous frame
+            // (`st->bandwidth`, fullband initially); hybrid is at least SWB.
+            let bw = this.last_bw;
+            let toc = if celt {
+                0x80 | (bw.toc_bits() << 5) | (period << 3)
+            } else {
+                0x60 | ((bw.toc_bits() > 2) as u8) << 4 | ((period - 2) << 3)
+            };
             toc | ((ch == 2) as u8) << 2
         };
         if max_data < 3 || bitrate < 3 * frame_rate * 8 {
@@ -1382,6 +1442,7 @@ impl OpusEncoder {
         };
         self.mode_celt = true;
         self.final_range = self.rng;
+        self.last_bw = self.bandwidth_now();
         let toc = toc_mode(self);
         let len = payload.len() + 1;
         out[0] = toc;
@@ -1442,6 +1503,8 @@ impl OpusEncoder {
             complexity: 9,
             bitrate: Bitrate::Auto,
             lsb_depth: 24,
+            bandwidth: Bandwidth::Auto,
+            last_bw: Bandwidth::Fullband,
             mode_celt: false,
             final_range: 0,
             dbg: Dbg { on: false },
@@ -1458,7 +1521,7 @@ impl OpusEncoder {
         let lm: usize = match n { 120 => 0, 240 => 1, 480 => 2, 960 => 3, _ => panic!("bad frame size") };
         #[allow(non_snake_case)]
         let LM = lm;
-        let end = NB_EBANDS;
+        let end = self.bandwidth_now().end_band();
         let start = 0usize;
         // Byte budget. VBR starts from the cap the Opus layer hands to CELT
         // (`nbytes`, at most 1275) and is cut down by the CVBR bound, by
@@ -1550,7 +1613,7 @@ impl OpusEncoder {
             is_transient = false;
             transient_got_disabled = true;
         }
-        let an = self.fe.transform(&prep.inb, LM, is_transient);
+        let an = self.fe.transform(&prep.inb, LM, is_transient, end);
         dbg.f("freq", &an.freq);
         dbg.f("bandE", &an.band_e[..ch * NB_EBANDS]);
         dbg.f("bandLogE", &an.band_log_e[..ch * NB_EBANDS]);
@@ -1561,7 +1624,7 @@ impl OpusEncoder {
         // Complexity >= 8: on transient frames the dynalloc analysis compares
         // against the energies of a second, long-block MDCT (`secondMdct`).
         if is_transient && self.complexity >= 8 {
-            let long = self.fe.transform(&prep.inb, LM, false);
+            let long = self.fe.transform(&prep.inb, LM, false, end);
             band_log_e2 = long.band_log_e;
             for c in 0..ch {
                 for i in 0..end {
@@ -1590,7 +1653,7 @@ impl OpusEncoder {
         if LM > 0 && enc.tell() + 3 <= total_bits && !is_transient && self.complexity >= 5
             && patch_transient_decision(&band_log_e, &self.old_band_e, start, end, ch) {
                 is_transient = true;
-                an = self.fe.transform(&prep.inb, LM, true);
+                an = self.fe.transform(&prep.inb, LM, true, end);
                 band_log_e = an.band_log_e;
                 for c in 0..ch {
                     for i in 0..end {
@@ -1615,6 +1678,7 @@ impl OpusEncoder {
             if vbr_rate > 0 { self.vbr } else { None },
             self.lsb_depth,
             an_info.valid.then_some(&an_info.leak_boost),
+            end,
         );
         dbg.i("offsets", &d.offsets);
         dbg.i("importance", &d.importance);
@@ -1991,6 +2055,14 @@ impl OpusEncoder {
         } else {
             for i in 0..2 * NB_EBANDS {
                 self.old_log_e[i] = ming(self.old_log_e[i], self.old_band_e[i]);
+            }
+        }
+        // In case `end` changes between frames: bands above it restart from silence.
+        for c in 0..ch {
+            for i in end..NB_EBANDS {
+                self.old_band_e[c * NB_EBANDS + i] = 0.0;
+                self.old_log_e[c * NB_EBANDS + i] = -28.0;
+                self.old_log_e2[c * NB_EBANDS + i] = -28.0;
             }
         }
         if is_transient || transient_got_disabled {
