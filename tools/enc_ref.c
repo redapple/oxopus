@@ -2,7 +2,7 @@
  * (RESTRICTED_LOWDELAY), fixed configuration so that the packets are a pure
  * function of the input PCM.
  *
- *   enc_ref in.f32 out.pkts channels bitrate complexity frame_ms [vbr|cvbr] [max=BYTES] [lsb=BITS] [app=audio|voip|lowdelay] [force=celt] [bw=nb|wb|swb|fb]
+ *   enc_ref in.f32 out.pkts channels bitrate complexity frame_ms [vbr|cvbr] [max=BYTES] [lsb=BITS] [app=audio|voip|lowdelay] [force=celt] [bw=nb|wb|swb|fb] [fc=1|2]
  *
  * in.f32: 48 kHz interleaved f32le with `channels` channels.
  * out.pkts: u32le length + packet, like the decoder fixtures.
@@ -26,11 +26,12 @@ int main(int argc, char **argv) {
   int bitrate = !strcmp(argv[4], "auto") ? OPUS_AUTO : !strcmp(argv[4], "max") ? OPUS_BITRATE_MAX : atoi(argv[4]);
   int maxb = 4000, lsb = 24;
   double ms = atof(argv[6]);
-  int bw = OPUS_BANDWIDTH_FULLBAND, vbr = 0, cvbr = 0, app = OPUS_APPLICATION_RESTRICTED_LOWDELAY, force_celt = 0;
+  int fc = 2, bw = OPUS_BANDWIDTH_FULLBAND, vbr = 0, cvbr = 0, app = OPUS_APPLICATION_RESTRICTED_LOWDELAY, force_celt = 0;
   for (int i = 7; i < argc; i++) {
     if (!strncmp(argv[i], "max=", 4)) maxb = atoi(argv[i] + 4);
     else if (!strncmp(argv[i], "lsb=", 4)) lsb = atoi(argv[i] + 4);
     else if (!strncmp(argv[i], "app=", 4)) app = !strcmp(argv[i] + 4, "audio") ? OPUS_APPLICATION_AUDIO : !strcmp(argv[i] + 4, "voip") ? OPUS_APPLICATION_VOIP : OPUS_APPLICATION_RESTRICTED_LOWDELAY;
+    else if (!strncmp(argv[i], "fc=", 3)) fc = atoi(argv[i] + 3); /* forced channels of a stereo input (lowdelay) */
     else if (!strncmp(argv[i], "bw=", 3)) bw = !strcmp(argv[i] + 3, "nb") ? OPUS_BANDWIDTH_NARROWBAND : !strcmp(argv[i] + 3, "wb") ? OPUS_BANDWIDTH_WIDEBAND : !strcmp(argv[i] + 3, "swb") ? OPUS_BANDWIDTH_SUPERWIDEBAND : OPUS_BANDWIDTH_FULLBAND;
     else if (!strcmp(argv[i], "force=celt")) force_celt = 1; /* debugging: OPUS_SET_FORCE_MODE(MODE_CELT_ONLY) */
     else { vbr = 1; cvbr = !strcmp(argv[i], "cvbr"); }
@@ -60,7 +61,7 @@ int main(int argc, char **argv) {
   opus_encoder_ctl(e, OPUS_SET_DTX(0));
   opus_encoder_ctl(e, OPUS_SET_LSB_DEPTH(lsb));
   opus_encoder_ctl(e, OPUS_SET_PACKET_LOSS_PERC(0));
-  if (ch == 2 && app == OPUS_APPLICATION_RESTRICTED_LOWDELAY) opus_encoder_ctl(e, OPUS_SET_FORCE_CHANNELS(2));
+  if (ch == 2 && app == OPUS_APPLICATION_RESTRICTED_LOWDELAY) opus_encoder_ctl(e, OPUS_SET_FORCE_CHANNELS(fc));
   FILE *o = fopen(argv[2], "wb");
   unsigned char *buf = malloc(maxb > 0 ? maxb : 1);
   long frames = 0, non_celt = 0;

@@ -10,7 +10,8 @@ Use through tools/enc_sweep.sh (it builds first). Modes:
                    plus the 12 min speech drift files whole
   api              API edge cases (synthetic inputs): bitrate auto/max/clamped, tiny
                    and huge output buffers (max=), lsb_depth 8..24; all rate modes
-  bw               forced bandwidth (bw=nb|wb|swb, CELT end band 13/17/19): 4
+  bw               forced bandwidth (bw=nb|wb|swb, CELT end band 13/17/19) and stereo coded as
+                   mono (fc=1): 4
                    inputs x mono/stereo x c0/c5/c10 x 2.5-20 ms x 6 bitrates x 3 modes
   one IN CH BR CX MS [cbr|vbr|cvbr] [max=N] [lsb=N] [bw=..] [app=..]    a single config with diagnostics
   robust [--long]  no-reference checks on the bad_* inputs (and an 11 h stream
@@ -194,6 +195,10 @@ def build_matrix(kind, secs):
                 for cx, ms, br, mode, bw in itertools.product((0, 5, 10), ("2.5", "5", "10", "20"),
                                                            (12000, 24000, 48000, 64000, 128000, 256000), MODES, ("nb", "wb", "swb")):
                     cfgs.append(Cfg(inp, ch, br, cx, ms, mode, [f"bw={bw}"]))
+                if ch == 2:  # stereo input coded as mono (fc=1), with and without a forced bandwidth
+                    for cx, ms, br, mode, bw in itertools.product((0, 5, 10), ("2.5", "5", "10", "20"),
+                                                               (12000, 24000, 64000, 128000), MODES, ("fb", "wb", "swb")):
+                        cfgs.append(Cfg(inp, ch, br, cx, ms, mode, ["fc=1", f"bw={bw}"]))
         return cfgs
     if kind == "quick":
         names = ["sqam_27_castanets", "sqam_69_abba", "burst", "sweep"]

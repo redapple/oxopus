@@ -23,6 +23,9 @@ fn main() {
     let complexity = std::env::var("CX").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
     let cfg = EncoderConfig { channels: ch, bitrate: Bitrate::Bits(bitrate), complexity, rate_mode, lsb_depth: 24 };
     let mut enc = OpusEncoder::new(cfg).unwrap();
+    if let Some(fc) = std::env::var("FC").ok().and_then(|s| s.parse().ok()) {
+        enc.set_force_channels(Some(fc)).unwrap();
+    }
     enc.set_trace(std::env::var_os("OXOPUS_DBG").is_some());
     let mut buf = vec![0u8; 4000];
     for f in 0..frames {

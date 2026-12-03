@@ -1,4 +1,4 @@
-//! `encpkts in.f32 out.pkts channels bitrate complexity frame_ms [vbr|cvbr] [max=BYTES] [lsb=BITS] [bw=nb|wb|swb|fb]`
+//! `encpkts in.f32 out.pkts channels bitrate complexity frame_ms [vbr|cvbr] [max=BYTES] [lsb=BITS] [bw=nb|wb|swb|fb] [fc=1|2]`
 //!
 //! Same command line and output as `tools/enc_ref.c` (libopus), so the two
 //! `.pkts` files can be compared with `cmp`. Input is 48 kHz interleaved f32le;
@@ -36,6 +36,7 @@ fn main() {
     let mut rate_mode = RateMode::Cbr;
     let (mut max_bytes, mut lsb) = (4000usize, 24i32);
     let mut bw = None;
+    let mut fc = None;
     for x in &a[7..] {
         match x.as_str() {
             "cvbr" => rate_mode = RateMode::Cvbr,
@@ -43,6 +44,7 @@ fn main() {
             _ => match x.split_once('=') {
                 Some(("max", v)) => max_bytes = v.parse().expect("max="),
                 Some(("lsb", v)) => lsb = v.parse().expect("lsb="),
+                Some(("fc", v)) => fc = Some(v.parse::<usize>().expect("fc=")),
                 Some(("bw", v)) => {
                     bw = Some(match v {
                         "nb" => Bandwidth::Narrowband,
@@ -61,6 +63,12 @@ fn main() {
         eprintln!("{e}");
         std::process::exit(2)
     });
+    if fc.is_some() {
+        enc.set_force_channels(fc).unwrap_or_else(|e| {
+            eprintln!("{e}");
+            std::process::exit(2)
+        });
+    }
     if let Some(b) = bw {
         enc.set_bandwidth(b);
     }

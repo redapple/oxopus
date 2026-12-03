@@ -323,7 +323,7 @@ impl Frontend {
     }
 
     /// Time-domain stage. `pcm` is the dc-rejected interleaved frame.
-        pub fn prepare(&mut self, pcm: &[f32], complexity: i32, lsb_depth: i32, dbg: &Dbg) -> Prepared {
+        pub fn prepare(&mut self, pcm: &[f32], complexity: i32, lsb_depth: i32, stream_ch: usize, dbg: &Dbg) -> Prepared {
         let ch = self.ch;
         let n = pcm.len() / ch;
         // MAX/MIN as libopus writes them (`a > b ? a : b`): a NaN input propagates.
@@ -335,9 +335,11 @@ impl Frontend {
             }
             if mx > -mn { mx } else { -mn }
         };
-        let sample_max = maxabs(&pcm[..ch * (n - OVERLAP)]);
+        // libopus measures `C` (stream channels) * N samples of the interleaved input
+        let c = stream_ch;
+        let sample_max = maxabs(&pcm[..c * (n - OVERLAP)]);
         let sample_max = if self.overlap_max > sample_max { self.overlap_max } else { sample_max };
-        self.overlap_max = maxabs(&pcm[ch * (n - OVERLAP)..]);
+        self.overlap_max = maxabs(&pcm[c * (n - OVERLAP)..c * n]);
         let sample_max = if sample_max > self.overlap_max { sample_max } else { self.overlap_max };
         // `need_clip` of celt_encode_with_ec: in the float build the threshold is
         // compared against the unscaled input, so it only triggers for |x| > 65536.
@@ -554,7 +556,7 @@ impl Frontend {
     }
 
     /// Frequency-domain stage for `lm` and short/long blocks.
-    pub fn transform(&self, inb: &[Vec<f32>], lm: usize, short: bool, end: usize) -> Analysis {
+    pub fn transform(&self, inb: &[Vec<f32>], lm: usize, short: bool, end: usize, stream_ch: usize) -> Analysis {
         let ch = self.ch;
         let n = inb[0].len() - OVERLAP;
         let m = 1usize << lm;
@@ -571,6 +573,15 @@ impl Frontend {
             } else {
                 mdct_forward(&inb[c], f, 3 - lm, 1);
             }
+        }
+        if ch == 2 && stream_ch == 1 {
+            // compute_mdcts: the mono stream codes the average of both channels
+            for i in 0..n {
+                freq[i] = 0.5f32 * freq[i] + 0.5f32 * freq[n + i];
+            }
+        }
+        for c in 0..stream_ch {
+            let f = &freq[c * n..(c + 1) * n];
             compute_band_energies(f, &mut band_e[c * NB_EBANDS..], end, lm);
             amp2_log2(end, end, &band_e[c * NB_EBANDS..], &mut band_log_e[c * NB_EBANDS..]);
             normalise_bands(f, &mut x[c * n..(c + 1) * n], &band_e[c * NB_EBANDS..], end, lm);
@@ -1199,6 +1210,10 @@ fn bitrate_to_bits(bitrate: i32, frame: i32) -> i32 {
 /// (CELT-only, no look-ahead delay compensation, no FEC/DTX).
 pub struct OpusEncoder {
     ch: usize,
+    /// Channels coded in the stream (`st->stream_channels`): 1 or `ch`.
+    stream_ch: usize,
+    /// `OPUS_SET_FORCE_CHANNELS` (stereo input only; `None` = auto, which is stereo until the automatic decision is ported).
+    force_ch: Option<usize>,
     hp_mem: [f32; 2],
     fe: Frontend,
     old_band_e: [f32; 2 * NB_EBANDS],
@@ -1282,6 +1297,17 @@ impl OpusEncoder {
         };
     }
 
+    /// Forces the number of coded channels of a stereo input (`OPUS_SET_FORCE_CHANNELS`):
+    /// `Some(1)` codes the downmix as mono.
+    pub fn set_force_channels(&mut self, channels: Option<usize>) -> Result<(), EncodeError> {
+        match channels {
+            Some(c) if c < 1 || c > self.ch => return Err(EncodeError::InvalidChannels),
+            _ => {}
+        }
+        self.force_ch = channels;
+        Ok(())
+    }
+
     /// Forces the coded bandwidth (`OPUS_SET_BANDWIDTH`); `Auto` for now means fullband.
     pub fn set_bandwidth(&mut self, bandwidth: Bandwidth) {
         self.bandwidth = bandwidth;
@@ -1311,13 +1337,14 @@ impl OpusEncoder {
 
     /// Clears the coding state (like `OPUS_RESET_STATE`), keeping the settings.
     pub fn reset(&mut self) {
-        let (bitrate, complexity, vbr, lsb, trace, bw) = (self.bitrate, self.complexity, self.vbr, self.lsb_depth, self.dbg.on, self.bandwidth);
+        let (bitrate, complexity, vbr, lsb, trace, bw, fc) = (self.bitrate, self.complexity, self.vbr, self.lsb_depth, self.dbg.on, self.bandwidth, self.force_ch);
         *self = Self::build(self.ch);
         self.bitrate = bitrate;
         self.complexity = complexity;
         self.vbr = vbr;
         self.lsb_depth = lsb;
         self.bandwidth = bw;
+        self.force_ch = fc;
         self.dbg.on = trace;
     }
 
@@ -1379,7 +1406,7 @@ impl OpusEncoder {
             } else {
                 0x60 | ((bw.toc_bits() > 2) as u8) << 4 | ((period - 2) << 3)
             };
-            toc | ((ch == 2) as u8) << 2
+            toc | ((this.stream_ch == 2) as u8) << 2
         };
         if max_data < 3 || bitrate < 3 * frame_rate * 8 {
             // Too little space to code anything useful: a TOC-only packet,
@@ -1405,6 +1432,12 @@ impl OpusEncoder {
             }
             return Ok(n);
         }
+        // Stream channels of this frame (`st->stream_channels`), applied after the
+        // TOC-only early return above, which reports the previous frame's.
+        let sc = match self.force_ch {
+            Some(c) if ch == 2 => c,
+            _ => ch,
+        };
         // Opus layer: the tonality analysis runs on the raw input at complexity >= 7.
         self.cur_analysis = if self.complexity >= 7 {
             self.analysis.run(pcm, frame as usize, ch, self.lsb_depth)
@@ -1415,7 +1448,7 @@ impl OpusEncoder {
         // (compute_equiv_rate, CELT-only).
         let mut equiv = bitrate;
         if frame_rate > 50 {
-            equiv -= (40 * ch as i32 + 20) * (frame_rate - 50);
+            equiv -= (40 * sc as i32 + 20) * (frame_rate - 50);
         }
         if !vbr {
             equiv -= equiv / 12;
@@ -1434,6 +1467,7 @@ impl OpusEncoder {
         // opus_encode_frame_native: the CELT frame gets max_data_bytes - 1 bytes
         // (at most 1275), the TOC takes the first byte.
         let nb_compr = (max_data.min(1276) - 1) as usize;
+        self.stream_ch = sc;
         let payload = if vbr {
             // celt_encoder_ctl(OPUS_SET_BITRATE) caps the rate at 750000 per channel
             self.encode_core(pcm, nb_compr, width, Some(bitrate.min(750_000 * ch as i32)))
@@ -1474,6 +1508,8 @@ impl OpusEncoder {
     fn build(ch: usize) -> Self {
         OpusEncoder {
             ch,
+            stream_ch: ch,
+            force_ch: None,
             hp_mem: [0.0; 2],
             fe: Frontend::new(ch),
             old_band_e: [0.0; 2 * NB_EBANDS],
@@ -1515,9 +1551,12 @@ impl OpusEncoder {
     /// Frame encoder. CBR: `nbytes` payload bytes. VBR (`vbr_bitrate` set):
     /// `nbytes` is the cap; the size comes from `compute_vbr` and the reservoir.
     fn encode_core(&mut self, pcm: &[f32], nbytes: usize, width_q14: i32, vbr_bitrate: Option<i32>) -> Vec<u8> {
-        let ch = self.ch;
+        // `cc`: channels of the input (CELT `CC`), `ch`: channels coded in the
+        // stream (CELT `C`); they differ when a stereo input is coded as mono.
+        let cc = self.ch;
+        let ch = self.stream_ch;
         let an_info = self.cur_analysis;
-        let n = pcm.len() / ch;
+        let n = pcm.len() / cc;
         let lm: usize = match n { 120 => 0, 240 => 1, 480 => 2, 960 => 3, _ => panic!("bad frame size") };
         #[allow(non_snake_case)]
         let LM = lm;
@@ -1552,7 +1591,7 @@ impl OpusEncoder {
         let dbg = &self.dbg;
         dbg.one("frame", n as i32);
         let mut buf = vec![0.0f32; pcm.len()];
-        dc_reject(pcm, &mut buf, &mut self.hp_mem, ch);
+        dc_reject(pcm, &mut buf, &mut self.hp_mem, cc);
         // opus_encode_native (float API): filters out NaNs and ridiculous signals
         // by clearing the frame and the high-pass memory.
         {
@@ -1562,11 +1601,11 @@ impl OpusEncoder {
                 self.hp_mem = [0.0; 2];
             }
         }
-        if ch == 2 && (self.width_q14 < 16384 || width_q14 < 16384) {
+        if cc == 2 && (self.width_q14 < 16384 || width_q14 < 16384) {
             stereo_fade(&mut buf, self.width_q14 as f32 * (1.0f32 / 16384.0f32), width_q14 as f32 * (1.0f32 / 16384.0f32));
             self.width_q14 = width_q14;
         }
-        let mut prep = self.fe.prepare(&buf, self.complexity, self.lsb_depth, dbg);
+        let mut prep = self.fe.prepare(&buf, self.complexity, self.lsb_depth, ch, dbg);
         let silence = prep.silence;
         let mut tf_estimate = prep.tf_estimate;
         let mut enc = RangeEncoder::new(storage);
@@ -1613,7 +1652,7 @@ impl OpusEncoder {
             is_transient = false;
             transient_got_disabled = true;
         }
-        let an = self.fe.transform(&prep.inb, LM, is_transient, end);
+        let an = self.fe.transform(&prep.inb, LM, is_transient, end, ch);
         dbg.f("freq", &an.freq);
         dbg.f("bandE", &an.band_e[..ch * NB_EBANDS]);
         dbg.f("bandLogE", &an.band_log_e[..ch * NB_EBANDS]);
@@ -1624,7 +1663,7 @@ impl OpusEncoder {
         // Complexity >= 8: on transient frames the dynalloc analysis compares
         // against the energies of a second, long-block MDCT (`secondMdct`).
         if is_transient && self.complexity >= 8 {
-            let long = self.fe.transform(&prep.inb, LM, false, end);
+            let long = self.fe.transform(&prep.inb, LM, false, end, ch);
             band_log_e2 = long.band_log_e;
             for c in 0..ch {
                 for i in 0..end {
@@ -1653,7 +1692,7 @@ impl OpusEncoder {
         if LM > 0 && enc.tell() + 3 <= total_bits && !is_transient && self.complexity >= 5
             && patch_transient_decision(&band_log_e, &self.old_band_e, start, end, ch) {
                 is_transient = true;
-                an = self.fe.transform(&prep.inb, LM, true, end);
+                an = self.fe.transform(&prep.inb, LM, true, end, ch);
                 band_log_e = an.band_log_e;
                 for c in 0..ch {
                     for i in 0..end {
@@ -1687,6 +1726,8 @@ impl OpusEncoder {
         dbg.one("tot_boost", d.tot_boost);
         let mut tf_res = [0i32; NB_EBANDS];
         let mut tf_select = 0;
+        // CC==2 && C==1: the downmix lives in channel 0
+        let tf_chan = if cc == 2 && ch == 1 { 0 } else { prep.tf_chan };
         let enable_tf = effective_bytes >= 15 * ch as i32 && self.complexity >= 2 && prep.toneishness < 0.98f32;
         if enable_tf {
             let lambda = 80.max(20480 / effective_bytes + 2);
@@ -1695,7 +1736,7 @@ impl OpusEncoder {
                 is_transient,
                 &mut tf_res,
                 lambda,
-                &an.x[prep.tf_chan * n..(prep.tf_chan + 1) * n],
+                &an.x[tf_chan * n..(tf_chan + 1) * n],
                 LM,
                 tf_estimate,
                 &d.importance,
@@ -2057,8 +2098,11 @@ impl OpusEncoder {
                 self.old_log_e[i] = ming(self.old_log_e[i], self.old_band_e[i]);
             }
         }
+        if cc == 2 && ch == 1 {
+            self.old_band_e.copy_within(0..NB_EBANDS, NB_EBANDS);
+        }
         // In case `end` changes between frames: bands above it restart from silence.
-        for c in 0..ch {
+        for c in 0..cc {
             for i in end..NB_EBANDS {
                 self.old_band_e[c * NB_EBANDS + i] = 0.0;
                 self.old_log_e[c * NB_EBANDS + i] = -28.0;
