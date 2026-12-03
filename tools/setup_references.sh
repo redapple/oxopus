@@ -4,6 +4,15 @@
 #
 #   libopus   plain C float build (-DOPUS_DISABLE_INTRINSICS=ON): the bit-exact reference
 #   opus-rs, oxideav-opus: other pure-Rust decoders (tools/cmp)
+#   opusenc, opusdec: opus-tools 0.2 + libopusenc 0.2.1 + opusfile 0.12 + libogg
+#                     1.3.5 (release tarballs, sha256 pinned below), linked
+#                     statically against the SAME plain-C libopus, so that
+#                     `opusenc` output is the byte-for-byte reference.
+#   enc_ref, enc_bench: encoder harnesses over the plain-C libopus
+#
+# Pinned versions: libopus v1.6.1 (22244de5a79b), opus-tools 0.2,
+# libopusenc 0.2.1, opusfile 0.12, libogg 1.3.5. Re-running is cheap: every
+# step is skipped when its stamp file matches.
 #
 # Needs git, cmake, a C compiler and cargo. FFmpeg's decoder is benchmarked
 # too if libavcodec/libavutil dev headers are found by pkg-config.
@@ -23,16 +32,69 @@ clone opus          https://github.com/xiph/opus.git              v1.6.1
 clone opus-rs       https://github.com/restsend/opus-rs.git       91f7e8651f6a758b8a2e892b8641b6b2f53a220c
 clone oxideav-opus  https://github.com/OxideAV/oxideav-opus.git   21b95834607862c92a65854b25d72ca5e5ae0f96
 
-# libopus, plain C float build
-cmake -S "$REF/opus" -B "$REF/build-opus-c" -DCMAKE_BUILD_TYPE=Release \
-  -DOPUS_DISABLE_INTRINSICS=ON -DOPUS_FLOAT_APPROX=OFF -DBUILD_SHARED_LIBS=OFF \
-  -DOPUS_BUILD_PROGRAMS=OFF -DOPUS_BUILD_TESTING=OFF >/dev/null
-cmake --build "$REF/build-opus-c" --target opus -j"$(nproc)" >/dev/null
+# libopus, plain C float build (also installed to $PFX for the xiph tools)
+PFX="$REF/install"
+OPUS_REV="$(git -C "$REF/opus" rev-parse HEAD)"
+# a moved/renamed checkout leaves a CMake cache pointing at the old path
+if [ -f "$REF/build-opus-c/CMakeCache.txt" ] && ! grep -q "^CMAKE_HOME_DIRECTORY:INTERNAL=$REF/opus\$" "$REF/build-opus-c/CMakeCache.txt"; then
+  rm -rf "$REF/build-opus-c"
+fi
+if [ "$(cat "$REF/build-opus-c/.stamp" 2>/dev/null)" != "$OPUS_REV" ]; then
+  cmake -S "$REF/opus" -B "$REF/build-opus-c" -DCMAKE_BUILD_TYPE=Release \
+    -DOPUS_DISABLE_INTRINSICS=ON -DOPUS_FLOAT_APPROX=OFF -DBUILD_SHARED_LIBS=OFF \
+    -DOPUS_BUILD_PROGRAMS=OFF -DOPUS_BUILD_TESTING=OFF -DCMAKE_INSTALL_PREFIX="$PFX" >/dev/null
+  cmake --build "$REF/build-opus-c" --target opus -j"$(nproc)" >/dev/null
+  cmake --install "$REF/build-opus-c" >/dev/null
+  echo "$OPUS_REV" > "$REF/build-opus-c/.stamp"
+fi
 LIBOPUS="$REF/build-opus-c/libopus.a"
+
+# xiph release tarballs: name url sha256, built static into $PFX
+tarball() {
+  local name="$1" url="$2" sum="$3" f="$REF/dl/$(basename "$2")"
+  mkdir -p "$REF/dl"
+  [ -f "$f" ] || curl -fsSL "$url" -o "$f"
+  echo "$sum  $f" | sha256sum -c --quiet - || { echo "checksum mismatch: $f" >&2; exit 1; }
+  [ -d "$REF/src-$name" ] || { mkdir -p "$REF/src-$name"; tar -xf "$f" -C "$REF/src-$name" --strip-components=1; }
+}
+build_autotools() { # name url sha256 [configure args...]
+  local name="$1" url="$2" sum="$3"; shift 3
+  [ -f "$REF/src-$name/.built" ] && return 0
+  tarball "$name" "$url" "$sum"
+  ( cd "$REF/src-$name" && PKG_CONFIG_PATH="$PFX/lib/pkgconfig:$PFX/lib64/pkgconfig" \
+      CPPFLAGS="-D__opus_check_int=opus_check_int -D__opus_check_int_ptr=opus_check_int_ptr -D__opus_check_uint_ptr=opus_check_uint_ptr -D__opus_check_uint8_ptr=opus_check_uint8_ptr -D__opus_check_val16_ptr=opus_check_val16_ptr -D__opus_check_void_ptr=opus_check_void_ptr" LIBS=-lm ./configure -q --prefix="$PFX" --disable-shared --enable-static "$@" >/dev/null &&
+    make -s clean >/dev/null; make -s -j"$(nproc)" >/dev/null && make -s install >/dev/null && touch .built )
+  echo "built $name"
+}
+X=https://downloads.xiph.org/releases
+build_autotools libogg     $X/ogg/libogg-1.3.5.tar.gz         0eb4b4b9420a0f51db142ba3f9c64b333f826532dc0f48c6410ae51f4799b664
+build_autotools opusfile   $X/opus/opusfile-0.12.tar.gz       118d8601c12dd6a44f52423e68ca9083cc9f2bfe72da7a8c1acb22a80ae3550b --disable-http --disable-doc
+build_autotools libopusenc $X/opus/libopusenc-0.2.1.tar.gz    8298db61a8d3d63e41c1a80705baa8ce9ff3f50452ea7ec1c19a564fe106cbb9 --disable-doc
+build_autotools opus-tools $X/opus/opus-tools-0.2.tar.gz      b4e56cb00d3e509acfba9a9b627ffd8273b876b4e2408642259f6da28fa0ff86 --without-flac
+cp "$PFX/bin/opusenc" "$PFX/bin/opusdec" "$BIN/"
 CFLAGS=(-O2 -I"$REF/opus/include")
+
+# Instrumented libopus (same plain-C flags): tools/libopus-trace.patch makes the
+# CELT encoder and analysis print intermediate values when OPUS_DBG is set.
+# Compare with the Rust side (OXOPUS_DBG=1 encdbg/andump) using tools/trace_cmp.py.
+TSTAMP="$OPUS_REV $(sha256sum "$ROOT/tools/libopus-trace.patch" | cut -d' ' -f1)"
+if [ "$(cat "$REF/build-opus-trace/.stamp" 2>/dev/null)" != "$TSTAMP" ]; then
+  rm -rf "$REF/src-opus-trace" "$REF/build-opus-trace"
+  mkdir -p "$REF/src-opus-trace" && git -C "$REF/opus" archive HEAD | tar -x -C "$REF/src-opus-trace"
+  patch -s -p1 -d "$REF/src-opus-trace" < "$ROOT/tools/libopus-trace.patch"
+  cmake -S "$REF/src-opus-trace" -B "$REF/build-opus-trace" -DCMAKE_BUILD_TYPE=Release \
+    -DOPUS_DISABLE_INTRINSICS=ON -DOPUS_FLOAT_APPROX=OFF -DBUILD_SHARED_LIBS=OFF \
+    -DOPUS_BUILD_PROGRAMS=OFF -DOPUS_BUILD_TESTING=OFF >/dev/null
+  cmake --build "$REF/build-opus-trace" --target opus -j"$(nproc)" >/dev/null
+  echo "$TSTAMP" > "$REF/build-opus-trace/.stamp"
+fi
+LIBOPUS_TRACE="$REF/build-opus-trace/libopus.a"
 
 gcc "${CFLAGS[@]}" "$ROOT/tools/refdec.c"        "$LIBOPUS" -lm -o "$BIN/refdec"
 gcc "${CFLAGS[@]}" "$ROOT/tools/bench_libopus.c" "$LIBOPUS" -lm -o "$BIN/bench_libopus" 2>/dev/null
+gcc "${CFLAGS[@]}" "$ROOT/tools/enc_ref.c"       "$LIBOPUS" -lm -o "$BIN/enc_ref"
+gcc "${CFLAGS[@]}" "$ROOT/tools/enc_ref.c"       "$LIBOPUS_TRACE" -lm -o "$BIN/enc_ref_trace"
+gcc "${CFLAGS[@]}" "$ROOT/tools/enc_bench.c"     "$LIBOPUS" -lm -o "$BIN/enc_bench"
 gcc -O2 "$ROOT/tools/snr.c" -lm -o "$BIN/snr"
 
 if pkg-config --exists libavcodec libavutil 2>/dev/null; then

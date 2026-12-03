@@ -1466,8 +1466,8 @@ impl CeltEncoder {
                     (PRED_COEF[LM] * PRED_COEF[LM]) * self.delayed_intra + new_distortion;
             }
         }
-        dbg.f("oldBandE", &self.old_band_e);
-        dbg.f("error", &error);
+        dbg.f("oldBandE", &self.old_band_e[..ch * NB_EBANDS]);
+        dbg.f("error", &error[..ch * NB_EBANDS]);
         // tf_encode
         {
             let mut budget = (enc.storage() * 8) as i32;
