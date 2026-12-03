@@ -3,6 +3,7 @@
 //! takes arbitrary bytes and panics only on a bug: a panic inside the library,
 //! or a broken invariant checked here.
 #![doc(hidden)]
+#![allow(unknown_lints, clippy::chunks_exact_to_as_chunks)] // keep MSRV low
 
 use crate::decoder::{DecodeError, OpusDecoder};
 use crate::encoder::{Application, Bandwidth, Bitrate, EncodeError, EncoderConfig, OpusEncoder, RateMode};
