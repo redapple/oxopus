@@ -8,7 +8,9 @@ Use through tools/enc_sweep.sh (it builds first). Modes:
   full             release gate: every corpus item (first 20 s) x c0-c10 x
                    2.5/5/10/20 ms x 10 bitrates x 3 rate modes x mono/stereo,
                    plus the 12 min speech drift files whole
-  one IN CH BR CX MS [cbr|vbr|cvbr]    a single config with diagnostics
+  api              API edge cases (synthetic inputs): bitrate auto/max/clamped, tiny
+                   and huge output buffers (max=), lsb_depth 8..24; all rate modes
+  one IN CH BR CX MS [cbr|vbr|cvbr] [max=N] [lsb=N]    a single config with diagnostics
   robust [--long]  no-reference checks on the bad_* inputs (and an 11 h stream
                    with --long): no panic, packet sizes in bounds, CBR sizes
                    constant, every packet decodes; also reports whether libopus
@@ -82,15 +84,17 @@ def truncated(path, ch, secs):
 
 
 class Cfg:
-    def __init__(self, inp, ch, br, cx, ms, mode):
+    def __init__(self, inp, ch, br, cx, ms, mode, extra=()):
         self.inp, self.ch, self.br, self.cx, self.ms, self.mode = inp, ch, br, cx, ms, mode
+        self.extra = list(extra)  # "max=BYTES", "lsb=BITS"
 
     def args(self):
         a = [str(self.ch), str(self.br), str(self.cx), str(self.ms)]
-        return a + ([] if self.mode == "cbr" else [self.mode])
+        return a + ([] if self.mode == "cbr" else [self.mode]) + self.extra
 
     def name(self):
-        return f"{os.path.basename(self.inp)[:-4]}_ch{self.ch}_c{self.cx}_{self.ms}ms_{self.br}_{self.mode}"
+        x = "".join("_" + e.replace("=", "") for e in self.extra)
+        return f"{os.path.basename(self.inp)[:-4]}_ch{self.ch}_c{self.cx}_{self.ms}ms_{self.br}_{self.mode}{x}"
 
     def fs(self):
         return int(48000 * float(self.ms) / 1000.0 + 0.5)
@@ -168,6 +172,19 @@ def music_inputs(names, ch, secs):
 
 def build_matrix(kind, secs):
     cfgs = []
+    if kind == "api":
+        names = ["burst", "sweep", "white", "pink"]
+        for ch in (1, 2):
+            for inp in music_inputs(names, ch, secs):
+                for cx, ms, mode in itertools.product((0, 5, 10), ("2.5", "5", "10", "20"), MODES):
+                    for br in ("auto", "max", 1, 400, 500, 6000, 9000, 12000, 300000, 600000):
+                        cfgs.append(Cfg(inp, ch, br, cx, ms, mode))
+                    for mx in (1, 2, 3, 4, 5, 8, 20, 60, 130, 400, 1275, 1276, 1277, 3000, 7650, 9999):
+                        for br in (64000, "max"):
+                            cfgs.append(Cfg(inp, ch, br, cx, ms, mode, [f"max={mx}"]))
+                    for lsb in (8, 12, 16, 20, 24):
+                        cfgs.append(Cfg(inp, ch, 64000, cx, ms, mode, [f"lsb={lsb}"]))
+        return cfgs
     if kind == "quick":
         names = ["sqam_27_castanets", "sqam_69_abba", "burst", "sweep"]
         for ch in (1, 2):
@@ -309,14 +326,16 @@ def main():
     if kind == "robust":
         sys.exit(1 if robust(long_run, jobs) else 0)
     if kind == "one":
-        inp, ch, br, cx, ms = a[1], int(a[2]), int(a[3]), int(a[4]), a[5]
-        cfgs = [Cfg(os.path.abspath(inp), ch, br, cx, ms, a[6] if len(a) > 6 else "cbr")]
-    elif kind in ("quick", "full"):
+        inp, ch, br, cx, ms = a[1], int(a[2]), a[3], int(a[4]), a[5]
+        rest = a[6:]
+        mode = next((x for x in rest if x in MODES), "cbr")
+        cfgs = [Cfg(os.path.abspath(inp), ch, br, cx, ms, mode, [x for x in rest if "=" in x])]
+    elif kind in ("quick", "full", "api"):
         # quick works with synthetic inputs alone (CI); full needs the real corpus
-        need = "syn" if kind == "quick" else "f32"
+        need = "syn" if kind in ("quick", "api") else "f32"
         if not os.path.isdir(os.path.join(CORPUS, need)):
             die("no corpus: run tools/fetch_corpus.sh" + (" or tools/gen_signals.py" if kind == "quick" else ""))
-        cfgs = build_matrix(kind, secs if secs is not None else (10 if kind == "quick" else 20))
+        cfgs = build_matrix(kind, secs if secs is not None else (10 if kind == "quick" else 3 if kind == "api" else 20))
     else:
         die(__doc__)
     if sample and sample < len(cfgs):

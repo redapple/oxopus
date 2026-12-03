@@ -3,7 +3,7 @@
 //! libopus (`tools/enc_ref.c`, RESTRICTED_LOWDELAY, CBR). Expected `.pkts`
 //! come from libopus, never from this encoder.
 
-use oxopus::encoder::CeltEncoder;
+use oxopus::encoder::{Bitrate, EncodeError, EncoderConfig, OpusEncoder, RateMode};
 
 fn read_pkts(path: &str) -> Vec<Vec<u8>> {
     let d = std::fs::read(path).unwrap();
@@ -29,10 +29,12 @@ fn read_f32(path: &str) -> Vec<f32> {
 fn mono_c0_cbr_20ms_64k() {
     let pcm = read_f32("tests/data/enc_mono_40f.f32");
     let want = read_pkts("tests/data/enc_mono_c0_64k.pkts");
-    let mut enc = CeltEncoder::new();
+    let cfg = EncoderConfig { channels: 1, bitrate: Bitrate::Bits(64000), complexity: 0, rate_mode: RateMode::Cbr, lsb_depth: 24 };
+    let mut enc = OpusEncoder::new(cfg).unwrap();
+    let mut buf = [0u8; 4000];
     for (k, w) in want.iter().enumerate() {
-        let got = enc.encode_packet(&pcm[k * 960..(k + 1) * 960], 64000);
-        assert_eq!(&got, w, "packet {k}");
+        let n = enc.encode_float(&pcm[k * 960..(k + 1) * 960], &mut buf).unwrap();
+        assert_eq!(&buf[..n], &w[..], "packet {k}");
     }
 }
 
@@ -49,13 +51,18 @@ fn check_ch(input: &str, want: &str, ch: usize, frame: usize, bitrate: i32, comp
 fn check_rate(input: &str, want: &str, ch: usize, frame: usize, bitrate: i32, complexity: i32, vbr: Option<bool>) {
     let pcm = read_f32(input);
     let want = read_pkts(want);
-    let mut enc = CeltEncoder::with_channels(ch);
-    enc.complexity = complexity;
-    enc.vbr = vbr;
+    let rate_mode = match vbr {
+        None => RateMode::Cbr,
+        Some(false) => RateMode::Vbr,
+        Some(true) => RateMode::Cvbr,
+    };
+    let cfg = EncoderConfig { channels: ch, bitrate: Bitrate::Bits(bitrate), complexity, rate_mode, lsb_depth: 24 };
+    let mut enc = OpusEncoder::new(cfg).unwrap();
+    let mut buf = [0u8; 4000];
     assert!(!want.is_empty());
     for (k, w) in want.iter().enumerate() {
-        let got = enc.encode_packet(&pcm[k * frame * ch..(k + 1) * frame * ch], bitrate);
-        assert_eq!(&got, w, "packet {k}");
+        let n = enc.encode_float(&pcm[k * frame * ch..(k + 1) * frame * ch], &mut buf).unwrap();
+        assert_eq!(&buf[..n], &w[..], "packet {k}");
     }
 }
 
@@ -160,4 +167,96 @@ fn nan_inf_and_huge_input() {
     let i = "tests/data/enc_bad_inputs.f32";
     check_rate(i, "tests/data/enc_bad_c5_cvbr_20ms_64k.pkts", 1, 960, 64000, 5, Some(true));
     check(i, "tests/data/enc_bad_c0_cbr_10ms_32k.pkts", 480, 32000, 0);
+}
+
+/// Output buffer size, bitrate, LSB depth: the API edge cases of `encode_float`
+/// against libopus (`tools/enc_ref.c ... max=N lsb=N`).
+#[allow(clippy::too_many_arguments)]
+fn check_api(input: &str, want: &str, ch: usize, frame: usize, bitrate: Bitrate, complexity: i32, mode: RateMode, max: usize, lsb: i32) {
+    let pcm = read_f32(input);
+    let want = read_pkts(want);
+    let cfg = EncoderConfig { channels: ch, bitrate, complexity, rate_mode: mode, lsb_depth: lsb };
+    let mut enc = OpusEncoder::new(cfg).unwrap();
+    let mut buf = vec![0u8; max];
+    assert!(!want.is_empty());
+    for (k, w) in want.iter().enumerate() {
+        let n = enc.encode_float(&pcm[k * frame * ch..(k + 1) * frame * ch], &mut buf).unwrap();
+        assert_eq!(&buf[..n], &w[..], "packet {k}");
+    }
+}
+
+#[test]
+fn small_buffers_give_toc_only_and_padded_packets() {
+    let (m, s) = ("tests/data/enc_syn_1s.f32", "tests/data/enc_syn_st_1s.f32");
+    // max_data_bytes < 3: a 20 ms frame can't be coded, libopus emits a 3-byte padded CBR packet
+    check_api(m, "tests/data/enc_api_max3_20ms.pkts", 1, 960, Bitrate::Bits(64000), 5, RateMode::Cbr, 3, 24);
+    check_api(s, "tests/data/enc_api_st_max2_2.5ms_cbr.pkts", 2, 120, Bitrate::Bits(64000), 3, RateMode::Cbr, 2, 24);
+    // 6 kb/s at 2.5 ms is below the 3 * frame_rate * 8 limit: padded to the CBR size
+    check_api(m, "tests/data/enc_api_lowrate_2.5ms.pkts", 1, 120, Bitrate::Bits(6000), 4, RateMode::Cbr, 4000, 24);
+}
+
+#[test]
+fn large_buffers_pad_cbr_and_cap_vbr() {
+    let (m, s) = ("tests/data/enc_syn_1s.f32", "tests/data/enc_syn_st_1s.f32");
+    // CELT frames are at most 1275 bytes; a CBR packet beyond that is zero-padded
+    check_api(s, "tests/data/enc_api_st_max2000_cbr_c9.pkts", 2, 960, Bitrate::Max, 9, RateMode::Cbr, 2000, 24);
+    check_api(m, "tests/data/enc_api_max700_vbr_c10.pkts", 1, 960, Bitrate::Max, 10, RateMode::Vbr, 700, 24);
+}
+
+#[test]
+fn bitrate_auto_clamp_and_lsb_depth() {
+    let (m, s) = ("tests/data/enc_syn_1s.f32", "tests/data/enc_syn_st_1s.f32");
+    check_api(s, "tests/data/enc_api_st_auto_c9.pkts", 2, 960, Bitrate::Auto, 9, RateMode::Cvbr, 4000, 24);
+    // 600 kb/s is within the 750 kb/s per channel cap of libopus 1.6
+    check_api(s, "tests/data/enc_api_st_br600000_cvbr.pkts", 2, 480, Bitrate::Bits(600000), 7, RateMode::Cvbr, 4000, 24);
+    check_api(m, "tests/data/enc_api_lsb12_c10.pkts", 1, 960, Bitrate::Bits(48000), 10, RateMode::Cvbr, 4000, 12);
+}
+
+#[test]
+fn config_errors_do_not_panic() {
+    let ok = EncoderConfig::default();
+    assert!(OpusEncoder::new(ok).is_ok());
+    assert_eq!(OpusEncoder::new(EncoderConfig { channels: 0, ..ok }).err(), Some(EncodeError::InvalidChannels));
+    assert_eq!(OpusEncoder::new(EncoderConfig { channels: 3, ..ok }).err(), Some(EncodeError::InvalidChannels));
+    assert_eq!(OpusEncoder::new(EncoderConfig { complexity: 11, ..ok }).err(), Some(EncodeError::InvalidComplexity));
+    assert_eq!(OpusEncoder::new(EncoderConfig { complexity: -1, ..ok }).err(), Some(EncodeError::InvalidComplexity));
+    assert_eq!(OpusEncoder::new(EncoderConfig { bitrate: Bitrate::Bits(0), ..ok }).err(), Some(EncodeError::InvalidBitrate));
+    assert_eq!(OpusEncoder::new(EncoderConfig { bitrate: Bitrate::Bits(-5), ..ok }).err(), Some(EncodeError::InvalidBitrate));
+    assert_eq!(OpusEncoder::new(EncoderConfig { lsb_depth: 7, ..ok }).err(), Some(EncodeError::InvalidLsbDepth));
+    assert_eq!(OpusEncoder::new(EncoderConfig { lsb_depth: 25, ..ok }).err(), Some(EncodeError::InvalidLsbDepth));
+
+    let mut enc = OpusEncoder::new(ok).unwrap();
+    let mut buf = [0u8; 4000];
+    let pcm = vec![0.0f32; 2 * 1920];
+    assert_eq!(enc.encode_float(&[], &mut buf), Err(EncodeError::InvalidPcmLength));
+    assert_eq!(enc.encode_float(&pcm[..959], &mut buf), Err(EncodeError::InvalidPcmLength));
+    assert_eq!(enc.encode_float(&pcm[..2 * 100], &mut buf), Err(EncodeError::InvalidFrameSize));
+    assert_eq!(enc.encode_float(&pcm[..2 * 1920], &mut buf), Err(EncodeError::InvalidFrameSize));
+    assert_eq!(enc.encode_float(&pcm[..1920], &mut []), Err(EncodeError::BufferTooSmall));
+    // an error leaves the encoder usable
+    assert!(enc.encode_float(&pcm[..1920], &mut buf).unwrap() >= 1);
+    assert_eq!(enc.lookahead(), 120);
+}
+
+#[test]
+fn reset_restores_a_fresh_encoder_and_final_range_matches_the_decoder() {
+    let pcm = read_f32("tests/data/enc_syn_st_1s.f32");
+    let cfg = EncoderConfig { channels: 2, bitrate: Bitrate::Bits(96000), complexity: 10, rate_mode: RateMode::Cvbr, lsb_depth: 24 };
+    let mut enc = OpusEncoder::new(cfg).unwrap();
+    let mut buf = [0u8; 4000];
+    let frames = 20;
+    let mut first = Vec::new();
+    for k in 0..frames {
+        let n = enc.encode_float(&pcm[k * 1920..(k + 1) * 1920], &mut buf).unwrap();
+        first.push(buf[..n].to_vec());
+    }
+    enc.reset();
+    let mut dec = oxopus::decoder::OpusDecoder::new();
+    let mut out = Vec::new();
+    for (k, want) in first.iter().enumerate() {
+        let n = enc.encode_float(&pcm[k * 1920..(k + 1) * 1920], &mut buf).unwrap();
+        assert_eq!(&buf[..n], &want[..], "packet {k} after reset");
+        dec.decode_packet(&buf[..n], &mut out).unwrap();
+        assert_eq!(dec.final_range(), enc.final_range(), "final range of packet {k}");
+    }
 }

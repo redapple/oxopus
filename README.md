@@ -257,18 +257,33 @@ music, 20 ms, best of 10, ms, lower is better):
 others are from the first round.)
 
 ```rust
-use oxopus::encoder::CeltEncoder;
+use oxopus::encoder::{Bitrate, EncoderConfig, OpusEncoder, RateMode};
 
-let mut enc = CeltEncoder::with_channels(2);
-enc.complexity = 9;
-enc.vbr = Some(false);                 // None = CBR, Some(true) = constrained VBR
-for frame in pcm.chunks_exact(2 * 960) {    // 20 ms of interleaved stereo f32
-    let packet = enc.encode_packet(frame, 128_000);  // TOC byte included
+let mut enc = OpusEncoder::new(EncoderConfig {
+    channels: 2,
+    bitrate: Bitrate::Bits(128_000),
+    complexity: 9,
+    rate_mode: RateMode::Cvbr,
+    lsb_depth: 24,
+})?;
+let mut packet = [0u8; 4000];                        // max_data_bytes, as in opus_encode_float
+for frame in pcm.chunks_exact(2 * 960) {             // 20 ms of interleaved stereo f32
+    let n = enc.encode_float(frame, &mut packet)?;   // TOC byte included
+    write(&packet[..n]);
 }
 ```
 
+`encode_float` follows `opus_encode_float`: the buffer length is `max_data_bytes`,
+so a short buffer lowers the bitrate (and below 3 bytes or `3 * frame_rate * 8`
+bit/s gives libopus's TOC-only packets), a CBR buffer larger than 1276 bytes
+is zero-padded, bitrates are clamped like `OPUS_SET_BITRATE`, and
+`lsb_depth` reaches the analysis. Bad input (frame size, channel count,
+setting out of range) returns `EncodeError`, never panics. `reset()`,
+`final_range()` (equals the decoder's) and `lookahead()` (the Ogg pre-skip)
+are available; `set_trace(true)` prints the symbol trace used by `tools/trace_cmp.py`.
+
 `cargo run --release --bin encode -- in.f32 out.opus [bitrate] [cx] [cbr|vbr|cvbr] [ch]`
-writes an Ogg Opus file (20 ms frames). Not yet the same as `opusenc`, which
+writes an Ogg Opus file (20 ms frames, `oxopus::ogg::write_opus`). Not yet the same as `opusenc`, which
 uses `OPUS_APPLICATION_AUDIO` (look-ahead, automatic bandwidth and mode),
 resamples non-48 kHz input and pads the end of the stream; matching
 `opusenc` output byte for byte is the next encoder goal.

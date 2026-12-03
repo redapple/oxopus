@@ -61,7 +61,7 @@ control (CBR shrink / VBR `compute_vbr`), stereo analysis (C = 2).
    c0 ~0.94x (291 vs 309x realtime), c3 ~1.0-1.04x: parity, not yet faster.
 4. **Complexity 4 done** (two-pass coarse energy + intra decision; byte-identical on
    32 real-music configs and `tests/encoder.rs`; speed ~parity, 246 vs 232x on s1).
-   **VBR / CVBR done** (`CeltEncoder::vbr = Some(constrained)`): `compute_vbr`,
+   **VBR / CVBR done** (`RateMode::Vbr` / `RateMode::Cvbr` (formerly `CeltEncoder::vbr`)): `compute_vbr`,
    temporal VBR (`spec_avg`), reservoir/drift/offset state, CVBR byte bound,
    silence shrink, VBR-aware dynalloc (no halving / 2/3 cap in plain VBR). In VBR
    libopus starts from the 1275-byte cap inside a 3999-byte range coder, so
@@ -117,7 +117,7 @@ control (CBR shrink / VBR `compute_vbr`), stereo analysis (C = 2).
    and no zero-init for the prep/prefilter/transient buffers (c0 stereo
    91.3 -> 84.6 ms, c2 111.5 -> 107, c9 228 -> 226).
    **TODO (not started):** persistent scratch buffers in `Frontend` /
-   `CeltEncoder` for what still allocates and zeroes per frame: `inb`
+   `OpusEncoder` for what still allocates and zeroes per frame: `inb`
    (`comb_filter_oop` needs a pre-sized slice), `freq` and `x` in `transform`
    (`x` must be zero past the coded bands), `f`/`f2` in `mdct_forward`
    (avoid `MaybeUninit`). Gain uncertain; callgrind overstates memset.

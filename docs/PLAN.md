@@ -204,7 +204,7 @@ script, so every later change is checked the same way.
 Goal: an API that is safe for production callers. Everything else in the
 encoder stays the same.
 
-- [ ] `OpusEncoder::new(EncoderConfig) -> Result<Self, EncodeError>` with
+- [x] `OpusEncoder::new(EncoderConfig) -> Result<Self, EncodeError>` with
       these fields:
   - `channels`,
   - `application` (`RestrictedLowDelay` now, `Audio` in Phase 6),
@@ -216,23 +216,27 @@ encoder stays the same.
   - `bandwidth` (`Auto` / forced),
   - `force_channels`.
   
-  Keep `CeltEncoder` as a deprecated thin alias for one release.
-- [ ] `encode_float(&mut self, pcm: &[f32], out: &mut [u8]) -> Result<usize, EncodeError>`,
+  `CeltEncoder` was removed without an alias (version 0.1.0, nothing depends on it yet).
+- [x] `encode_float(&mut self, pcm: &[f32], out: &mut [u8]) -> Result<usize, EncodeError>`,
       matching `opus_encode_float`: `max_data_bytes` comes from `out.len()`,
       and bitrate is clamped as in `opus_encoder.c`
       (`user_bitrate_to_bitrate`, the 1275-byte limit). Return errors for a
       wrong PCM length, an unsupported frame size or channel count, or a too
       small buffer. No panics on caller input.
-- [ ] Add `reset()`, `final_range()` and `lookahead()`. Move `Dbg` behind
-      `#[cfg(feature = "trace")]` (`encdbg`/`andump` enable it) so it is no
-      longer a public field and no longer reads an env var per encoder.
+- [x] Add `reset()`, `final_range()` and `lookahead()`. Move `Dbg` behind
+      `set_trace(bool)` (done: private field, no env var read per encoder; a cargo
+      feature was not needed because the checks are already off the hot path).
 - [ ] Reuse internal buffers, so there is no allocation per `encode_float`
-      call. This is also the "buffer reuse" item for c0–c3 speed.
-- [ ] Move the Ogg writer from `bin/encode.rs` into `ogg.rs` (`OggWriter`:
+      call (NOT done: `encode_core` still allocates its working vectors and
+      returns a `Vec`; moved to Phase 9 with the c0–c3 buffer-reuse item).
+- [x] Move the Ogg writer (`ogg::OggWriter`, `ogg::write_opus`; same bytes as before. Matching
+      libopusenc's header/page layout is Phase 7). from `bin/encode.rs` into `ogg.rs` (`OggWriter`:
       OpusHead, OpusTags, pages, granule positions, end trimming).
-- [ ] `enc_ref` gains `max_data_bytes` and `lsb_depth` arguments. Add
+- [x] `enc_ref` gains `max_data_bytes` and `lsb_depth` arguments. Add
       fixtures for extreme bitrates (1, 500, 600 000, `Max`), a small
       `max_data_bytes`, and `lsb_depth` 16.
+- [x] `tools/enc_sweep.sh api`: 13,536 configs × SIMD/scalar, 0 failures (bitrates auto/max/1/400/
+      500…600000, max_data_bytes 1…9999, lsb 8…24, all rate modes and frame sizes).
 - **Done when:** the tests and `enc_sweep.sh full` pass, `encbench` is
   unchanged or faster, and the README usage example uses the new API.
 
@@ -390,7 +394,7 @@ over the speech corpus:
 | 2 sweeps | done 2026-12-03 (full: 75,244 configs, 0 failures, SIMD 1556 s, scalar 570 s) |
 | 3 CI | done 2026-12-03 (PR #3 green; bit-exact on glibc x86-64/arm64, macOS, Windows) |
 | 4 fuzzing | not started |
-| 5 encoder API | not started |
+| 5 encoder API | done 2026-12-03 except per-call allocation (see Phase 5); `enc_sweep.sh api` 0 failures |
 | 6 AUDIO application | not started |
 | 7 opusenc parity | not started |
 | 8 SILK/hybrid encoder | not started |

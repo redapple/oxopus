@@ -1,21 +1,26 @@
-//! `encpkts in.f32 out.pkts channels bitrate complexity frame_ms [vbr|cvbr]`
+//! `encpkts in.f32 out.pkts channels bitrate complexity frame_ms [vbr|cvbr] [max=BYTES] [lsb=BITS]`
 //!
 //! Same command line and output as `tools/enc_ref.c` (libopus), so the two
 //! `.pkts` files can be compared with `cmp`. Input is 48 kHz interleaved f32le;
 //! output is u32le length + packet per frame. A trailing partial frame is
 //! dropped, like enc_ref. Default is CBR; any 7th argument other than `cvbr`
-//! selects VBR.
-use oxopus::encoder::CeltEncoder;
+//! selects VBR. `bitrate` may also be `auto` or `max`; `max=` is the output buffer
+//! size (default 4000, like enc_ref), `lsb=` the input bit depth (default 24).
+use oxopus::encoder::{Bitrate, EncoderConfig, OpusEncoder, RateMode};
 use std::io::Write;
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     if a.len() < 7 {
-        eprintln!("usage: {} in.f32 out.pkts channels bitrate complexity frame_ms [vbr|cvbr]", a[0]);
+        eprintln!("usage: {} in.f32 out.pkts channels bitrate complexity frame_ms [vbr|cvbr] [max=BYTES] [lsb=BITS]", a[0]);
         std::process::exit(2);
     }
     let ch: usize = a[3].parse().expect("channels");
-    let bitrate: i32 = a[4].parse().expect("bitrate");
+    let bitrate = match a[4].as_str() {
+        "auto" => Bitrate::Auto,
+        "max" => Bitrate::Max,
+        v => Bitrate::Bits(v.parse().expect("bitrate")),
+    };
     let cx: i32 = a[5].parse().expect("complexity");
     let ms: f64 = a[6].parse().expect("frame_ms");
     let fs = (48000.0 * ms / 1000.0 + 0.5) as usize;
@@ -28,13 +33,26 @@ fn main() {
         std::process::exit(1)
     });
     let pcm: Vec<f32> = raw.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-    let mut enc = CeltEncoder::with_channels(ch);
-    enc.complexity = cx;
-    enc.vbr = match a.get(7).map(|s| s.as_str()) {
-        None => None,
-        Some("cvbr") => Some(true),
-        Some(_) => Some(false),
-    };
+    let mut rate_mode = RateMode::Cbr;
+    let (mut max_bytes, mut lsb) = (4000usize, 24i32);
+    for x in &a[7..] {
+        match x.as_str() {
+            "cvbr" => rate_mode = RateMode::Cvbr,
+            "vbr" => rate_mode = RateMode::Vbr,
+            _ => match x.split_once('=') {
+                Some(("max", v)) => max_bytes = v.parse().expect("max="),
+                Some(("lsb", v)) => lsb = v.parse().expect("lsb="),
+                // like enc_ref: any other 7th argument selects VBR
+                _ => rate_mode = RateMode::Vbr,
+            },
+        }
+    }
+    let cfg = EncoderConfig { channels: ch, bitrate, complexity: cx, rate_mode, lsb_depth: lsb };
+    let mut enc = OpusEncoder::new(cfg).unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(2)
+    });
+    let mut buf = vec![0u8; max_bytes];
     let mut out = std::io::BufWriter::new(std::fs::File::create(&a[2]).expect("out"));
     let n = pcm.len() / ch;
     // ENCPKTS_HOURS=h loops the input until h hours of audio are encoded
@@ -55,9 +73,12 @@ fn main() {
         if want_frames.is_some_and(|w| frames >= w) {
             break;
         }
-        let pkt = enc.encode_packet(&pcm[p * ch..(p + fs) * ch], bitrate);
-        out.write_all(&(pkt.len() as u32).to_le_bytes()).unwrap();
-        out.write_all(&pkt).unwrap();
+        let len = enc.encode_float(&pcm[p * ch..(p + fs) * ch], &mut buf).unwrap_or_else(|e| {
+            eprintln!("encode: {e}");
+            std::process::exit(1)
+        });
+        out.write_all(&(len as u32).to_le_bytes()).unwrap();
+        out.write_all(&buf[..len]).unwrap();
         frames += 1;
         p += fs;
     }

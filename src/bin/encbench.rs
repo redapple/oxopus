@@ -1,5 +1,5 @@
 //! `[CH=2] [CX=n] [VBR=vbr|cvbr] encbench in.f32 [reps]`: encode-only throughput (CBR, 64 kb/s per channel, 20 ms).
-use oxopus::encoder::CeltEncoder;
+use oxopus::encoder::{Bitrate, EncoderConfig, OpusEncoder, RateMode};
 use std::time::Instant;
 
 fn main() {
@@ -12,16 +12,18 @@ fn main() {
     let mut best = f64::MAX;
     let mut bytes = 0usize;
     for _ in 0..reps {
-        let mut enc = CeltEncoder::with_channels(ch);
-        enc.vbr = match std::env::var("VBR").as_deref() {
-            Ok("vbr") => Some(false),
-            Ok("cvbr") => Some(true),
-            _ => None,
+        let rate_mode = match std::env::var("VBR").as_deref() {
+            Ok("vbr") => RateMode::Vbr,
+            Ok("cvbr") => RateMode::Cvbr,
+            _ => RateMode::Cbr,
         };
-        enc.complexity = std::env::var("CX").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let complexity = std::env::var("CX").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let cfg = EncoderConfig { channels: ch, bitrate: Bitrate::Bits(64000 * ch as i32), complexity, rate_mode, lsb_depth: 24 };
+        let mut enc = OpusEncoder::new(cfg).unwrap();
+        let mut buf = [0u8; 4000];
         let t = Instant::now();
         for f in 0..frames {
-            bytes += enc.encode_packet(&pcm[f * 960 * ch..(f + 1) * 960 * ch], 64000 * ch as i32).len();
+            bytes += enc.encode_float(&pcm[f * 960 * ch..(f + 1) * 960 * ch], &mut buf).unwrap();
         }
         best = best.min(t.elapsed().as_secs_f64());
     }
