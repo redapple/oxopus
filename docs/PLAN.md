@@ -245,9 +245,9 @@ encoder stays the same.
 Goal: packets identical to `opus_encode_float` with `OPUS_APPLICATION_AUDIO`
 (what `opusenc` uses) whenever libopus picks CELT-only frames.
 
-- [ ] `enc_ref --app audio` (keep `restricted_lowdelay` the default for the
-      existing fixtures). Also add a `--force-mode celt` switch for
-      debugging.
+- [x] `enc_ref app=audio` (default stays RESTRICTED_LOWDELAY for the existing
+      fixtures) and `force=celt` for debugging. A run prints `non-celt N` on stderr
+      when libopus emitted SILK/hybrid packets (e.g. SQAM 63 Verdi, stereo VBR: 96 of 2850 at 16 kb/s, 45 at 24-32 kb/s, none at 48 kb/s).
 - [ ] Port the Opus-layer logic from `opus_encoder.c` that RESTRICTED_LOWDELAY
       skips. Check each item against v1.6.1 source rather than memory:
   - [ ] the delay-compensation buffer (`delay_compensation = Fs/250`) and the
