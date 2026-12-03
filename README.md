@@ -361,7 +361,7 @@ returns 403). Download "SQAM FLAC" (`TECH3253_SQAM_FLAC.zip`, 167 MB) from
 `setup_references.sh` builds into `references/bin`, all against one plain-C
 libopus 1.6.1 (`-DOPUS_DISABLE_INTRINSICS=ON`, no `FLOAT_APPROX`):
 `refdec`, `enc_ref`, `enc_bench`, `opusenc`/`opusdec` (opus-tools 0.2,
-libopusenc 0.2.1, opusfile 0.12, libogg 1.3.5 from sha256-pinned tarballs;
+libopusenc 0.3, opusfile 0.12, libogg 1.3.5 from sha256-pinned tarballs;
 `opusenc --version` must say libopus 1.6.1) and `enc_ref_trace`, a libopus
 with `tools/libopus-trace.patch` that prints intermediate encoder and
 analysis values when `OPUS_DBG` is set. To find where an encoder diverges:

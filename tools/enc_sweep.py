@@ -16,6 +16,8 @@ Use through tools/enc_sweep.sh (it builds first). Modes:
   audio            OPUS_APPLICATION_AUDIO with every automatic decision (channels, mode,
                    bandwidth) on real music; frames libopus sends to SILK/hybrid must be
                    reported as Unsupported at exactly that packet
+  audio-api        AUDIO at the API edges: bitrate auto/max/clamped, max_data_bytes, lsb_depth
+  audio-music      AUDIO on every SQAM item, full length, 10/20 ms, stereo 64-160 kb/s, mono 48-96 kb/s
   one IN CH BR CX MS [cbr|vbr|cvbr] [max=N] [lsb=N] [bw=..] [app=..]    a single config with diagnostics
   robust [--long]  no-reference checks on the bad_* inputs (and an 11 h stream
                    with --long): no panic, packet sizes in bounds, CBR sizes
@@ -135,6 +137,27 @@ def trace_cmds(c, ref, ours):
             f"  {ROOT}/tools/trace_cmp.py /tmp/c.trace /tmp/r.trace")
 
 
+def has_frame_data(p):
+    """False for the TOC-only "PLC" packets (also padded ones) that libopus emits
+    when there is no room to code anything; their TOC keeps the previous mode
+    (HYBRID before the first coded frame), which oxopus reproduces."""
+    code = p[0] & 3
+    if code != 3:
+        return len(p) > 1
+    if len(p) < 2:
+        return False
+    m, i, pad = p[1] & 0x3F, 2, 0
+    if p[1] & 0x40:
+        while i < len(p):
+            pad += p[i] - 1 if p[i] == 255 else p[i]
+            i += 1
+            if p[i - 1] != 255:
+                break
+    if p[1] & 0x80:  # VBR frame lengths: any non-zero length is data
+        return len(p) - i - pad > 0
+    return m > 0 and len(p) - i - pad > 0
+
+
 def run_one(c, scalar, use_cache):
     env = dict(os.environ)
     if scalar:
@@ -151,7 +174,7 @@ def run_one(c, scalar, use_cache):
         # reports as Unsupported (exit 3) at the first such frame; everything before
         # it must be identical
         pa = read_pkts(ref)
-        k = next((i for i, p in enumerate(pa) if p and p[0] < 0x80), None)
+        k = next((i for i, p in enumerate(pa) if p and p[0] < 0x80 and has_frame_data(p)), None)
         if k is not None:
             pb = read_pkts(ours) if os.path.exists(ours) else []
             if r.returncode != 3 or pb != pa[:k]:
@@ -228,6 +251,30 @@ def build_matrix(kind, secs):
             for inp in music_inputs(names, ch, secs):
                 for cx, ms, br, mode in itertools.product((0, 3, 7, 10), ("2.5", "5", "10", "20"),
                                                        (8000, 16000, 24000, 32000, 48000, 64000, 96000, 128000, 256000, 510000), MODES):
+                    cfgs.append(Cfg(inp, ch, br, cx, ms, mode, ["app=audio"]))
+        return cfgs
+    if kind == "audio-api":
+        # AUDIO application at the API edges: bitrate auto/max/clamped, tiny and huge
+        # max_data_bytes, lsb_depth (analysis noise floor and silence threshold)
+        names = ["burst", "sweep", "white", "pink", "sqam_31_cymbal"]
+        for ch in (1, 2):
+            for inp in music_inputs(names, ch, secs):
+                for cx, ms, mode in itertools.product((0, 5, 10), ("2.5", "10", "20"), MODES):
+                    for br in ("auto", "max", 400, 6000, 9000, 300000, 600000):
+                        cfgs.append(Cfg(inp, ch, br, cx, ms, mode, ["app=audio"]))
+                    for mx in (1, 2, 3, 8, 20, 60, 130, 400, 1275, 1277, 3000):
+                        for br in (96000, "max"):
+                            cfgs.append(Cfg(inp, ch, br, cx, ms, mode, ["app=audio", f"max={mx}"]))
+                    for lsb in (8, 12, 16, 20, 24):
+                        for br in (64000, 128000):
+                            cfgs.append(Cfg(inp, ch, br, cx, ms, mode, ["app=audio", f"lsb={lsb}"]))
+        return cfgs
+    if kind == "audio-music":
+        # opusenc's range on every music item, full length: 10 and 20 ms, stereo 64-128 kb/s
+        names = sorted(f[:-6] for f in os.listdir(os.path.join(CORPUS, "f32")) if f.startswith("sqam_") and f.endswith("_m.f32"))
+        for ch, rates in ((2, (64000, 80000, 96000, 112000, 128000, 160000)), (1, (48000, 64000, 96000))):
+            for inp in music_inputs(names, ch, secs):
+                for cx, ms, br, mode in itertools.product((0, 5, 8, 10), ("10", "20"), rates, MODES):
                     cfgs.append(Cfg(inp, ch, br, cx, ms, mode, ["app=audio"]))
         return cfgs
     if kind == "quick":
@@ -375,12 +422,12 @@ def main():
         rest = a[6:]
         mode = next((x for x in rest if x in MODES), "cbr")
         cfgs = [Cfg(os.path.abspath(inp), ch, br, cx, ms, mode, [x for x in rest if "=" in x])]
-    elif kind in ("quick", "full", "api", "bw", "audio"):
+    elif kind in ("quick", "full", "api", "bw", "audio", "audio-api", "audio-music"):
         # quick works with synthetic inputs alone (CI); full needs the real corpus
         need = "syn" if kind in ("quick", "api", "bw") else "f32"
         if not os.path.isdir(os.path.join(CORPUS, need)):
             die("no corpus: run tools/fetch_corpus.sh" + (" or tools/gen_signals.py" if kind == "quick" else ""))
-        cfgs = build_matrix(kind, secs if secs is not None else (10 if kind == "quick" else 3 if kind in ("api", "bw") else 20))
+        cfgs = build_matrix(kind, secs if secs is not None else (10 if kind == "quick" else 3 if kind in ("api", "bw", "audio-api") else 0 if kind == "audio-music" else 20))
     else:
         die(__doc__)
     if sample and sample < len(cfgs):
