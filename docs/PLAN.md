@@ -273,6 +273,9 @@ Goal: packets identical to `opus_encode_float` with `OPUS_APPLICATION_AUDIO`
 - **Done when:** 0 failures on every config whose reference output is all
   CELT, and a report lists which (item, bitrate) pairs libopus sends to
   SILK/hybrid. That list is Phase 8's target list.
+- [x] Report: `docs/MODE_REPORT.md` (`tools/mode_report.py`; 20 ms, c10, VBR, all
+      corpus items). All CELT from 64 kb/s up; hybrid at 16–48 kb/s (speech fully,
+      music in a start-up run); SILK at 8–12 kb/s.
 
 ## Phase 7: byte-identical `opusenc` files (~2–3 days, network)
 
