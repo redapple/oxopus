@@ -4,14 +4,14 @@
 #
 #   libopus   plain C float build (-DOPUS_DISABLE_INTRINSICS=ON): the bit-exact reference
 #   opus-rs, oxideav-opus: other pure-Rust decoders (tools/cmp)
-#   opusenc, opusdec: opus-tools 0.2 + libopusenc 0.2.1 + opusfile 0.12 + libogg
+#   opusenc, opusdec: opus-tools 0.2 + libopusenc 0.3 + opusfile 0.12 + libogg
 #                     1.3.5 (release tarballs, sha256 pinned below), linked
 #                     statically against the SAME plain-C libopus, so that
 #                     `opusenc` output is the byte-for-byte reference.
 #   enc_ref, enc_bench: encoder harnesses over the plain-C libopus
 #
 # Pinned versions: libopus v1.6.1 (22244de5a79b), opus-tools 0.2,
-# libopusenc 0.2.1, opusfile 0.12, libogg 1.3.5. Re-running is cheap: every
+# libopusenc 0.3, opusfile 0.12, libogg 1.3.5. Re-running is cheap: every
 # step is skipped when its stamp file matches.
 #
 # Needs git, cmake, a C compiler and cargo. FFmpeg's decoder is benchmarked
@@ -69,7 +69,7 @@ build_autotools() { # name url sha256 [configure args...]
 X=https://downloads.xiph.org/releases
 build_autotools libogg     $X/ogg/libogg-1.3.5.tar.gz         0eb4b4b9420a0f51db142ba3f9c64b333f826532dc0f48c6410ae51f4799b664
 build_autotools opusfile   $X/opus/opusfile-0.12.tar.gz       118d8601c12dd6a44f52423e68ca9083cc9f2bfe72da7a8c1acb22a80ae3550b --disable-http --disable-doc
-build_autotools libopusenc $X/opus/libopusenc-0.2.1.tar.gz    8298db61a8d3d63e41c1a80705baa8ce9ff3f50452ea7ec1c19a564fe106cbb9 --disable-doc
+build_autotools libopusenc $X/opus/libopusenc-0.3.tar.gz      f616d3aff9b2034547894ccb8ab56c36cf1a4acb0d922c5d7119f97bbe58642c --disable-doc
 build_autotools opus-tools $X/opus/opus-tools-0.2.tar.gz      b4e56cb00d3e509acfba9a9b627ffd8273b876b4e2408642259f6da28fa0ff86 --without-flac
 cp "$PFX/bin/opusenc" "$PFX/bin/opusdec" "$BIN/"
 CFLAGS=(-O2 -I"$REF/opus/include")
