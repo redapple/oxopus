@@ -7,8 +7,8 @@
 //! --comp N, --framesize 20, --serial N, --max-delay MS, --comment-padding N,
 //! --quiet.
 
-use oxopus::encoder::RateMode;
-use oxopus::oggopus_enc::{default_bitrate, OggOpusWriter, WriterConfig};
+use oxopus::encoder::{EncodeError, RateMode};
+use oxopus::oggopus_enc::{default_bitrate, OggOpusWriter, WriteError, WriterConfig};
 use std::io::{BufWriter, Read};
 use std::process::exit;
 
@@ -188,6 +188,8 @@ fn main() {
     };
     if let Err(e) = run() {
         eprintln!("oxenc: {e}");
-        exit(1);
+        // 3: libopus would code a SILK or hybrid frame here (not ported yet).
+        let unsupported = matches!(e.downcast_ref::<WriteError>(), Some(WriteError::Encode(EncodeError::Unsupported)));
+        exit(if unsupported { 3 } else { 1 });
     }
 }

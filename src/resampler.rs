@@ -46,20 +46,41 @@ fn sinc(cutoff: f32, x: f32, n: u32) -> f32 {
 }
 
 /// SSE `inner_product_single`: 4 lanes, two adds per 8 taps, reduced as
-/// `(l0 + l2) + (l1 + l3)`.
+/// `(l0 + l2) + (l1 + l3)`; `len` is a multiple of 8. On x86-64 (SSE is
+/// baseline) this is the C code's intrinsics; elsewhere the same lane order in
+/// scalar code.
+#[inline]
 fn inner_product_single(a: &[f32], b: &[f32], len: usize) -> f32 {
-    let mut s = [0f32; 4];
-    let mut i = 0;
-    while i < len {
-        for k in 0..4 {
-            s[k] += a[i + k] * b[i + k];
+    assert!(len.is_multiple_of(8) && a.len() >= len && b.len() >= len);
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: the loads stay inside a[..len] and b[..len] (checked above).
+    unsafe {
+        use std::arch::x86_64::*;
+        let (pa, pb) = (a.as_ptr(), b.as_ptr());
+        let mut sum = _mm_setzero_ps();
+        let mut i = 0;
+        while i < len {
+            sum = _mm_add_ps(sum, _mm_mul_ps(_mm_loadu_ps(pa.add(i)), _mm_loadu_ps(pb.add(i))));
+            sum = _mm_add_ps(sum, _mm_mul_ps(_mm_loadu_ps(pa.add(i + 4)), _mm_loadu_ps(pb.add(i + 4))));
+            i += 8;
         }
-        for k in 0..4 {
-            s[k] += a[i + 4 + k] * b[i + 4 + k];
-        }
-        i += 8;
+        sum = _mm_add_ps(sum, _mm_movehl_ps(sum, sum));
+        sum = _mm_add_ss(sum, _mm_shuffle_ps::<0x55>(sum, sum));
+        _mm_cvtss_f32(sum)
     }
-    (s[0] + s[2]) + (s[1] + s[3])
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let mut s = [0f32; 4];
+        for (x, y) in a[..len].chunks_exact(8).zip(b[..len].chunks_exact(8)) {
+            for k in 0..4 {
+                s[k] += x[k] * y[k];
+            }
+            for k in 0..4 {
+                s[k] += x[4 + k] * y[4 + k];
+            }
+        }
+        (s[0] + s[2]) + (s[1] + s[3])
+    }
 }
 
 fn gcd(mut a: u32, mut b: u32) -> u32 {
