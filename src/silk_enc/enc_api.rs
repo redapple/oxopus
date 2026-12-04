@@ -153,10 +153,6 @@ impl SilkEncoder {
             let nfp = self.st.n_frames_per_packet;
             let st = self.chan(n);
             control_encoder(st, c, allow, n, force_fs).map_err(SilkError::Control)?;
-            if st.s_lp.mode != 0 {
-                // silk_LP_variable_cutoff (the fade between internal rates) is not ported
-                return Err(SilkError::Control(ControlError::RateChange));
-            }
             if st.first_frame_after_reset || transition {
                 for i in 0..nfp {
                     st.lbrr_flags[i] = 0;
@@ -207,10 +203,12 @@ impl SilkEncoder {
                 self.st.input_buf[ix..ix + out_len].copy_from_slice(&tmp[..out_len]);
                 // first mono frame after stereo: average both resampler states
                 if self.n_prev_channels_internal == 2 && self.st.n_frames_encoded == 0 {
-                    let mut tmp1 = [0i16; MAX_FRAME_LENGTH];
-                    self.st1.resampler.as_mut().expect("resampler").process(&mut tmp1[..out_len], &buf[..n_from_input]);
+                    // the side channel's resampler runs at its own rate, which differs from the
+                    // mid channel's when that one has just switched; the rest of its buffer is
+                    // then whatever it held before
                     let ix1 = self.st1.input_buf_ix + 2;
-                    self.st1.input_buf[ix1..ix1 + out_len].copy_from_slice(&tmp1[..out_len]);
+                    let out1 = n_from_input * self.st1.fs_khz / 48;
+                    self.st1.resampler.as_mut().expect("resampler").process(&mut self.st1.input_buf[ix1..ix1 + out1], &buf[..n_from_input]);
                     for n in 0..self.st.frame_length {
                         self.st.input_buf[ix + n] = ((self.st.input_buf[ix + n] as i32 + self.st1.input_buf[ix1 + n] as i32) >> 1) as i16;
                     }

@@ -395,6 +395,11 @@ fn automatic_mode_and_bandwidth() {
     check_auto(m, 1, "tests/data/enc_auto_mono_10ms_c5_cvbr_20000_brsw6_128000.pkts", 480, 20000, 5, Some(true), 6, 128000);
     check_auto(st, 2, "tests/data/enc_auto_st_20ms_c10_vbr_40000_brsw5_128000.pkts", 960, 40000, 10, Some(false), 5, 128000);
     check_auto(st, 2, "tests/data/enc_auto_st_20ms_c7_cbr_32000.pkts", 960, 32000, 7, None, 0, 0);
+    // SILK internal-rate switches (NB <-> MB, WB <-> NB): low-pass fade, buffer resampling,
+    // redundancy frame at the switch, prefill 2
+    check_auto(st, 2, "tests/data/enc_auto_st_20ms_c7_cvbr_8000_brsw10_48000.pkts", 960, 8000, 7, Some(true), 10, 48000);
+    check_auto(st, 2, "tests/data/enc_auto_st_20ms_c10_vbr_10000_brsw6_40000.pkts", 960, 10000, 10, Some(false), 6, 40000);
+    check_auto(m, 1, "tests/data/enc_auto_mono_10ms_c5_cvbr_6000_brsw8_32000.pkts", 480, 6000, 5, Some(true), 8, 32000);
 }
 
 /// Mode switches between CELT and SILK-only/hybrid: CELT redundancy frames in both directions
