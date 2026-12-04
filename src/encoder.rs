@@ -1190,14 +1190,6 @@ impl Bandwidth {
             Bandwidth::Auto | Bandwidth::Fullband => 21,
         }
     }
-    fn toc_bits(self) -> u8 {
-        match self {
-            Bandwidth::Narrowband => 0,
-            Bandwidth::Mediumband | Bandwidth::Wideband => 1,
-            Bandwidth::SuperWideband => 2,
-            Bandwidth::Auto | Bandwidth::Fullband => 3,
-        }
-    }
 }
 
 /// `OPUS_SET_FORCE_MODE`.
@@ -1240,13 +1232,27 @@ fn frame_energy(pcm: &[f32]) -> f32 {
     inner_prod(pcm, pcm) / pcm.len() as f32
 }
 
-/// Bandwidth field of the SILK-only TOC byte (NB 0, MB 1, WB 2).
-fn silk_toc_bw(bw: Bandwidth) -> u8 {
-    match bw {
-        Bandwidth::Narrowband => 0,
-        Bandwidth::Mediumband => 1,
-        _ => 2,
+/// `gen_toc`: `framerate` is `Fs / frame_size` (integer division, so 16 for 60 ms).
+fn gen_toc(mode: Mode, framerate: i32, bw: Bandwidth, channels: usize) -> u8 {
+    let mut fr = framerate;
+    let mut period = 0u8;
+    while fr < 400 {
+        fr <<= 1;
+        period += 1;
     }
+    let idx = match bw {
+        Bandwidth::Narrowband => 0u8,
+        Bandwidth::Mediumband => 1,
+        Bandwidth::Wideband => 2,
+        Bandwidth::SuperWideband => 3,
+        Bandwidth::Auto | Bandwidth::Fullband => 4,
+    };
+    let toc = match mode {
+        Mode::Silk => idx << 5 | (period - 2) << 3,
+        Mode::Celt => 0x80 | idx.saturating_sub(1) << 5 | period << 3,
+        Mode::Hybrid => 0x60 | (idx - 3) << 4 | (period - 2) << 3,
+    };
+    toc | ((channels == 2) as u8) << 2
 }
 
 fn bits_to_bitrate(bits: i32, frame: i32) -> i32 {
@@ -1476,7 +1482,9 @@ impl OpusEncoder {
             return Err(EncodeError::InvalidPcmLength);
         }
         let frame = frame_size as i32;
-        if !matches!(frame, 120 | 240 | 480 | 960) {
+        // 40 and 60 ms are single SILK-only frames; CELT/hybrid would need the repacketizer
+        let silk_long = self.force_mode == Some(ForceMode::Silk) && self.application == Application::Audio && matches!(frame, 1920 | 2880);
+        if !matches!(frame, 120 | 240 | 480 | 960) && !silk_long {
             return Err(EncodeError::InvalidFrameSize);
         }
         let pcm = &pcm_ahead[..frame_size * ch];
@@ -1485,6 +1493,7 @@ impl OpusEncoder {
         if max_data <= 0 {
             return Err(EncodeError::BufferTooSmall);
         }
+        let out_data_bytes = max_data;
         // Opus layer: the tonality analysis runs on the raw input at complexity >= 7,
         // before any "too little space" early return.
         self.cur_analysis = if self.complexity >= 7 {
@@ -1537,7 +1546,7 @@ impl OpusEncoder {
         let frame_rate = 48000 / frame;
         // user_bitrate_to_bitrate
         let user = match self.bitrate {
-            Bitrate::Auto => 60 * frame_rate + 48000 * ch as i32,
+            Bitrate::Auto => 60 * 48000 / frame + 48000 * ch as i32,
             Bitrate::Max => 1_500_000,
             Bitrate::Bits(b) => b,
         };
@@ -1548,45 +1557,58 @@ impl OpusEncoder {
             bitrate = bits_to_bitrate(cbr_bytes * 8, frame);
             max_data = cbr_bytes.max(1);
         }
-        let toc_mode = |this: &Self| -> u8 {
-            // gen_toc() with the previous frame's mode (HYBRID until the first
-            // full frame), `frame_rate > 100` forces CELT.
-            let period = (400 / frame_rate).trailing_zeros() as u8; // 20 ms: 3, 2.5 ms: 0
-            let mode = if frame_rate > 100 { Mode::Celt } else { this.mode };
-            // TOC-only packets carry the bandwidth of the previous frame
-            // (`st->bandwidth`, fullband initially); hybrid is at least SWB,
-            // SILK at most WB.
-            let bw = this.last_bw;
-            let toc = match mode {
-                Mode::Celt => 0x80 | (bw.toc_bits() << 5) | (period << 3),
-                Mode::Hybrid => 0x60 | ((bw.toc_bits() > 2) as u8) << 4 | ((period - 2) << 3),
-                Mode::Silk => silk_toc_bw(bw) << 5 | ((period - 2) << 3),
-            };
-            toc | ((this.stream_ch == 2) as u8) << 2
-        };
-        if max_data < 3 || bitrate < 3 * frame_rate * 8 {
-            // Too little space to code anything useful: a TOC-only packet,
-            // zero-padded to max_data in CBR (opus_packet_pad of a 1-byte code 0
-            // packet becomes a code 3 packet with padding).
-            self.final_range = 0;
-            out[0] = toc_mode(self);
-            if vbr || max_data == 1 {
-                return Ok(1);
+        if max_data < 3 || bitrate < 3 * frame_rate * 8 || (frame_rate < 50 && (max_data * frame_rate < 300 || bitrate < 2400)) {
+            // Too little space to code anything useful: a TOC-only ("PLC")
+            // packet with the previous frame's mode and bandwidth, zero-padded
+            // to max_data in CBR.
+            let mut tocmode = self.mode;
+            let mut fr = frame_rate;
+            let mut bw = self.last_bw;
+            let (mut packet_code, mut num_multiframes) = (0u8, 0u8);
+            if fr > 100 {
+                tocmode = Mode::Celt;
             }
-            let n = max_data as usize;
-            out[0] |= 3;
-            out[1] = 1;
-            if n > 2 {
-                out[1] |= 0x40;
-                let pad = n - 2;
-                let n255 = (pad - 1) / 255;
-                for b in &mut out[2..2 + n255] {
-                    *b = 255;
+            // 40 ms -> 2 x 20 ms if in CELT_ONLY or HYBRID mode
+            if fr == 25 && tocmode != Mode::Silk {
+                fr = 50;
+                packet_code = 1;
+            }
+            // >= 60 ms frames: 1 x 60 ms, 2 x 40 ms, 2 x 60 ms
+            if fr <= 16 {
+                if out_data_bytes == 1 || (tocmode == Mode::Silk && fr != 10) {
+                    tocmode = Mode::Silk;
+                    packet_code = (fr <= 12) as u8;
+                    fr = if fr == 12 { 25 } else { 16 };
+                } else {
+                    num_multiframes = (50 / fr) as u8;
+                    fr = 50;
+                    packet_code = 3;
                 }
-                out[2 + n255] = (pad - 255 * n255 - 1) as u8;
-                out[3 + n255..n].fill(0);
             }
-            return Ok(n);
+            match tocmode {
+                Mode::Silk if !matches!(bw, Bandwidth::Narrowband | Bandwidth::Mediumband | Bandwidth::Wideband) => bw = Bandwidth::Wideband,
+                Mode::Celt if bw == Bandwidth::Mediumband => bw = Bandwidth::Narrowband,
+                Mode::Hybrid if matches!(bw, Bandwidth::Narrowband | Bandwidth::Mediumband | Bandwidth::Wideband | Bandwidth::SuperWideband) => bw = Bandwidth::SuperWideband,
+                _ => {}
+            }
+            self.final_range = 0;
+            out[0] = gen_toc(tocmode, fr, bw, self.stream_ch) | packet_code;
+            let mut ret = if packet_code <= 1 { 1 } else { 2 };
+            if packet_code == 3 {
+                out[1] = num_multiframes;
+            }
+            max_data = max_data.max(ret as i32);
+            if vbr {
+                return Ok(ret);
+            }
+            // opus_packet_pad(data, ret, max_data)
+            let n = max_data as usize;
+            if n > ret {
+                let toc = out[0];
+                let len = ret;
+                ret = Self::pad_cbr_packet(out, toc, len, n);
+            }
+            return Ok(ret);
         }
         // Stream channels, bandwidth and (for AUDIO) mode of this frame. The
         // TOC-only early return above reports the previous frame's.
@@ -1653,6 +1675,8 @@ impl OpusEncoder {
             };
             cur_bw = self.bandwidth_now();
         }
+        // CELT has no mediumband: libopus widens it to wideband
+        let cur_bw = if mode == Mode::Celt && cur_bw == Bandwidth::Mediumband { Bandwidth::Wideband } else { cur_bw };
         self.cur_bw = cur_bw;
         if mode == Mode::Silk {
             return self.encode_silk_frame(pcm, frame, max_data, bitrate, vbr, is_silence, out);
@@ -1681,7 +1705,7 @@ impl OpusEncoder {
         self.final_range = self.rng;
         self.last_bw = cur_bw;
         self.first = false;
-        let toc = toc_mode(self);
+        let toc = gen_toc(Mode::Celt, frame_rate, cur_bw, sc);
         let len = payload.len() + 1;
         out[0] = toc;
         out[1..len].copy_from_slice(&payload);
@@ -1712,6 +1736,27 @@ impl OpusEncoder {
             return total;
         }
         len
+    }
+
+    /// `opus_packet_pad` of a packet whose frames are all empty (the TOC-only
+    /// packets): code 3 with `n - 2` bytes of padding.
+    fn pad_cbr_packet(out: &mut [u8], toc: u8, _len: usize, n: usize) -> usize {
+        let nframes = match toc & 3 {
+            0 => 1,
+            3 => out[1] & 0x3f,
+            _ => 2,
+        };
+        out[0] = (toc & !3) | 3;
+        out[1] = nframes;
+        if n > 2 {
+            out[1] |= 0x40;
+            let pad = n - 2;
+            let n255 = (pad - 1) / 255;
+            out[2..2 + n255].fill(255);
+            out[2 + n255] = (pad - 255 * n255 - 1) as u8;
+            out[3 + n255..n].fill(0);
+        }
+        n
     }
 
     /// SILK-only mono frame (`opus_encode_frame_native` with `MODE_SILK_ONLY`, no redundancy).
@@ -1795,8 +1840,7 @@ impl OpusEncoder {
         }
         // the delay buffer keeps the last samples for a later CELT frame
         self.push_delay(&buf, n);
-        let period = (400 / frame_rate).trailing_zeros() as u8;
-        let toc = silk_toc_bw(curr_bw) << 5 | ((period - 2) << 3);
+        let toc = gen_toc(Mode::Silk, frame_rate, curr_bw, 1);
         self.stream_ch = 1;
         self.mode = Mode::Silk;
         self.last_bw = self.bandwidth;

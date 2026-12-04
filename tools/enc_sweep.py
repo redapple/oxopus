@@ -16,7 +16,7 @@ Use through tools/enc_sweep.sh (it builds first). Modes:
   audio            OPUS_APPLICATION_AUDIO with every automatic decision (channels, mode,
                    bandwidth) on real music; frames libopus sends to SILK/hybrid must be
                    reported as Unsupported at exactly that packet
-  silk             forced SILK-only (Phase 8 S2): mono, bw=nb|mb|wb, 10/20 ms, whole packets compared
+  silk             forced SILK-only (Phase 8 S2): mono, bw=nb|mb|wb, 10/20/40/60 ms, whole packets compared
   audio-api        AUDIO at the API edges: bitrate auto/max/clamped, max_data_bytes, lsb_depth
   audio-music      AUDIO on every SQAM item, full length, 10/20 ms, stereo 64-160 kb/s, mono 48-96 kb/s
   one IN CH BR CX MS [cbr|vbr|cvbr] [max=N] [lsb=N] [bw=..] [app=..]    a single config with diagnostics
@@ -258,10 +258,10 @@ def build_matrix(kind, secs):
         # Phase 8 S2: forced SILK-only, mono, explicit bandwidth, 10/20 ms
         names = ["speech_01", "speech_02", "speech_03", "speech_04", "sqam_69_abba", "sqam_27_castanets", "burst", "sweep", "pink"]
         for inp in music_inputs(names, 1, secs):
-            for bw, cx, ms, br, mode in itertools.product(("nb", "mb", "wb"), (0, 1, 2, 5, 7, 10), ("10", "20"),
+            for bw, cx, ms, br, mode in itertools.product(("nb", "mb", "wb"), (0, 1, 2, 5, 7, 10), ("10", "20", "40", "60"),
                                                          (6000, 12000, 24000, 40000, "auto", "max"), MODES):
                 cfgs.append(Cfg(inp, 1, br, cx, ms, mode, ["app=audio", "force=silk", f"bw={bw}"]))
-            for bw, cx, ms, mode in itertools.product(("nb", "wb"), (0, 3, 10), ("10", "20"), MODES):
+            for bw, cx, ms, mode in itertools.product(("nb", "wb"), (0, 3, 10), ("10", "20", "40", "60"), MODES):
                 for mx in (1, 2, 3, 5, 8, 12, 20, 60, 400, 1275, 1277):
                     for br in (24000, "max"):
                         cfgs.append(Cfg(inp, 1, br, cx, ms, mode, ["app=audio", "force=silk", f"bw={bw}", f"max={mx}"]))
