@@ -12,6 +12,7 @@
  *       do_VAD + the analysis half of encode_frame_FLP -> all analysis outputs (see code);
  *       NSQ=1 also runs silk_NSQ_wrapper_FLP and dumps pulses, seed and the NSQ state
  *   silkenc FS_KHZ MS CX RATE CBR   float 48 kHz mono in -> per packet int32 nBytes + 1275-byte range coder buffer
+ *   stereo FS_KHZ MS RATE ACT TOMONO   interleaved int16 L/R at the internal rate -> per frame stereo_LR_to_MS outputs, state, both buffers
  *   pitch FS_KHZ NB_SUBFR CX THR1 THR2   int16 as float, hop nb_subfr*5 ms -> per frame int32 voiced, pitch[4], lag, contour, LTPCorr bits
  */
 #include <stdio.h>
@@ -235,6 +236,26 @@ int main(int argc, char **argv) {
       if (r) { fprintf(stderr, "silk_Encode %d\n", r); return 1; }
       ec_enc_done(&ec);
       P(nb); fwrite(buf, 1, sizeof(buf), stdout);
+    }
+    return 0;
+  }
+  if (argc >= 7 && !strcmp(argv[1], "stereo")) {
+    int fs = atoi(argv[2]), ms = atoi(argv[3]), rate = atoi(argv[4]), act = atoi(argv[5]), tomono = atoi(argv[6]);
+    int fl = fs * ms;
+    stereo_enc_state S; memset(&S, 0, sizeof(S));
+    S.mid_side_amp_Q0[1] = 1; S.mid_side_amp_Q0[3] = 1; S.smth_width_Q14 = 1 << 14;
+    const opus_int16 *x = (const opus_int16 *)in; size_t ns = n / 4; int fr = 0;
+    opus_int16 *b1 = calloc(fl + 2, 2), *b2 = calloc(fl + 2, 2);
+    for (size_t p = 0; p + fl <= ns; p += fl, fr++) {
+      for (int i = 0; i < fl; i++) { b1[2 + i] = x[2 * (p + i)]; b2[2 + i] = x[2 * (p + i) + 1]; }
+      b1[0] = b1[1] = 77; b2[0] = b2[1] = -33;
+      opus_int32 rates[2]; opus_int8 mo;
+      silk_stereo_LR_to_MS(&S, b1 + 2, b2 + 2, S.predIx[0], &mo, rates, rate, act, tomono && fr % 7 == 3, fs, fl);
+      opus_int32 o[16] = { rates[0], rates[1], mo, S.predIx[0][0][0], S.predIx[0][0][1], S.predIx[0][0][2], S.predIx[0][1][0], S.predIx[0][1][1], S.predIx[0][1][2],
+        S.pred_prev_Q13[0], S.pred_prev_Q13[1], S.width_prev_Q14, S.smth_width_Q14, S.silent_side_len, S.mid_side_amp_Q0[0], S.mid_side_amp_Q0[1] };
+      fwrite(o, 4, 16, stdout);
+      opus_int32 a[2] = { S.mid_side_amp_Q0[2], S.mid_side_amp_Q0[3] }; fwrite(a, 4, 2, stdout);
+      fwrite(b1, 2, fl + 2, stdout); fwrite(b2, 2, fl + 2, stdout);
     }
     return 0;
   }

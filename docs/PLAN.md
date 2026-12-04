@@ -381,7 +381,22 @@ over the speech corpus:
       "too little space" TOC-only packets for ≥ 40 ms (code 1/3), and the
       `OPUS_AUTO` bitrate for 60 ms (`60 * Fs / frame_size`, not the integer
       frame rate). `enc_sweep.sh silk`: 27.9k configs, 0 differences.
-- [ ] S4: stereo (mid/side prediction, `stereo_LR_to_MS`).
+- [x] S4: stereo (mid/side prediction, `stereo_LR_to_MS`).
+      Landed: `silk_enc/stereo.rs` (`stereo_LR_to_MS`, predictor search and
+      quantisation, `stereo_encode_pred`/`mid_only`, `sum_sqr_shift`), checked
+      per function (`silk_unit.sh stereo`, panned/decorrelated/independent/
+      near-mono input, 10/20 ms, all rates, `toMono`); the two-channel
+      `silk_Encode` loop (mono→stereo init, side-channel reset after mid-only
+      frames, stereo→mono resampler averaging, per-channel rate split and
+      flags); and the Opus layer (`stream_channels` into SILK, the one-frame
+      stereo→mono delay with `toMono`, channel bit in the TOC). Fixtures
+      `tests/data/enc_silk_st_*.pkts` + `tests/encoder.rs::silk_only_stereo`.
+      `enc_ref`/`encpkts` got `fcsw=N` (flip forced channels 2↔1 every N
+      frames) and `brsw=N:RATE` (alternate the bitrate) to reach the
+      transitions. `tools/enc_sweep.sh silk-st` (41.8k configs, `--part K/N`
+      to run it in segments): 0 differences. A bitrate drop that makes SILK
+      change its internal rate mid-stream is still `Unsupported`; the sweep
+      then requires an identical packet prefix.
 - [ ] S5: hybrid SWB/FB. That means the SILK/CELT bit split
       (`compute_silk_rate_for_hybrid`), CELT starting at band 17 on the same
       range coder, and the hybrid stereo width.
@@ -442,6 +457,6 @@ over the speech corpus:
 | 5 encoder API | done 2026-12-03 except per-call allocation (see Phase 5); `enc_sweep.sh api` 0 failures |
 | 6 AUDIO application | done 2026-12-03 (PR #7; SILK/hybrid frames return `Unsupported`, see `docs/MODE_REPORT.md`) |
 | 7 opusenc parity | done 2026-12-03 (`opusenc_sweep.sh full`: 1800 files, 0 differences, 12 SILK/hybrid; oxenc 1.08x opusenc wall time) |
-| 8 SILK/hybrid encoder | S1–S3 done (forced SILK-only mono, 10–60 ms, byte-identical); S4 next |
+| 8 SILK/hybrid encoder | S1–S4 done (forced SILK-only, mono and stereo, 10–60 ms, byte-identical); S5 next |
 | 9 speed | not started |
 | 10 band-coder merge | not started |

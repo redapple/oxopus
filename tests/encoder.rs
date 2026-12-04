@@ -261,26 +261,40 @@ fn reset_restores_a_fresh_encoder_and_final_range_matches_the_decoder() {
     }
 }
 
-/// Forced SILK-only mono (`enc_ref app=audio force=silk bw=...`): whole packets.
-fn check_silk(want: &str, bw: Bandwidth, frame: usize, bitrate: i32, complexity: i32, vbr: Option<bool>) {
-    let pcm = read_f32("tests/data/enc_mono_40f.f32");
+/// Forced SILK-only (`enc_ref app=audio force=silk bw=...`): whole packets. `fcsw` flips the
+/// forced channel count (2 <-> 1) every that many frames, like `enc_ref fcsw=`.
+#[allow(clippy::too_many_arguments)]
+fn check_silk_ch(input: &str, channels: usize, want: &str, bw: Bandwidth, frame: usize, bitrate: i32, complexity: i32, vbr: Option<bool>, fc: Option<usize>, fcsw: usize) {
+    let pcm = read_f32(input);
     let want = read_pkts(want);
     let rate_mode = match vbr {
         None => RateMode::Cbr,
         Some(false) => RateMode::Vbr,
         Some(true) => RateMode::Cvbr,
     };
-    let cfg = EncoderConfig { channels: 1, bitrate: Bitrate::Bits(bitrate), complexity, rate_mode, lsb_depth: 24 };
+    let cfg = EncoderConfig { channels, bitrate: Bitrate::Bits(bitrate), complexity, rate_mode, lsb_depth: 24 };
     let mut enc = OpusEncoder::new(cfg).unwrap();
     enc.set_application(Application::Audio);
     enc.set_force_mode(Some(ForceMode::Silk));
     enc.set_bandwidth(bw);
+    let mut fc = fc;
+    if fc.is_some() {
+        enc.set_force_channels(fc).unwrap();
+    }
     let mut buf = [0u8; 4000];
     assert!(!want.is_empty());
     for (k, w) in want.iter().enumerate() {
-        let n = enc.encode_float(&pcm[k * frame..(k + 1) * frame], &mut buf).unwrap();
+        let n = enc.encode_float(&pcm[k * frame * channels..(k + 1) * frame * channels], &mut buf).unwrap();
         assert_eq!(&buf[..n], &w[..], "packet {k}");
+        if fcsw != 0 && (k + 1).is_multiple_of(fcsw) {
+            fc = Some(3 - fc.unwrap());
+            enc.set_force_channels(fc).unwrap();
+        }
     }
+}
+
+fn check_silk(want: &str, bw: Bandwidth, frame: usize, bitrate: i32, complexity: i32, vbr: Option<bool>) {
+    check_silk_ch("tests/data/enc_mono_40f.f32", 1, want, bw, frame, bitrate, complexity, vbr, None, 0);
 }
 
 #[test]
@@ -291,6 +305,19 @@ fn silk_only_mono() {
     check_silk("tests/data/enc_silk_wb_10ms_c7_cbr_40000.pkts", Bandwidth::Wideband, 480, 40000, 7, None);
     check_silk("tests/data/enc_silk_wb_60ms_c10_vbr_24000.pkts", Bandwidth::Wideband, 2880, 24000, 10, Some(false));
     check_silk("tests/data/enc_silk_nb_40ms_c4_cbr_12000.pkts", Bandwidth::Narrowband, 1920, 12000, 4, None);
+}
+
+/// Stereo SILK-only: two coded channels (mid/side prediction, mid-only frames at 12 kb/s),
+/// a downmix to one channel, and channel-count switches (the stereo -> mono delay).
+#[test]
+fn silk_only_stereo() {
+    let i = "tests/data/enc_stereo_60f.f32";
+    check_silk_ch(i, 2, "tests/data/enc_silk_st_wb_20ms_c10_vbr_24000.pkts", Bandwidth::Wideband, 960, 24000, 10, Some(false), Some(2), 0);
+    check_silk_ch(i, 2, "tests/data/enc_silk_st_nb_10ms_c3_cbr_16000.pkts", Bandwidth::Narrowband, 480, 16000, 3, None, Some(2), 0);
+    check_silk_ch(i, 2, "tests/data/enc_silk_st_wb_20ms_c5_cvbr_12000.pkts", Bandwidth::Wideband, 960, 12000, 5, Some(true), Some(2), 0);
+    check_silk_ch(i, 2, "tests/data/enc_silk_st_wb_20ms_c7_vbr_24000_fcsw7.pkts", Bandwidth::Wideband, 960, 24000, 7, Some(false), Some(2), 7);
+    check_silk_ch(i, 2, "tests/data/enc_silk_st_mb_60ms_c10_vbr_32000.pkts", Bandwidth::Mediumband, 2880, 32000, 10, Some(false), Some(2), 0);
+    check_silk_ch(i, 2, "tests/data/enc_silk_st_wb_40ms_c2_cbr_20000_fc1.pkts", Bandwidth::Wideband, 1920, 20000, 2, None, Some(1), 0);
 }
 
 #[test]

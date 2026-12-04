@@ -38,6 +38,7 @@ fn main() {
     let mut bw = None;
     let mut force = None;
     let mut fc = None;
+    let (mut fcsw, mut brsw, mut br2) = (0u64, 0u64, 0i32);
     let mut app = Application::RestrictedLowDelay;
     for x in &a[7..] {
         match x.as_str() {
@@ -47,6 +48,12 @@ fn main() {
                 Some(("max", v)) => max_bytes = v.parse().expect("max="),
                 Some(("lsb", v)) => lsb = v.parse().expect("lsb="),
                 Some(("app", v)) => app = if v == "audio" { Application::Audio } else { Application::RestrictedLowDelay },
+                Some(("fcsw", v)) => fcsw = v.parse().expect("fcsw="),
+                Some(("brsw", v)) => {
+                    let (n, r) = v.split_once(':').expect("brsw=N:RATE");
+                    brsw = n.parse().expect("brsw=");
+                    br2 = r.parse().expect("brsw=");
+                }
                 Some(("fc", v)) => fc = Some(v.parse::<usize>().expect("fc=")),
                 Some(("bw", v)) => {
                     bw = Some(match v {
@@ -68,6 +75,9 @@ fn main() {
                 _ => rate_mode = RateMode::Vbr,
             },
         }
+    }
+    if fcsw != 0 && fc.is_none() {
+        fc = Some(2);
     }
     let cfg = EncoderConfig { channels: ch, bitrate, complexity: cx, rate_mode, lsb_depth: lsb };
     let mut enc = OpusEncoder::new(cfg).unwrap_or_else(|e| {
@@ -94,6 +104,7 @@ fn main() {
         .ok()
         .map(|h| (h.parse::<f64>().expect("ENCPKTS_HOURS") * 3600.0 * 48000.0 / fs as f64) as u64);
     let mut frames = 0u64;
+    let mut alt = false;
     let mut p = 0;
     loop {
         if p + fs > n {
@@ -119,6 +130,14 @@ fn main() {
         out.write_all(&buf[..len]).unwrap();
         frames += 1;
         p += fs;
+        if ch == 2 && fcsw != 0 && frames.is_multiple_of(fcsw) {
+            fc = Some(3 - fc.unwrap_or(2));
+            enc.set_force_channels(fc).unwrap();
+        }
+        if brsw != 0 && frames.is_multiple_of(brsw) {
+            alt = !alt;
+            enc.set_bitrate(if alt { Bitrate::Bits(br2) } else { bitrate }).unwrap();
+        }
     }
     out.flush().unwrap();
     eprintln!("{frames} frames");
