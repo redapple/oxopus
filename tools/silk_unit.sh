@@ -44,7 +44,7 @@ for IN in $T/s16 $T/speech; do
   if want lpc; then for cfg in "16 80 4" "10 60 4" "10 40 4" "16 80 2" "10 40 2"; do for mi in 0.01 0.0001 0.3; do check lpc $cfg 1 $mi; done; done; check lpc 16 80 4 0 0.01; fi
   if want nlsf; then for fs in 16 12 8; do for nb in 4 2; do for sv in 2 4 8 16; do check nlsf $fs $nb $sv; done; done; done; fi
   if want predcoef; then for fs in 16 12 8; do for nb in 4 2; do check predcoef $fs $nb 8 0 0; check predcoef $fs $nb 4 15 1; done; done; check predcoef 16 4 16 7 0; fi
-  if want chain; then for cfg in "16 20 10 24000" "16 20 5 16000" "16 10 10 20000" "16 20 0 12000" "12 20 8 16000" "12 10 3 12000" "8 20 2 10000" "8 10 6 8000"; do check chain $cfg; done; fi
+  if want chain; then for cfg in "16 20 10 24000" "16 20 5 16000" "16 10 10 20000" "16 20 0 12000" "12 20 8 16000" "12 10 3 12000" "8 20 2 10000" "8 10 6 8000"; do check chain $cfg; check chain $cfg 1; done; fi
   if want vad; then for fs in 16 12 8; do for ms in 10 20; do check vad $fs $ms; done; done; fi
 done
 exit $fail

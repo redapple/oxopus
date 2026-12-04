@@ -20,6 +20,7 @@ pub(crate) mod pitch;
 pub(crate) mod gains;
 pub(crate) mod ltp;
 pub(crate) mod nlsf;
+pub(crate) mod nsq;
 pub(crate) mod pred;
 pub(crate) mod shape;
 pub(crate) mod state;

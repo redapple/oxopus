@@ -142,7 +142,7 @@ pub(crate) fn div32_varq(a32: i32, b32: i32, qres: i32) -> i32 {
 }
 
 /// (1 << qres) / b, good approximation (silk_INVERSE32_varQ).
-fn inverse32_varq(b32: i32, qres: i32) -> i32 {
+pub(crate) fn inverse32_varq(b32: i32, qres: i32) -> i32 {
     let b_headrm = clz32(b32.wrapping_abs()) - 1;
     let b32_nrm = b32.wrapping_shl(b_headrm as u32);
     let b32_inv = (i32::MAX >> 2) / (b32_nrm >> 16);
@@ -1129,7 +1129,7 @@ pub(crate) fn decode_pulses(
 // Parameters and core synthesis
 // ---------------------------------------------------------------------
 
-fn lpc_analysis_filter(out: &mut [i16], inp: &[i16], b: &[i16], len: usize, d: usize) {
+pub(crate) fn lpc_analysis_filter(out: &mut [i16], inp: &[i16], b: &[i16], len: usize, d: usize) {
     for ix in d..len {
         let mut acc = smulbb(inp[ix - 1] as i32, b[0] as i32);
         for j in 1..d {

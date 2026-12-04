@@ -8,8 +8,9 @@
  *   nlsf FS_KHZ NB_SUBFR SURVIVORS   as lpc, then process_NLSFs -> per frame interp, NLSF indices[17], NLSFq[16], PredCoef[2][16] (int32)
  *   predcoef FS_KHZ NB_SUBFR SURV LOSS LBRR   find_pred_coefs_FLP on int16/1000 (x) and its first difference (res_pitch),
  *       synthetic gains/lags/signal type -> per frame LTP/LPC outputs (see code)
- *   chain FS_KHZ MS CX RATE   control_encoder + control_SNR, then per frame (int16 input at FS_KHZ):
- *       do_VAD + the analysis half of encode_frame_FLP -> all analysis outputs (see code)
+ *   chain FS_KHZ MS CX RATE [NSQ]   control_encoder + control_SNR, then per frame (int16 input at FS_KHZ):
+ *       do_VAD + the analysis half of encode_frame_FLP -> all analysis outputs (see code);
+ *       NSQ=1 also runs silk_NSQ_wrapper_FLP and dumps pulses, seed and the NSQ state
  *   pitch FS_KHZ NB_SUBFR CX THR1 THR2   int16 as float, hop nb_subfr*5 ms -> per frame int32 voiced, pitch[4], lag, contour, LTPCorr bits
  */
 #include <stdio.h>
@@ -161,6 +162,7 @@ int main(int argc, char **argv) {
   }
   if (argc >= 6 && !strcmp(argv[1], "chain")) {
     int fs = atoi(argv[2]), ms = atoi(argv[3]), cx = atoi(argv[4]), rate = atoi(argv[5]);
+    int do_nsq = argc >= 7 && atoi(argv[6]);
     silk_encoder_state_FLP *E = calloc(1, sizeof(*E)); silk_encoder_state *st = &E->sCmn;
     silk_init_encoder(E, 0);
     silk_EncControlStruct ec; memset(&ec, 0, sizeof(ec));
@@ -199,6 +201,14 @@ int main(int argc, char **argv) {
       for (int j = 0; j < 2; j++) for (int k = 0; k < order; k++) PF(C.PredCoef[j][k]);
       for (int k = 0; k < nb; k++) { PF(C.ResNrg[k]); P(st->indices.GainsIndices[k]); PF(C.Gains[k]); P(C.GainsUnq_Q16[k]); }
       PF(C.Lambda); P(C.lastGainIndexPrev); P(E->sShape.LastGainIndex);
+      if (do_nsq) {
+        silk_NSQ_wrapper_FLP(E, &C, &st->indices, &st->sNSQ, st->pulses, xf);
+        silk_nsq_state *N = &st->sNSQ;
+        fwrite(st->pulses, 1, fl, stdout); P(st->indices.Seed);
+        fwrite(N->xq, 2, st->ltp_mem_length, stdout); fwrite(N->sLTP_shp_Q14, 4, st->ltp_mem_length, stdout);
+        fwrite(N->sLPC_Q14, 4, NSQ_LPC_BUF_LENGTH, stdout); fwrite(N->sAR2_Q14, 4, MAX_SHAPE_LPC_ORDER, stdout);
+        P(N->sLF_AR_shp_Q14); P(N->sDiff_shp_Q14); P(N->lagPrev); P(N->prev_gain_Q16); P(N->rand_seed); P(N->rewhite_flag);
+      }
       memmove(E->x_buf, &E->x_buf[fl], (st->ltp_mem_length + LA_SHAPE_MS * fs) * sizeof(float));
       st->prevLag = C.pitchL[nb - 1]; st->prevSignalType = st->indices.signalType; st->first_frame_after_reset = 0;
     }

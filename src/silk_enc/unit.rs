@@ -272,6 +272,23 @@ pub fn run(name: &str, args: &[String], input: &[u8]) -> Result<Vec<u8>, String>
                 pf(o, c.lambda);
                 pi(o, c.last_gain_index_prev as i32);
                 pi(o, st.last_gain_index as i32);
+                if a.len() > 4 && a[4] != 0 {
+                    let xf = st.x_buf;
+                    let lm = st.ltp_mem_length;
+                    super::nsq::nsq_wrapper(&mut st, &c, &xf[lm..]);
+                    let n = &st.nsq;
+                    o.extend(st.pulses[..fl].iter().map(|&v| v as u8));
+                    pi(o, st.indices.seed as i32);
+                    for &v in &n.xq[..st.ltp_mem_length] {
+                        o.extend(v.to_le_bytes());
+                    }
+                    for &v in n.s_ltp_shp_q14[..st.ltp_mem_length].iter().chain(&n.s_lpc_q14[..16]).chain(&n.s_ar2_q14) {
+                        pi(o, v);
+                    }
+                    for v in [n.s_lf_ar_shp_q14, n.s_diff_shp_q14, n.lag_prev, n.prev_gain_q16, n.rand_seed, n.rewhite_flag] {
+                        pi(o, v);
+                    }
+                }
                 super::frame::finish(&mut st, &c);
                 p += fl;
             }
