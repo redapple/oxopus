@@ -27,6 +27,26 @@ PY
 import sys,struct;import array
 a=array.array('f',open('corpus/f32/speech_01_m.f32','rb').read())
 open('$T/speech','wb').write(struct.pack('<%dh'%len(a),*[max(-32768,min(32767,int(round(v*32768)))) for v in a]))"
+# stereo inputs (interleaved L/R int16): panned, decorrelated, independent, near-mono with noise
+python3 - "$T" <<'PY'
+import sys, struct, random, os
+t = sys.argv[1]
+for name, src in (("s16", "s16"), ("speech", "speech")):
+    f = os.path.join(t, src)
+    if not os.path.exists(f): continue
+    d = open(f, "rb").read(); n = len(d) // 2; x = struct.unpack("<%dh" % n, d)
+    random.seed(2)
+    sat = lambda v: max(-32768, min(32767, int(v)))
+    out = {"pan": [], "dec": [], "ind": [], "near": []}
+    for i, v in enumerate(x):
+        a = x[i - 37] if i >= 37 else 0
+        out["pan"] += [v, sat(v * 0.4)]
+        out["dec"] += [v, sat(0.5 * a + 0.5 * random.gauss(0, 2000))]
+        out["ind"] += [v, sat(random.gauss(0, 3000))]
+        out["near"] += [v, sat(v + random.gauss(0, 40))]
+    for k, o in out.items():
+        open(os.path.join(t, "st_%s_%s" % (name, k)), "wb").write(struct.pack("<%dh" % len(o), *o))
+PY
 fail=0
 check() { # name args... ; input file in $IN
   if /tmp/silk_unit_c "$@" < "$IN" > $T/c && ./target/release/silkunit "$@" < "$IN" > $T/r && cmp -s $T/c $T/r; then
@@ -47,6 +67,12 @@ for IN in $T/s16 $T/speech; do
   if want chain; then for cfg in "16 20 10 24000" "16 20 5 16000" "16 10 10 20000" "16 20 0 12000" "12 20 8 16000" "12 10 3 12000" "8 20 2 10000" "8 10 6 8000"; do check chain $cfg; check chain $cfg 1; done; fi
   if want vad; then for fs in 16 12 8; do for ms in 10 20; do check vad $fs $ms; done; done; fi
 done
+
+if want stereo; then
+  for IN in $T/st_*; do
+    for cfg in "16 20 24000 200 0" "16 20 12000 120 1" "16 10 20000 256 0" "12 20 16000 256 0" "8 20 10000 30 1" "16 20 64000 256 0" "16 20 9000 256 0" "8 10 7000 256 0"; do check stereo $cfg; done
+  done
+fi
 
 # silkenc: whole mono silk_Encode incl. rate loop; takes f32 input
 if want silkenc && [ -f corpus/f32/speech_01_m.f32 ]; then

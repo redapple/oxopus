@@ -22,6 +22,43 @@ pub fn run(name: &str, args: &[String], input: &[u8]) -> Result<Vec<u8>, String>
                 out.extend(o[..m].iter().flat_map(|v| v.to_le_bytes()));
             }
         }
+        "stereo" => {
+            let a: Vec<i32> = args.iter().map(|a| a.parse().unwrap_or(0)).collect();
+            if a.len() < 5 {
+                return Err("stereo FS_KHZ MS RATE ACT TOMONO".into());
+            }
+            let (fs, ms, rate, act, tomono) = (a[0], a[1], a[2], a[3], a[4] != 0);
+            let fl = (fs * ms) as usize;
+            let mut s = super::stereo::StereoEncState::default();
+            s.mid_side_amp_q0[1] = 1;
+            s.mid_side_amp_q0[3] = 1;
+            s.smth_width_q14 = 1 << 14;
+            let x = i16s(input);
+            let ns = x.len() / 2;
+            let (mut b1, mut b2) = (vec![0i16; fl + 2], vec![0i16; fl + 2]);
+            let (mut p, mut fr) = (0, 0);
+            while p + fl <= ns {
+                for i in 0..fl {
+                    b1[2 + i] = x[2 * (p + i)];
+                    b2[2 + i] = x[2 * (p + i) + 1];
+                }
+                b1[0] = 77;
+                b1[1] = 77;
+                b2[0] = -33;
+                b2[1] = -33;
+                // C passes x1 + 2 and works on x1[-2..]: here b1 is that whole range
+                let r = super::stereo::lr_to_ms(&mut s, &mut b1, &mut b2, 0, rate, act, tomono && fr % 7 == 3, fs, fl);
+                let ix = s.pred_ix[0];
+                let o: [i32; 16] = [r[0], r[1], s.mid_only_flags[0] as i32, ix[0][0] as i32, ix[0][1] as i32, ix[0][2] as i32, ix[1][0] as i32, ix[1][1] as i32, ix[1][2] as i32, s.pred_prev_q13[0] as i32, s.pred_prev_q13[1] as i32, s.width_prev_q14 as i32, s.smth_width_q14 as i32, s.silent_side_len as i32, s.mid_side_amp_q0[0], s.mid_side_amp_q0[1]];
+                out.extend(o.iter().flat_map(|v| v.to_le_bytes()));
+                out.extend(s.mid_side_amp_q0[2].to_le_bytes());
+                out.extend(s.mid_side_amp_q0[3].to_le_bytes());
+                out.extend(b1.iter().flat_map(|v| v.to_le_bytes()));
+                out.extend(b2.iter().flat_map(|v| v.to_le_bytes()));
+                p += fl;
+                fr += 1;
+            }
+        }
         "vad" => {
             let fs: usize = args.first().and_then(|a| a.parse().ok()).ok_or("vad FS_KHZ MS")?;
             let ms: usize = args.get(1).and_then(|a| a.parse().ok()).ok_or("vad FS_KHZ MS")?;

@@ -25,5 +25,6 @@ pub(crate) mod nsq;
 pub(crate) mod pred;
 pub(crate) mod shape;
 pub(crate) mod state;
+pub(crate) mod stereo;
 pub(crate) mod vad;
 pub mod unit;
