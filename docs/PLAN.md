@@ -471,10 +471,12 @@ over the speech corpus:
 
 ## Phase 9: speed (ongoing, after each phase above)
 
-- [x] (moot: the branch was deleted before the triage) **Triage `perf-experiments`** (decoder; 3 commits based before the
-      encoder): rebase onto `main`, check bit-exactness, benchmark each commit
-      separately (interleaved, best of N). Keep what wins. Record what loses
-      in the README's "tried" notes, then delete the branch.
+- [x] **Triage `perf-experiments`** (done 2026-12-05; branch recovered, based before the
+      encoder). Of its three decoder commits: the sliding synthesis buffer no longer applies
+      (conflicts with the hybrid/redundancy decoder work; not retried); the const cap table and
+      the precomputed allocation base table (`rate.rs`) apply cleanly and stay bit-exact, but
+      gain about 0.5% on a 96 kb/s music file (68.9 vs 69.3 ms) and 1-3% on tiny test files,
+      i.e. noise. Not merged. The branch can be deleted.
 - [ ] **Run the tonality analysis on another thread.** It depends only on the
       input PCM, never on encoder decisions, so a worker can run
       `run_analysis` for frame n+1 while frame n is encoded, and packets stay
