@@ -217,7 +217,7 @@ pub(crate) fn nlsf_unpack(ec_ix: &mut [i16; MAX_LPC_ORDER], pred_q8: &mut [u8; M
     }
 }
 
-fn nlsf_stabilize(nlsf: &mut [i16], ndelta_min: &[i16], l: usize) {
+pub(crate) fn nlsf_stabilize(nlsf: &mut [i16], ndelta_min: &[i16], l: usize) {
     const MAX_LOOPS: usize = 20;
     let mut loops = 0;
     while loops < MAX_LOOPS {
@@ -274,7 +274,7 @@ fn nlsf_stabilize(nlsf: &mut [i16], ndelta_min: &[i16], l: usize) {
 }
 
 /// silk_NLSF_decode: quantisation indices -> NLSF vector (Q15).
-fn nlsf_decode(nlsf_q15: &mut [i16; MAX_LPC_ORDER], indices: &[i8], cb: &NlsfCb) {
+pub(crate) fn nlsf_decode(nlsf_q15: &mut [i16; MAX_LPC_ORDER], indices: &[i8], cb: &NlsfCb) {
     let order = cb.order;
     let mut pred_q8 = [0u8; MAX_LPC_ORDER];
     let mut ec_ix = [0i16; MAX_LPC_ORDER];
@@ -310,7 +310,7 @@ fn nlsf_decode(nlsf_q15: &mut [i16; MAX_LPC_ORDER], indices: &[i8], cb: &NlsfCb)
 // NLSF -> LPC
 // ---------------------------------------------------------------------
 
-fn bwexpander_32(ar: &mut [i32], d: usize, mut chirp_q16: i32) {
+pub(crate) fn bwexpander_32(ar: &mut [i32], d: usize, mut chirp_q16: i32) {
     let chirp_minus_one = chirp_q16.wrapping_sub(65536);
     for a in ar.iter_mut().take(d - 1) {
         *a = smulww(chirp_q16, *a);
@@ -366,7 +366,7 @@ fn lpc_fit(a_qout: &mut [i16], a_qin: &mut [i32], qout: u32, qin: u32, d: usize)
 }
 
 /// Inverse prediction gain (Q30), 0 if the filter is unstable.
-fn lpc_inverse_pred_gain(a_q12: &[i16], order: usize) -> i32 {
+pub(crate) fn lpc_inverse_pred_gain(a_q12: &[i16], order: usize) -> i32 {
     const QA: u32 = 24;
     let mut a_qa = [0i32; MAX_LPC_ORDER];
     let mut dc_resp = 0i32;
@@ -439,7 +439,7 @@ fn nlsf2a_find_poly(out: &mut [i32], clsf: &[i32], stride_off: usize, dd: usize)
 }
 
 /// silk_NLSF2A: NLSF (Q15) -> monic whitening filter coefficients (Q12).
-fn nlsf2a(a_q12: &mut [i16], nlsf: &[i16], d: usize) {
+pub(crate) fn nlsf2a(a_q12: &mut [i16], nlsf: &[i16], d: usize) {
     const QA: u32 = 16;
     static ORDERING16: [u8; 16] = [0, 15, 8, 7, 4, 11, 12, 3, 2, 13, 10, 5, 6, 9, 14, 1];
     static ORDERING10: [u8; 10] = [0, 9, 6, 3, 4, 5, 8, 1, 2, 7];

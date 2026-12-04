@@ -15,5 +15,8 @@ pub(crate) mod resample;
 pub(crate) mod sigproc;
 pub(crate) mod flp;
 pub(crate) mod pitch;
+pub(crate) mod pred;
+pub(crate) mod shape;
+pub(crate) mod state;
 pub(crate) mod vad;
 pub mod unit;

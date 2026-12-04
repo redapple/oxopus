@@ -4,6 +4,7 @@
  * which compares the outputs byte for byte. Input/output formats per NAME:
  *   resample OUT_HZ   int16 48 kHz mono in (fed in 10 ms blocks) -> int16 out
  *   vad FS_KHZ MS     int16 frames in -> per frame int32 SA_Q8, tilt_Q15, quality_Q15[4]
+ *   lpc ORDER SUBFR NB_SUBFR INTERP MININV   int16/1000 as float, hop nb_subfr*(subfr+order) -> per frame burg A[order] + nrg (f32 bits), NLSF_Q15[order], interp (int32)
  *   pitch FS_KHZ NB_SUBFR CX THR1 THR2   int16 as float, hop nb_subfr*5 ms -> per frame int32 voiced, pitch[4], lag, contour, LTPCorr bits
  */
 #include <stdio.h>
@@ -60,6 +61,29 @@ int main(int argc, char **argv) {
       opus_int32 o[8]; o[0] = r == 0; for (int k = 0; k < 4; k++) o[1 + k] = pitch[k]; o[5] = lag; o[6] = cont; memcpy(&o[7], &ltp, 4);
       fwrite(o, 4, 8, stdout);
       prev = r == 0 ? pitch[nb - 1] : 0;
+    }
+    return 0;
+  }
+  if (argc >= 7 && !strcmp(argv[1], "lpc")) {
+    int order = atoi(argv[2]), sub = atoi(argv[3]), nb = atoi(argv[4]), interp = atoi(argv[5]);
+    float mininv = atof(argv[6]);
+    silk_encoder_state *st = calloc(1, sizeof(*st));
+    st->predictLPCOrder = order; st->subfr_length = sub; st->nb_subfr = nb;
+    st->useInterpolatedNLSFs = interp; st->first_frame_after_reset = 1;
+    int flen = nb * (sub + order);
+    const opus_int16 *x = (const opus_int16 *)in; size_t ns = n / 2;
+    float *f = malloc(ns * sizeof(float)); for (size_t i = 0; i < ns; i++) f[i] = x[i] / 1000.0f;
+    for (size_t p = 0; p + flen <= ns; p += flen) {
+      float A[16]; float nrg = silk_burg_modified_FLP(A, f + p, mininv, sub + order, nb, order, 0);
+      opus_int16 nlsf[16];
+      silk_find_LPC_FLP(st, nlsf, f + p, mininv, 0);
+      opus_int32 o[16 + 1 + 16 + 1]; int k = 0;
+      for (int i = 0; i < order; i++) memcpy(&o[k++], &A[i], 4);
+      memcpy(&o[k++], &nrg, 4);
+      for (int i = 0; i < order; i++) o[k++] = nlsf[i];
+      o[k++] = st->indices.NLSFInterpCoef_Q2;
+      fwrite(o, 4, k, stdout);
+      memcpy(st->prev_NLSFq_Q15, nlsf, sizeof(nlsf)); st->first_frame_after_reset = 0;
     }
     return 0;
   }

@@ -53,6 +53,41 @@ pub fn run(name: &str, args: &[String], input: &[u8]) -> Result<Vec<u8>, String>
                 p += hop;
             }
         }
+        "lpc" => {
+            let a: Vec<f32> = args.iter().map(|a| a.parse().unwrap_or(0.0)).collect();
+            if a.len() < 5 {
+                return Err("lpc ORDER SUBFR NB_SUBFR INTERP MININV".into());
+            }
+            let (order, sub, nb) = (a[0] as usize, a[1] as usize, a[2] as usize);
+            let mininv = a[4];
+            let mut st = super::state::EncState::new();
+            st.predict_lpc_order = order;
+            st.subfr_length = sub;
+            st.nb_subfr = nb;
+            st.use_interpolated_nlsfs = a[3] != 0.0;
+            st.first_frame_after_reset = true;
+            let f: Vec<f32> = i16s(input).iter().map(|&v| v as f32 / 1000.0f32).collect();
+            let flen = nb * (sub + order);
+            let mut p = 0;
+            while p + flen <= f.len() {
+                let x = &f[p..p + flen];
+                let mut ar = [0f32; 16];
+                let nrg = super::pred::burg_modified(&mut ar, x, mininv, sub + order, nb, order);
+                let mut nlsf = [0i16; 16];
+                super::pred::find_lpc(&mut st, &mut nlsf, x, mininv);
+                for v in &ar[..order] {
+                    out.extend(v.to_bits().to_le_bytes());
+                }
+                out.extend(nrg.to_bits().to_le_bytes());
+                for v in &nlsf[..order] {
+                    out.extend((*v as i32).to_le_bytes());
+                }
+                out.extend((st.indices.nlsf_interp_coef_q2 as i32).to_le_bytes());
+                st.prev_nlsfq_q15[..16].copy_from_slice(&nlsf);
+                st.first_frame_after_reset = false;
+                p += flen;
+            }
+        }
         _ => return Err(format!("unknown function {name}")),
     }
     Ok(out)
