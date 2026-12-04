@@ -97,15 +97,14 @@ pub(crate) fn burg_modified(a: &mut [f32], x: &[f32], min_inv_gain: f32, subfr_l
             cab[n - k + 1] += rc * t1;
         }
     }
-    let nrg_f;
-    if reached_max_gain {
+    let nrg_f = if reached_max_gain {
         for k in 0..d {
             a[k] = (-af[k]) as f32;
         }
         for s in 0..nb_subfr {
             c0 -= flp::energy(&x[s * subfr_length..], d);
         }
-        nrg_f = c0 * inv_gain;
+        c0 * inv_gain
     } else {
         let mut nf = caf[0];
         let mut t1 = 1.0f64;
@@ -116,8 +115,8 @@ pub(crate) fn burg_modified(a: &mut [f32], x: &[f32], min_inv_gain: f32, subfr_l
             a[k] = (-at) as f32;
         }
         nf -= FIND_LPC_COND_FAC as f64 * c0 * t1;
-        nrg_f = nf;
-    }
+        nf
+    };
     nrg_f as f32
 }
 
