@@ -16,6 +16,8 @@ jobs:
       - run: cargo clippy --release --all-targets -- -D warnings
       - run: cargo test --release
       - run: OXOPUS_NO_SIMD=1 cargo test --release
+      # overflow checks and debug assertions, as in fuzz builds
+      - run: cargo test --profile fuzz
 
   aarch64:
     runs-on: ubuntu-24.04-arm

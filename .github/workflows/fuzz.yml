@@ -1,0 +1,43 @@
+name: fuzz
+# libFuzzer runs of the targets in src/fuzzing.rs (docs/PLAN.md Phase 4).
+# Manual (choose the duration) and weekly, 30 min per target; 60 s per target
+# on pull requests that touch the fuzz code. A crash uploads the input.
+on:
+  pull_request:
+    paths: [fuzz/**, src/fuzzing.rs, .github/workflows/fuzz.yml]
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: seconds per target
+        default: "1800"
+  schedule:
+    - cron: "17 3 * * 0"
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [decode_packet, ogg_parse, encode, oggopus]
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install nightly --profile minimal
+      - run: cargo +nightly install cargo-fuzz --locked
+      - name: seed corpus from tests/data
+        run: |
+          mkdir -p fuzz/corpus/${{ matrix.target }}
+          case ${{ matrix.target }} in
+            ogg_parse) cp tests/data/*.opus fuzz/corpus/ogg_parse/ ;;
+          esac
+      - name: run
+        working-directory: fuzz
+        run: cargo +nightly fuzz run ${{ matrix.target }} -- -max_total_time=${{ github.event_name == 'pull_request' && '60' || github.event.inputs.seconds || '1800' }} -rss_limit_mb=4096
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: crash-${{ matrix.target }}
+          path: fuzz/artifacts/

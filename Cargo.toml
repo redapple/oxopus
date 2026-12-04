@@ -13,3 +13,11 @@ codegen-units = 1
 [profile.profiling]
 inherits = "release"
 debug = true
+
+# Release with overflow checks and debug assertions, like cargo-fuzz builds:
+# cargo build --profile fuzz --bin fuzzlite
+[profile.fuzz]
+inherits = "release"
+overflow-checks = true
+debug-assertions = true
+lto = "thin"

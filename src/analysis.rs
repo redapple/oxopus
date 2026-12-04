@@ -494,7 +494,7 @@ impl TonalityAnalysis {
             band_tonality[b] = max32(t_e / (1e-15f32 + e), stationarity * self.prev_band_tonality[b]);
             frame_tonality += band_tonality[b];
             if b >= NB_TBANDS - NB_TONAL_SKIP_BANDS {
-                frame_tonality -= band_tonality[b - NB_TBANDS + NB_TONAL_SKIP_BANDS];
+                frame_tonality -= band_tonality[b + NB_TONAL_SKIP_BANDS - NB_TBANDS];
             }
             max_frame_tonality = max32(max_frame_tonality, (1.0f32 + 0.03f32 * (b as i32 - NB_TBANDS as i32) as f32) * frame_tonality);
             slope += band_tonality[b] * (b as i32 - 8) as f32;
