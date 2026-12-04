@@ -93,8 +93,8 @@ pub(crate) fn burg_modified(a: &mut [f32], x: &[f32], min_inv_gain: f32, subfr_l
         }
         for k in 0..=n + 1 {
             let t1 = caf[k];
-            caf[k] += rc * cab[n - k + 1];
-            cab[n - k + 1] += rc * t1;
+            caf[k] += rc * cab[n + 1 - k];
+            cab[n + 1 - k] += rc * t1;
         }
     }
     let nrg_f = if reached_max_gain {
