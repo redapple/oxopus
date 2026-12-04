@@ -358,10 +358,8 @@ pub(crate) fn pitch_analysis_core(
             }
             for i in 0..nb_cbk_search {
                 let idx = (lag_cb[k * cbk_size + i] as i32 - lo) as usize;
-                for j in 0..PE_NB_STAGE3_LAGS {
-                    cross_st3[k][i][j] = scratch[idx + j];
-                    energies_st3[k][i][j] = escr[idx + j];
-                }
+                cross_st3[k][i].copy_from_slice(&scratch[idx..idx + PE_NB_STAGE3_LAGS]);
+                energies_st3[k][i].copy_from_slice(&escr[idx..idx + PE_NB_STAGE3_LAGS]);
             }
             tp += sf_length;
         }

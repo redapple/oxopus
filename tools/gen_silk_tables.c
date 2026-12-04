@@ -73,6 +73,7 @@ int main(void) {
     sprintf(nm, "NLSF_%s_PRED_Q8", pre[c]); DUMP("u8", nm, cb->pred_Q8, 2 * (o - 1));
     sprintf(nm, "NLSF_%s_EC_SEL", pre[c]); DUMP("u8", nm, cb->ec_sel, nv * o / 2);
     sprintf(nm, "NLSF_%s_EC_ICDF", pre[c]); DUMP("u8", nm, cb->ec_iCDF, 72);
+    sprintf(nm, "NLSF_%s_EC_RATES_Q5", pre[c]); DUMP("u8", nm, cb->ec_Rates_Q5, 72);
     sprintf(nm, "NLSF_%s_DELTA_MIN_Q15", pre[c]); DUMP("i16", nm, cb->deltaMin_Q15, o + 1);
   }
   /* Stereo prediction (tables_other.c). */

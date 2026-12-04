@@ -42,6 +42,7 @@ for IN in $T/s16 $T/speech; do
   if want resample; then for hz in 16000 12000 8000; do check resample $hz; done; fi
   if want pitch; then for fs in 16 12 8; do for nb in 4 2; do for cx in 0 1 2; do check pitch $fs $nb $cx 0.7 0.3; done; done; done; fi
   if want lpc; then for cfg in "16 80 4" "10 60 4" "10 40 4" "16 80 2" "10 40 2"; do for mi in 0.01 0.0001 0.3; do check lpc $cfg 1 $mi; done; done; check lpc 16 80 4 0 0.01; fi
+  if want nlsf; then for fs in 16 12 8; do for nb in 4 2; do for sv in 2 4 8 16; do check nlsf $fs $nb $sv; done; done; done; fi
   if want vad; then for fs in 16 12 8; do for ms in 10 20; do check vad $fs $ms; done; done; fi
 done
 exit $fail

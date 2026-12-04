@@ -165,7 +165,7 @@ pub(crate) fn log2(x: f64) -> f32 {
 #[inline]
 pub(crate) fn float2int(x: f32) -> i32 {
     let r = x.round_ties_even();
-    if r >= -2147483648.0 && r < 2147483648.0 {
+    if (-2147483648.0..2147483648.0).contains(&r) {
         r as i32
     } else {
         i32::MIN

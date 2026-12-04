@@ -5,6 +5,7 @@
  *   resample OUT_HZ   int16 48 kHz mono in (fed in 10 ms blocks) -> int16 out
  *   vad FS_KHZ MS     int16 frames in -> per frame int32 SA_Q8, tilt_Q15, quality_Q15[4]
  *   lpc ORDER SUBFR NB_SUBFR INTERP MININV   int16/1000 as float, hop nb_subfr*(subfr+order) -> per frame burg A[order] + nrg (f32 bits), NLSF_Q15[order], interp (int32)
+ *   nlsf FS_KHZ NB_SUBFR SURVIVORS   as lpc, then process_NLSFs -> per frame interp, NLSF indices[17], NLSFq[16], PredCoef[2][16] (int32)
  *   pitch FS_KHZ NB_SUBFR CX THR1 THR2   int16 as float, hop nb_subfr*5 ms -> per frame int32 voiced, pitch[4], lag, contour, LTPCorr bits
  */
 #include <stdio.h>
@@ -82,6 +83,32 @@ int main(int argc, char **argv) {
       memcpy(&o[k++], &nrg, 4);
       for (int i = 0; i < order; i++) o[k++] = nlsf[i];
       o[k++] = st->indices.NLSFInterpCoef_Q2;
+      fwrite(o, 4, k, stdout);
+      memcpy(st->prev_NLSFq_Q15, nlsf, sizeof(nlsf)); st->first_frame_after_reset = 0;
+    }
+    return 0;
+  }
+  if (argc >= 5 && !strcmp(argv[1], "nlsf")) {
+    int fs = atoi(argv[2]), nb = atoi(argv[3]), surv = atoi(argv[4]);
+    int order = fs == 16 ? 16 : 10, sub = 5 * fs;
+    silk_encoder_state *st = calloc(1, sizeof(*st));
+    st->fs_kHz = fs; st->predictLPCOrder = order; st->subfr_length = sub; st->nb_subfr = nb;
+    st->useInterpolatedNLSFs = 1; st->first_frame_after_reset = 1; st->NLSF_MSVQ_Survivors = surv;
+    st->psNLSF_CB = fs == 16 ? &silk_NLSF_CB_WB : &silk_NLSF_CB_NB_MB;
+    int flen = nb * (sub + order);
+    const opus_int16 *x = (const opus_int16 *)in; size_t ns = n / 2;
+    float *f = malloc(ns * sizeof(float)); for (size_t i = 0; i < ns; i++) f[i] = x[i] / 1000.0f;
+    int fr = 0;
+    for (size_t p = 0; p + flen <= ns; p += flen, fr++) {
+      opus_int16 nlsf[16] = {0}, pc[2][16] = {{0}};
+      st->speech_activity_Q8 = (fr * 37) & 255; st->indices.signalType = fr % 3;
+      silk_find_LPC_FLP(st, nlsf, f + p, 0.01f, 0);
+      silk_process_NLSFs(st, pc, nlsf, st->prev_NLSFq_Q15);
+      opus_int32 o[1 + 17 + 16 + 32]; int k = 0;
+      o[k++] = st->indices.NLSFInterpCoef_Q2;
+      for (int i = 0; i < 17; i++) o[k++] = i <= order ? st->indices.NLSFIndices[i] : 0;
+      for (int i = 0; i < 16; i++) o[k++] = i < order ? nlsf[i] : 0;
+      for (int j = 0; j < 2; j++) for (int i = 0; i < 16; i++) o[k++] = i < order ? pc[j][i] : 0;
       fwrite(o, 4, k, stdout);
       memcpy(st->prev_NLSFq_Q15, nlsf, sizeof(nlsf)); st->first_frame_after_reset = 0;
     }

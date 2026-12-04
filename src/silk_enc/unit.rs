@@ -88,6 +88,47 @@ pub fn run(name: &str, args: &[String], input: &[u8]) -> Result<Vec<u8>, String>
                 p += flen;
             }
         }
+        "nlsf" => {
+            let a: Vec<usize> = args.iter().map(|a| a.parse().unwrap_or(0)).collect();
+            if a.len() < 3 {
+                return Err("nlsf FS_KHZ NB_SUBFR SURVIVORS".into());
+            }
+            let (fs, nb) = (a[0], a[1]);
+            let order = if fs == 16 { 16 } else { 10 };
+            let sub = 5 * fs;
+            let mut st = super::state::EncState::new();
+            st.fs_khz = fs;
+            st.predict_lpc_order = order;
+            st.subfr_length = sub;
+            st.nb_subfr = nb;
+            st.use_interpolated_nlsfs = true;
+            st.first_frame_after_reset = true;
+            st.nlsf_msvq_survivors = a[2];
+            let f: Vec<f32> = i16s(input).iter().map(|&v| v as f32 / 1000.0f32).collect();
+            let flen = nb * (sub + order);
+            let (mut p, mut fr) = (0, 0i32);
+            while p + flen <= f.len() {
+                let x = &f[p..p + flen];
+                let mut nlsf = [0i16; 16];
+                let mut pc = [[0i16; 16]; 2];
+                st.speech_activity_q8 = (fr * 37) & 255;
+                st.indices.signal_type = (fr % 3) as i8;
+                super::pred::find_lpc(&mut st, &mut nlsf, x, 0.01);
+                let prev = st.prev_nlsfq_q15;
+                super::nlsf::process_nlsfs(&mut st, &mut pc, &mut nlsf, &prev);
+                let mut o = vec![st.indices.nlsf_interp_coef_q2 as i32];
+                o.extend((0..17).map(|i| if i <= order { st.indices.nlsf[i] as i32 } else { 0 }));
+                o.extend((0..16).map(|i| if i < order { nlsf[i] as i32 } else { 0 }));
+                for row in &pc {
+                    o.extend((0..16).map(|i| if i < order { row[i] as i32 } else { 0 }));
+                }
+                out.extend(o.iter().flat_map(|v| v.to_le_bytes()));
+                st.prev_nlsfq_q15 = nlsf;
+                st.first_frame_after_reset = false;
+                p += flen;
+                fr += 1;
+            }
+        }
         _ => return Err(format!("unknown function {name}")),
     }
     Ok(out)
