@@ -228,14 +228,13 @@ pub(crate) fn noise_shape_analysis(st: &mut EncState, ctrl: &mut EncCtrl, pitch_
     // Low-frequency shaping and noise tilt
     let mut strength = LOW_FREQ_SHAPING * (1.0f32 + LOW_QUALITY_LOW_FREQ_SHAPING_DECR * (st.input_quality_bands_q15[0] as f32 * (1.0f32 / 32768.0) - 1.0f32));
     strength *= st.speech_activity_q8 as f32 * (1.0f32 / 256.0);
-    let tilt;
-    if st.indices.signal_type == TYPE_VOICED {
+    let tilt = if st.indices.signal_type == TYPE_VOICED {
         for k in 0..st.nb_subfr {
             let b = 0.2f32 / st.fs_khz as f32 + 3.0f32 / ctrl.pitch_l[k] as f32;
             ctrl.lf_ma_shp[k] = -1.0f32 + b;
             ctrl.lf_ar_shp[k] = 1.0f32 - b - b * strength;
         }
-        tilt = -HP_NOISE_COEF - (1.0f32 - HP_NOISE_COEF) * HARM_HP_NOISE_COEF * st.speech_activity_q8 as f32 * (1.0f32 / 256.0);
+        -HP_NOISE_COEF - (1.0f32 - HP_NOISE_COEF) * HARM_HP_NOISE_COEF * st.speech_activity_q8 as f32 * (1.0f32 / 256.0)
     } else {
         let b = 1.3f32 / st.fs_khz as f32;
         ctrl.lf_ma_shp[0] = -1.0f32 + b;
@@ -244,8 +243,8 @@ pub(crate) fn noise_shape_analysis(st: &mut EncState, ctrl: &mut EncCtrl, pitch_
             ctrl.lf_ma_shp[k] = ctrl.lf_ma_shp[0];
             ctrl.lf_ar_shp[k] = ctrl.lf_ar_shp[0];
         }
-        tilt = -HP_NOISE_COEF;
-    }
+        -HP_NOISE_COEF
+    };
 
     // Harmonic shaping
     let harm_shape_gain = if st.indices.signal_type == TYPE_VOICED {

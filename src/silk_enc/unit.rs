@@ -4,7 +4,7 @@
 #![doc(hidden)]
 
 fn i16s(b: &[u8]) -> Vec<i16> {
-    b.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect()
+    b.as_chunks::<2>().0.iter().map(|c| i16::from_le_bytes(*c)).collect()
 }
 
 /// Runs function `name` on `input`; see `tools/silk_unit.c` for the formats.
@@ -16,7 +16,7 @@ pub fn run(name: &str, args: &[String], input: &[u8]) -> Result<Vec<u8>, String>
             let x = i16s(input);
             let mut r = super::resample::DownResampler::new(hz);
             let mut o = vec![0i16; 480];
-            for blk in x.chunks_exact(480) {
+            for blk in x.as_chunks::<480>().0 {
                 let m = 480 * hz as usize / 48000;
                 r.process(&mut o[..m], blk);
                 out.extend(o[..m].iter().flat_map(|v| v.to_le_bytes()));
@@ -299,7 +299,7 @@ pub fn run(name: &str, args: &[String], input: &[u8]) -> Result<Vec<u8>, String>
                 return Err("silkenc FS_KHZ MS CX RATE CBR".into());
             }
             let (fs, ms, rate, cbr) = (a[0], a[1], a[3], a[4] != 0);
-            let x: Vec<f32> = input.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+            let x: Vec<f32> = input.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
             let fl = 48 * ms as usize;
             let mut e = super::enc_api::SilkEncoder::new();
             let mut c = super::control::EncControl::default();
