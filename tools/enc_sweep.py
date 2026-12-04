@@ -17,6 +17,7 @@ Use through tools/enc_sweep.sh (it builds first). Modes:
                    bandwidth) on real music; frames libopus sends to SILK/hybrid must be
                    reported as Unsupported at exactly that packet
   silk-st          forced SILK-only, stereo input (S4): fc=1/2/auto, nb/mb/wb, 10-60 ms, rates, max=/lsb= edges
+  trans            mode switches CELT <-> SILK/hybrid mid-stream (Phase 8 S6, fmsw=N flips the forced mode every N frames): redundancy frames, resets, prefill
   hybrid           forced hybrid (Phase 8 S5): bw=swb|fb, 10/20 ms, mono and stereo (fc=1/2/auto), rates, max=/lsb= edges
   silk             forced SILK-only (Phase 8 S2): mono, bw=nb|mb|wb, 10/20/40/60 ms, whole packets compared
   audio-api        AUDIO at the API edges: bitrate auto/max/clamped, max_data_bytes, lsb_depth
@@ -310,6 +311,32 @@ def build_matrix(kind, secs):
                                                                      ("fcsw=7", "fcsw=1", "fcsw=13 brsw=5:9000", "brsw=9:7000")):
                         cfgs.append(Cfg(inp, 2, br, cx, ms, mode, ["app=audio", "force=hybrid", f"bw={bw}"] + sw.split()))
         return cfgs
+    if kind == "trans":
+        # Phase 8 S6: the forced mode alternates between SILK-only/hybrid and CELT every N frames; a
+        # switch to CELT of a >= 10 ms frame is delayed one frame (redundancy frame), a switch away
+        # from CELT codes a CELT redundancy frame first and resets/primes the SILK and CELT states
+        names = ["speech_01", "speech_02", "sqam_69_abba", "sqam_60_piano_schubert", "sqam_27_castanets", "burst", "sweep"]
+        small = ["speech_01", "sqam_69_abba", "burst"]
+        rates = (12000, 24000, 32000, 48000, 64000, 96000, "auto", "max")
+        for ch in (1, 2):
+            for inp in music_inputs(names, ch, secs):
+                for (force, bw), cx, ms, br, mode, n in itertools.product((("silk", "wb"), ("silk", "nb"), ("hybrid", "swb"), ("hybrid", "fb")), (0, 5, 10), ("10", "20"),
+                                                                       rates, MODES, (1, 2, 3, 5)):
+                    for fc in (("",) if ch == 1 else ("fc=2", "fc=1", "")):
+                        cfgs.append(Cfg(inp, ch, br, cx, ms, mode, ["app=audio", f"force={force}", f"bw={bw}", f"fmsw={n}"] + ([fc] if fc else [])))
+            for inp in music_inputs(small, ch, secs):
+                for (force, bw), cx, ms, mode in itertools.product((("silk", "wb"), ("hybrid", "swb"), ("hybrid", "fb")), (0, 5, 10), ("10", "20"), MODES):
+                    for mx in (1, 3, 8, 20, 40, 60, 400, 1277):
+                        for br in (24000, "max"):
+                            cfgs.append(Cfg(inp, ch, br, cx, ms, mode, ["app=audio", f"force={force}", f"bw={bw}", f"max={mx}", "fmsw=3"] + (["fc=2"] if ch == 2 else [])))
+                    for lsb in (8, 16, 24):
+                        cfgs.append(Cfg(inp, ch, 32000, cx, ms, mode, ["app=audio", f"force={force}", f"bw={bw}", f"lsb={lsb}", "fmsw=3"] + (["fc=2"] if ch == 2 else [])))
+                if ch == 2:
+                    # channel-count and bitrate changes together with the mode switches
+                    for (force, bw), cx, ms, br, mode, sw in itertools.product((("silk", "wb"), ("hybrid", "swb")), (0, 5, 10), ("10", "20"), (12000, 24000, 64000), MODES,
+                                                                              ("fcsw=7", "fcsw=2", "fcsw=13 brsw=5:9000", "brsw=9:7000")):
+                        cfgs.append(Cfg(inp, 2, br, cx, ms, mode, ["app=audio", f"force={force}", f"bw={bw}", "fmsw=3"] + sw.split()))
+        return cfgs
     if kind == "silk":
         # Phase 8 S2: forced SILK-only, mono, explicit bandwidth, 10/20 ms
         names = ["speech_01", "speech_02", "speech_03", "speech_04", "sqam_69_abba", "sqam_27_castanets", "burst", "sweep", "pink"]
@@ -493,12 +520,12 @@ def main():
         rest = a[6:]
         mode = next((x for x in rest if x in MODES), "cbr")
         cfgs = [Cfg(os.path.abspath(inp), ch, br, cx, ms, mode, [x for x in rest if "=" in x])]
-    elif kind in ("quick", "full", "api", "bw", "audio", "audio-api", "audio-music", "silk", "silk-st", "hybrid"):
+    elif kind in ("quick", "full", "api", "bw", "audio", "audio-api", "audio-music", "silk", "silk-st", "hybrid", "trans"):
         # quick works with synthetic inputs alone (CI); full needs the real corpus
         need = "syn" if kind in ("quick", "api", "bw") else "f32"
         if not os.path.isdir(os.path.join(CORPUS, need)):
             die("no corpus: run tools/fetch_corpus.sh" + (" or tools/gen_signals.py" if kind == "quick" else ""))
-        cfgs = build_matrix(kind, secs if secs is not None else (10 if kind == "quick" else 3 if kind in ("api", "bw", "audio-api", "silk", "silk-st", "hybrid") else 0 if kind == "audio-music" else 20))
+        cfgs = build_matrix(kind, secs if secs is not None else (10 if kind == "quick" else 3 if kind in ("api", "bw", "audio-api", "silk", "silk-st", "hybrid", "trans") else 0 if kind == "audio-music" else 20))
     else:
         die(__doc__)
     part = opt("--part", "", str)

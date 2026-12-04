@@ -2,7 +2,7 @@
  * (RESTRICTED_LOWDELAY), fixed configuration so that the packets are a pure
  * function of the input PCM.
  *
- *   enc_ref in.f32 out.pkts channels bitrate complexity frame_ms [vbr|cvbr] [max=BYTES] [lsb=BITS] [app=audio|voip|lowdelay] [force=celt|silk|hybrid] [bw=nb|mb|wb|swb|fb] [fc=1|2] [fcsw=N] [brsw=N:RATE]
+ *   enc_ref in.f32 out.pkts channels bitrate complexity frame_ms [vbr|cvbr] [max=BYTES] [lsb=BITS] [app=audio|voip|lowdelay] [force=celt|silk|hybrid] [bw=nb|mb|wb|swb|fb] [fc=1|2] [fcsw=N] [brsw=N:RATE] [fmsw=N]
  *
  * in.f32: 48 kHz interleaved f32le with `channels` channels.
  * out.pkts: u32le length + packet, like the decoder fixtures.
@@ -26,12 +26,13 @@ int main(int argc, char **argv) {
   int bitrate = !strcmp(argv[4], "auto") ? OPUS_AUTO : !strcmp(argv[4], "max") ? OPUS_BITRATE_MAX : atoi(argv[4]);
   int maxb = 4000, lsb = 24;
   double ms = atof(argv[6]);
-  int fcsw = 0, brsw = 0, br2 = 0, fc = -1, bw = -1, vbr = 0, cvbr = 0, app = OPUS_APPLICATION_RESTRICTED_LOWDELAY, force_mode = 0;
+  int fmsw = 0, fcsw = 0, brsw = 0, br2 = 0, fc = -1, bw = -1, vbr = 0, cvbr = 0, app = OPUS_APPLICATION_RESTRICTED_LOWDELAY, force_mode = 0;
   for (int i = 7; i < argc; i++) {
     if (!strncmp(argv[i], "max=", 4)) maxb = atoi(argv[i] + 4);
     else if (!strncmp(argv[i], "lsb=", 4)) lsb = atoi(argv[i] + 4);
     else if (!strncmp(argv[i], "app=", 4)) app = !strcmp(argv[i] + 4, "audio") ? OPUS_APPLICATION_AUDIO : !strcmp(argv[i] + 4, "voip") ? OPUS_APPLICATION_VOIP : OPUS_APPLICATION_RESTRICTED_LOWDELAY;
     else if (!strncmp(argv[i], "fc=", 3)) fc = atoi(argv[i] + 3); /* forced channels of a stereo input (lowdelay) */
+    else if (!strncmp(argv[i], "fmsw=", 5)) fmsw = atoi(argv[i] + 5); /* flip the forced mode force <-> celt every N frames */
     else if (!strncmp(argv[i], "fcsw=", 5)) fcsw = atoi(argv[i] + 5); /* flip the forced channel count 2 <-> 1 every N frames */
     else if (!strncmp(argv[i], "brsw=", 5)) { brsw = atoi(argv[i] + 5); const char *c = strchr(argv[i], ':'); br2 = c ? atoi(c + 1) : 0; } /* brsw=N:RATE alternates the bitrate every N frames */
     else if (!strncmp(argv[i], "bw=", 3)) bw = !strcmp(argv[i] + 3, "nb") ? OPUS_BANDWIDTH_NARROWBAND : !strcmp(argv[i] + 3, "mb") ? OPUS_BANDWIDTH_MEDIUMBAND : !strcmp(argv[i] + 3, "wb") ? OPUS_BANDWIDTH_WIDEBAND : !strcmp(argv[i] + 3, "swb") ? OPUS_BANDWIDTH_SUPERWIDEBAND : OPUS_BANDWIDTH_FULLBAND;
@@ -76,6 +77,7 @@ int main(int argc, char **argv) {
     frames++;
     if (r > 0 && buf[0] < 0x80) non_celt++;
     if (ch == 2 && fcsw && frames % fcsw == 0) { fc = 3 - fc; opus_encoder_ctl(e, OPUS_SET_FORCE_CHANNELS(fc)); }
+    if (fmsw && frames % fmsw == 0) { static int celt = 0; celt = !celt; opus_encoder_ctl(e, 11002, celt ? 1002 : force_mode); }
     if (brsw && frames % brsw == 0) { static int alt = 0; alt = !alt; opus_encoder_ctl(e, OPUS_SET_BITRATE(alt ? br2 : bitrate)); }
   }
   fclose(o);

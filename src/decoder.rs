@@ -22,6 +22,8 @@ pub struct OpusDecoder {
     old_log_e2: [f32; 2 * NB_EBANDS],
     preemph_mem: [f32; 2],
     rng: u32,
+    /// `st->rangeFinal` of the Opus layer: the frame's range coder state xor the redundancy frame's.
+    final_rng: u32,
     pf_period: i32,
     pf_period_old: i32,
     pf_gain: f32,
@@ -69,6 +71,7 @@ impl OpusDecoder {
             old_log_e2: [-28.0; 2 * NB_EBANDS],
             preemph_mem: [0.0; 2],
             rng: 0,
+            final_rng: 0,
             pf_period: 0,
             pf_period_old: 0,
             pf_gain: 0.0,
@@ -104,7 +107,7 @@ impl OpusDecoder {
 
     /// Final range coder state of the last frame (`OPUS_GET_FINAL_RANGE`).
     pub fn final_range(&self) -> u32 {
-        self.rng
+        self.final_rng
     }
 
     /// Decodes one Opus packet into interleaved stereo f32 samples appended
@@ -158,6 +161,7 @@ impl OpusDecoder {
         if data.len() <= 1 {
             // Lost/DTX frame: libopus would run PLC; we output silence.
             pcm.fill(0.0);
+            self.final_rng = 0;
             return Ok(());
         }
         let prev = self.prev_mode;
@@ -220,11 +224,13 @@ impl OpusDecoder {
         let end = toc.end_band;
         let red_data = &data[len as usize..(len + red_bytes) as usize];
         let mut red = [0.0f32; 2 * F5];
+        let mut red_rng = 0u32;
 
         // 5 ms redundant frame for CELT -> SILK: always decoded (it updates
         // the CELT state) even when its audio is not used.
         if redundancy && celt_to_silk {
             let _ = self.decode_frame(red_data, 1, c, 0, end, &mut red, false);
+            red_rng = self.rng;
         }
 
         if mode != Mode::Silk {
@@ -245,6 +251,7 @@ impl OpusDecoder {
         if redundancy && !celt_to_silk {
             self.reset_state();
             let _ = self.decode_frame(red_data, 1, c, 0, end, &mut red, false);
+            red_rng = self.rng;
             let n = frame_size;
             for i in 0..F2_5 {
                 let w = WINDOW[i] * WINDOW[i];
@@ -268,6 +275,7 @@ impl OpusDecoder {
         }
         self.prev_mode = Some(mode);
         self.prev_redundancy = redundancy && !celt_to_silk;
+        self.final_rng = dec.rng() ^ red_rng;
         Ok(())
     }
 

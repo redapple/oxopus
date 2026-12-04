@@ -270,6 +270,12 @@ fn check_silk_ch(input: &str, channels: usize, want: &str, bw: Bandwidth, frame:
 
 #[allow(clippy::too_many_arguments)]
 fn check_forced(mode: ForceMode, input: &str, channels: usize, want: &str, bw: Bandwidth, frame: usize, bitrate: i32, complexity: i32, vbr: Option<bool>, fc: Option<usize>, fcsw: usize) {
+    check_switching(mode, input, channels, want, bw, frame, bitrate, complexity, vbr, fc, fcsw, 0);
+}
+
+/// `fmsw`: the forced mode alternates between `mode` and CELT every `fmsw` frames.
+#[allow(clippy::too_many_arguments)]
+fn check_switching(mode: ForceMode, input: &str, channels: usize, want: &str, bw: Bandwidth, frame: usize, bitrate: i32, complexity: i32, vbr: Option<bool>, fc: Option<usize>, fcsw: usize, fmsw: usize) {
     let pcm = read_f32(input);
     let want = read_pkts(want);
     let rate_mode = match vbr {
@@ -287,10 +293,15 @@ fn check_forced(mode: ForceMode, input: &str, channels: usize, want: &str, bw: B
         enc.set_force_channels(fc).unwrap();
     }
     let mut buf = [0u8; 4000];
+    let mut celt = false;
     assert!(!want.is_empty());
     for (k, w) in want.iter().enumerate() {
         let n = enc.encode_float(&pcm[k * frame * channels..(k + 1) * frame * channels], &mut buf).unwrap();
         assert_eq!(&buf[..n], &w[..], "packet {k}");
+        if fmsw != 0 && (k + 1).is_multiple_of(fmsw) {
+            celt = !celt;
+            enc.set_force_mode(Some(if celt { ForceMode::Celt } else { mode }));
+        }
         if fcsw != 0 && (k + 1).is_multiple_of(fcsw) {
             fc = Some(3 - fc.unwrap());
             enc.set_force_channels(fc).unwrap();
@@ -356,4 +367,17 @@ fn silk_unsupported_cases_are_reported() {
     let mut buf = [0u8; 4000];
     // automatic bandwidth (would need the SILK threshold table) is not ported
     assert_eq!(enc.encode_float(&[0.0; 960], &mut buf), Err(EncodeError::Unsupported));
+}
+
+/// Mode switches between CELT and SILK-only/hybrid: CELT redundancy frames in both directions
+/// (the switch to CELT is delayed by one frame), SILK and CELT state resets and prefill.
+#[test]
+fn mode_switches_celt_silk_hybrid() {
+    let m = "tests/data/enc_mono_40f.f32";
+    let st = "tests/data/enc_stereo_60f.f32";
+    check_switching(ForceMode::Hybrid, m, 1, "tests/data/enc_trans_hyb_fb_20ms_c10_vbr_32000_fmsw4.pkts", Bandwidth::Fullband, 960, 32000, 10, Some(false), None, 0, 4);
+    check_switching(ForceMode::Silk, m, 1, "tests/data/enc_trans_silk_wb_20ms_c5_cbr_24000_fmsw3.pkts", Bandwidth::Wideband, 960, 24000, 5, None, None, 0, 3);
+    check_switching(ForceMode::Hybrid, m, 1, "tests/data/enc_trans_hyb_swb_10ms_c3_cvbr_24000_fmsw1.pkts", Bandwidth::SuperWideband, 480, 24000, 3, Some(true), None, 0, 1);
+    check_switching(ForceMode::Hybrid, st, 2, "tests/data/enc_trans_st_hyb_fb_20ms_c10_vbr_64000_fmsw5.pkts", Bandwidth::Fullband, 960, 64000, 10, Some(false), Some(2), 0, 5);
+    check_switching(ForceMode::Silk, st, 2, "tests/data/enc_trans_st_silk_wb_10ms_c7_cbr_40000_fmsw2.pkts", Bandwidth::Wideband, 480, 40000, 7, None, Some(2), 0, 2);
 }
