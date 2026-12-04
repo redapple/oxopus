@@ -130,15 +130,10 @@ pub struct Prepared {
     pub weak_transient: bool,
 }
 
-/// `tone_lpc` (float build). Returns None on failure.
-fn tone_lpc(x: &[f32], delay: usize) -> Option<[f32; 2]> {
+/// Second half of `tone_lpc`: from the correlation sums `r00`, `r01`, `r02` over
+/// `x[..len - 2 * delay]` to the two predictor coefficients (None on failure).
+fn tone_lpc_finish(x: &[f32], delay: usize, r00: f32, r01: f32, r02: f32) -> Option<[f32; 2]> {
     let len = x.len();
-    let (mut r00, mut r01, mut r02) = (0.0f32, 0.0f32, 0.0f32);
-    for i in 0..len - 2 * delay {
-        r00 += x[i] * x[i];
-        r01 += x[i] * x[i + delay];
-        r02 += x[i] * x[i + 2 * delay];
-    }
     let mut edges = 0.0f32;
     for i in 0..delay {
         edges += x[len + i - 2 * delay] * x[len + i - 2 * delay] - x[i] * x[i];
@@ -179,10 +174,80 @@ fn tone_lpc(x: &[f32], delay: usize) -> Option<[f32; 2]> {
     Some([l0, l1])
 }
 
+/// `tone_lpc` (float build). Returns None on failure.
+#[cfg(test)]
+fn tone_lpc(x: &[f32], delay: usize) -> Option<[f32; 2]> {
+    let len = x.len();
+    let (mut r00, mut r01, mut r02) = (0.0f32, 0.0f32, 0.0f32);
+    for i in 0..len - 2 * delay {
+        r00 += x[i] * x[i];
+        r01 += x[i] * x[i + delay];
+        r02 += x[i] * x[i + 2 * delay];
+    }
+    tone_lpc_finish(x, delay, r00, r01, r02)
+}
+
+/// Delays `tone_detect` tries after the first: 2, 4, 8, 16, 32.
+const TONE_DELAYS: [usize; 5] = [2, 4, 8, 16, 32];
+
+/// `tone_lpc` for all of `TONE_DELAYS` in one pass over `x`. Every sum still adds its terms in
+/// the scalar order, so the results are bit-identical, but the dependent float additions of
+/// the different delays (and of the shared `r00`, whose partial sums are the `r00` of the
+/// shorter ranges) overlap instead of running one call after the other.
+fn tone_sums_multi(x: &[f32]) -> [(f32, f32, f32); 5] {
+    let len = x.len();
+    // range ends, descending in delay: len - 2 * delay
+    let mut r00 = 0.0f32;
+    let mut r01 = [0.0f32; 5];
+    let mut r02 = [0.0f32; 5];
+    let mut out = [(0.0f32, 0.0f32, 0.0f32); 5];
+    let mut start = 0usize;
+    // k = number of delays still running: 5, 4, ..., 1 (delay index k-1 ends first)
+    for k in (1..=5).rev() {
+        let end = len - 2 * TONE_DELAYS[k - 1];
+        match k {
+            5 => tone_seg::<5>(x, start, end, &mut r00, &mut r01, &mut r02),
+            4 => tone_seg::<4>(x, start, end, &mut r00, &mut r01, &mut r02),
+            3 => tone_seg::<3>(x, start, end, &mut r00, &mut r01, &mut r02),
+            2 => tone_seg::<2>(x, start, end, &mut r00, &mut r01, &mut r02),
+            _ => tone_seg::<1>(x, start, end, &mut r00, &mut r01, &mut r02),
+        }
+        out[k - 1] = (r00, r01[k - 1], r02[k - 1]);
+        start = end;
+    }
+    out
+}
+
+#[inline(always)]
+fn tone_seg<const N: usize>(x: &[f32], start: usize, end: usize, r00: &mut f32, r01: &mut [f32; 5], r02: &mut [f32; 5]) {
+    let (mut a, mut b, mut c) = (*r00, [0.0f32; N], [0.0f32; N]);
+    b.copy_from_slice(&r01[..N]);
+    c.copy_from_slice(&r02[..N]);
+    for i in start..end {
+        let xi = x[i];
+        a += xi * xi;
+        for k in 0..N {
+            let d = TONE_DELAYS[k];
+            b[k] += xi * x[i + d];
+            c[k] += xi * x[i + 2 * d];
+        }
+    }
+    *r00 = a;
+    r01[..N].copy_from_slice(&b);
+    r02[..N].copy_from_slice(&c);
+}
+
 /// `tone_detect` (float build, mono). Returns (freq, toneishness).
 pub fn tone_detect(inb: &[f32]) -> (f32, f32) {
     let mut delay = 1usize;
-    let mut r = tone_lpc(inb, delay);
+    let (mut r00, mut r01, mut r02) = (0.0f32, 0.0f32, 0.0f32);
+    for i in 0..inb.len() - 2 {
+        r00 += inb[i] * inb[i];
+        r01 += inb[i] * inb[i + 1];
+        r02 += inb[i] * inb[i + 2];
+    }
+    let mut r = tone_lpc_finish(inb, 1, r00, r01, r02);
+    let mut multi = None;
     while delay <= 16 {
         let again = match r {
             None => true,
@@ -192,7 +257,9 @@ pub fn tone_detect(inb: &[f32]) -> (f32, f32) {
             break;
         }
         delay *= 2;
-        r = tone_lpc(inb, delay);
+        let sums = multi.get_or_insert_with(|| tone_sums_multi(inb));
+        let (a, b, c) = sums[delay.trailing_zeros() as usize - 1];
+        r = tone_lpc_finish(inb, delay, a, b, c);
     }
     if let Some(l) = r {
         let t = (l[0] * l[0]) as f64 + 3.999999f64 * l[1] as f64;
@@ -3553,4 +3620,57 @@ fn patch_transient_decision(new_e: &[f32], old_e: &[f32], start: usize, end: usi
 fn compute_equiv_rate_mode(bitrate: i32, channels: i32, frame_rate: i32, vbr: bool, celt: bool, complexity: i32) -> i32 {
     use crate::opus_layer::{compute_equiv_rate, EquivMode};
     compute_equiv_rate(bitrate, channels, frame_rate, vbr, if celt { EquivMode::Celt } else { EquivMode::Silk }, complexity)
+}
+
+#[cfg(test)]
+mod tone_tests {
+    use super::*;
+
+    /// `tone_detect` through the combined pass equals the one-call-per-delay original.
+    #[test]
+    fn tone_detect_matches_per_delay_calls() {
+        let mut seed = 12345u32;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) as f32 / (1 << 24) as f32 - 0.5
+        };
+        for len in [240usize, 480, 960, 1920] {
+            for trial in 0..60 {
+                let f1 = 0.003 + 0.2 * rnd().abs();
+                let noise = [0.0, 0.001, 0.05, 0.5][trial % 4];
+                let x: Vec<f32> = (0..len).map(|i| (i as f32 * f1).sin() * 3000.0 + noise * rnd() * 3000.0).collect();
+                // reference: scalar per-delay calls
+                let mut delay = 1usize;
+                let mut r = tone_lpc(&x, delay);
+                while delay <= 16 {
+                    let again = match r {
+                        None => true,
+                        Some(l) => l[0] > 1.0f32 && l[1] < 0.0,
+                    };
+                    if !again {
+                        break;
+                    }
+                    delay *= 2;
+                    r = tone_lpc(&x, delay);
+                }
+                let want = match r {
+                    Some(l) if ((l[0] * l[0]) as f64 + 3.999999f64 * l[1] as f64) < 0.0 => (((0.5f32 * l[0]) as f64).acos() / delay as f64) as f32,
+                    _ => -1.0,
+                };
+                let got = tone_detect(&x).0;
+                assert_eq!(got.to_bits(), want.to_bits(), "len {len} trial {trial}");
+                // and every delay's sums, directly
+                for (k, (a, b, c)) in tone_sums_multi(&x).iter().enumerate() {
+                    let d = TONE_DELAYS[k];
+                    let (mut r00, mut r01, mut r02) = (0.0f32, 0.0f32, 0.0f32);
+                    for i in 0..len - 2 * d {
+                        r00 += x[i] * x[i];
+                        r01 += x[i] * x[i + d];
+                        r02 += x[i] * x[i + 2 * d];
+                    }
+                    assert_eq!((a.to_bits(), b.to_bits(), c.to_bits()), (r00.to_bits(), r01.to_bits(), r02.to_bits()));
+                }
+            }
+        }
+    }
 }
