@@ -94,8 +94,7 @@ pub(crate) fn clz32(x: i32) -> i32 {
     x.leading_zeros() as i32
 }
 #[inline(always)]
-#[allow(dead_code)]
-fn ror32(a: i32, rot: i32) -> i32 {
+pub(crate) fn ror32(a: i32, rot: i32) -> i32 {
     let x = a as u32;
     if rot >= 0 {
         x.rotate_right(rot as u32) as i32
@@ -105,7 +104,7 @@ fn ror32(a: i32, rot: i32) -> i32 {
 }
 
 /// silk_log2lin: approximation of 2^(x/128).
-fn log2lin(in_log_q7: i32) -> i32 {
+pub(crate) fn log2lin(in_log_q7: i32) -> i32 {
     if in_log_q7 < 0 {
         return 0;
     } else if in_log_q7 >= 3967 {

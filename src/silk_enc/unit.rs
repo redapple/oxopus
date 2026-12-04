@@ -22,6 +22,19 @@ pub fn run(name: &str, args: &[String], input: &[u8]) -> Result<Vec<u8>, String>
                 out.extend(o[..m].iter().flat_map(|v| v.to_le_bytes()));
             }
         }
+        "vad" => {
+            let fs: usize = args.first().and_then(|a| a.parse().ok()).ok_or("vad FS_KHZ MS")?;
+            let ms: usize = args.get(1).and_then(|a| a.parse().ok()).ok_or("vad FS_KHZ MS")?;
+            let x = i16s(input);
+            let fl = fs * ms;
+            let mut v = super::vad::Vad::new();
+            for f in x.chunks_exact(fl) {
+                let o = v.get_sa_q8(f, fl, fs);
+                for w in [o.speech_activity_q8, o.input_tilt_q15].iter().chain(o.input_quality_bands_q15.iter()) {
+                    out.extend(w.to_le_bytes());
+                }
+            }
+        }
         _ => return Err(format!("unknown function {name}")),
     }
     Ok(out)

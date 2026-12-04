@@ -12,4 +12,6 @@
 
 pub(crate) mod entropy;
 pub(crate) mod resample;
+pub(crate) mod sigproc;
+pub(crate) mod vad;
 pub mod unit;
