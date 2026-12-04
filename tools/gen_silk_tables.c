@@ -75,5 +75,14 @@ int main(void) {
     sprintf(nm, "NLSF_%s_EC_ICDF", pre[c]); DUMP("u8", nm, cb->ec_iCDF, 72);
     sprintf(nm, "NLSF_%s_DELTA_MIN_Q15", pre[c]); DUMP("i16", nm, cb->deltaMin_Q15, o + 1);
   }
+  /* Stereo prediction (tables_other.c). */
+  I16("STEREO_PRED_QUANT_Q13", silk_stereo_pred_quant_Q13);
+  U8("STEREO_PRED_JOINT_ICDF", silk_stereo_pred_joint_iCDF);
+  U8("STEREO_ONLY_CODE_MID_ICDF", silk_stereo_only_code_mid_iCDF);
+  /* Encoder-only tables. */
+  printf("// Encoder tables.\n");
+  U8("MAX_PULSES_TABLE", silk_max_pulses_table);
+  U8("PULSES_PER_BLOCK_BITS_Q5", silk_pulses_per_block_BITS_Q5);
+  U8("RATE_LEVELS_BITS_Q5", silk_rate_levels_BITS_Q5);
   return 0;
 }
