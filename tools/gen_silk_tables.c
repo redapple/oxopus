@@ -47,6 +47,8 @@ int main(void) {
     char nm[64]; int n = silk_LTP_vq_sizes[k];
     sprintf(nm, "LTP_GAIN_ICDF_%d", k); DUMP("u8", nm, silk_LTP_gain_iCDF_ptrs[k], n);
     sprintf(nm, "LTP_VQ_Q7_%d", k); DUMP("i8", nm, silk_LTP_vq_ptrs_Q7[k], n * 5);
+    sprintf(nm, "LTP_GAIN_BITS_Q5_%d", k); DUMP("u8", nm, silk_LTP_gain_BITS_Q5_ptrs[k], n);
+    sprintf(nm, "LTP_VQ_GAIN_Q7_%d", k); DUMP("u8", nm, silk_LTP_vq_gain_ptrs_Q7[k], n);
   }
   U8("LTPSCALE_ICDF", silk_LTPscale_iCDF);
   I16("LTPSCALES_TABLE_Q14", silk_LTPScales_table_Q14);

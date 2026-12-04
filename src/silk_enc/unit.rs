@@ -129,6 +129,65 @@ pub fn run(name: &str, args: &[String], input: &[u8]) -> Result<Vec<u8>, String>
                 fr += 1;
             }
         }
+        "predcoef" => {
+            let a: Vec<i32> = args.iter().map(|a| a.parse().unwrap_or(0)).collect();
+            if a.len() < 5 {
+                return Err("predcoef FS_KHZ NB_SUBFR SURV LOSS LBRR".into());
+            }
+            let (fs, nb) = (a[0] as usize, a[1] as usize);
+            let order = if fs == 16 { 16 } else { 10 };
+            let (sub, hist) = (5 * fs, 20 * fs);
+            let flen = nb * sub;
+            let mut st = super::state::EncState::new();
+            st.fs_khz = fs;
+            st.predict_lpc_order = order;
+            st.subfr_length = sub;
+            st.nb_subfr = nb;
+            st.use_interpolated_nlsfs = true;
+            st.first_frame_after_reset = true;
+            st.nlsf_msvq_survivors = a[2] as usize;
+            st.packet_loss_perc = a[3];
+            st.lbrr_flag = a[4] as i8;
+            st.n_frames_per_packet = 1;
+            let f: Vec<f32> = i16s(input).iter().map(|&v| v as f32 / 1000.0f32).collect();
+            let g: Vec<f32> = (0..f.len()).map(|i| if i > 0 { f[i] - 0.9f32 * f[i - 1] } else { f[i] }).collect();
+            let (mut p, mut fr) = (hist, 0i32);
+            while p + flen + 16 <= f.len() {
+                let mut c = super::state::EncCtrl::new();
+                for k in 0..nb {
+                    let mut e = 0f64;
+                    for i in 0..sub {
+                        let v = f[p + k * sub + i];
+                        e += (v * v) as f64;
+                    }
+                    c.gains[k] = (e / sub as f64).sqrt() as f32 + 0.5f32 + k as f32 * 0.01f32;
+                    c.pitch_l[k] = 2 * fs as i32 + ((fr * 13 + k as i32 * 3) % (16 * fs as i32));
+                }
+                c.coding_quality = (fr % 10) as f32 / 10.0f32;
+                st.speech_activity_q8 = (fr * 37) & 255;
+                st.indices.signal_type = if fr % 4 != 0 { 2 } else if fr & 4 != 0 { 1 } else { 0 };
+                st.snr_db_q7 = 1500 + (fr * 211) % 3000;
+                let cond = if fr % 3 == 0 { 0 } else { 2 };
+                super::pred::find_pred_coefs(&mut st, &mut c, &g, p, &f, p, cond);
+                let mut o: Vec<u32> = c.ltp_coef[..nb * 5].iter().map(|v| v.to_bits()).collect();
+                o.push(st.indices.per_index as u32);
+                o.extend(st.indices.ltp_index[..nb].iter().map(|&v| v as i32 as u32));
+                o.push(st.indices.ltp_scale_index as u32);
+                o.push(st.sum_log_gain_q7 as u32);
+                o.push(c.ltp_red_cod_gain.to_bits());
+                o.push(c.ltp_scale.to_bits());
+                o.push(st.indices.nlsf_interp_coef_q2 as i32 as u32);
+                o.extend(st.indices.nlsf[..=order].iter().map(|&v| v as i32 as u32));
+                for j in 0..2 {
+                    o.extend(c.pred_coef[j][..order].iter().map(|v| v.to_bits()));
+                }
+                o.extend(c.res_nrg[..nb].iter().map(|v| v.to_bits()));
+                out.extend(o.iter().flat_map(|v| v.to_le_bytes()));
+                st.first_frame_after_reset = false;
+                p += flen;
+                fr += 1;
+            }
+        }
         _ => return Err(format!("unknown function {name}")),
     }
     Ok(out)
