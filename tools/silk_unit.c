@@ -4,12 +4,14 @@
  * which compares the outputs byte for byte. Input/output formats per NAME:
  *   resample OUT_HZ   int16 48 kHz mono in (fed in 10 ms blocks) -> int16 out
  *   vad FS_KHZ MS     int16 frames in -> per frame int32 SA_Q8, tilt_Q15, quality_Q15[4]
+ *   pitch FS_KHZ NB_SUBFR CX THR1 THR2   int16 as float, hop nb_subfr*5 ms -> per frame int32 voiced, pitch[4], lag, contour, LTPCorr bits
  */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "main.h"
 #include "resampler_structs.h"
+#include "main_FLP.h"
 
 static unsigned char *read_all(size_t *n) {
   size_t cap = 1 << 20, len = 0; unsigned char *b = malloc(cap); size_t r;
@@ -42,6 +44,22 @@ int main(int argc, char **argv) {
       opus_int32 o[6] = { st->speech_activity_Q8, st->input_tilt_Q15, st->input_quality_bands_Q15[0],
         st->input_quality_bands_Q15[1], st->input_quality_bands_Q15[2], st->input_quality_bands_Q15[3] };
       fwrite(o, 4, 6, stdout);
+    }
+    return 0;
+  }
+  if (argc >= 7 && !strcmp(argv[1], "pitch")) {
+    int fs = atoi(argv[2]), nb = atoi(argv[3]), cx = atoi(argv[4]);
+    float t1 = atof(argv[5]), t2 = atof(argv[6]);
+    int flen = (20 + nb * 5) * fs, hop = nb * 5 * fs;
+    const opus_int16 *x = (const opus_int16 *)in; size_t ns = n / 2;
+    float *f = malloc(ns * sizeof(float)); for (size_t i = 0; i < ns; i++) f[i] = x[i];
+    float ltp = 0; int prev = 0;
+    for (size_t p = 0; p + flen <= ns; p += hop) {
+      opus_int pitch[4] = {0}; opus_int16 lag; opus_int8 cont;
+      int r = silk_pitch_analysis_core_FLP(f + p, pitch, &lag, &cont, &ltp, prev, t1, t2, fs, cx, nb, 0);
+      opus_int32 o[8]; o[0] = r == 0; for (int k = 0; k < 4; k++) o[1 + k] = pitch[k]; o[5] = lag; o[6] = cont; memcpy(&o[7], &ltp, 4);
+      fwrite(o, 4, 8, stdout);
+      prev = r == 0 ? pitch[nb - 1] : 0;
     }
     return 0;
   }

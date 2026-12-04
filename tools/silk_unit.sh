@@ -40,6 +40,7 @@ SEL="$*"
 for IN in $T/s16 $T/speech; do
   [ -f "$IN" ] || continue
   if want resample; then for hz in 16000 12000 8000; do check resample $hz; done; fi
+  if want pitch; then for fs in 16 12 8; do for nb in 4 2; do for cx in 0 1 2; do check pitch $fs $nb $cx 0.7 0.3; done; done; done; fi
   if want vad; then for fs in 16 12 8; do for ms in 10 20; do check vad $fs $ms; done; done; fi
 done
 exit $fail

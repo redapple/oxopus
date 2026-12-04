@@ -11,7 +11,7 @@ fn inner_prod(x: &[f32], y: &[f32], n: usize) -> f32 {
 }
 
 /// `celt_pitch_xcorr_c`: every output is a sequential sum.
-fn pitch_xcorr(x: &[f32], y: &[f32], xcorr: &mut [f32], len: usize, max_pitch: usize) {
+pub(crate) fn pitch_xcorr(x: &[f32], y: &[f32], xcorr: &mut [f32], len: usize, max_pitch: usize) {
     assert!(x.len() >= len && xcorr.len() >= max_pitch);
     assert!(max_pitch == 0 || y.len() >= max_pitch - 1 + len);
     #[cfg(target_arch = "x86_64")]

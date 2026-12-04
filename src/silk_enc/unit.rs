@@ -35,6 +35,24 @@ pub fn run(name: &str, args: &[String], input: &[u8]) -> Result<Vec<u8>, String>
                 }
             }
         }
+        "pitch" => {
+            let a: Vec<f32> = args.iter().map(|a| a.parse().unwrap_or(0.0)).collect();
+            if a.len() < 5 {
+                return Err("pitch FS_KHZ NB_SUBFR CX THR1 THR2".into());
+            }
+            let (fs, nb, cx) = (a[0] as usize, a[1] as usize, a[2] as usize);
+            let f: Vec<f32> = i16s(input).iter().map(|&v| v as f32).collect();
+            let (flen, hop) = ((20 + nb * 5) * fs, nb * 5 * fs);
+            let (mut ltp, mut prev) = (0f32, 0i32);
+            let mut p = 0;
+            while p + flen <= f.len() {
+                let o = super::pitch::pitch_analysis_core(&f[p..p + flen], &mut ltp, prev, a[3], a[4], fs, cx, nb);
+                let w = [o.voiced as i32, o.pitch[0], o.pitch[1], o.pitch[2], o.pitch[3], o.lag_index as i32, o.contour_index as i32, ltp.to_bits() as i32];
+                out.extend(w.iter().flat_map(|v| v.to_le_bytes()));
+                prev = if o.voiced { o.pitch[nb - 1] } else { 0 };
+                p += hop;
+            }
+        }
         _ => return Err(format!("unknown function {name}")),
     }
     Ok(out)
