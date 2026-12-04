@@ -293,6 +293,37 @@ pub fn run(name: &str, args: &[String], input: &[u8]) -> Result<Vec<u8>, String>
                 p += fl;
             }
         }
+        "silkenc" => {
+            let a: Vec<i32> = args.iter().map(|a| a.parse().unwrap_or(0)).collect();
+            if a.len() < 5 {
+                return Err("silkenc FS_KHZ MS CX RATE CBR".into());
+            }
+            let (fs, ms, rate, cbr) = (a[0], a[1], a[3], a[4] != 0);
+            let x: Vec<f32> = input.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+            let fl = 48 * ms as usize;
+            let mut e = super::enc_api::SilkEncoder::new();
+            let mut c = super::control::EncControl::default();
+            let mut p = 0;
+            while p + fl <= x.len() {
+                c.n_channels_api = 1;
+                c.n_channels_internal = 1;
+                c.api_sample_rate = 48000;
+                c.max_internal_sample_rate = fs * 1000;
+                c.min_internal_sample_rate = fs * 1000;
+                c.desired_internal_sample_rate = fs * 1000;
+                c.payload_size_ms = ms;
+                c.bit_rate = rate;
+                c.complexity = a[2];
+                c.use_cbr = cbr;
+                c.max_bits = if cbr { rate * ms / 1000 } else { 1275 * 8 };
+                let mut enc = crate::range_enc::RangeEncoder::new(1275);
+                let nb = e.encode(&mut c, &x[p..p + fl], fl, &mut enc, 0, -1).map_err(|e| format!("{e:?}"))?;
+                enc.done();
+                out.extend(nb.to_le_bytes());
+                out.extend_from_slice(enc.bytes());
+                p += fl;
+            }
+        }
         _ => return Err(format!("unknown function {name}")),
     }
     Ok(out)

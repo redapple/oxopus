@@ -47,4 +47,10 @@ for IN in $T/s16 $T/speech; do
   if want chain; then for cfg in "16 20 10 24000" "16 20 5 16000" "16 10 10 20000" "16 20 0 12000" "12 20 8 16000" "12 10 3 12000" "8 20 2 10000" "8 10 6 8000"; do check chain $cfg; check chain $cfg 1; done; fi
   if want vad; then for fs in 16 12 8; do for ms in 10 20; do check vad $fs $ms; done; done; fi
 done
+
+# silkenc: whole mono silk_Encode incl. rate loop; takes f32 input
+if want silkenc && [ -f corpus/f32/speech_01_m.f32 ]; then
+  IN=corpus/f32/speech_01_m.f32
+  for cfg in "16 20 10 24000 0" "16 20 10 24000 1" "16 10 5 20000 0" "16 40 2 16000 0" "16 60 0 16000 1" "12 20 8 16000 0" "12 10 3 12000 1" "8 20 2 10000 0" "8 40 6 8000 1"; do check silkenc $cfg; done
+fi
 exit $fail

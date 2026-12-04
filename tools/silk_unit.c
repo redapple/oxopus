@@ -11,6 +11,7 @@
  *   chain FS_KHZ MS CX RATE [NSQ]   control_encoder + control_SNR, then per frame (int16 input at FS_KHZ):
  *       do_VAD + the analysis half of encode_frame_FLP -> all analysis outputs (see code);
  *       NSQ=1 also runs silk_NSQ_wrapper_FLP and dumps pulses, seed and the NSQ state
+ *   silkenc FS_KHZ MS CX RATE CBR   float 48 kHz mono in -> per packet int32 nBytes + 1275-byte range coder buffer
  *   pitch FS_KHZ NB_SUBFR CX THR1 THR2   int16 as float, hop nb_subfr*5 ms -> per frame int32 voiced, pitch[4], lag, contour, LTPCorr bits
  */
 #include <stdio.h>
@@ -20,6 +21,8 @@
 #include "main.h"
 #include "resampler_structs.h"
 #include "main_FLP.h"
+#include "silk/API.h"
+#include "entenc.h"
 
 static void P(opus_int32 v) { fwrite(&v, 4, 1, stdout); }
 static void PF(float v) { fwrite(&v, 4, 1, stdout); }
@@ -211,6 +214,27 @@ int main(int argc, char **argv) {
       }
       memmove(E->x_buf, &E->x_buf[fl], (st->ltp_mem_length + LA_SHAPE_MS * fs) * sizeof(float));
       st->prevLag = C.pitchL[nb - 1]; st->prevSignalType = st->indices.signalType; st->first_frame_after_reset = 0;
+    }
+    return 0;
+  }
+  if (argc >= 7 && !strcmp(argv[1], "silkenc")) {
+    int fs = atoi(argv[2]), ms = atoi(argv[3]), cx = atoi(argv[4]), rate = atoi(argv[5]), cbr = atoi(argv[6]);
+    opus_int32 sz; silk_Get_Encoder_Size(&sz, 1); void *enc = calloc(1, sz);
+    silk_EncControlStruct ctl; memset(&ctl, 0, sizeof(ctl));
+    silk_InitEncoder(enc, 1, 0, &ctl);
+    const float *x = (const float *)in; size_t ns = n / 4; int fl = 48 * ms;
+    unsigned char buf[1275];
+    for (size_t p = 0; p + fl <= ns; p += fl) {
+      ctl.nChannelsAPI = ctl.nChannelsInternal = 1; ctl.API_sampleRate = 48000;
+      ctl.maxInternalSampleRate = ctl.minInternalSampleRate = ctl.desiredInternalSampleRate = fs * 1000;
+      ctl.payloadSize_ms = ms; ctl.bitRate = rate; ctl.complexity = cx; ctl.useCBR = cbr;
+      ctl.maxBits = cbr ? rate * ms / 1000 : 1275 * 8;
+      ec_enc ec; memset(buf, 0, sizeof(buf)); ec_enc_init(&ec, buf, sizeof(buf));
+      opus_int32 nb = 0;
+      int r = silk_Encode(enc, &ctl, x + p, fl, &ec, &nb, 0, -1);
+      if (r) { fprintf(stderr, "silk_Encode %d\n", r); return 1; }
+      ec_enc_done(&ec);
+      P(nb); fwrite(buf, 1, sizeof(buf), stdout);
     }
     return 0;
   }

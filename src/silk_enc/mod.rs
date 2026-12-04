@@ -11,6 +11,7 @@
 #![allow(dead_code)]
 
 pub(crate) mod control;
+pub(crate) mod enc_api;
 pub(crate) mod entropy;
 pub(crate) mod resample;
 pub(crate) mod sigproc;
