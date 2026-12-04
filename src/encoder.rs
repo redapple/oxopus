@@ -1239,6 +1239,9 @@ struct Trans {
     celt_to_silk: bool,
     /// this SILK/hybrid frame is the delayed last one before a switch to CELT
     to_celt: bool,
+    /// first frame at a new SILK internal rate: the redundancy frame precedes it and the
+    /// SILK encoder is primed with `prefill = 2` (its rate control is kept)
+    bw_switch: bool,
 }
 
 /// `st->mode`.
@@ -1378,6 +1381,8 @@ pub struct OpusEncoder {
     last_bw: Bandwidth,
     /// `st->bandwidth`: persists between frames (SILK only re-decides when it may switch).
     st_bw: Bandwidth,
+    /// `silk_bw_switch`: the previous SILK frame was the last at its internal rate.
+    silk_bw_switch: bool,
     /// Bandwidth coded in the frame being encoded.
     cur_bw: Bandwidth,
     /// `st->auto_bandwidth`.
@@ -1774,6 +1779,14 @@ impl OpusEncoder {
         // CELT has no mediumband: libopus widens it to wideband
         let cur_bw = if mode == Mode::Celt && cur_bw == Bandwidth::Mediumband { Bandwidth::Wideband } else { cur_bw };
         self.cur_bw = cur_bw;
+        // first frame at a new SILK internal rate: CELT redundancy frame first, and SILK is
+        // primed without resetting its rate control (a CELT frame drops the pending switch)
+        let bw_switch = std::mem::take(&mut self.silk_bw_switch);
+        if bw_switch && mode != Mode::Celt {
+            red.on = true;
+            red.celt_to_silk = true;
+            red.bw_switch = true;
+        }
         if mode != Mode::Celt {
             return self.encode_silk_frame(pcm, frame, max_data, bitrate, vbr, is_silence, sc, mode == Mode::Hybrid, red, out);
         }
@@ -1971,19 +1984,25 @@ impl OpusEncoder {
         }
         // the CELT input is delayed by the delay compensation, taken before the prefill below
         // overwrites the delay buffer
-        let mut celt_in = (red_on || hybrid).then(|| self.celt_input(&buf, n));
+        let mut celt_in = (red_on || hybrid || !self.first && self.prev_mode == Mode::Celt || red.bw_switch).then(|| self.celt_input(&buf, n));
         // coming from CELT: fresh SILK state, primed with the (faded in) end of the delay buffer
-        let prefill = !self.first && self.prev_mode == Mode::Celt;
-        if prefill {
+        let prefill = if red.bw_switch {
+            2
+        } else if !self.first && self.prev_mode == Mode::Celt {
+            1
+        } else {
+            0
+        };
+        if prefill == 1 {
             self.silk = None;
         }
         let silk = self.silk.get_or_insert_with(|| Box::new(crate::silk_enc::enc_api::SilkEncoder::new()));
-        if prefill {
+        if prefill != 0 {
             let off = (ENCODER_BUFFER - DELAY_COMP - 120) * cc;
             gain_fade(&mut self.delay_buf[off..off + 120 * cc], 0.0, 1.0, cc);
             self.delay_buf[..off].fill(0.0);
             let mut unused = RangeEncoder::new(1);
-            silk.encode(&mut self.silk_ctl, &self.delay_buf, ENCODER_BUFFER, &mut unused, 1, activity).map_err(|_| EncodeError::Unsupported)?;
+            silk.encode(&mut self.silk_ctl, &self.delay_buf, ENCODER_BUFFER, &mut unused, prefill, activity).map_err(|_| EncodeError::Unsupported)?;
             self.silk_ctl.opus_can_switch = false;
         }
         let mut enc = RangeEncoder::new(max_data as usize - 1);
@@ -1998,9 +2017,17 @@ impl OpusEncoder {
             }
         };
         self.silk_ctl.opus_can_switch = self.silk_ctl.switch_ready;
-        if self.silk_ctl.opus_can_switch {
-            // bandwidth switch: needs a CELT redundancy frame
-            return Err(EncodeError::Unsupported);
+        let mut red = red;
+        if nb != 0 && self.silk_ctl.opus_can_switch {
+            // last frame at this internal rate: a CELT redundancy frame follows it and the next
+            // frame starts at the new rate
+            red_bytes = compute_redundancy_bytes(max_f, bitrate, frame_rate, sc as i32);
+            red_on = red_bytes != 0;
+            red.celt_to_silk = false;
+            self.silk_bw_switch = true;
+            if red_on && celt_in.is_none() {
+                celt_in = Some(self.celt_input(&buf, n));
+            }
         }
         if hybrid {
             let celt_in = celt_in.take().unwrap();
@@ -2045,6 +2072,7 @@ impl OpusEncoder {
         }
         if !redundancy {
             red_bytes = 0;
+            self.silk_bw_switch = false;
         }
         let mut ret = ((enc.tell() + 7) >> 3) as usize;
         enc.done();
@@ -2370,6 +2398,7 @@ impl OpusEncoder {
             bandwidth: Bandwidth::Auto,
             last_bw: Bandwidth::Fullband,
             st_bw: Bandwidth::Fullband,
+            silk_bw_switch: false,
             cur_bw: Bandwidth::Fullband,
             auto_bw: Bandwidth::Fullband,
             first: true,

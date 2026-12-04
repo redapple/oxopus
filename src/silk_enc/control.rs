@@ -43,8 +43,6 @@ pub(crate) struct EncControl {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ControlError {
     PacketSize,
-    /// Changing the internal rate mid-stream (x_buf resampling) is not ported yet.
-    RateChange,
 }
 
 /// `silk_control_audio_bandwidth`.
@@ -100,16 +98,35 @@ fn control_audio_bandwidth(st: &mut EncState, c: &mut EncControl) -> usize {
     fs_khz as usize
 }
 
-/// `silk_setup_resamplers` (initial set-up only).
-fn setup_resamplers(st: &mut EncState, fs_khz: usize) -> Result<(), ControlError> {
+/// `silk_setup_resamplers`. A change of the internal rate resamples the buffered signal
+/// (`x_buf`) from the old rate through the API rate to the new one, which also primes the
+/// new resampler's state.
+fn setup_resamplers(st: &mut EncState, fs_khz: usize) {
     if st.fs_khz != fs_khz || st.prev_api_fs_hz != st.api_fs_hz {
-        if st.fs_khz != 0 {
-            return Err(ControlError::RateChange);
+        if st.fs_khz == 0 {
+            st.resampler = Some(DownResampler::new(fs_khz as i32 * 1000));
+        } else {
+            debug_assert_eq!(st.api_fs_hz, 48000);
+            let buf_length_ms = (st.nb_subfr * 5) * 2 + LA_SHAPE_MS;
+            let old_samples = buf_length_ms * st.fs_khz;
+            let new_samples = buf_length_ms * fs_khz;
+            let api_samples = buf_length_ms * 48;
+            let mut x_fix = vec![0i16; old_samples.max(new_samples)];
+            super::flp::float2short(&mut x_fix[..old_samples], &st.x_buf[..old_samples]);
+            // temporary resampling of the buffered data to the API rate
+            let mut up = crate::silk::Resampler::new(st.fs_khz as i32 * 1000, st.api_fs_hz);
+            let mut x_api = vec![0i16; api_samples];
+            up.process(&mut x_api, &x_fix[..old_samples]);
+            // the new resampler (API rate -> new internal rate) consumes the same data
+            let mut down = DownResampler::new(fs_khz as i32 * 1000);
+            down.process(&mut x_fix[..new_samples], &x_api);
+            st.resampler = Some(down);
+            for (d, s) in st.x_buf[..new_samples].iter_mut().zip(&x_fix[..new_samples]) {
+                *d = *s as f32;
+            }
         }
-        st.resampler = Some(DownResampler::new(fs_khz as i32 * 1000));
     }
     st.prev_api_fs_hz = st.api_fs_hz;
-    Ok(())
 }
 
 /// `silk_setup_fs`.
@@ -212,7 +229,7 @@ pub(crate) fn control_encoder(st: &mut EncState, c: &mut EncControl, allow_bw_sw
     st.channel_nb = channel_nb;
     if st.controlled_since_last_payload && !st.prefill_flag {
         if st.api_fs_hz != st.prev_api_fs_hz && st.fs_khz > 0 {
-            setup_resamplers(st, st.fs_khz)?;
+            setup_resamplers(st, st.fs_khz);
         }
         return Ok(());
     }
@@ -220,7 +237,7 @@ pub(crate) fn control_encoder(st: &mut EncState, c: &mut EncControl, allow_bw_sw
     if force_fs_khz != 0 {
         fs_khz = force_fs_khz;
     }
-    setup_resamplers(st, fs_khz)?;
+    setup_resamplers(st, fs_khz);
     let r = setup_fs(st, fs_khz, c.payload_size_ms);
     setup_complexity(st, c.complexity);
     st.packet_loss_perc = c.packet_loss_percentage;

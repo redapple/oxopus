@@ -49,7 +49,9 @@ pub(crate) fn analyze(st: &mut EncState, ctrl: &mut EncCtrl, cond_coding: i32) {
     st.frame_counter = st.frame_counter.wrapping_add(1);
     let fl = st.frame_length;
     let xf = st.ltp_mem_length; // x_frame offset in x_buf
-    debug_assert_eq!(st.s_lp.mode, 0, "rejected by the caller: silk_LP_variable_cutoff not ported");
+    // smooth internal-rate transitions
+    let fl_ = st.frame_length;
+    super::sigproc::lp_variable_cutoff(&mut st.s_lp, &mut st.input_buf[1..1 + fl_]);
     let la = LA_SHAPE_MS * st.fs_khz;
     for i in 0..fl {
         st.x_buf[xf + la + i] = st.input_buf[1 + i] as f32;

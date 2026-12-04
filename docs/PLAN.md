@@ -459,6 +459,13 @@ over the speech corpus:
       fuzzer finds these, the corpora do not): SILK internal-rate changes
       (`silk_LP_variable_cutoff`, x_buf resampling, `opus_can_switch`
       redundancy), hybrid 40/60 ms.
+- [x] S8a: SILK internal-rate switches (NB/MB/WB mid-stream), checked by `enc_sweep.sh rates`
+      (speech with the bitrate alternating every 7/25 frames, mono and stereo, 2160 configs)
+      and `tests/encoder.rs::automatic_mode_and_bandwidth`: `silk_LP_variable_cutoff`
+      (`sigproc.rs`), `setup_resamplers` resampling `x_buf` old rate -> 48 kHz -> new rate (the
+      decoder's `Resampler` is shared), the CELT redundancy frame after the last frame at the
+      old rate and before the first at the new one (`silk_bw_switch`, `prefill = 2`), and the
+      side channel's stale resampler on the first mono frame after stereo.
 - Out of scope unless asked: FEC/LBRR (opusenc's default packet-loss
   setting is 0, which disables it; verify), DTX, 80–120 ms frames.
 - **Done when:** both sweeps (`enc_sweep.sh` with modes, `opusenc_sweep.sh`)

@@ -64,3 +64,69 @@ pub(crate) fn add_pos_sat32(a: i32, b: i32) -> i32 {
 pub(crate) fn smlabb(a: i32, b: i32, c: i32) -> i32 {
     a.wrapping_add(smulbb(b, c))
 }
+
+const TRANSITION_FRAMES: i32 = 5120 / 20;
+const TRANSITION_INT_NUM: usize = 5;
+/// `silk_Transition_LP_B_Q28` / `silk_Transition_LP_A_Q28`: elliptic filters with 0.1 dB
+/// passband ripple and 80 dB stopband attenuation, cut-offs [0.95 : 0.15 : 0.35].
+const TRANSITION_LP_B_Q28: [[i32; 3]; TRANSITION_INT_NUM] = [
+    [250767114, 501534038, 250767114],
+    [209867381, 419732057, 209867381],
+    [170987846, 341967853, 170987846],
+    [131531482, 263046905, 131531482],
+    [89306658, 178584282, 89306658],
+];
+const TRANSITION_LP_A_Q28: [[i32; 2]; TRANSITION_INT_NUM] = [[506393414, 239854379], [411067935, 169683996], [306733530, 116694253], [185807084, 77959395], [35497197, 57401098]];
+
+/// `silk_LP_interpolate_filter_taps`.
+fn lp_interpolate_filter_taps(ind: usize, fac_q16: i32) -> ([i32; 3], [i32; 2]) {
+    use crate::silk::smlawb;
+    let (tb, ta) = (&TRANSITION_LP_B_Q28, &TRANSITION_LP_A_Q28);
+    if ind >= TRANSITION_INT_NUM - 1 {
+        return (tb[TRANSITION_INT_NUM - 1], ta[TRANSITION_INT_NUM - 1]);
+    }
+    if fac_q16 <= 0 {
+        return (tb[ind], ta[ind]);
+    }
+    let (mut b, mut a) = ([0i32; 3], [0i32; 2]);
+    // piece-wise linear interpolation; the factor is kept in the range of a 16-bit int
+    let (base, f) = if fac_q16 < 32768 { (ind, fac_q16) } else { (ind + 1, fac_q16 - (1 << 16)) };
+    for i in 0..3 {
+        b[i] = smlawb(tb[base][i], tb[ind + 1][i].wrapping_sub(tb[ind][i]), f);
+    }
+    for i in 0..2 {
+        a[i] = smlawb(ta[base][i], ta[ind + 1][i].wrapping_sub(ta[ind][i]), f);
+    }
+    (b, a)
+}
+
+/// `silk_LP_variable_cutoff`: low-pass filter with a cut-off interpolated between elliptic
+/// filters, for smooth internal-rate transitions (inactive while `mode == 0`).
+pub(crate) fn lp_variable_cutoff(lp: &mut super::state::LpState, frame: &mut [i16]) {
+    use crate::silk::{rshift_round, sat16, smlawb, smulwb};
+    debug_assert!((0..=TRANSITION_FRAMES).contains(&lp.transition_frame_no));
+    if lp.mode == 0 {
+        return;
+    }
+    // TRANSITION_INT_STEPS == 64
+    let mut fac_q16 = (TRANSITION_FRAMES - lp.transition_frame_no) << (16 - 6);
+    let ind = fac_q16 >> 16;
+    fac_q16 -= ind << 16;
+    let (b, a) = lp_interpolate_filter_taps(ind as usize, fac_q16);
+    lp.transition_frame_no = (lp.transition_frame_no + lp.mode).clamp(0, TRANSITION_FRAMES);
+    // silk_biquad_alt_stride1: ARMA low-pass, direct form II transposed
+    let (a0_l, a0_u) = ((-a[0]) & 0x3FFF, (-a[0]) >> 14);
+    let (a1_l, a1_u) = ((-a[1]) & 0x3FFF, (-a[1]) >> 14);
+    let s = &mut lp.in_lp_state;
+    for x in frame.iter_mut() {
+        let inval = *x as i32;
+        let out32_q14 = smlawb(s[0], b[0], inval) << 2;
+        s[0] = s[1].wrapping_add(rshift_round(smulwb(out32_q14, a0_l), 14));
+        s[0] = smlawb(s[0], out32_q14, a0_u);
+        s[0] = smlawb(s[0], b[1], inval);
+        s[1] = rshift_round(smulwb(out32_q14, a1_l), 14);
+        s[1] = smlawb(s[1], out32_q14, a1_u);
+        s[1] = smlawb(s[1], b[2], inval);
+        *x = sat16(out32_q14.wrapping_add((1 << 14) - 1) >> 14) as i16;
+    }
+}

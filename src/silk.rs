@@ -560,7 +560,7 @@ unsafe fn fir_batch_avx2(
 const RESAMPLER_ORDER_FIR_12: usize = 8;
 
 #[derive(Clone)]
-struct Resampler {
+pub(crate) struct Resampler {
     /// Polyphase FIR taps per table index, ordered to match 8 consecutive
     /// input samples: [f0[0..4], f1[3..0]] with f1 = row 11 - index.
     coefs: [[i16; 8]; 12],
@@ -576,7 +576,7 @@ struct Resampler {
 }
 
 impl Resampler {
-    fn new(fs_in_hz: i32, fs_out_hz: i32) -> Self {
+    pub(crate) fn new(fs_in_hz: i32, fs_out_hz: i32) -> Self {
         // delay_matrix_dec[in][48 kHz]: 8 -> 0, 12 -> 4, 16 -> 7
         let input_delay = match fs_in_hz {
             8000 => 0,
@@ -730,7 +730,7 @@ impl Resampler {
     }
 
     /// silk_resampler: `inp` has `len` samples; returns output sample count.
-    fn process(&mut self, out: &mut [i16], inp: &[i16]) -> usize {
+    pub(crate) fn process(&mut self, out: &mut [i16], inp: &[i16]) -> usize {
         let n_samples = self.fs_in_khz - self.input_delay;
         let d = self.input_delay;
         self.delay_buf[d..d + n_samples].copy_from_slice(&inp[..n_samples]);
