@@ -372,8 +372,14 @@ over the speech corpus:
       (13.9k configs, SIMD and scalar) and `tests/encoder.rs::silk_only_mono`.
       Still `Unsupported`: stereo, automatic bandwidth, CELT↔SILK switches,
       a mid-stream internal-rate change, LBRR and `LP_variable_cutoff`.
-- [ ] S3: NB/MB, 10/40/60 ms frames, and the encoder-side resampler
+- [x] S3: NB/MB, 10/40/60 ms frames, and the encoder-side resampler
       (downsamplers; the decoder only ported the upsamplers).
+      Landed: the resampler in S1, NB/MB/10 ms with S2; S3 adds 40 and 60 ms
+      SILK-only frames (one SILK frame each, `frame_size > Fs/50` is only
+      split for CELT/hybrid), `gen_toc` with libopus's period loop, the full
+      "too little space" TOC-only packets for ≥ 40 ms (code 1/3), and the
+      `OPUS_AUTO` bitrate for 60 ms (`60 * Fs / frame_size`, not the integer
+      frame rate). `enc_sweep.sh silk`: 27.9k configs, 0 differences.
 - [ ] S4: stereo (mid/side prediction, `stereo_LR_to_MS`).
 - [ ] S5: hybrid SWB/FB. That means the SILK/CELT bit split
       (`compute_silk_rate_for_hybrid`), CELT starting at band 17 on the same
@@ -435,6 +441,6 @@ over the speech corpus:
 | 5 encoder API | done 2026-12-03 except per-call allocation (see Phase 5); `enc_sweep.sh api` 0 failures |
 | 6 AUDIO application | done 2026-12-03 (PR #7; SILK/hybrid frames return `Unsupported`, see `docs/MODE_REPORT.md`) |
 | 7 opusenc parity | done 2026-12-03 (`opusenc_sweep.sh full`: 1800 files, 0 differences, 12 SILK/hybrid; oxenc 1.08x opusenc wall time) |
-| 8 SILK/hybrid encoder | S1, S2 done (forced SILK-only mono, byte-identical); S3 next |
+| 8 SILK/hybrid encoder | S1–S3 done (forced SILK-only mono, 10–60 ms, byte-identical); S4 next |
 | 9 speed | not started |
 | 10 band-coder merge | not started |

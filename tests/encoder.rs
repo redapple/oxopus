@@ -289,6 +289,8 @@ fn silk_only_mono() {
     check_silk("tests/data/enc_silk_nb_10ms_c2_cbr_12000.pkts", Bandwidth::Narrowband, 480, 12000, 2, None);
     check_silk("tests/data/enc_silk_mb_20ms_c5_cvbr_16000.pkts", Bandwidth::Mediumband, 960, 16000, 5, Some(true));
     check_silk("tests/data/enc_silk_wb_10ms_c7_cbr_40000.pkts", Bandwidth::Wideband, 480, 40000, 7, None);
+    check_silk("tests/data/enc_silk_wb_60ms_c10_vbr_24000.pkts", Bandwidth::Wideband, 2880, 24000, 10, Some(false));
+    check_silk("tests/data/enc_silk_nb_40ms_c4_cbr_12000.pkts", Bandwidth::Narrowband, 1920, 12000, 4, None);
 }
 
 #[test]
