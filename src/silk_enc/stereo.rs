@@ -177,18 +177,16 @@ pub(crate) fn lr_to_ms(state: &mut StereoEncState, x1: &mut [i16], x2: &mut [i16
     let min_mid_rate_bps = smlabb(2000, fs_khz, 600);
     let frac_3_q16 = 3 * frac_q16;
     let mut rates = [0i32; 2];
-    let width_q14;
     rates[0] = div32_varq(total, ((8 + 5) << 16) + frac_3_q16, 16 + 3);
-    if rates[0] < min_mid_rate_bps {
+    let mut width_q14 = if rates[0] < min_mid_rate_bps {
         rates[0] = min_mid_rate_bps;
         rates[1] = total - rates[0];
         let w = div32_varq((rates[1] << 1) - min_mid_rate_bps, smulwb((1 << 16) + frac_3_q16, min_mid_rate_bps), 14 + 2);
-        width_q14 = w.clamp(0, 1 << 14);
+        w.clamp(0, 1 << 14)
     } else {
         rates[1] = total - rates[0];
-        width_q14 = 1 << 14;
-    }
-    let mut width_q14 = width_q14;
+        1 << 14
+    };
     state.smth_width_q14 = crate::silk::smlawb(state.smth_width_q14 as i32, width_q14 - state.smth_width_q14 as i32, smooth_coef_q16) as i16;
     let mut mid_only = 0i8;
     let smth = state.smth_width_q14 as i32;

@@ -1269,6 +1269,8 @@ pub struct OpusEncoder {
     ch: usize,
     /// Channels coded in the stream (`st->stream_channels`): 1 or `ch`.
     stream_ch: usize,
+    /// `st->prev_channels`: stream channels of the previous frame.
+    prev_channels: usize,
     /// `OPUS_SET_FORCE_CHANNELS` (stereo input only; `None` = auto, which is stereo until the automatic decision is ported).
     force_ch: Option<usize>,
     /// `OPUS_SET_FORCE_MODE`: skips the automatic CELT/SILK/hybrid decision.
@@ -1613,7 +1615,7 @@ impl OpusEncoder {
         // Stream channels, bandwidth and (for AUDIO) mode of this frame. The
         // TOC-only early return above reports the previous frame's.
         use crate::opus_layer::{self as ol, EquivMode};
-        let (sc, cur_bw);
+        let (mut sc, cur_bw);
         let mut mode = Mode::Celt;
         if self.application == Application::Audio {
             let w = stereo_w;
@@ -1638,10 +1640,7 @@ impl OpusEncoder {
                 mode = Mode::Celt;
             }
             if mode != Mode::Celt {
-                // SILK-only, mono, explicit bandwidth up to wideband
-                if ch != 1 || sc != 1 {
-                    return Err(EncodeError::Unsupported);
-                }
+                // SILK-only, explicit bandwidth up to wideband
                 match self.bandwidth {
                     Bandwidth::Narrowband | Bandwidth::Mediumband | Bandwidth::Wideband => mode = Mode::Silk,
                     _ => return Err(EncodeError::Unsupported),
@@ -1650,6 +1649,13 @@ impl OpusEncoder {
             // switching between CELT and SILK needs redundancy frames
             if !self.first && (mode == Mode::Celt) != (self.mode == Mode::Celt) {
                 return Err(EncodeError::Unsupported);
+            }
+            // delay a stereo -> mono transition by one frame so that SILK can downmix smoothly
+            if sc == 1 && self.prev_channels == 2 && !self.silk_ctl.to_mono && mode != Mode::Celt && self.mode != Mode::Celt {
+                self.silk_ctl.to_mono = true;
+                sc = 2;
+            } else {
+                self.silk_ctl.to_mono = false;
             }
             if mode == Mode::Silk {
                 cur_bw = self.bandwidth;
@@ -1679,7 +1685,7 @@ impl OpusEncoder {
         let cur_bw = if mode == Mode::Celt && cur_bw == Bandwidth::Mediumband { Bandwidth::Wideband } else { cur_bw };
         self.cur_bw = cur_bw;
         if mode == Mode::Silk {
-            return self.encode_silk_frame(pcm, frame, max_data, bitrate, vbr, is_silence, out);
+            return self.encode_silk_frame(pcm, frame, max_data, bitrate, vbr, is_silence, sc, out);
         }
         // Opus layer: stereo width reduction at low equivalent rates
         // (compute_equiv_rate, CELT-only).
@@ -1695,6 +1701,7 @@ impl OpusEncoder {
         // (at most 1275), the TOC takes the first byte.
         let nb_compr = (max_data.min(1276) - 1) as usize;
         self.stream_ch = sc;
+        self.prev_channels = sc;
         let payload = if vbr {
             // celt_encoder_ctl(OPUS_SET_BITRATE) caps the rate at 750000 per channel
             self.encode_core(pcm, nb_compr, width, Some(bitrate.min(750_000 * ch as i32)))
@@ -1761,7 +1768,7 @@ impl OpusEncoder {
 
     /// SILK-only mono frame (`opus_encode_frame_native` with `MODE_SILK_ONLY`, no redundancy).
     #[allow(clippy::too_many_arguments)]
-    fn encode_silk_frame(&mut self, pcm: &[f32], frame: i32, max_data: i32, bitrate: i32, vbr: bool, is_silence: bool, out: &mut [u8]) -> Result<usize, EncodeError> {
+    fn encode_silk_frame(&mut self, pcm: &[f32], frame: i32, max_data: i32, bitrate: i32, vbr: bool, is_silence: bool, sc: usize, out: &mut [u8]) -> Result<usize, EncodeError> {
         let n = frame as usize;
         let max_f = max_data.min(1276);
         let frame_rate = 48000 / frame;
@@ -1781,8 +1788,8 @@ impl OpusEncoder {
         let bits_target = (8 * max_f).min(bitrate_to_bits(bitrate, frame)) - 8;
         let total_rate = bits_to_bitrate(bits_target, frame);
         let c = &mut self.silk_ctl;
-        c.n_channels_api = 1;
-        c.n_channels_internal = 1;
+        c.n_channels_api = self.ch;
+        c.n_channels_internal = sc;
         c.api_sample_rate = 48000;
         c.bit_rate = total_rate;
         c.payload_size_ms = 1000 * frame / 48000;
@@ -1812,7 +1819,6 @@ impl OpusEncoder {
         c.use_in_band_fec = false;
         c.lbrr_coded = false;
         c.use_dtx = false;
-        c.to_mono = false;
         c.reduced_dependency = false;
         // dc_reject and the "ridiculous signal" filter, then the delay buffer
         let cc = self.ch;
@@ -1840,8 +1846,9 @@ impl OpusEncoder {
         }
         // the delay buffer keeps the last samples for a later CELT frame
         self.push_delay(&buf, n);
-        let toc = gen_toc(Mode::Silk, frame_rate, curr_bw, 1);
-        self.stream_ch = 1;
+        let toc = gen_toc(Mode::Silk, frame_rate, curr_bw, sc);
+        self.stream_ch = sc;
+        self.prev_channels = sc;
         self.mode = Mode::Silk;
         self.last_bw = self.bandwidth;
         self.first = false;
@@ -1891,6 +1898,7 @@ impl OpusEncoder {
         OpusEncoder {
             ch,
             stream_ch: ch,
+            prev_channels: 0,
             force_ch: None,
             force_mode: None,
             silk: None,

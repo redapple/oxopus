@@ -4,9 +4,10 @@ use super::control::{control_encoder, ControlError, EncControl};
 use super::frame::{do_vad, encode_frame};
 use super::shape::control_snr;
 use super::sigproc::lin2log;
-use super::state::EncState;
+use super::state::{EncState, NsqState};
+use super::stereo::{self, lr_to_ms, StereoEncState};
 use crate::range_enc::RangeEncoder;
-use crate::silk::{rshift_round, smlawb, smulbb, smulwb, MAX_FRAME_LENGTH};
+use crate::silk::{rshift_round, smlawb, smulbb, smulwb, MAX_FRAME_LENGTH, MAX_LPC_ORDER};
 use crate::silk_tables::QUANTIZATION_OFFSETS_Q10;
 
 const BITRESERVOIR_DECAY_TIME_MS: i32 = 500;
@@ -15,8 +16,6 @@ const BITRESERVOIR_DECAY_TIME_MS: i32 = 500;
 pub(crate) enum SilkError {
     InvalidNoOfSamples,
     Control(ControlError),
-    /// Two internal channels (stereo SILK) are not ported yet.
-    Stereo,
 }
 
 /// `FLOAT2INT16`.
@@ -27,22 +26,47 @@ fn float2int16(x: f32) -> i16 {
     super::flp::float2int(v) as i16
 }
 
-/// `silk_encoder` with one internal channel.
+/// `silk_encoder`: one or two internal channels.
 pub(crate) struct SilkEncoder {
     pub st: EncState,
-    s_mid: [i16; 2],
+    /// `state_Fxx[1]`: the side channel (always allocated, only used when two
+    /// internal channels are coded).
+    pub st1: Box<EncState>,
+    stereo: StereoEncState,
     n_bits_exceeded: i32,
     n_bits_used_lbrr: i32,
     time_since_switch_allowed_ms: i32,
     allow_bandwidth_switch: bool,
     n_channels_api: usize,
     n_channels_internal: usize,
+    n_prev_channels_internal: usize,
+    prev_decode_only_middle: i8,
 }
 
 impl SilkEncoder {
     /// `silk_InitEncoder`.
     pub(crate) fn new() -> Self {
-        SilkEncoder { st: EncState::new(), s_mid: [0; 2], n_bits_exceeded: 0, n_bits_used_lbrr: 0, time_since_switch_allowed_ms: 0, allow_bandwidth_switch: false, n_channels_api: 1, n_channels_internal: 1 }
+        SilkEncoder {
+            st: EncState::new(),
+            st1: Box::new(EncState::new()),
+            stereo: StereoEncState::default(),
+            n_bits_exceeded: 0,
+            n_bits_used_lbrr: 0,
+            time_since_switch_allowed_ms: 0,
+            allow_bandwidth_switch: false,
+            n_channels_api: 1,
+            n_channels_internal: 1,
+            n_prev_channels_internal: 0,
+            prev_decode_only_middle: 0,
+        }
+    }
+
+    fn chan(&mut self, n: usize) -> &mut EncState {
+        if n == 0 {
+            &mut self.st
+        } else {
+            &mut self.st1
+        }
     }
 
     /// `silk_HP_variable_cutoff`.
@@ -64,20 +88,35 @@ impl SilkEncoder {
         }
     }
 
-    /// `silk_Encode` for `n_channels_internal == 1`; returns `nBytesOut`.
-    /// `samples` holds `n_samples_in * n_channels_api` floats at the API rate.
+    /// `silk_Encode`; returns `nBytesOut`. `samples` holds
+    /// `n_samples_in * n_channels_api` floats at the API rate.
     pub(crate) fn encode(&mut self, c: &mut EncControl, samples: &[f32], n_samples_in: usize, enc: &mut RangeEncoder, prefill: i32, activity: i32) -> Result<i32, SilkError> {
-        if c.n_channels_internal != 1 {
-            return Err(SilkError::Stereo);
-        }
+        let (nch_api, nch_int) = (c.n_channels_api, c.n_channels_internal);
         if c.reduced_dependency {
-            self.st.first_frame_after_reset = true;
+            for n in 0..nch_api {
+                self.chan(n).first_frame_after_reset = true;
+            }
         }
-        self.st.n_frames_encoded = 0;
+        for n in 0..nch_api {
+            self.chan(n).n_frames_encoded = 0;
+        }
         c.switch_ready = false;
-        let transition = c.payload_size_ms != self.st.packet_size_ms || self.n_channels_internal != c.n_channels_internal;
-        self.n_channels_api = c.n_channels_api;
-        self.n_channels_internal = c.n_channels_internal;
+        if nch_int > self.n_channels_internal {
+            // mono -> stereo: init the second channel and the stereo state
+            *self.st1 = EncState::new();
+            let s = &mut self.stereo;
+            s.pred_prev_q13 = [0; 2];
+            s.s_side = [0; 2];
+            s.mid_side_amp_q0 = [0, 1, 0, 1];
+            s.width_prev_q14 = 0;
+            s.smth_width_q14 = 1 << 14;
+            if self.n_channels_api == 2 {
+                self.st1.resampler = self.st.resampler.clone();
+            }
+        }
+        let transition = c.payload_size_ms != self.st.packet_size_ms || self.n_channels_internal != nch_int;
+        self.n_channels_api = nch_api;
+        self.n_channels_internal = nch_int;
         let mut n_samples_in = n_samples_in as i32;
         let n_blocks_of_10ms = 100 * n_samples_in / c.api_sample_rate;
         let tot_blocks = if n_blocks_of_10ms > 1 { n_blocks_of_10ms >> 1 } else { 1 };
@@ -89,68 +128,118 @@ impl SilkEncoder {
             }
             let mut save_lp = self.st.s_lp.clone();
             save_lp.saved_fs_khz = self.st.fs_khz as i32;
-            self.st = EncState::new();
-            if prefill == 2 {
-                self.st.s_lp = save_lp;
+            for n in 0..nch_int {
+                *self.chan(n) = EncState::new();
+                if prefill == 2 {
+                    self.chan(n).s_lp = save_lp.clone();
+                }
             }
             tmp_payload = c.payload_size_ms;
             c.payload_size_ms = 10;
             tmp_complexity = c.complexity;
             c.complexity = 0;
-            self.st.controlled_since_last_payload = false;
-            self.st.prefill_flag = true;
+            for n in 0..nch_int {
+                let st = self.chan(n);
+                st.controlled_since_last_payload = false;
+                st.prefill_flag = true;
+            }
         } else if n_blocks_of_10ms * c.api_sample_rate != 100 * n_samples_in || n_samples_in < 0 || 1000 * n_samples_in > c.payload_size_ms * c.api_sample_rate {
             return Err(SilkError::InvalidNoOfSamples);
         }
-        control_encoder(&mut self.st, c, self.allow_bandwidth_switch, 0, 0).map_err(SilkError::Control)?;
-        if self.st.first_frame_after_reset || transition {
-            for i in 0..self.st.n_frames_per_packet {
-                self.st.lbrr_flags[i] = 0;
+        for n in 0..nch_int {
+            // the side channel is forced to the mid channel's rate
+            let force_fs = if n == 1 { self.st.fs_khz } else { 0 };
+            let allow = self.allow_bandwidth_switch;
+            let nfp = self.st.n_frames_per_packet;
+            let st = self.chan(n);
+            control_encoder(st, c, allow, n, force_fs).map_err(SilkError::Control)?;
+            if st.first_frame_after_reset || transition {
+                for i in 0..nfp {
+                    st.lbrr_flags[i] = 0;
+                }
             }
+            st.in_dtx = st.use_dtx;
         }
-        self.st.in_dtx = self.st.use_dtx;
         let fs_khz = self.st.fs_khz as i32;
         let n_to_buffer_max = 10 * n_blocks_of_10ms * fs_khz;
         let api_fs = self.st.api_fs_hz;
         let mut pos = 0usize;
-        let nch = c.n_channels_api;
-        let mut buf = [0i16; MAX_FRAME_LENGTH * 3 * 2];
+        let mut n_bytes_out = 0;
+        let mut buf = [0i16; MAX_FRAME_LENGTH * 3];
         loop {
             let mut curr_n_bits_used_lbrr = 0;
             let n_to_buffer = ((self.st.frame_length - self.st.input_buf_ix) as i32).min(n_to_buffer_max);
             let n_from_input = (n_to_buffer * api_fs / (fs_khz * 1000)) as usize;
-            if nch == 2 {
+            let out_len = n_to_buffer as usize;
+            let mut tmp = [0i16; MAX_FRAME_LENGTH];
+            if nch_api == 2 && nch_int == 2 {
+                let id = self.st.n_frames_encoded;
+                for n in 0..n_from_input {
+                    buf[n] = float2int16(samples[pos + 2 * n]);
+                }
+                if self.n_prev_channels_internal == 1 && id == 0 {
+                    self.st1.resampler = self.st.resampler.clone();
+                }
+                self.st.resampler.as_mut().expect("resampler").process(&mut tmp[..out_len], &buf[..n_from_input]);
+                let ix = self.st.input_buf_ix + 2;
+                self.st.input_buf[ix..ix + out_len].copy_from_slice(&tmp[..out_len]);
+                self.st.input_buf_ix += out_len;
+                let n_to_buffer1 = ((self.st1.frame_length - self.st1.input_buf_ix) as i32).min(n_to_buffer_max) as usize;
+                for n in 0..n_from_input {
+                    buf[n] = float2int16(samples[pos + 2 * n + 1]);
+                }
+                self.st1.resampler.as_mut().expect("resampler").process(&mut tmp[..n_to_buffer1], &buf[..n_from_input]);
+                let ix = self.st1.input_buf_ix + 2;
+                self.st1.input_buf[ix..ix + n_to_buffer1].copy_from_slice(&tmp[..n_to_buffer1]);
+                self.st1.input_buf_ix += n_to_buffer1;
+            } else if nch_api == 2 {
                 for n in 0..n_from_input {
                     // RES2INT16(l + r): the sum is converted, then halved
                     let sum = float2int16(samples[pos + 2 * n] + samples[pos + 2 * n + 1]) as i32;
                     buf[n] = rshift_round(sum, 1) as i16;
                 }
+                self.st.resampler.as_mut().expect("resampler").process(&mut tmp[..out_len], &buf[..n_from_input]);
+                let ix = self.st.input_buf_ix + 2;
+                self.st.input_buf[ix..ix + out_len].copy_from_slice(&tmp[..out_len]);
+                // first mono frame after stereo: average both resampler states
+                if self.n_prev_channels_internal == 2 && self.st.n_frames_encoded == 0 {
+                    let mut tmp1 = [0i16; MAX_FRAME_LENGTH];
+                    self.st1.resampler.as_mut().expect("resampler").process(&mut tmp1[..out_len], &buf[..n_from_input]);
+                    let ix1 = self.st1.input_buf_ix + 2;
+                    self.st1.input_buf[ix1..ix1 + out_len].copy_from_slice(&tmp1[..out_len]);
+                    for n in 0..self.st.frame_length {
+                        self.st.input_buf[ix + n] = ((self.st.input_buf[ix + n] as i32 + self.st1.input_buf[ix1 + n] as i32) >> 1) as i16;
+                    }
+                }
+                self.st.input_buf_ix += out_len;
             } else {
                 for n in 0..n_from_input {
                     buf[n] = float2int16(samples[pos + n]);
                 }
+                self.st.resampler.as_mut().expect("resampler").process(&mut tmp[..out_len], &buf[..n_from_input]);
+                let ix = self.st.input_buf_ix + 2;
+                self.st.input_buf[ix..ix + out_len].copy_from_slice(&tmp[..out_len]);
+                self.st.input_buf_ix += out_len;
             }
-            let ix = self.st.input_buf_ix + 2;
-            let out_len = n_to_buffer as usize;
-            let mut tmp = [0i16; MAX_FRAME_LENGTH];
-            self.st.resampler.as_mut().expect("resampler").process(&mut tmp[..out_len], &buf[..n_from_input]);
-            self.st.input_buf[ix..ix + out_len].copy_from_slice(&tmp[..out_len]);
-            self.st.input_buf_ix += out_len;
-            pos += n_from_input * nch;
+            pos += n_from_input * nch_api;
             n_samples_in -= n_from_input as i32;
             self.allow_bandwidth_switch = false;
             if self.st.input_buf_ix >= self.st.frame_length {
                 if self.st.n_frames_encoded == 0 && prefill == 0 {
-                    let icdf = [(256 - (256 >> ((self.st.n_frames_per_packet + 1) * c.n_channels_internal))) as u8, 0];
+                    let icdf = [(256 - (256 >> ((self.st.n_frames_per_packet + 1) * nch_int))) as u8, 0];
                     enc.icdf(0, &icdf, 8);
                     curr_n_bits_used_lbrr = enc.tell();
-                    let mut lbrr_symbol = 0;
-                    for i in 0..self.st.n_frames_per_packet {
-                        lbrr_symbol |= self.st.lbrr_flags[i] << i;
+                    for n in 0..nch_int {
+                        let nfp = self.st.n_frames_per_packet;
+                        let st = self.chan(n);
+                        let mut lbrr_symbol = 0;
+                        for i in 0..nfp {
+                            lbrr_symbol |= st.lbrr_flags[i] << i;
+                        }
+                        st.lbrr_flag = (lbrr_symbol > 0) as i8;
+                        assert!(lbrr_symbol == 0, "SILK LBRR not ported yet");
+                        st.lbrr_flags = [0; 3];
                     }
-                    self.st.lbrr_flag = (lbrr_symbol > 0) as i8;
-                    assert!(lbrr_symbol == 0, "SILK LBRR not ported yet");
-                    self.st.lbrr_flags = [0; 3];
                     curr_n_bits_used_lbrr = enc.tell() - curr_n_bits_used_lbrr;
                 }
                 self.hp_variable_cutoff();
@@ -173,41 +262,101 @@ impl SilkEncoder {
                     target_rate -= bits_balance * 1000 / BITRESERVOIR_DECAY_TIME_MS;
                 }
                 target_rate = if c.bit_rate > 5000 { target_rate.clamp(5000, c.bit_rate) } else { target_rate.clamp(c.bit_rate, 5000) };
-                // mono: inputBuf[0..2] continue the previous frame
-                self.st.input_buf[..2].copy_from_slice(&self.s_mid);
                 let fl = self.st.frame_length;
-                self.s_mid.copy_from_slice(&self.st.input_buf[fl..fl + 2]);
-                do_vad(&mut self.st, activity);
-                let mut max_bits = c.max_bits;
-                if tot_blocks == 2 && curr_block == 0 {
-                    max_bits = max_bits * 3 / 5;
-                } else if tot_blocks == 3 {
-                    if curr_block == 0 {
-                        max_bits = max_bits * 2 / 5;
-                    } else if curr_block == 1 {
-                        max_bits = max_bits * 3 / 4;
+                let fi = self.st.n_frames_encoded;
+                let mut ms_rates = [0i32; 2];
+                if nch_int == 2 {
+                    let sa = self.st.speech_activity_q8;
+                    ms_rates = lr_to_ms(&mut self.stereo, &mut self.st.input_buf, &mut self.st1.input_buf, fi, target_rate, sa, c.to_mono, fs_khz, fl);
+                    if self.stereo.mid_only_flags[fi] == 0 {
+                        // reset the side channel's memory for the first frame with side coding
+                        if self.prev_decode_only_middle == 1 {
+                            let s1 = &mut *self.st1;
+                            s1.last_gain_index = 0;
+                            s1.harm_shape_gain_smth = 0.0;
+                            s1.tilt_smth = 0.0;
+                            s1.nsq = NsqState::new();
+                            s1.prev_nlsfq_q15 = [0; MAX_LPC_ORDER];
+                            s1.s_lp.in_lp_state = [0; 2];
+                            s1.prev_lag = 100;
+                            s1.nsq.lag_prev = 100;
+                            s1.last_gain_index = 10;
+                            s1.prev_signal_type = 0;
+                            s1.nsq.prev_gain_q16 = 65536;
+                            s1.first_frame_after_reset = true;
+                        }
+                        do_vad(&mut self.st1, activity);
+                    } else {
+                        self.st1.vad_flags[fi] = 0;
                     }
+                    if prefill == 0 {
+                        stereo::encode_pred(enc, &self.stereo.pred_ix[fi]);
+                        if self.st1.vad_flags[fi] == 0 {
+                            stereo::encode_mid_only(enc, self.stereo.mid_only_flags[fi]);
+                        }
+                    }
+                } else {
+                    // mono: inputBuf[0..2] continue the previous frame
+                    let s_mid = &mut self.stereo.s_mid;
+                    self.st.input_buf[..2].copy_from_slice(s_mid);
+                    s_mid.copy_from_slice(&self.st.input_buf[fl..fl + 2]);
                 }
-                let use_cbr = c.use_cbr && curr_block == tot_blocks - 1;
-                let mut n_bytes_out = 0;
-                if target_rate > 0 {
-                    control_snr(&mut self.st, target_rate);
-                    let cond = if self.st.n_frames_encoded == 0 { 0 } else { 2 };
-                    n_bytes_out = encode_frame(&mut self.st, enc, cond, max_bits, use_cbr);
+                do_vad(&mut self.st, activity);
+                for n in 0..nch_int {
+                    let mut max_bits = c.max_bits;
+                    if tot_blocks == 2 && curr_block == 0 {
+                        max_bits = max_bits * 3 / 5;
+                    } else if tot_blocks == 3 {
+                        if curr_block == 0 {
+                            max_bits = max_bits * 2 / 5;
+                        } else if curr_block == 1 {
+                            max_bits = max_bits * 3 / 4;
+                        }
+                    }
+                    let mut use_cbr = c.use_cbr && curr_block == tot_blocks - 1;
+                    let channel_rate = if nch_int == 1 {
+                        target_rate
+                    } else {
+                        if n == 0 && ms_rates[1] > 0 {
+                            use_cbr = false;
+                            // give mid up to 1/2 of the max bits for that frame
+                            max_bits -= c.max_bits / (tot_blocks * 2);
+                        }
+                        ms_rates[n]
+                    };
+                    if channel_rate > 0 {
+                        let frames_encoded0 = self.st.n_frames_encoded as i32;
+                        let cond = if frames_encoded0 - n as i32 <= 0 {
+                            0
+                        } else if n > 0 && self.prev_decode_only_middle != 0 {
+                            // a skipped side frame leaves the LTP state well defined
+                            1
+                        } else {
+                            2
+                        };
+                        let st = self.chan(n);
+                        control_snr(st, channel_rate);
+                        n_bytes_out = encode_frame(st, enc, cond, max_bits, use_cbr);
+                    }
+                    let st = self.chan(n);
+                    st.controlled_since_last_payload = false;
+                    st.input_buf_ix = 0;
+                    st.n_frames_encoded += 1;
                 }
-                self.st.controlled_since_last_payload = false;
-                self.st.input_buf_ix = 0;
-                self.st.n_frames_encoded += 1;
+                self.prev_decode_only_middle = self.stereo.mid_only_flags[self.st.n_frames_encoded - 1];
                 if n_bytes_out > 0 && self.st.n_frames_encoded == self.st.n_frames_per_packet {
                     let mut flags = 0u32;
-                    for i in 0..self.st.n_frames_per_packet {
-                        flags = flags << 1 | self.st.vad_flags[i] as u32;
+                    for n in 0..nch_int {
+                        let st = self.chan(n);
+                        for i in 0..st.n_frames_per_packet {
+                            flags = flags << 1 | st.vad_flags[i] as u32;
+                        }
+                        flags = flags << 1 | st.lbrr_flag as u32;
                     }
-                    flags = flags << 1 | self.st.lbrr_flag as u32;
                     if prefill == 0 {
-                        enc.patch_initial_bits(flags, ((self.st.n_frames_per_packet + 1) * c.n_channels_internal) as u32);
+                        enc.patch_initial_bits(flags, ((self.st.n_frames_per_packet + 1) * nch_int) as u32);
                     }
-                    if self.st.in_dtx {
+                    if self.st.in_dtx && (nch_int == 1 || self.st1.in_dtx) {
                         n_bytes_out = 0;
                     }
                     self.n_bits_exceeded += n_bytes_out * 8;
@@ -224,31 +373,34 @@ impl SilkEncoder {
                     }
                 }
                 if n_samples_in == 0 {
-                    // nBytesOut of the last frame is what silk_Encode reports
-                    self.finish_call(c, prefill, tmp_payload, tmp_complexity);
-                    return Ok(n_bytes_out);
+                    break;
                 }
             } else {
                 break;
             }
             curr_block += 1;
         }
-        self.finish_call(c, prefill, tmp_payload, tmp_complexity);
-        Ok(0)
+        self.finish_call(c, nch_int, prefill, tmp_payload, tmp_complexity);
+        Ok(n_bytes_out)
     }
 
-    fn finish_call(&mut self, c: &mut EncControl, prefill: i32, tmp_payload: i32, tmp_complexity: i32) {
+    fn finish_call(&mut self, c: &mut EncControl, nch_int: usize, prefill: i32, tmp_payload: i32, tmp_complexity: i32) {
+        self.n_prev_channels_internal = nch_int;
         let st = &mut self.st;
         c.allow_bandwidth_switch = self.allow_bandwidth_switch;
         c.in_wb_mode_without_variable_lp = st.fs_khz == 16 && st.s_lp.mode == 0;
         c.internal_sample_rate = st.fs_khz as i32 * 1000;
-        c.stereo_width_q14 = 0; // sStereo.smth_width_Q14 stays 0 with one internal channel
+        c.stereo_width_q14 = if c.to_mono { 0 } else { self.stereo.smth_width_q14 as i32 };
         if prefill != 0 {
             c.payload_size_ms = tmp_payload;
             c.complexity = tmp_complexity;
-            st.controlled_since_last_payload = false;
-            st.prefill_flag = false;
+            for n in 0..nch_int {
+                let st = self.chan(n);
+                st.controlled_since_last_payload = false;
+                st.prefill_flag = false;
+            }
         }
+        let st = &mut self.st;
         c.signal_type = st.indices.signal_type as i32;
         c.offset = QUANTIZATION_OFFSETS_Q10[(st.indices.signal_type as usize >> 1) * 2 + st.indices.quant_offset_type as usize] as i32;
     }

@@ -16,6 +16,7 @@ Use through tools/enc_sweep.sh (it builds first). Modes:
   audio            OPUS_APPLICATION_AUDIO with every automatic decision (channels, mode,
                    bandwidth) on real music; frames libopus sends to SILK/hybrid must be
                    reported as Unsupported at exactly that packet
+  silk-st          forced SILK-only, stereo input (S4): fc=1/2/auto, nb/mb/wb, 10-60 ms, rates, max=/lsb= edges
   silk             forced SILK-only (Phase 8 S2): mono, bw=nb|mb|wb, 10/20/40/60 ms, whole packets compared
   audio-api        AUDIO at the API edges: bitrate auto/max/clamped, max_data_bytes, lsb_depth
   audio-music      AUDIO on every SQAM item, full length, 10/20 ms, stereo 64-160 kb/s, mono 48-96 kb/s
@@ -25,7 +26,7 @@ Use through tools/enc_sweep.sh (it builds first). Modes:
                    constant, every packet decodes; also reports whether libopus
                    produces the same bytes
 
-Options: --scalar (OXOPUS_NO_SIMD=1), --both (SIMD then scalar), --sample N
+Options: --part K/N (every Nth config from K), --scalar (OXOPUS_NO_SIMD=1), --both (SIMD then scalar), --sample N
 (deterministic random subset of the matrix), --secs S (input cap, 0 = whole),
 --jobs N, --no-cache (recompute libopus packets), --seed K.
 
@@ -184,6 +185,15 @@ def run_one(c, scalar, use_cache):
                                 f"  config: in={c.inp} ch={c.ch} br={c.br} cx={c.cx} ms={c.ms} mode={c.mode} {c.extra}\n  reference: {ref}\n  oxopus:    {ours}")
             os.remove(ours)
             return "ok", f"non-celt at packet {k}"
+    if r.returncode == 3 and any(e.startswith("brsw=") for e in c.extra):
+        # a bitrate change can make SILK switch its internal rate (not ported yet): the
+        # packets before that frame must still be identical
+        pa = read_pkts(ref)
+        pb = read_pkts(ours) if os.path.exists(ours) else []
+        if pb != pa[:len(pb)]:
+            return "fail", f"FAIL {tag}: exit 3 after {len(pb)} packets, which differ from libopus's"
+        os.remove(ours) if os.path.exists(ours) else None
+        return "ok", f"unsupported after packet {len(pb)}"
     if r.returncode != 0:
         return "fail", f"FAIL {tag}: encpkts exit {r.returncode}: {r.stderr.decode(errors='replace')[-300:]}"
     a, b = open(ref, "rb").read(), open(ours, "rb").read()
@@ -253,6 +263,28 @@ def build_matrix(kind, secs):
                 for cx, ms, br, mode in itertools.product((0, 3, 7, 10), ("2.5", "5", "10", "20"),
                                                        (8000, 16000, 24000, 32000, 48000, 64000, 96000, 128000, 256000, 510000), MODES):
                     cfgs.append(Cfg(inp, ch, br, cx, ms, mode, ["app=audio"]))
+        return cfgs
+    if kind == "silk-st":
+        # Phase 8 S4: stereo input, forced SILK-only; fc=2 codes two channels, fc=1 downmixes,
+        # "" lets the Opus layer decide
+        names = ["speech_01", "speech_02", "speech_03", "sqam_69_abba", "sqam_60_piano_schubert", "sqam_27_castanets", "burst", "sweep", "pink",
+                 "hard_left", "lr_neg", "lr_same", "silence", "clip2"]
+        small = ["speech_01", "sqam_69_abba", "hard_left", "burst"]
+        for inp in music_inputs(names, 2, secs):
+            for bw, cx, ms, br, mode, fc in itertools.product(("nb", "mb", "wb"), (0, 5, 10), ("10", "20", "40", "60"),
+                                                             (6000, 12000, 24000, 40000, 64000, "auto", "max"), MODES, ("fc=2", "fc=1", "")):
+                cfgs.append(Cfg(inp, 2, br, cx, ms, mode, ["app=audio", "force=silk", f"bw={bw}"] + ([fc] if fc else [])))
+        for inp in music_inputs(small, 2, secs):
+            # channel-count and bitrate changes inside the file (toMono delay, side-state reset, mid-only frames)
+            for bw, cx, ms, br, mode, sw in itertools.product(("nb", "wb"), (0, 5, 10), ("10", "20", "40", "60"), (6000, 12000, 24000, 64000), MODES,
+                                                             ("fcsw=7", "fcsw=1", "fcsw=13 brsw=5:9000", "fcsw=3 brsw=4:40000", "brsw=9:7000")):
+                cfgs.append(Cfg(inp, 2, br, cx, ms, mode, ["app=audio", "force=silk", f"bw={bw}"] + sw.split()))
+            for bw, cx, ms, mode in itertools.product(("nb", "wb"), (0, 5, 10), ("10", "20", "40", "60"), MODES):
+                for mx in (1, 3, 8, 20, 400, 1277):
+                    for br in (24000, "max"):
+                        cfgs.append(Cfg(inp, 2, br, cx, ms, mode, ["app=audio", "force=silk", f"bw={bw}", f"max={mx}", "fc=2"]))
+                for lsb in (8, 16, 24):
+                    cfgs.append(Cfg(inp, 2, 32000, cx, ms, mode, ["app=audio", "force=silk", f"bw={bw}", f"lsb={lsb}", "fc=2"]))
         return cfgs
     if kind == "silk":
         # Phase 8 S2: forced SILK-only, mono, explicit bandwidth, 10/20 ms
@@ -437,14 +469,18 @@ def main():
         rest = a[6:]
         mode = next((x for x in rest if x in MODES), "cbr")
         cfgs = [Cfg(os.path.abspath(inp), ch, br, cx, ms, mode, [x for x in rest if "=" in x])]
-    elif kind in ("quick", "full", "api", "bw", "audio", "audio-api", "audio-music", "silk"):
+    elif kind in ("quick", "full", "api", "bw", "audio", "audio-api", "audio-music", "silk", "silk-st"):
         # quick works with synthetic inputs alone (CI); full needs the real corpus
         need = "syn" if kind in ("quick", "api", "bw") else "f32"
         if not os.path.isdir(os.path.join(CORPUS, need)):
             die("no corpus: run tools/fetch_corpus.sh" + (" or tools/gen_signals.py" if kind == "quick" else ""))
-        cfgs = build_matrix(kind, secs if secs is not None else (10 if kind == "quick" else 3 if kind in ("api", "bw", "audio-api", "silk") else 0 if kind == "audio-music" else 20))
+        cfgs = build_matrix(kind, secs if secs is not None else (10 if kind == "quick" else 3 if kind in ("api", "bw", "audio-api", "silk", "silk-st") else 0 if kind == "audio-music" else 20))
     else:
         die(__doc__)
+    part = opt("--part", "", str)
+    if part:  # --part K/N: every Nth config starting at K (K from 0), to run a big sweep in segments
+        k, n = (int(v) for v in part.split("/"))
+        cfgs = cfgs[k::n]
     if sample and sample < len(cfgs):
         cfgs = random.Random(seed).sample(cfgs, sample)
     modes = [False, True] if both else [scalar]
