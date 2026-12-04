@@ -10,63 +10,63 @@
 use crate::range::RangeDecoder;
 use crate::silk_tables::*;
 
-const MAX_LPC_ORDER: usize = 16;
-const MAX_NB_SUBFR: usize = 4;
-const LTP_ORDER: usize = 5;
-const MAX_FRAME_LENGTH: usize = 320;
-const MAX_SUB_FRAME_LENGTH: usize = 80;
-const SHELL_CODEC_FRAME_LENGTH: usize = 16;
-const SILK_MAX_PULSES: i32 = 16;
-const N_RATE_LEVELS: usize = 10;
-const NLSF_QUANT_MAX_AMPLITUDE: i32 = 4;
-const MAX_LPC_STABILIZE_ITERATIONS: i32 = 16;
-const QUANT_LEVEL_ADJUST_Q10: i32 = 80;
+pub(crate) const MAX_LPC_ORDER: usize = 16;
+pub(crate) const MAX_NB_SUBFR: usize = 4;
+pub(crate) const LTP_ORDER: usize = 5;
+pub(crate) const MAX_FRAME_LENGTH: usize = 320;
+pub(crate) const MAX_SUB_FRAME_LENGTH: usize = 80;
+pub(crate) const SHELL_CODEC_FRAME_LENGTH: usize = 16;
+pub(crate) const SILK_MAX_PULSES: i32 = 16;
+pub(crate) const N_RATE_LEVELS: usize = 10;
+pub(crate) const NLSF_QUANT_MAX_AMPLITUDE: i32 = 4;
+pub(crate) const MAX_LPC_STABILIZE_ITERATIONS: i32 = 16;
+pub(crate) const QUANT_LEVEL_ADJUST_Q10: i32 = 80;
 
-const TYPE_NO_VOICE_ACTIVITY: i8 = 0;
-const TYPE_VOICED: i8 = 2;
+pub(crate) const TYPE_NO_VOICE_ACTIVITY: i8 = 0;
+pub(crate) const TYPE_VOICED: i8 = 2;
 
-const CODE_INDEPENDENTLY: i32 = 0;
-const CODE_INDEPENDENTLY_NO_LTP_SCALING: i32 = 1;
-const CODE_CONDITIONALLY: i32 = 2;
+pub(crate) const CODE_INDEPENDENTLY: i32 = 0;
+pub(crate) const CODE_INDEPENDENTLY_NO_LTP_SCALING: i32 = 1;
+pub(crate) const CODE_CONDITIONALLY: i32 = 2;
 
 // SILK_FIX_CONST values computed by libopus' macros (see tools/).
-const A_LIMIT_Q24: i32 = 16773022; // 0.99975 in Q24
-const MIN_INV_GAIN_Q30: i32 = 107374; // 1 / MAX_PREDICTION_POWER_GAIN in Q30
-const CHIRP_0_999_Q16: i32 = 65470;
-const NLSF_LEVEL_ADJ_Q10: i32 = 102;
-const GAIN_OFFSET: i32 = 2090;
-const GAIN_INV_SCALE_Q16: i32 = 1907825;
+pub(crate) const A_LIMIT_Q24: i32 = 16773022; // 0.99975 in Q24
+pub(crate) const MIN_INV_GAIN_Q30: i32 = 107374; // 1 / MAX_PREDICTION_POWER_GAIN in Q30
+pub(crate) const CHIRP_0_999_Q16: i32 = 65470;
+pub(crate) const NLSF_LEVEL_ADJ_Q10: i32 = 102;
+pub(crate) const GAIN_OFFSET: i32 = 2090;
+pub(crate) const GAIN_INV_SCALE_Q16: i32 = 1907825;
 
 // ---------------------------------------------------------------------
 // Fixed-point macros (silk/macros.h, SigProc_FIX.h; 64-bit variants)
 // ---------------------------------------------------------------------
 
 #[inline(always)]
-fn smulwb(a: i32, b: i32) -> i32 {
+pub(crate) fn smulwb(a: i32, b: i32) -> i32 {
     ((a as i64 * (b as i16) as i64) >> 16) as i32
 }
 #[inline(always)]
-fn smlawb(a: i32, b: i32, c: i32) -> i32 {
+pub(crate) fn smlawb(a: i32, b: i32, c: i32) -> i32 {
     a.wrapping_add(((b as i64 * (c as i16) as i64) >> 16) as i32)
 }
 #[inline(always)]
-fn smulww(a: i32, b: i32) -> i32 {
+pub(crate) fn smulww(a: i32, b: i32) -> i32 {
     ((a as i64 * b as i64) >> 16) as i32
 }
 #[inline(always)]
-fn smlaww(a: i32, b: i32, c: i32) -> i32 {
+pub(crate) fn smlaww(a: i32, b: i32, c: i32) -> i32 {
     a.wrapping_add(((b as i64 * c as i64) >> 16) as i32)
 }
 #[inline(always)]
-fn smulbb(a: i32, b: i32) -> i32 {
+pub(crate) fn smulbb(a: i32, b: i32) -> i32 {
     (a as i16 as i32) * (b as i16 as i32)
 }
 #[inline(always)]
-fn smmul(a: i32, b: i32) -> i32 {
+pub(crate) fn smmul(a: i32, b: i32) -> i32 {
     ((a as i64 * b as i64) >> 32) as i32
 }
 #[inline(always)]
-fn rshift_round(a: i32, s: u32) -> i32 {
+pub(crate) fn rshift_round(a: i32, s: u32) -> i32 {
     if s == 1 {
         (a >> 1) + (a & 1)
     } else {
@@ -74,7 +74,7 @@ fn rshift_round(a: i32, s: u32) -> i32 {
     }
 }
 #[inline(always)]
-fn rshift_round64(a: i64, s: u32) -> i64 {
+pub(crate) fn rshift_round64(a: i64, s: u32) -> i64 {
     if s == 1 {
         (a >> 1) + (a & 1)
     } else {
@@ -82,20 +82,19 @@ fn rshift_round64(a: i64, s: u32) -> i64 {
     }
 }
 #[inline(always)]
-fn sat16(a: i32) -> i32 {
+pub(crate) fn sat16(a: i32) -> i32 {
     a.clamp(-32768, 32767)
 }
 #[inline(always)]
-fn lshift_sat32(a: i32, s: u32) -> i32 {
+pub(crate) fn lshift_sat32(a: i32, s: u32) -> i32 {
     a.clamp(i32::MIN >> s, i32::MAX >> s).wrapping_shl(s)
 }
 #[inline(always)]
-fn clz32(x: i32) -> i32 {
+pub(crate) fn clz32(x: i32) -> i32 {
     x.leading_zeros() as i32
 }
 #[inline(always)]
-#[allow(dead_code)]
-fn ror32(a: i32, rot: i32) -> i32 {
+pub(crate) fn ror32(a: i32, rot: i32) -> i32 {
     let x = a as u32;
     if rot >= 0 {
         x.rotate_right(rot as u32) as i32
@@ -105,7 +104,7 @@ fn ror32(a: i32, rot: i32) -> i32 {
 }
 
 /// silk_log2lin: approximation of 2^(x/128).
-fn log2lin(in_log_q7: i32) -> i32 {
+pub(crate) fn log2lin(in_log_q7: i32) -> i32 {
     if in_log_q7 < 0 {
         return 0;
     } else if in_log_q7 >= 3967 {
@@ -123,7 +122,7 @@ fn log2lin(in_log_q7: i32) -> i32 {
 }
 
 /// (a << qres) / b, good approximation (silk_DIV32_varQ).
-fn div32_varq(a32: i32, b32: i32, qres: i32) -> i32 {
+pub(crate) fn div32_varq(a32: i32, b32: i32, qres: i32) -> i32 {
     let a_headrm = clz32(a32.wrapping_abs()) - 1;
     let mut a32_nrm = a32.wrapping_shl(a_headrm as u32);
     let b_headrm = clz32(b32.wrapping_abs()) - 1;
@@ -143,7 +142,7 @@ fn div32_varq(a32: i32, b32: i32, qres: i32) -> i32 {
 }
 
 /// (1 << qres) / b, good approximation (silk_INVERSE32_varQ).
-fn inverse32_varq(b32: i32, qres: i32) -> i32 {
+pub(crate) fn inverse32_varq(b32: i32, qres: i32) -> i32 {
     let b_headrm = clz32(b32.wrapping_abs()) - 1;
     let b32_nrm = b32.wrapping_shl(b_headrm as u32);
     let b32_inv = (i32::MAX >> 2) / (b32_nrm >> 16);
@@ -164,47 +163,53 @@ fn inverse32_varq(b32: i32, qres: i32) -> i32 {
 // NLSF codebooks
 // ---------------------------------------------------------------------
 
-struct NlsfCb {
-    n_vectors: usize,
-    order: usize,
-    quant_step_size_q16: i32,
-    cb1_nlsf_q8: &'static [u8],
-    cb1_wght_q9: &'static [i16],
-    cb1_icdf: &'static [u8],
-    pred_q8: &'static [u8],
-    ec_sel: &'static [u8],
-    ec_icdf: &'static [u8],
-    delta_min_q15: &'static [i16],
+pub(crate) struct NlsfCb {
+    pub(crate) n_vectors: usize,
+    pub(crate) order: usize,
+    pub(crate) quant_step_size_q16: i32,
+    pub(crate) inv_quant_step_size_q6: i16,
+    pub(crate) cb1_nlsf_q8: &'static [u8],
+    pub(crate) cb1_wght_q9: &'static [i16],
+    pub(crate) cb1_icdf: &'static [u8],
+    pub(crate) pred_q8: &'static [u8],
+    pub(crate) ec_sel: &'static [u8],
+    pub(crate) ec_icdf: &'static [u8],
+    pub(crate) ec_rates_q5: &'static [u8],
+    pub(crate) delta_min_q15: &'static [i16],
 }
 
-static CB_NB_MB: NlsfCb = NlsfCb {
+pub(crate) static CB_NB_MB: NlsfCb = NlsfCb {
     n_vectors: 32,
     order: 10,
     quant_step_size_q16: 11796,
+    inv_quant_step_size_q6: 356,
     cb1_nlsf_q8: &NLSF_NB_MB_CB1_NLSF_Q8,
     cb1_wght_q9: &NLSF_NB_MB_CB1_WGHT_Q9,
     cb1_icdf: &NLSF_NB_MB_CB1_ICDF,
     pred_q8: &NLSF_NB_MB_PRED_Q8,
     ec_sel: &NLSF_NB_MB_EC_SEL,
     ec_icdf: &NLSF_NB_MB_EC_ICDF,
+    ec_rates_q5: &NLSF_NB_MB_EC_RATES_Q5,
     delta_min_q15: &NLSF_NB_MB_DELTA_MIN_Q15,
 };
 
-static CB_WB: NlsfCb = NlsfCb {
+pub(crate) static CB_WB: NlsfCb = NlsfCb {
     n_vectors: 32,
     order: 16,
     quant_step_size_q16: 9830,
+    inv_quant_step_size_q6: 427,
     cb1_nlsf_q8: &NLSF_WB_CB1_NLSF_Q8,
     cb1_wght_q9: &NLSF_WB_CB1_WGHT_Q9,
     cb1_icdf: &NLSF_WB_CB1_ICDF,
     pred_q8: &NLSF_WB_PRED_Q8,
     ec_sel: &NLSF_WB_EC_SEL,
     ec_icdf: &NLSF_WB_EC_ICDF,
+    ec_rates_q5: &NLSF_WB_EC_RATES_Q5,
     delta_min_q15: &NLSF_WB_DELTA_MIN_Q15,
 };
 
 /// silk_NLSF_unpack: entropy-table offsets and predictors for a first-stage index.
-fn nlsf_unpack(ec_ix: &mut [i16; MAX_LPC_ORDER], pred_q8: &mut [u8; MAX_LPC_ORDER], cb: &NlsfCb, cb1: usize) {
+pub(crate) fn nlsf_unpack(ec_ix: &mut [i16; MAX_LPC_ORDER], pred_q8: &mut [u8; MAX_LPC_ORDER], cb: &NlsfCb, cb1: usize) {
     let order = cb.order;
     let sel = &cb.ec_sel[cb1 * order / 2..];
     let mut i = 0;
@@ -218,7 +223,7 @@ fn nlsf_unpack(ec_ix: &mut [i16; MAX_LPC_ORDER], pred_q8: &mut [u8; MAX_LPC_ORDE
     }
 }
 
-fn nlsf_stabilize(nlsf: &mut [i16], ndelta_min: &[i16], l: usize) {
+pub(crate) fn nlsf_stabilize(nlsf: &mut [i16], ndelta_min: &[i16], l: usize) {
     const MAX_LOOPS: usize = 20;
     let mut loops = 0;
     while loops < MAX_LOOPS {
@@ -275,7 +280,7 @@ fn nlsf_stabilize(nlsf: &mut [i16], ndelta_min: &[i16], l: usize) {
 }
 
 /// silk_NLSF_decode: quantisation indices -> NLSF vector (Q15).
-fn nlsf_decode(nlsf_q15: &mut [i16; MAX_LPC_ORDER], indices: &[i8], cb: &NlsfCb) {
+pub(crate) fn nlsf_decode(nlsf_q15: &mut [i16; MAX_LPC_ORDER], indices: &[i8], cb: &NlsfCb) {
     let order = cb.order;
     let mut pred_q8 = [0u8; MAX_LPC_ORDER];
     let mut ec_ix = [0i16; MAX_LPC_ORDER];
@@ -311,7 +316,7 @@ fn nlsf_decode(nlsf_q15: &mut [i16; MAX_LPC_ORDER], indices: &[i8], cb: &NlsfCb)
 // NLSF -> LPC
 // ---------------------------------------------------------------------
 
-fn bwexpander_32(ar: &mut [i32], d: usize, mut chirp_q16: i32) {
+pub(crate) fn bwexpander_32(ar: &mut [i32], d: usize, mut chirp_q16: i32) {
     let chirp_minus_one = chirp_q16.wrapping_sub(65536);
     for a in ar.iter_mut().take(d - 1) {
         *a = smulww(chirp_q16, *a);
@@ -367,7 +372,7 @@ fn lpc_fit(a_qout: &mut [i16], a_qin: &mut [i32], qout: u32, qin: u32, d: usize)
 }
 
 /// Inverse prediction gain (Q30), 0 if the filter is unstable.
-fn lpc_inverse_pred_gain(a_q12: &[i16], order: usize) -> i32 {
+pub(crate) fn lpc_inverse_pred_gain(a_q12: &[i16], order: usize) -> i32 {
     const QA: u32 = 24;
     let mut a_qa = [0i32; MAX_LPC_ORDER];
     let mut dc_resp = 0i32;
@@ -440,7 +445,7 @@ fn nlsf2a_find_poly(out: &mut [i32], clsf: &[i32], stride_off: usize, dd: usize)
 }
 
 /// silk_NLSF2A: NLSF (Q15) -> monic whitening filter coefficients (Q12).
-fn nlsf2a(a_q12: &mut [i16], nlsf: &[i16], d: usize) {
+pub(crate) fn nlsf2a(a_q12: &mut [i16], nlsf: &[i16], d: usize) {
     const QA: u32 = 16;
     static ORDERING16: [u8; 16] = [0, 15, 8, 7, 4, 11, 12, 3, 2, 13, 10, 5, 6, 9, 14, 1];
     static ORDERING10: [u8; 10] = [0, 9, 6, 3, 4, 5, 8, 1, 2, 7];
@@ -761,23 +766,51 @@ impl Resampler {
     }
 }
 
+/// NLSF codebook for an internal rate (shared with the encoder).
+pub(crate) fn nlsf_cb(fs_khz: usize) -> &'static NlsfCb {
+    if fs_khz == 16 {
+        &CB_WB
+    } else {
+        &CB_NB_MB
+    }
+}
+
+/// Pitch contour iCDF for an internal rate and subframe count.
+pub(crate) fn pitch_contour_icdf(fs_khz: usize, nb_subfr: usize) -> &'static [u8] {
+    match (fs_khz == 8, nb_subfr == MAX_NB_SUBFR) {
+        (true, true) => &PITCH_CONTOUR_NB_ICDF,
+        (true, false) => &PITCH_CONTOUR_10MS_NB_ICDF,
+        (false, true) => &PITCH_CONTOUR_ICDF,
+        (false, false) => &PITCH_CONTOUR_10MS_ICDF,
+    }
+}
+
+/// iCDF of the low bits of an absolute pitch lag.
+pub(crate) fn pitch_low_bits_icdf(fs_khz: usize) -> &'static [u8] {
+    match fs_khz {
+        16 => &UNIFORM8_ICDF,
+        12 => &UNIFORM6_ICDF,
+        _ => &UNIFORM4_ICDF,
+    }
+}
+
 // ---------------------------------------------------------------------
 // Decoder state
 // ---------------------------------------------------------------------
 
-#[derive(Default, Clone, Copy)]
-struct Indices {
-    gains: [i8; MAX_NB_SUBFR],
-    ltp_index: [i8; MAX_NB_SUBFR],
-    nlsf: [i8; MAX_LPC_ORDER + 1],
-    lag_index: i16,
-    contour_index: i8,
-    signal_type: i8,
-    quant_offset_type: i8,
-    nlsf_interp_coef_q2: i8,
-    per_index: i8,
-    ltp_scale_index: i8,
-    seed: i8,
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Indices {
+    pub(crate) gains: [i8; MAX_NB_SUBFR],
+    pub(crate) ltp_index: [i8; MAX_NB_SUBFR],
+    pub(crate) nlsf: [i8; MAX_LPC_ORDER + 1],
+    pub(crate) lag_index: i16,
+    pub(crate) contour_index: i8,
+    pub(crate) signal_type: i8,
+    pub(crate) quant_offset_type: i8,
+    pub(crate) nlsf_interp_coef_q2: i8,
+    pub(crate) per_index: i8,
+    pub(crate) ltp_scale_index: i8,
+    pub(crate) seed: i8,
 }
 
 struct Ctrl {
@@ -797,35 +830,35 @@ pub enum SilkError {
 }
 
 /// Per-channel SILK state (`silk_decoder_state`).
-struct ChannelState {
+pub(crate) struct ChannelState {
     // reset state
-    prev_gain_q16: i32,
-    exc_q14: [i32; MAX_FRAME_LENGTH],
-    slpc_q14_buf: [i32; MAX_LPC_ORDER],
-    out_buf: [i16; MAX_FRAME_LENGTH + 2 * MAX_SUB_FRAME_LENGTH],
-    lag_prev: i32,
-    last_gain_index: i8,
-    fs_khz: usize,
-    nb_subfr: usize,
-    frame_length: usize,
-    subfr_length: usize,
-    ltp_mem_length: usize,
-    lpc_order: usize,
-    prev_nlsf_q15: [i16; MAX_LPC_ORDER],
-    first_frame_after_reset: bool,
-    n_frames_decoded: usize,
-    n_frames_per_packet: usize,
-    ec_prev_signal_type: i8,
-    ec_prev_lag_index: i16,
-    vad_flags: [bool; 3],
-    lbrr_flag: bool,
-    lbrr_flags: [bool; 3],
+    pub(crate) prev_gain_q16: i32,
+    pub(crate) exc_q14: [i32; MAX_FRAME_LENGTH],
+    pub(crate) slpc_q14_buf: [i32; MAX_LPC_ORDER],
+    pub(crate) out_buf: [i16; MAX_FRAME_LENGTH + 2 * MAX_SUB_FRAME_LENGTH],
+    pub(crate) lag_prev: i32,
+    pub(crate) last_gain_index: i8,
+    pub(crate) fs_khz: usize,
+    pub(crate) nb_subfr: usize,
+    pub(crate) frame_length: usize,
+    pub(crate) subfr_length: usize,
+    pub(crate) ltp_mem_length: usize,
+    pub(crate) lpc_order: usize,
+    pub(crate) prev_nlsf_q15: [i16; MAX_LPC_ORDER],
+    pub(crate) first_frame_after_reset: bool,
+    pub(crate) n_frames_decoded: usize,
+    pub(crate) n_frames_per_packet: usize,
+    pub(crate) ec_prev_signal_type: i8,
+    pub(crate) ec_prev_lag_index: i16,
+    pub(crate) vad_flags: [bool; 3],
+    pub(crate) lbrr_flag: bool,
+    pub(crate) lbrr_flags: [bool; 3],
     resampler: Option<Resampler>,
-    indices: Indices,
-    prev_signal_type: i8,
+    pub(crate) indices: Indices,
+    pub(crate) prev_signal_type: i8,
     // scratch for LTP
-    s_ltp: [i16; MAX_FRAME_LENGTH],
-    s_ltp_q15: [i32; 2 * MAX_FRAME_LENGTH],
+    pub(crate) s_ltp: [i16; MAX_FRAME_LENGTH],
+    pub(crate) s_ltp_q15: [i32; 2 * MAX_FRAME_LENGTH],
 }
 
 impl Default for ChannelState {
@@ -866,16 +899,12 @@ impl ChannelState {
         }
     }
 
-    fn cb(&self) -> &'static NlsfCb {
-        if self.fs_khz == 16 {
-            &CB_WB
-        } else {
-            &CB_NB_MB
-        }
+    pub(crate) fn cb(&self) -> &'static NlsfCb {
+        nlsf_cb(self.fs_khz)
     }
 
     /// silk_decoder_set_fs with an API rate of 48 kHz.
-    fn set_fs(&mut self, fs_khz: usize) {
+    pub(crate) fn set_fs(&mut self, fs_khz: usize) {
         self.subfr_length = 5 * fs_khz;
         let frame_length = self.nb_subfr * self.subfr_length;
         if self.fs_khz != fs_khz || self.resampler.is_none() {
@@ -897,25 +926,16 @@ impl ChannelState {
         }
     }
 
-    fn pitch_contour_icdf(&self) -> &'static [u8] {
-        match (self.fs_khz == 8, self.nb_subfr == MAX_NB_SUBFR) {
-            (true, true) => &PITCH_CONTOUR_NB_ICDF,
-            (true, false) => &PITCH_CONTOUR_10MS_NB_ICDF,
-            (false, true) => &PITCH_CONTOUR_ICDF,
-            (false, false) => &PITCH_CONTOUR_10MS_ICDF,
-        }
+    pub(crate) fn pitch_contour_icdf(&self) -> &'static [u8] {
+        pitch_contour_icdf(self.fs_khz, self.nb_subfr)
     }
 
-    fn pitch_low_bits_icdf(&self) -> &'static [u8] {
-        match self.fs_khz {
-            16 => &UNIFORM8_ICDF,
-            12 => &UNIFORM6_ICDF,
-            _ => &UNIFORM4_ICDF,
-        }
+    pub(crate) fn pitch_low_bits_icdf(&self) -> &'static [u8] {
+        pitch_low_bits_icdf(self.fs_khz)
     }
 
     /// silk_decode_indices
-    fn decode_indices(&mut self, rd: &mut RangeDecoder, frame_index: usize, decode_lbrr: bool, cond_coding: i32) {
+    pub(crate) fn decode_indices(&mut self, rd: &mut RangeDecoder, frame_index: usize, decode_lbrr: bool, cond_coding: i32) {
         let cb = self.cb();
         let ix = if decode_lbrr || self.vad_flags[frame_index] {
             rd.icdf(&TYPE_OFFSET_VAD_ICDF, 8) as i32 + 2
@@ -1041,7 +1061,7 @@ fn shell_decode(pulses0: &mut [i16], rd: &mut RangeDecoder, pulses4: i32) {
 }
 
 /// silk_decode_pulses
-fn decode_pulses(
+pub(crate) fn decode_pulses(
     rd: &mut RangeDecoder,
     pulses: &mut [i16],
     signal_type: usize,
@@ -1109,7 +1129,7 @@ fn decode_pulses(
 // Parameters and core synthesis
 // ---------------------------------------------------------------------
 
-fn lpc_analysis_filter(out: &mut [i16], inp: &[i16], b: &[i16], len: usize, d: usize) {
+pub(crate) fn lpc_analysis_filter(out: &mut [i16], inp: &[i16], b: &[i16], len: usize, d: usize) {
     for ix in d..len {
         let mut acc = smulbb(inp[ix - 1] as i32, b[0] as i32);
         for j in 1..d {

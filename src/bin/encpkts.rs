@@ -1,4 +1,4 @@
-//! `encpkts in.f32 out.pkts channels bitrate complexity frame_ms [vbr|cvbr] [max=BYTES] [lsb=BITS] [bw=nb|wb|swb|fb] [fc=1|2] [app=audio|lowdelay] [force=celt]`
+//! `encpkts in.f32 out.pkts channels bitrate complexity frame_ms [vbr|cvbr] [max=BYTES] [lsb=BITS] [bw=nb|mb|wb|swb|fb] [fc=1|2] [app=audio|lowdelay] [force=celt|silk|hybrid]`
 //!
 //! Same command line and output as `tools/enc_ref.c` (libopus), so the two
 //! `.pkts` files can be compared with `cmp`. Input is 48 kHz interleaved f32le;
@@ -6,7 +6,7 @@
 //! dropped, like enc_ref. Default is CBR; any 7th argument other than `cvbr`
 //! selects VBR. `bitrate` may also be `auto` or `max`; `max=` is the output buffer
 //! size (default 4000, like enc_ref), `lsb=` the input bit depth (default 24).
-use oxopus::encoder::{Application, Bandwidth, Bitrate, EncoderConfig, OpusEncoder, RateMode};
+use oxopus::encoder::{Application, Bandwidth, Bitrate, EncoderConfig, ForceMode, OpusEncoder, RateMode};
 use std::io::Write;
 
 fn main() {
@@ -36,7 +36,7 @@ fn main() {
     let mut rate_mode = RateMode::Cbr;
     let (mut max_bytes, mut lsb) = (4000usize, 24i32);
     let mut bw = None;
-    let mut force_celt = false;
+    let mut force = None;
     let mut fc = None;
     let mut app = Application::RestrictedLowDelay;
     for x in &a[7..] {
@@ -51,12 +51,19 @@ fn main() {
                 Some(("bw", v)) => {
                     bw = Some(match v {
                         "nb" => Bandwidth::Narrowband,
+                        "mb" => Bandwidth::Mediumband,
                         "wb" => Bandwidth::Wideband,
                         "swb" => Bandwidth::SuperWideband,
                         _ => Bandwidth::Fullband,
                     })
                 }
-                _ if x == "force=celt" => force_celt = true,
+                Some(("force", v)) => {
+                    force = Some(match v {
+                        "celt" => ForceMode::Celt,
+                        "silk" => ForceMode::Silk,
+                        _ => ForceMode::Hybrid,
+                    })
+                }
                 // like enc_ref: any other 7th argument selects VBR
                 _ => rate_mode = RateMode::Vbr,
             },
@@ -68,7 +75,7 @@ fn main() {
         std::process::exit(2)
     });
     enc.set_application(app);
-    enc.set_force_celt(force_celt);
+    enc.set_force_mode(force);
     if fc.is_some() {
         enc.set_force_channels(fc).unwrap_or_else(|e| {
             eprintln!("{e}");

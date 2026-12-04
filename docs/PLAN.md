@@ -354,10 +354,24 @@ Ladder, each step gated by `enc_ref --force-mode` fixtures and a sweep
 over the speech corpus:
 - [ ] S1: range-coded SILK frame writer and the side info, checked by
       decoding our packets with `refdec`.
-- [ ] S2: SILK-only, mono, WB, 20 ms, fixed bitrate, complexity 0 → 10:
+      - [x] entropy coding of indices and excitation (`src/silk_enc.rs`),
+            round-trip tested against the decoder's `decode_indices` /
+            `decode_pulses`; encoder tables added to `gen_silk_tables.c`.
+      - [ ] packet framing (VAD/LBRR flags, `silk_Encode` payload layout):
+            lands with S2's first packets, checked with `refdec`.
+- [x] S2: SILK-only, mono, WB, 20 ms, fixed bitrate, complexity 0 → 10:
       VAD, pitch analysis, LPC/NLSF quantisation, LTP, noise shaping, NSQ
       and delayed-decision NSQ (which complexity uses which, from
       `control_codec.c`).
+      Landed: every stage is checked per function against libopus
+      (`tools/silk_unit.sh`, `src/silk_enc/`), the rate loop and `silk_Encode`
+      too, and `OpusEncoder` codes forced SILK-only mono packets
+      (`set_force_mode(Some(ForceMode::Silk))` + explicit NB/MB/WB bandwidth,
+      10/20 ms, CBR/VBR/CVBR, complexity 0–10, `max=`/`lsb=` edges) that are
+      byte-identical with `enc_ref force=silk`: `tools/enc_sweep.sh silk`
+      (13.9k configs, SIMD and scalar) and `tests/encoder.rs::silk_only_mono`.
+      Still `Unsupported`: stereo, automatic bandwidth, CELT↔SILK switches,
+      a mid-stream internal-rate change, LBRR and `LP_variable_cutoff`.
 - [ ] S3: NB/MB, 10/40/60 ms frames, and the encoder-side resampler
       (downsamplers; the decoder only ported the upsamplers).
 - [ ] S4: stereo (mid/side prediction, `stereo_LR_to_MS`).
@@ -421,6 +435,6 @@ over the speech corpus:
 | 5 encoder API | done 2026-12-03 except per-call allocation (see Phase 5); `enc_sweep.sh api` 0 failures |
 | 6 AUDIO application | done 2026-12-03 (PR #7; SILK/hybrid frames return `Unsupported`, see `docs/MODE_REPORT.md`) |
 | 7 opusenc parity | done 2026-12-03 (`opusenc_sweep.sh full`: 1800 files, 0 differences, 12 SILK/hybrid; oxenc 1.08x opusenc wall time) |
-| 8 SILK/hybrid encoder | not started |
+| 8 SILK/hybrid encoder | S1, S2 done (forced SILK-only mono, byte-identical); S3 next |
 | 9 speed | not started |
 | 10 band-coder merge | not started |

@@ -2,7 +2,7 @@
  * (RESTRICTED_LOWDELAY), fixed configuration so that the packets are a pure
  * function of the input PCM.
  *
- *   enc_ref in.f32 out.pkts channels bitrate complexity frame_ms [vbr|cvbr] [max=BYTES] [lsb=BITS] [app=audio|voip|lowdelay] [force=celt] [bw=nb|wb|swb|fb] [fc=1|2]
+ *   enc_ref in.f32 out.pkts channels bitrate complexity frame_ms [vbr|cvbr] [max=BYTES] [lsb=BITS] [app=audio|voip|lowdelay] [force=celt|silk|hybrid] [bw=nb|mb|wb|swb|fb] [fc=1|2]
  *
  * in.f32: 48 kHz interleaved f32le with `channels` channels.
  * out.pkts: u32le length + packet, like the decoder fixtures.
@@ -11,7 +11,7 @@
  * output buffer size passed as max_data_bytes (default 4000), lsb= the input
  * bit depth (OPUS_SET_LSB_DEPTH, default 24). app=audio leaves bandwidth, signal
  * type and channels to the encoder like opusenc does (default app: RESTRICTED_LOWDELAY,
- * fullband, forced channels); bw=/fc= force bandwidth/channels (lowdelay: fullband/stereo by default); force=celt is a debugging switch (OPUS_SET_FORCE_MODE).
+ * fullband, forced channels); bw=/fc= force bandwidth/channels (lowdelay: fullband/stereo by default); force= sets OPUS_SET_FORCE_MODE (CELT for debugging, SILK/hybrid for the Phase 8 fixtures).
  * The count of non-CELT packets (TOC < 0x80) is printed on stderr when not zero.
  */
 #include <stdio.h>
@@ -26,14 +26,14 @@ int main(int argc, char **argv) {
   int bitrate = !strcmp(argv[4], "auto") ? OPUS_AUTO : !strcmp(argv[4], "max") ? OPUS_BITRATE_MAX : atoi(argv[4]);
   int maxb = 4000, lsb = 24;
   double ms = atof(argv[6]);
-  int fc = -1, bw = -1, vbr = 0, cvbr = 0, app = OPUS_APPLICATION_RESTRICTED_LOWDELAY, force_celt = 0;
+  int fc = -1, bw = -1, vbr = 0, cvbr = 0, app = OPUS_APPLICATION_RESTRICTED_LOWDELAY, force_mode = 0;
   for (int i = 7; i < argc; i++) {
     if (!strncmp(argv[i], "max=", 4)) maxb = atoi(argv[i] + 4);
     else if (!strncmp(argv[i], "lsb=", 4)) lsb = atoi(argv[i] + 4);
     else if (!strncmp(argv[i], "app=", 4)) app = !strcmp(argv[i] + 4, "audio") ? OPUS_APPLICATION_AUDIO : !strcmp(argv[i] + 4, "voip") ? OPUS_APPLICATION_VOIP : OPUS_APPLICATION_RESTRICTED_LOWDELAY;
     else if (!strncmp(argv[i], "fc=", 3)) fc = atoi(argv[i] + 3); /* forced channels of a stereo input (lowdelay) */
-    else if (!strncmp(argv[i], "bw=", 3)) bw = !strcmp(argv[i] + 3, "nb") ? OPUS_BANDWIDTH_NARROWBAND : !strcmp(argv[i] + 3, "wb") ? OPUS_BANDWIDTH_WIDEBAND : !strcmp(argv[i] + 3, "swb") ? OPUS_BANDWIDTH_SUPERWIDEBAND : OPUS_BANDWIDTH_FULLBAND;
-    else if (!strcmp(argv[i], "force=celt")) force_celt = 1; /* debugging: OPUS_SET_FORCE_MODE(MODE_CELT_ONLY) */
+    else if (!strncmp(argv[i], "bw=", 3)) bw = !strcmp(argv[i] + 3, "nb") ? OPUS_BANDWIDTH_NARROWBAND : !strcmp(argv[i] + 3, "mb") ? OPUS_BANDWIDTH_MEDIUMBAND : !strcmp(argv[i] + 3, "wb") ? OPUS_BANDWIDTH_WIDEBAND : !strcmp(argv[i] + 3, "swb") ? OPUS_BANDWIDTH_SUPERWIDEBAND : OPUS_BANDWIDTH_FULLBAND;
+    else if (!strncmp(argv[i], "force=", 6)) force_mode = !strcmp(argv[i] + 6, "silk") ? 1000 : !strcmp(argv[i] + 6, "hybrid") ? 1001 : 1002; /* MODE_* */
     else { vbr = 1; cvbr = !strcmp(argv[i], "cvbr"); }
   }
   int fs = (int)(48000 * ms / 1000.0 + 0.5);
@@ -55,7 +55,7 @@ int main(int argc, char **argv) {
   if (app == OPUS_APPLICATION_RESTRICTED_LOWDELAY && fc < 0) fc = 2;
   if (bw >= 0) opus_encoder_ctl(e, OPUS_SET_BANDWIDTH(bw));
   if (app == OPUS_APPLICATION_RESTRICTED_LOWDELAY) opus_encoder_ctl(e, OPUS_SET_MAX_BANDWIDTH(OPUS_BANDWIDTH_FULLBAND));
-  if (force_celt) opus_encoder_ctl(e, 11002 /* OPUS_SET_FORCE_MODE */, 1002 /* MODE_CELT_ONLY */);
+  if (force_mode) opus_encoder_ctl(e, 11002 /* OPUS_SET_FORCE_MODE */, force_mode);
   opus_encoder_ctl(e, OPUS_SET_SIGNAL(OPUS_AUTO));
   opus_encoder_ctl(e, OPUS_SET_INBAND_FEC(0));
   opus_encoder_ctl(e, OPUS_SET_DTX(0));

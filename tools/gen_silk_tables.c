@@ -47,6 +47,8 @@ int main(void) {
     char nm[64]; int n = silk_LTP_vq_sizes[k];
     sprintf(nm, "LTP_GAIN_ICDF_%d", k); DUMP("u8", nm, silk_LTP_gain_iCDF_ptrs[k], n);
     sprintf(nm, "LTP_VQ_Q7_%d", k); DUMP("i8", nm, silk_LTP_vq_ptrs_Q7[k], n * 5);
+    sprintf(nm, "LTP_GAIN_BITS_Q5_%d", k); DUMP("u8", nm, silk_LTP_gain_BITS_Q5_ptrs[k], n);
+    sprintf(nm, "LTP_VQ_GAIN_Q7_%d", k); DUMP("u8", nm, silk_LTP_vq_gain_ptrs_Q7[k], n);
   }
   U8("LTPSCALE_ICDF", silk_LTPscale_iCDF);
   I16("LTPSCALES_TABLE_Q14", silk_LTPScales_table_Q14);
@@ -73,7 +75,20 @@ int main(void) {
     sprintf(nm, "NLSF_%s_PRED_Q8", pre[c]); DUMP("u8", nm, cb->pred_Q8, 2 * (o - 1));
     sprintf(nm, "NLSF_%s_EC_SEL", pre[c]); DUMP("u8", nm, cb->ec_sel, nv * o / 2);
     sprintf(nm, "NLSF_%s_EC_ICDF", pre[c]); DUMP("u8", nm, cb->ec_iCDF, 72);
+    sprintf(nm, "NLSF_%s_EC_RATES_Q5", pre[c]); DUMP("u8", nm, cb->ec_Rates_Q5, 72);
     sprintf(nm, "NLSF_%s_DELTA_MIN_Q15", pre[c]); DUMP("i16", nm, cb->deltaMin_Q15, o + 1);
   }
+  /* Stereo prediction (tables_other.c). */
+  I16("STEREO_PRED_QUANT_Q13", silk_stereo_pred_quant_Q13);
+  U8("STEREO_PRED_JOINT_ICDF", silk_stereo_pred_joint_iCDF);
+  U8("STEREO_ONLY_CODE_MID_ICDF", silk_stereo_only_code_mid_iCDF);
+  /* Encoder-only tables. */
+  printf("// Encoder tables.\n");
+  U8("MAX_PULSES_TABLE", silk_max_pulses_table);
+  U8("PULSES_PER_BLOCK_BITS_Q5", silk_pulses_per_block_BITS_Q5);
+  U8("RATE_LEVELS_BITS_Q5", silk_rate_levels_BITS_Q5);
+  I16("RESAMPLER_1_3_COEFS", silk_Resampler_1_3_COEFS);
+  I16("RESAMPLER_1_4_COEFS", silk_Resampler_1_4_COEFS);
+  I16("RESAMPLER_1_6_COEFS", silk_Resampler_1_6_COEFS);
   return 0;
 }

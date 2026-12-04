@@ -1,0 +1,180 @@
+//! Float helpers of the SILK encoder (`silk/float/*.c`, `SigProc_FLP.h`), in
+//! the plain-C operation order: products of floats are summed in double four
+//! at a time where libopus does so.
+
+/// `silk_inner_product_FLP_c`.
+pub(crate) fn inner_product(a: &[f32], b: &[f32], n: usize) -> f64 {
+    let (a, b) = (&a[..n], &b[..n]);
+    let mut r = 0.0f64;
+    let mut i = 0;
+    while i + 3 < n {
+        r += a[i] as f64 * b[i] as f64 + a[i + 1] as f64 * b[i + 1] as f64 + a[i + 2] as f64 * b[i + 2] as f64 + a[i + 3] as f64 * b[i + 3] as f64;
+        i += 4;
+    }
+    while i < n {
+        r += a[i] as f64 * b[i] as f64;
+        i += 1;
+    }
+    r
+}
+
+/// `silk_energy_FLP`.
+pub(crate) fn energy(a: &[f32], n: usize) -> f64 {
+    let a = &a[..n];
+    let mut r = 0.0f64;
+    let mut i = 0;
+    while i + 3 < n {
+        r += a[i] as f64 * a[i] as f64 + a[i + 1] as f64 * a[i + 1] as f64 + a[i + 2] as f64 * a[i + 2] as f64 + a[i + 3] as f64 * a[i + 3] as f64;
+        i += 4;
+    }
+    while i < n {
+        r += a[i] as f64 * a[i] as f64;
+        i += 1;
+    }
+    r
+}
+
+/// `silk_autocorrelation_FLP`.
+pub(crate) fn autocorrelation(out: &mut [f32], x: &[f32], n: usize, count: usize) {
+    let count = count.min(n);
+    for i in 0..count {
+        out[i] = inner_product(x, &x[i..], n - i) as f32;
+    }
+}
+
+/// `silk_schur_FLP`: reflection coefficients, returns the residual energy.
+pub(crate) fn schur(refl: &mut [f32], ac: &[f32], order: usize) -> f32 {
+    let mut c = [[0f64; 2]; 25];
+    for k in 0..=order {
+        c[k] = [ac[k] as f64; 2];
+    }
+    for k in 0..order {
+        // silk_max_float is a macro: compared in double, 1e-9f widened
+        let d = if c[0][1] > 1e-9f32 as f64 { c[0][1] } else { 1e-9f32 as f64 };
+        let rc = -c[k + 1][0] / d;
+        refl[k] = rc as f32;
+        for n in 0..order - k {
+            let t1 = c[n + k + 1][0];
+            let t2 = c[n][1];
+            c[n + k + 1][0] = t1 + t2 * rc;
+            c[n][1] = t2 + t1 * rc;
+        }
+    }
+    c[0][1] as f32
+}
+
+/// `silk_k2a_FLP`.
+pub(crate) fn k2a(a: &mut [f32], rc: &[f32], order: usize) {
+    for k in 0..order {
+        let rck = rc[k];
+        for n in 0..(k + 1) >> 1 {
+            let t1 = a[n];
+            let t2 = a[k - n - 1];
+            a[n] = t1 + t2 * rck;
+            a[k - n - 1] = t2 + t1 * rck;
+        }
+        a[k] = -rck;
+    }
+}
+
+/// `silk_bwexpander_FLP`.
+pub(crate) fn bwexpander(ar: &mut [f32], d: usize, chirp: f32) {
+    let mut cfac = chirp;
+    for v in &mut ar[..d - 1] {
+        *v *= cfac;
+        cfac *= chirp;
+    }
+    ar[d - 1] *= cfac;
+}
+
+/// `PI` of SigProc_FLP.h.
+pub(crate) const PI: f32 = 3.1415926536;
+
+/// `silk_apply_sine_window_FLP` (win_type 1: rising, 2: falling).
+pub(crate) fn apply_sine_window(out: &mut [f32], x: &[f32], win_type: i32, length: usize) {
+    let freq = PI / (length as f32 + 1.0);
+    let c = 2.0f32 - freq * freq;
+    let (mut s0, mut s1) = if win_type < 2 { (0.0f32, freq) } else { (1.0f32, 0.5f32 * c) };
+    let mut k = 0;
+    while k < length {
+        out[k] = x[k] * 0.5f32 * (s0 + s1);
+        out[k + 1] = x[k + 1] * s1;
+        s0 = c * s1 - s0;
+        out[k + 2] = x[k + 2] * 0.5f32 * (s1 + s0);
+        out[k + 3] = x[k + 3] * s0;
+        s1 = c * s0 - s1;
+        k += 4;
+    }
+}
+
+/// `silk_LPC_analysis_filter_FLP` (orders 6, 8, 10, 12, 16): r[ix] =
+/// s[ix] - sum_j s[ix-1-j] * a[j], summed left to right in float; the first
+/// `order` outputs are zero.
+pub(crate) fn lpc_analysis_filter(r: &mut [f32], a: &[f32], s: &[f32], length: usize, order: usize) {
+    for ix in order..length {
+        let mut pred = s[ix - 1] * a[0];
+        for j in 1..order {
+            pred += s[ix - 1 - j] * a[j];
+        }
+        r[ix] = s[ix] - pred;
+    }
+    for v in &mut r[..order] {
+        *v = 0.0;
+    }
+}
+
+/// `silk_insertion_sort_decreasing_FLP`: the K largest of a[..L] in
+/// decreasing order in a[..K], their original indices in idx.
+pub(crate) fn insertion_sort_decreasing(a: &mut [f32], idx: &mut [i32], l: usize, k: usize) {
+    for (i, v) in idx[..k].iter_mut().enumerate() {
+        *v = i as i32;
+    }
+    for i in 1..k {
+        let value = a[i];
+        let mut j = i as isize - 1;
+        while j >= 0 && value > a[j as usize] {
+            a[j as usize + 1] = a[j as usize];
+            idx[j as usize + 1] = idx[j as usize];
+            j -= 1;
+        }
+        a[(j + 1) as usize] = value;
+        idx[(j + 1) as usize] = i as i32;
+    }
+    for i in k..l {
+        let value = a[i];
+        if value > a[k - 1] {
+            let mut j = k as isize - 2;
+            while j >= 0 && value > a[j as usize] {
+                a[j as usize + 1] = a[j as usize];
+                idx[j as usize + 1] = idx[j as usize];
+                j -= 1;
+            }
+            a[(j + 1) as usize] = value;
+            idx[(j + 1) as usize] = i as i32;
+        }
+    }
+}
+
+/// `silk_log2` (float of a double expression).
+pub(crate) fn log2(x: f64) -> f32 {
+    (3.32192809488736 * x.log10()) as f32
+}
+
+/// `float2int` on x86-64 (`cvtss2si`: nearest, ties to even; out of range
+/// gives i32::MIN).
+#[inline]
+pub(crate) fn float2int(x: f32) -> i32 {
+    let r = x.round_ties_even();
+    if (-2147483648.0..2147483648.0).contains(&r) {
+        r as i32
+    } else {
+        i32::MIN
+    }
+}
+
+/// `silk_float2short_array`.
+pub(crate) fn float2short(out: &mut [i16], x: &[f32]) {
+    for (o, &v) in out.iter_mut().zip(x) {
+        *o = float2int(v).clamp(-32768, 32767) as i16;
+    }
+}

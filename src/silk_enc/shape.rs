@@ -1,0 +1,265 @@
+//! Noise-shaping analysis (`float/noise_shape_analysis_FLP.c`,
+//! `float/warped_autocorrelation_FLP.c`) and `control_SNR.c`.
+
+use super::flp;
+use super::state::{EncCtrl, EncState, MAX_SHAPE_LPC_ORDER};
+use crate::silk::TYPE_VOICED;
+
+const TARGET_RATE_NB_21: [u8; 107] = [
+    0, 15, 39, 52, 61, 68, 74, 79, 84, 88, 92, 95, 99, 102, 105, 108, 111, 114, 117, 119, 122, 124, 126, 129, 131, 133, 135, 137, 139, 142, 143, 145, 147, 149, 151, 153, 155, 157, 158, 160, 162, 163, 165, 167, 168, 170, 171, 173, 174, 176, 177, 179, 180, 182, 183, 185, 186, 187, 189, 190, 192, 193, 194, 196, 197, 199, 200, 201, 203, 204, 205, 207, 208, 209, 211, 212, 213, 215, 216, 217, 219, 220, 221, 223, 224, 225, 227, 228, 230, 231, 232, 234, 235, 236, 238, 239, 241, 242, 243, 245, 246, 248, 249, 250, 252, 253, 255,
+];
+const TARGET_RATE_MB_21: [u8; 155] = [
+    0, 0, 28, 43, 52, 59, 65, 70, 74, 78, 81, 85, 87, 90, 93, 95, 98, 100, 102, 105, 107, 109, 111, 113, 115, 116, 118, 120, 122, 123, 125, 127, 128, 130, 131, 133, 134, 136, 137, 138, 140, 141, 143, 144, 145, 147, 148, 149, 151, 152, 153, 154, 156, 157, 158, 159, 160, 162, 163, 164, 165, 166, 167, 168, 169, 171, 172, 173, 174, 175, 176, 177, 178, 179, 180, 181, 182, 183, 184, 185, 186, 187, 188, 188, 189, 190, 191, 192, 193, 194, 195, 196, 197, 198, 199, 200, 201, 202, 203, 203, 204, 205, 206, 207, 208, 209, 210, 211, 212, 213, 214, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224, 224, 225, 226, 227, 228, 229, 230, 231, 232, 233, 234, 235, 236, 236, 237, 238, 239, 240, 241, 242, 243, 244, 245, 246, 247, 248, 249, 250, 251, 252, 253, 254, 255,
+];
+const TARGET_RATE_WB_21: [u8; 191] = [
+    0, 0, 0, 8, 29, 41, 49, 56, 62, 66, 70, 74, 77, 80, 83, 86, 88, 91, 93, 95, 97, 99, 101, 103, 105, 107, 108, 110, 112, 113, 115, 116, 118, 119, 121, 122, 123, 125, 126, 127, 129, 130, 131, 132, 134, 135, 136, 137, 138, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 156, 157, 158, 159, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 171, 172, 173, 174, 175, 176, 177, 177, 178, 179, 180, 181, 181, 182, 183, 184, 185, 185, 186, 187, 188, 189, 189, 190, 191, 192, 192, 193, 194, 195, 195, 196, 197, 198, 198, 199, 200, 200, 201, 202, 203, 203, 204, 205, 206, 206, 207, 208, 209, 209, 210, 211, 211, 212, 213, 214, 214, 215, 216, 216, 217, 218, 219, 219, 220, 221, 221, 222, 223, 224, 224, 225, 226, 226, 227, 228, 229, 229, 230, 231, 232, 232, 233, 234, 234, 235, 236, 237, 237, 238, 239, 240, 240, 241, 242, 243, 243, 244, 245, 246, 246, 247, 248, 249, 249, 250, 251, 252, 253, 255,
+];
+
+/// `silk_control_SNR`.
+pub(crate) fn control_snr(st: &mut EncState, mut target_rate_bps: i32) {
+    st.target_rate_bps = target_rate_bps;
+    if st.nb_subfr == 2 {
+        target_rate_bps -= 2000 + st.fs_khz as i32 / 16;
+    }
+    let tab: &[u8] = match st.fs_khz {
+        8 => &TARGET_RATE_NB_21,
+        12 => &TARGET_RATE_MB_21,
+        _ => &TARGET_RATE_WB_21,
+    };
+    let id = ((target_rate_bps + 200) / 400 - 10).min(tab.len() as i32 - 1);
+    st.snr_db_q7 = if id <= 0 { 0 } else { tab[id as usize] as i32 * 21 };
+}
+
+const BG_SNR_DECR_DB: f32 = 2.0;
+const HARM_SNR_INCR_DB: f32 = 2.0;
+const ENERGY_VARIATION_THRESHOLD_QNT_OFFSET: f32 = 0.6;
+const FIND_PITCH_WHITE_NOISE_FRACTION: f32 = 1e-3;
+const SHAPE_WHITE_NOISE_FRACTION: f32 = 3e-5;
+const BANDWIDTH_EXPANSION: f32 = 0.94;
+const HARMONIC_SHAPING: f32 = 0.3;
+const HIGH_RATE_OR_LOW_QUALITY_HARMONIC_SHAPING: f32 = 0.2;
+const HP_NOISE_COEF: f32 = 0.25;
+const HARM_HP_NOISE_COEF: f32 = 0.35;
+const LOW_FREQ_SHAPING: f32 = 4.0;
+const LOW_QUALITY_LOW_FREQ_SHAPING_DECR: f32 = 0.5;
+const SUBFR_SMTH_COEF: f32 = 0.4;
+const MIN_QGAIN_DB: i32 = 2;
+
+/// `silk_sigmoid`.
+pub(crate) fn sigmoid(x: f32) -> f32 {
+    (1.0 / (1.0 + (-(x as f64)).exp())) as f32
+}
+
+fn warped_gain(coefs: &[f32], lambda: f32, order: usize) -> f32 {
+    let lambda = -lambda;
+    let mut gain = coefs[order - 1];
+    for i in (0..order - 1).rev() {
+        gain = lambda * gain + coefs[i];
+    }
+    1.0f32 / (1.0f32 - lambda * gain)
+}
+
+fn max_abs(coefs: &[f32], order: usize) -> (f32, usize) {
+    let mut maxabs = -1.0f32;
+    let mut ind = 0;
+    for (i, &c) in coefs[..order].iter().enumerate() {
+        let t = c.abs();
+        if t > maxabs {
+            maxabs = t;
+            ind = i;
+        }
+    }
+    (maxabs, ind)
+}
+
+fn warped_true2monic_coefs(coefs: &mut [f32], lambda: f32, limit: f32, order: usize) {
+    for i in (1..order).rev() {
+        coefs[i - 1] -= lambda * coefs[i];
+    }
+    let mut gain = (1.0f32 - lambda * lambda) / (1.0f32 + lambda * coefs[0]);
+    for c in &mut coefs[..order] {
+        *c *= gain;
+    }
+    for iter in 0..10 {
+        let (maxabs, ind) = max_abs(coefs, order);
+        if maxabs <= limit {
+            return;
+        }
+        for i in 1..order {
+            coefs[i - 1] += lambda * coefs[i];
+        }
+        gain = 1.0f32 / gain;
+        for c in &mut coefs[..order] {
+            *c *= gain;
+        }
+        let chirp = 0.99f32 - (0.8f32 + 0.1f32 * iter as f32) * (maxabs - limit) / (maxabs * (ind as f32 + 1.0));
+        flp::bwexpander(coefs, order, chirp);
+        for i in (1..order).rev() {
+            coefs[i - 1] -= lambda * coefs[i];
+        }
+        gain = (1.0f32 - lambda * lambda) / (1.0f32 + lambda * coefs[0]);
+        for c in &mut coefs[..order] {
+            *c *= gain;
+        }
+    }
+}
+
+fn limit_coefs(coefs: &mut [f32], limit: f32, order: usize) {
+    for iter in 0..10 {
+        let (maxabs, ind) = max_abs(coefs, order);
+        if maxabs <= limit {
+            return;
+        }
+        let chirp = 0.99f32 - (0.8f32 + 0.1f32 * iter as f32) * (maxabs - limit) / (maxabs * (ind as f32 + 1.0));
+        flp::bwexpander(coefs, order, chirp);
+    }
+}
+
+/// `silk_warped_autocorrelation_FLP`.
+fn warped_autocorrelation(corr: &mut [f32], input: &[f32], warping: f32, length: usize, order: usize) {
+    let w = warping as f64;
+    let mut state = [0f64; MAX_SHAPE_LPC_ORDER + 1];
+    let mut c = [0f64; MAX_SHAPE_LPC_ORDER + 1];
+    for &x in &input[..length] {
+        let mut t1 = x as f64;
+        let mut i = 0;
+        while i < order {
+            let t2 = state[i] + w * state[i + 1] - w * t1;
+            state[i] = t1;
+            c[i] += state[0] * t1;
+            t1 = state[i + 1] + w * state[i + 2] - w * t2;
+            state[i + 1] = t2;
+            c[i + 1] += state[0] * t2;
+            i += 2;
+        }
+        state[order] = t1;
+        c[order] += state[0] * t1;
+    }
+    for i in 0..=order {
+        corr[i] = c[i] as f32;
+    }
+}
+
+/// `silk_noise_shape_analysis_FLP`. `x` is the frame inside `x_buf`
+/// (`x_off`), read from `x_off - la_shape`; `pitch_res` the frame part of the
+/// pitch residual.
+pub(crate) fn noise_shape_analysis(st: &mut EncState, ctrl: &mut EncCtrl, pitch_res: &[f32], x: &[f32], x_off: usize) {
+    let mut snr_adj_db = st.snr_db_q7 as f32 * (1.0f32 / 128.0);
+    ctrl.input_quality = 0.5f32 * (st.input_quality_bands_q15[0] + st.input_quality_bands_q15[1]) as f32 * (1.0f32 / 32768.0);
+    ctrl.coding_quality = sigmoid(0.25f32 * (snr_adj_db - 20.0f32));
+    if !st.use_cbr {
+        let b = 1.0f32 - st.speech_activity_q8 as f32 * (1.0f32 / 256.0);
+        snr_adj_db -= BG_SNR_DECR_DB * ctrl.coding_quality * (0.5f32 + 0.5f32 * ctrl.input_quality) * b * b;
+    }
+    if st.indices.signal_type == TYPE_VOICED {
+        snr_adj_db += HARM_SNR_INCR_DB * st.ltp_corr;
+    } else {
+        snr_adj_db += (-0.4f32 * st.snr_db_q7 as f32 * (1.0f32 / 128.0) + 6.0f32) * (1.0f32 - ctrl.input_quality);
+    }
+
+    // Quantizer offset type
+    if st.indices.signal_type == TYPE_VOICED {
+        st.indices.quant_offset_type = 0;
+    } else {
+        let n_samples = 2 * st.fs_khz;
+        let mut energy_variation = 0.0f32;
+        let mut log_energy_prev = 0.0f32;
+        let n_segs = 5 * st.nb_subfr / 2;
+        for k in 0..n_segs {
+            let nrg = n_samples as f32 + flp::energy(&pitch_res[k * n_samples..], n_samples) as f32;
+            let log_energy = flp::log2(nrg as f64);
+            if k > 0 {
+                energy_variation += (log_energy - log_energy_prev).abs();
+            }
+            log_energy_prev = log_energy;
+        }
+        st.indices.quant_offset_type = if energy_variation > ENERGY_VARIATION_THRESHOLD_QNT_OFFSET * (n_segs as f32 - 1.0) { 0 } else { 1 };
+    }
+
+    // Bandwidth expansion and warping
+    let strength = FIND_PITCH_WHITE_NOISE_FRACTION * ctrl.pred_gain;
+    let bw_exp = BANDWIDTH_EXPANSION / (1.0f32 + strength * strength);
+    let warping = st.warping_q16 as f32 / 65536.0f32 + 0.01f32 * ctrl.coding_quality;
+
+    // Per-subframe shaping filters
+    let order = st.shaping_lpc_order;
+    let mut x_windowed = [0f32; 15 * 16];
+    let mut auto_corr = [0f32; MAX_SHAPE_LPC_ORDER + 1];
+    let mut rc = [0f32; MAX_SHAPE_LPC_ORDER + 1];
+    let mut xp = x_off - st.la_shape;
+    for k in 0..st.nb_subfr {
+        let flat_part = st.fs_khz * 3;
+        let slope_part = (st.shape_win_length - flat_part) / 2;
+        flp::apply_sine_window(&mut x_windowed, &x[xp..], 1, slope_part);
+        let mut shift = slope_part;
+        x_windowed[shift..shift + flat_part].copy_from_slice(&x[xp + shift..xp + shift + flat_part]);
+        shift += flat_part;
+        flp::apply_sine_window(&mut x_windowed[shift..], &x[xp + shift..], 2, slope_part);
+        xp += st.subfr_length;
+        if st.warping_q16 > 0 {
+            warped_autocorrelation(&mut auto_corr, &x_windowed, warping, st.shape_win_length, order);
+        } else {
+            flp::autocorrelation(&mut auto_corr, &x_windowed, st.shape_win_length, order + 1);
+        }
+        auto_corr[0] += auto_corr[0] * SHAPE_WHITE_NOISE_FRACTION + 1.0f32;
+        let nrg = flp::schur(&mut rc, &auto_corr, order);
+        let ar = &mut ctrl.ar[k * MAX_SHAPE_LPC_ORDER..(k + 1) * MAX_SHAPE_LPC_ORDER];
+        flp::k2a(ar, &rc, order);
+        ctrl.gains[k] = (nrg as f64).sqrt() as f32;
+        if st.warping_q16 > 0 {
+            ctrl.gains[k] *= warped_gain(ar, warping, order);
+        }
+        flp::bwexpander(ar, order, bw_exp);
+        if st.warping_q16 > 0 {
+            warped_true2monic_coefs(ar, warping, 3.999f32, order);
+        } else {
+            limit_coefs(ar, 3.999f32, order);
+        }
+    }
+
+    // Gain tweaking
+    let gain_mult = 2.0f64.powf((-0.16f32 * snr_adj_db) as f64) as f32;
+    let gain_add = 2.0f64.powf((0.16f32 * MIN_QGAIN_DB as f32) as f64) as f32;
+    for g in &mut ctrl.gains[..st.nb_subfr] {
+        *g *= gain_mult;
+        *g += gain_add;
+    }
+
+    // Low-frequency shaping and noise tilt
+    let mut strength = LOW_FREQ_SHAPING * (1.0f32 + LOW_QUALITY_LOW_FREQ_SHAPING_DECR * (st.input_quality_bands_q15[0] as f32 * (1.0f32 / 32768.0) - 1.0f32));
+    strength *= st.speech_activity_q8 as f32 * (1.0f32 / 256.0);
+    let tilt = if st.indices.signal_type == TYPE_VOICED {
+        for k in 0..st.nb_subfr {
+            let b = 0.2f32 / st.fs_khz as f32 + 3.0f32 / ctrl.pitch_l[k] as f32;
+            ctrl.lf_ma_shp[k] = -1.0f32 + b;
+            ctrl.lf_ar_shp[k] = 1.0f32 - b - b * strength;
+        }
+        -HP_NOISE_COEF - (1.0f32 - HP_NOISE_COEF) * HARM_HP_NOISE_COEF * st.speech_activity_q8 as f32 * (1.0f32 / 256.0)
+    } else {
+        let b = 1.3f32 / st.fs_khz as f32;
+        ctrl.lf_ma_shp[0] = -1.0f32 + b;
+        ctrl.lf_ar_shp[0] = 1.0f32 - b - b * strength * 0.6f32;
+        for k in 1..st.nb_subfr {
+            ctrl.lf_ma_shp[k] = ctrl.lf_ma_shp[0];
+            ctrl.lf_ar_shp[k] = ctrl.lf_ar_shp[0];
+        }
+        -HP_NOISE_COEF
+    };
+
+    // Harmonic shaping
+    let harm_shape_gain = if st.indices.signal_type == TYPE_VOICED {
+        let mut h = HARMONIC_SHAPING;
+        h += HIGH_RATE_OR_LOW_QUALITY_HARMONIC_SHAPING * (1.0f32 - (1.0f32 - ctrl.coding_quality) * ctrl.input_quality);
+        h * (st.ltp_corr as f64).sqrt() as f32
+    } else {
+        0.0
+    };
+
+    // Smoothing over subframes
+    for k in 0..st.nb_subfr {
+        st.harm_shape_gain_smth += SUBFR_SMTH_COEF * (harm_shape_gain - st.harm_shape_gain_smth);
+        ctrl.harm_shape_gain[k] = st.harm_shape_gain_smth;
+        st.tilt_smth += SUBFR_SMTH_COEF * (tilt - st.tilt_smth);
+        ctrl.tilt[k] = st.tilt_smth;
+    }
+}

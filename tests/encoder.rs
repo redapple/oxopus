@@ -3,7 +3,7 @@
 //! libopus (`tools/enc_ref.c`, RESTRICTED_LOWDELAY, CBR). Expected `.pkts`
 //! come from libopus, never from this encoder.
 
-use oxopus::encoder::{Bitrate, EncodeError, EncoderConfig, OpusEncoder, RateMode};
+use oxopus::encoder::{Application, Bandwidth, Bitrate, EncodeError, EncoderConfig, ForceMode, OpusEncoder, RateMode};
 
 fn read_pkts(path: &str) -> Vec<Vec<u8>> {
     let d = std::fs::read(path).unwrap();
@@ -259,4 +259,44 @@ fn reset_restores_a_fresh_encoder_and_final_range_matches_the_decoder() {
         dec.decode_packet(&buf[..n], &mut out).unwrap();
         assert_eq!(dec.final_range(), enc.final_range(), "final range of packet {k}");
     }
+}
+
+/// Forced SILK-only mono (`enc_ref app=audio force=silk bw=...`): whole packets.
+fn check_silk(want: &str, bw: Bandwidth, frame: usize, bitrate: i32, complexity: i32, vbr: Option<bool>) {
+    let pcm = read_f32("tests/data/enc_mono_40f.f32");
+    let want = read_pkts(want);
+    let rate_mode = match vbr {
+        None => RateMode::Cbr,
+        Some(false) => RateMode::Vbr,
+        Some(true) => RateMode::Cvbr,
+    };
+    let cfg = EncoderConfig { channels: 1, bitrate: Bitrate::Bits(bitrate), complexity, rate_mode, lsb_depth: 24 };
+    let mut enc = OpusEncoder::new(cfg).unwrap();
+    enc.set_application(Application::Audio);
+    enc.set_force_mode(Some(ForceMode::Silk));
+    enc.set_bandwidth(bw);
+    let mut buf = [0u8; 4000];
+    assert!(!want.is_empty());
+    for (k, w) in want.iter().enumerate() {
+        let n = enc.encode_float(&pcm[k * frame..(k + 1) * frame], &mut buf).unwrap();
+        assert_eq!(&buf[..n], &w[..], "packet {k}");
+    }
+}
+
+#[test]
+fn silk_only_mono() {
+    check_silk("tests/data/enc_silk_wb_20ms_c10_vbr_24000.pkts", Bandwidth::Wideband, 960, 24000, 10, Some(false));
+    check_silk("tests/data/enc_silk_nb_10ms_c2_cbr_12000.pkts", Bandwidth::Narrowband, 480, 12000, 2, None);
+    check_silk("tests/data/enc_silk_mb_20ms_c5_cvbr_16000.pkts", Bandwidth::Mediumband, 960, 16000, 5, Some(true));
+    check_silk("tests/data/enc_silk_wb_10ms_c7_cbr_40000.pkts", Bandwidth::Wideband, 480, 40000, 7, None);
+}
+
+#[test]
+fn silk_unsupported_cases_are_reported() {
+    let mut enc = OpusEncoder::new(EncoderConfig { channels: 1, bitrate: Bitrate::Bits(24000), complexity: 5, rate_mode: RateMode::Vbr, lsb_depth: 24 }).unwrap();
+    enc.set_application(Application::Audio);
+    enc.set_force_mode(Some(ForceMode::Silk));
+    let mut buf = [0u8; 4000];
+    // automatic bandwidth (would need the SILK threshold table) and wideband+ hybrid are not ported
+    assert_eq!(enc.encode_float(&[0.0; 960], &mut buf), Err(EncodeError::Unsupported));
 }

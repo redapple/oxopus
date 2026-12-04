@@ -101,6 +101,31 @@ impl RangeEncoder {
         }
     }
 
+    /// `ec_enc_patch_initial_bits`: overwrites the first `nbits` coded bits.
+    pub fn patch_initial_bits(&mut self, val: u32, nbits: u32) {
+        let shift = SYM_BITS - nbits;
+        let mask = ((1u32 << nbits) - 1) << shift;
+        if self.offs > 0 {
+            self.buf[0] = ((self.buf[0] as u32 & !mask) | val << shift) as u8;
+        } else if self.rem >= 0 {
+            self.rem = ((self.rem as u32 & !mask) | val << shift) as i32;
+        } else if self.rng <= CODE_TOP >> nbits {
+            self.val = (self.val & !(mask << CODE_SHIFT)) | val << (CODE_SHIFT + shift);
+        } else {
+            self.error = true;
+        }
+    }
+
+    /// The bytes written at the front so far (`buf[..offs]`).
+    pub fn front(&self) -> &[u8] {
+        &self.buf[..self.offs]
+    }
+
+    /// Overwrites the front of the buffer (`memcpy(buf, b, len)`).
+    pub fn write_front(&mut self, b: &[u8]) {
+        self.buf[..b.len()].copy_from_slice(b);
+    }
+
     #[inline]
     pub fn storage(&self) -> usize {
         self.storage

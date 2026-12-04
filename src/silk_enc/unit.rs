@@ -1,0 +1,330 @@
+//! Byte-level entry points for `tools/silk_unit.sh`, which runs each SILK
+//! encoder function here and in plain-C libopus (`tools/silk_unit.c`) on the
+//! same input and compares the outputs. Not part of the API.
+#![doc(hidden)]
+
+fn i16s(b: &[u8]) -> Vec<i16> {
+    b.as_chunks::<2>().0.iter().map(|c| i16::from_le_bytes(*c)).collect()
+}
+
+/// Runs function `name` on `input`; see `tools/silk_unit.c` for the formats.
+pub fn run(name: &str, args: &[String], input: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    match name {
+        "resample" => {
+            let hz: i32 = args.first().and_then(|a| a.parse().ok()).ok_or("resample OUT_HZ")?;
+            let x = i16s(input);
+            let mut r = super::resample::DownResampler::new(hz);
+            let mut o = vec![0i16; 480];
+            for blk in x.as_chunks::<480>().0 {
+                let m = 480 * hz as usize / 48000;
+                r.process(&mut o[..m], blk);
+                out.extend(o[..m].iter().flat_map(|v| v.to_le_bytes()));
+            }
+        }
+        "vad" => {
+            let fs: usize = args.first().and_then(|a| a.parse().ok()).ok_or("vad FS_KHZ MS")?;
+            let ms: usize = args.get(1).and_then(|a| a.parse().ok()).ok_or("vad FS_KHZ MS")?;
+            let x = i16s(input);
+            let fl = fs * ms;
+            let mut v = super::vad::Vad::new();
+            for f in x.chunks_exact(fl) {
+                let o = v.get_sa_q8(f, fl, fs);
+                for w in [o.speech_activity_q8, o.input_tilt_q15].iter().chain(o.input_quality_bands_q15.iter()) {
+                    out.extend(w.to_le_bytes());
+                }
+            }
+        }
+        "pitch" => {
+            let a: Vec<f32> = args.iter().map(|a| a.parse().unwrap_or(0.0)).collect();
+            if a.len() < 5 {
+                return Err("pitch FS_KHZ NB_SUBFR CX THR1 THR2".into());
+            }
+            let (fs, nb, cx) = (a[0] as usize, a[1] as usize, a[2] as usize);
+            let f: Vec<f32> = i16s(input).iter().map(|&v| v as f32).collect();
+            let (flen, hop) = ((20 + nb * 5) * fs, nb * 5 * fs);
+            let (mut ltp, mut prev) = (0f32, 0i32);
+            let mut p = 0;
+            while p + flen <= f.len() {
+                let o = super::pitch::pitch_analysis_core(&f[p..p + flen], &mut ltp, prev, a[3], a[4], fs, cx, nb);
+                let w = [o.voiced as i32, o.pitch[0], o.pitch[1], o.pitch[2], o.pitch[3], o.lag_index as i32, o.contour_index as i32, ltp.to_bits() as i32];
+                out.extend(w.iter().flat_map(|v| v.to_le_bytes()));
+                prev = if o.voiced { o.pitch[nb - 1] } else { 0 };
+                p += hop;
+            }
+        }
+        "lpc" => {
+            let a: Vec<f32> = args.iter().map(|a| a.parse().unwrap_or(0.0)).collect();
+            if a.len() < 5 {
+                return Err("lpc ORDER SUBFR NB_SUBFR INTERP MININV".into());
+            }
+            let (order, sub, nb) = (a[0] as usize, a[1] as usize, a[2] as usize);
+            let mininv = a[4];
+            let mut st = super::state::EncState::new();
+            st.predict_lpc_order = order;
+            st.subfr_length = sub;
+            st.nb_subfr = nb;
+            st.use_interpolated_nlsfs = a[3] != 0.0;
+            st.first_frame_after_reset = true;
+            let f: Vec<f32> = i16s(input).iter().map(|&v| v as f32 / 1000.0f32).collect();
+            let flen = nb * (sub + order);
+            let mut p = 0;
+            while p + flen <= f.len() {
+                let x = &f[p..p + flen];
+                let mut ar = [0f32; 16];
+                let nrg = super::pred::burg_modified(&mut ar, x, mininv, sub + order, nb, order);
+                let mut nlsf = [0i16; 16];
+                super::pred::find_lpc(&mut st, &mut nlsf, x, mininv);
+                for v in &ar[..order] {
+                    out.extend(v.to_bits().to_le_bytes());
+                }
+                out.extend(nrg.to_bits().to_le_bytes());
+                for v in &nlsf[..order] {
+                    out.extend((*v as i32).to_le_bytes());
+                }
+                out.extend((st.indices.nlsf_interp_coef_q2 as i32).to_le_bytes());
+                st.prev_nlsfq_q15[..16].copy_from_slice(&nlsf);
+                st.first_frame_after_reset = false;
+                p += flen;
+            }
+        }
+        "nlsf" => {
+            let a: Vec<usize> = args.iter().map(|a| a.parse().unwrap_or(0)).collect();
+            if a.len() < 3 {
+                return Err("nlsf FS_KHZ NB_SUBFR SURVIVORS".into());
+            }
+            let (fs, nb) = (a[0], a[1]);
+            let order = if fs == 16 { 16 } else { 10 };
+            let sub = 5 * fs;
+            let mut st = super::state::EncState::new();
+            st.fs_khz = fs;
+            st.predict_lpc_order = order;
+            st.subfr_length = sub;
+            st.nb_subfr = nb;
+            st.use_interpolated_nlsfs = true;
+            st.first_frame_after_reset = true;
+            st.nlsf_msvq_survivors = a[2];
+            let f: Vec<f32> = i16s(input).iter().map(|&v| v as f32 / 1000.0f32).collect();
+            let flen = nb * (sub + order);
+            let (mut p, mut fr) = (0, 0i32);
+            while p + flen <= f.len() {
+                let x = &f[p..p + flen];
+                let mut nlsf = [0i16; 16];
+                let mut pc = [[0i16; 16]; 2];
+                st.speech_activity_q8 = (fr * 37) & 255;
+                st.indices.signal_type = (fr % 3) as i8;
+                super::pred::find_lpc(&mut st, &mut nlsf, x, 0.01);
+                let prev = st.prev_nlsfq_q15;
+                super::nlsf::process_nlsfs(&mut st, &mut pc, &mut nlsf, &prev);
+                let mut o = vec![st.indices.nlsf_interp_coef_q2 as i32];
+                o.extend((0..17).map(|i| if i <= order { st.indices.nlsf[i] as i32 } else { 0 }));
+                o.extend((0..16).map(|i| if i < order { nlsf[i] as i32 } else { 0 }));
+                for row in &pc {
+                    o.extend((0..16).map(|i| if i < order { row[i] as i32 } else { 0 }));
+                }
+                out.extend(o.iter().flat_map(|v| v.to_le_bytes()));
+                st.prev_nlsfq_q15 = nlsf;
+                st.first_frame_after_reset = false;
+                p += flen;
+                fr += 1;
+            }
+        }
+        "predcoef" => {
+            let a: Vec<i32> = args.iter().map(|a| a.parse().unwrap_or(0)).collect();
+            if a.len() < 5 {
+                return Err("predcoef FS_KHZ NB_SUBFR SURV LOSS LBRR".into());
+            }
+            let (fs, nb) = (a[0] as usize, a[1] as usize);
+            let order = if fs == 16 { 16 } else { 10 };
+            let (sub, hist) = (5 * fs, 20 * fs);
+            let flen = nb * sub;
+            let mut st = super::state::EncState::new();
+            st.fs_khz = fs;
+            st.predict_lpc_order = order;
+            st.subfr_length = sub;
+            st.nb_subfr = nb;
+            st.use_interpolated_nlsfs = true;
+            st.first_frame_after_reset = true;
+            st.nlsf_msvq_survivors = a[2] as usize;
+            st.packet_loss_perc = a[3];
+            st.lbrr_flag = a[4] as i8;
+            st.n_frames_per_packet = 1;
+            let f: Vec<f32> = i16s(input).iter().map(|&v| v as f32 / 1000.0f32).collect();
+            let g: Vec<f32> = (0..f.len()).map(|i| if i > 0 { f[i] - 0.9f32 * f[i - 1] } else { f[i] }).collect();
+            let (mut p, mut fr) = (hist, 0i32);
+            while p + flen + 16 <= f.len() {
+                let mut c = super::state::EncCtrl::new();
+                for k in 0..nb {
+                    let mut e = 0f64;
+                    for i in 0..sub {
+                        let v = f[p + k * sub + i];
+                        e += (v * v) as f64;
+                    }
+                    c.gains[k] = (e / sub as f64).sqrt() as f32 + 0.5f32 + k as f32 * 0.01f32;
+                    c.pitch_l[k] = 2 * fs as i32 + ((fr * 13 + k as i32 * 3) % (16 * fs as i32));
+                }
+                c.coding_quality = (fr % 10) as f32 / 10.0f32;
+                st.speech_activity_q8 = (fr * 37) & 255;
+                st.indices.signal_type = if fr % 4 != 0 { 2 } else if fr & 4 != 0 { 1 } else { 0 };
+                st.snr_db_q7 = 1500 + (fr * 211) % 3000;
+                let cond = if fr % 3 == 0 { 0 } else { 2 };
+                super::pred::find_pred_coefs(&mut st, &mut c, &g, p, &f, p, cond);
+                let mut o: Vec<u32> = c.ltp_coef[..nb * 5].iter().map(|v| v.to_bits()).collect();
+                o.push(st.indices.per_index as u32);
+                o.extend(st.indices.ltp_index[..nb].iter().map(|&v| v as i32 as u32));
+                o.push(st.indices.ltp_scale_index as u32);
+                o.push(st.sum_log_gain_q7 as u32);
+                o.push(c.ltp_red_cod_gain.to_bits());
+                o.push(c.ltp_scale.to_bits());
+                o.push(st.indices.nlsf_interp_coef_q2 as i32 as u32);
+                o.extend(st.indices.nlsf[..=order].iter().map(|&v| v as i32 as u32));
+                for j in 0..2 {
+                    o.extend(c.pred_coef[j][..order].iter().map(|v| v.to_bits()));
+                }
+                o.extend(c.res_nrg[..nb].iter().map(|v| v.to_bits()));
+                out.extend(o.iter().flat_map(|v| v.to_le_bytes()));
+                st.first_frame_after_reset = false;
+                p += flen;
+                fr += 1;
+            }
+        }
+        "chain" => {
+            let a: Vec<i32> = args.iter().map(|a| a.parse().unwrap_or(0)).collect();
+            if a.len() < 4 {
+                return Err("chain FS_KHZ MS CX RATE".into());
+            }
+            let fs = a[0];
+            let mut st = super::state::EncState::new();
+            let mut ec = super::control::EncControl {
+                n_channels_api: 1,
+                n_channels_internal: 1,
+                api_sample_rate: 48000,
+                max_internal_sample_rate: fs * 1000,
+                min_internal_sample_rate: fs * 1000,
+                desired_internal_sample_rate: fs * 1000,
+                payload_size_ms: a[1],
+                bit_rate: a[3],
+                complexity: a[2],
+                ..Default::default()
+            };
+            super::control::control_encoder(&mut st, &mut ec, false, 0, 0).map_err(|e| format!("{e:?}"))?;
+            super::shape::control_snr(&mut st, a[3]);
+            let x = i16s(input);
+            let fl = st.frame_length;
+            let mut p = 0;
+            let pi = |o: &mut Vec<u8>, v: i32| o.extend(v.to_le_bytes());
+            let pf = |o: &mut Vec<u8>, v: f32| o.extend(v.to_bits().to_le_bytes());
+            while p + fl <= x.len() {
+                let mut c = super::state::EncCtrl::new();
+                st.input_buf[1..1 + fl].copy_from_slice(&x[p..p + fl]);
+                super::frame::do_vad(&mut st, -1);
+                super::frame::analyze(&mut st, &mut c, 0);
+                let (nb, order) = (st.nb_subfr, st.predict_lpc_order);
+                let o = &mut out;
+                pi(o, st.speech_activity_q8);
+                pi(o, st.input_tilt_q15);
+                pi(o, st.indices.signal_type as i32);
+                pi(o, st.indices.quant_offset_type as i32);
+                pi(o, st.indices.lag_index as i32);
+                pi(o, st.indices.contour_index as i32);
+                for k in 0..nb {
+                    pi(o, c.pitch_l[k]);
+                }
+                pf(o, st.ltp_corr);
+                pf(o, c.pred_gain);
+                pf(o, c.input_quality);
+                pf(o, c.coding_quality);
+                for k in 0..nb * super::state::MAX_SHAPE_LPC_ORDER {
+                    pf(o, c.ar[k]);
+                }
+                for k in 0..nb {
+                    pf(o, c.lf_ma_shp[k]);
+                    pf(o, c.lf_ar_shp[k]);
+                    pf(o, c.tilt[k]);
+                    pf(o, c.harm_shape_gain[k]);
+                }
+                for k in 0..nb * 5 {
+                    pf(o, c.ltp_coef[k]);
+                }
+                pi(o, st.indices.per_index as i32);
+                for k in 0..nb {
+                    pi(o, st.indices.ltp_index[k] as i32);
+                }
+                pi(o, st.indices.ltp_scale_index as i32);
+                pf(o, c.ltp_scale);
+                pf(o, c.ltp_red_cod_gain);
+                pi(o, st.sum_log_gain_q7);
+                pi(o, st.indices.nlsf_interp_coef_q2 as i32);
+                for k in 0..=order {
+                    pi(o, st.indices.nlsf[k] as i32);
+                }
+                for j in 0..2 {
+                    for k in 0..order {
+                        pf(o, c.pred_coef[j][k]);
+                    }
+                }
+                for k in 0..nb {
+                    pf(o, c.res_nrg[k]);
+                    pi(o, st.indices.gains[k] as i32);
+                    pf(o, c.gains[k]);
+                    pi(o, c.gains_unq_q16[k]);
+                }
+                pf(o, c.lambda);
+                pi(o, c.last_gain_index_prev as i32);
+                pi(o, st.last_gain_index as i32);
+                if a.len() > 4 && a[4] != 0 {
+                    let xf = st.x_buf;
+                    let lm = st.ltp_mem_length;
+                    super::nsq::nsq_wrapper(&mut st, &c, &xf[lm..]);
+                    let n = &st.nsq;
+                    o.extend(st.pulses[..fl].iter().map(|&v| v as u8));
+                    pi(o, st.indices.seed as i32);
+                    for &v in &n.xq[..st.ltp_mem_length] {
+                        o.extend(v.to_le_bytes());
+                    }
+                    for &v in n.s_ltp_shp_q14[..st.ltp_mem_length].iter().chain(&n.s_lpc_q14[..16]).chain(&n.s_ar2_q14) {
+                        pi(o, v);
+                    }
+                    for v in [n.s_lf_ar_shp_q14, n.s_diff_shp_q14, n.lag_prev, n.prev_gain_q16, n.rand_seed, n.rewhite_flag] {
+                        pi(o, v);
+                    }
+                }
+                super::frame::finish(&mut st, &c);
+                p += fl;
+            }
+        }
+        "silkenc" => {
+            let a: Vec<i32> = args.iter().map(|a| a.parse().unwrap_or(0)).collect();
+            if a.len() < 5 {
+                return Err("silkenc FS_KHZ MS CX RATE CBR".into());
+            }
+            let (fs, ms, rate, cbr) = (a[0], a[1], a[3], a[4] != 0);
+            let x: Vec<f32> = input.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+            let fl = 48 * ms as usize;
+            let mut e = super::enc_api::SilkEncoder::new();
+            let mut c = super::control::EncControl::default();
+            let mut p = 0;
+            while p + fl <= x.len() {
+                c.n_channels_api = 1;
+                c.n_channels_internal = 1;
+                c.api_sample_rate = 48000;
+                c.max_internal_sample_rate = fs * 1000;
+                c.min_internal_sample_rate = fs * 1000;
+                c.desired_internal_sample_rate = fs * 1000;
+                c.payload_size_ms = ms;
+                c.bit_rate = rate;
+                c.complexity = a[2];
+                c.use_cbr = cbr;
+                c.max_bits = if cbr { rate * ms / 1000 } else { 1275 * 8 };
+                let mut enc = crate::range_enc::RangeEncoder::new(1275);
+                let nb = e.encode(&mut c, &x[p..p + fl], fl, &mut enc, 0, -1).map_err(|e| format!("{e:?}"))?;
+                enc.done();
+                out.extend(nb.to_le_bytes());
+                out.extend_from_slice(enc.bytes());
+                p += fl;
+            }
+        }
+        _ => return Err(format!("unknown function {name}")),
+    }
+    Ok(out)
+}
