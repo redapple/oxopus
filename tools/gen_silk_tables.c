@@ -84,5 +84,8 @@ int main(void) {
   U8("MAX_PULSES_TABLE", silk_max_pulses_table);
   U8("PULSES_PER_BLOCK_BITS_Q5", silk_pulses_per_block_BITS_Q5);
   U8("RATE_LEVELS_BITS_Q5", silk_rate_levels_BITS_Q5);
+  I16("RESAMPLER_1_3_COEFS", silk_Resampler_1_3_COEFS);
+  I16("RESAMPLER_1_4_COEFS", silk_Resampler_1_4_COEFS);
+  I16("RESAMPLER_1_6_COEFS", silk_Resampler_1_6_COEFS);
   return 0;
 }

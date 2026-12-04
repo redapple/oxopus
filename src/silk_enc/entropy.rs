@@ -1,13 +1,5 @@
-//! SILK encoder (libopus float build: `silk/enc_API.c`, `silk/float/*`, NSQ),
-//! being ported in the rungs of docs/PLAN.md Phase 8. Shares types, constants
-//! and tables with the decoder in `silk.rs`.
-//!
-//! S1 (this file so far): entropy coding of the side information and the
-//! excitation (`encode_indices.c`, `encode_pulses.c`, `shell_coder.c`,
-//! `code_signs.c`).
-
-// Not called outside the tests until S2 wires the encoder up.
-#![allow(dead_code)]
+//! Entropy coding of the SILK side information and excitation
+//! (`encode_indices.c`, `encode_pulses.c`, `shell_coder.c`, `code_signs.c`).
 
 use crate::range_enc::RangeEncoder;
 use crate::silk::{

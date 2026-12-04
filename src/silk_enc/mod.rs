@@ -1,0 +1,15 @@
+//! SILK encoder (libopus float build: `silk/enc_API.c`, `silk/float/*`, NSQ),
+//! ported in the rungs of docs/PLAN.md Phase 8. Shares types, constants,
+//! tables and fixed-point helpers with the decoder in `silk.rs`.
+//!
+//! Layout, by C file:
+//! - `entropy`: `encode_indices.c`, `encode_pulses.c`, shell coder, signs (S1);
+//! - `resample`: the encoder direction of `silk_resampler` (48 kHz down to
+//!   the internal rate: `resampler_private_down_FIR.c`, `_AR2.c`).
+
+// Parts are not called outside the tests until S2 wires the encoder up.
+#![allow(dead_code)]
+
+pub(crate) mod entropy;
+pub(crate) mod resample;
+pub mod unit;

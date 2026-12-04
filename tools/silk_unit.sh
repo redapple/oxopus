@@ -1,0 +1,44 @@
+#!/bin/bash
+# Compares SILK encoder functions with plain-C libopus on random/real input.
+#   tools/silk_unit.sh [NAME...]     (default: all)
+# C side: tools/silk_unit.c (built here against references/build-opus-c);
+# Rust side: target/release/silkunit.
+set -e
+cd "$(dirname "$0")/.."
+R=references/opus
+gcc -O2 -w -DUSE_ALLOCA -I$R/silk -I$R/silk/float -I$R/celt -I$R/include -I$R tools/silk_unit.c \
+  references/install/lib/libopus.a -lm -o /tmp/silk_unit_c
+cargo build --release --bin silkunit >/dev/null 2>&1 || cargo build --release --bin silkunit
+T=$(mktemp -d); trap 'rm -rf $T' EXIT
+python3 - "$T" <<'PY'
+import sys, struct, random, os
+t = sys.argv[1]
+random.seed(1)
+# noise + chirps + clipping, 48 kHz int16, 4 s
+n = 48000 * 4; out = []
+import math
+for i in range(n):
+    v = 9000 * math.sin(2 * math.pi * (100 + i * 0.05) * i / 48000) + random.gauss(0, 3000)
+    if i > 3 * 48000: v *= 4
+    out.append(max(-32768, min(32767, int(v))))
+open(os.path.join(t, "s16"), "wb").write(struct.pack("<%dh" % n, *out))
+PY
+[ -f corpus/f32/speech_01_m.f32 ] && python3 -c "
+import sys,struct;import array
+a=array.array('f',open('corpus/f32/speech_01_m.f32','rb').read())
+open('$T/speech','wb').write(struct.pack('<%dh'%len(a),*[max(-32768,min(32767,int(round(v*32768)))) for v in a]))"
+fail=0
+check() { # name args... ; input file in $IN
+  if /tmp/silk_unit_c "$@" < "$IN" > $T/c && ./target/release/silkunit "$@" < "$IN" > $T/r && cmp -s $T/c $T/r; then
+    echo "ok   $* ($(basename $IN), $(stat -c %s $T/c) bytes)"
+  else
+    echo "FAIL $* ($(basename $IN)): $(cmp $T/c $T/r 2>&1 | head -1)"; fail=1
+  fi
+}
+want() { [ -z "$SEL" ] || [[ " $SEL " == *" $1 "* ]]; }
+SEL="$*"
+for IN in $T/s16 $T/speech; do
+  [ -f "$IN" ] || continue
+  if want resample; then for hz in 16000 12000 8000; do check resample $hz; done; fi
+done
+exit $fail

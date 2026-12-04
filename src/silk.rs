@@ -42,31 +42,31 @@ pub(crate) const GAIN_INV_SCALE_Q16: i32 = 1907825;
 // ---------------------------------------------------------------------
 
 #[inline(always)]
-fn smulwb(a: i32, b: i32) -> i32 {
+pub(crate) fn smulwb(a: i32, b: i32) -> i32 {
     ((a as i64 * (b as i16) as i64) >> 16) as i32
 }
 #[inline(always)]
-fn smlawb(a: i32, b: i32, c: i32) -> i32 {
+pub(crate) fn smlawb(a: i32, b: i32, c: i32) -> i32 {
     a.wrapping_add(((b as i64 * (c as i16) as i64) >> 16) as i32)
 }
 #[inline(always)]
-fn smulww(a: i32, b: i32) -> i32 {
+pub(crate) fn smulww(a: i32, b: i32) -> i32 {
     ((a as i64 * b as i64) >> 16) as i32
 }
 #[inline(always)]
-fn smlaww(a: i32, b: i32, c: i32) -> i32 {
+pub(crate) fn smlaww(a: i32, b: i32, c: i32) -> i32 {
     a.wrapping_add(((b as i64 * c as i64) >> 16) as i32)
 }
 #[inline(always)]
-fn smulbb(a: i32, b: i32) -> i32 {
+pub(crate) fn smulbb(a: i32, b: i32) -> i32 {
     (a as i16 as i32) * (b as i16 as i32)
 }
 #[inline(always)]
-fn smmul(a: i32, b: i32) -> i32 {
+pub(crate) fn smmul(a: i32, b: i32) -> i32 {
     ((a as i64 * b as i64) >> 32) as i32
 }
 #[inline(always)]
-fn rshift_round(a: i32, s: u32) -> i32 {
+pub(crate) fn rshift_round(a: i32, s: u32) -> i32 {
     if s == 1 {
         (a >> 1) + (a & 1)
     } else {
@@ -74,7 +74,7 @@ fn rshift_round(a: i32, s: u32) -> i32 {
     }
 }
 #[inline(always)]
-fn rshift_round64(a: i64, s: u32) -> i64 {
+pub(crate) fn rshift_round64(a: i64, s: u32) -> i64 {
     if s == 1 {
         (a >> 1) + (a & 1)
     } else {
@@ -82,15 +82,15 @@ fn rshift_round64(a: i64, s: u32) -> i64 {
     }
 }
 #[inline(always)]
-fn sat16(a: i32) -> i32 {
+pub(crate) fn sat16(a: i32) -> i32 {
     a.clamp(-32768, 32767)
 }
 #[inline(always)]
-fn lshift_sat32(a: i32, s: u32) -> i32 {
+pub(crate) fn lshift_sat32(a: i32, s: u32) -> i32 {
     a.clamp(i32::MIN >> s, i32::MAX >> s).wrapping_shl(s)
 }
 #[inline(always)]
-fn clz32(x: i32) -> i32 {
+pub(crate) fn clz32(x: i32) -> i32 {
     x.leading_zeros() as i32
 }
 #[inline(always)]
