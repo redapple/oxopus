@@ -10,11 +10,14 @@
 // Parts are not called outside the tests until S2 wires the encoder up.
 #![allow(dead_code)]
 
+pub(crate) mod control;
 pub(crate) mod entropy;
 pub(crate) mod resample;
 pub(crate) mod sigproc;
 pub(crate) mod flp;
+pub(crate) mod frame;
 pub(crate) mod pitch;
+pub(crate) mod gains;
 pub(crate) mod ltp;
 pub(crate) mod nlsf;
 pub(crate) mod pred;

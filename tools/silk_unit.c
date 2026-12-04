@@ -8,6 +8,8 @@
  *   nlsf FS_KHZ NB_SUBFR SURVIVORS   as lpc, then process_NLSFs -> per frame interp, NLSF indices[17], NLSFq[16], PredCoef[2][16] (int32)
  *   predcoef FS_KHZ NB_SUBFR SURV LOSS LBRR   find_pred_coefs_FLP on int16/1000 (x) and its first difference (res_pitch),
  *       synthetic gains/lags/signal type -> per frame LTP/LPC outputs (see code)
+ *   chain FS_KHZ MS CX RATE   control_encoder + control_SNR, then per frame (int16 input at FS_KHZ):
+ *       do_VAD + the analysis half of encode_frame_FLP -> all analysis outputs (see code)
  *   pitch FS_KHZ NB_SUBFR CX THR1 THR2   int16 as float, hop nb_subfr*5 ms -> per frame int32 voiced, pitch[4], lag, contour, LTPCorr bits
  */
 #include <stdio.h>
@@ -17,6 +19,9 @@
 #include "main.h"
 #include "resampler_structs.h"
 #include "main_FLP.h"
+
+static void P(opus_int32 v) { fwrite(&v, 4, 1, stdout); }
+static void PF(float v) { fwrite(&v, 4, 1, stdout); }
 
 static unsigned char *read_all(size_t *n) {
   size_t cap = 1 << 20, len = 0; unsigned char *b = malloc(cap); size_t r;
@@ -151,6 +156,51 @@ int main(int argc, char **argv) {
       for (int i = 0; i < nb; i++) memcpy(&o[k++], &C.ResNrg[i], 4);
       fwrite(o, 4, k, stdout);
       st->first_frame_after_reset = 0;
+    }
+    return 0;
+  }
+  if (argc >= 6 && !strcmp(argv[1], "chain")) {
+    int fs = atoi(argv[2]), ms = atoi(argv[3]), cx = atoi(argv[4]), rate = atoi(argv[5]);
+    silk_encoder_state_FLP *E = calloc(1, sizeof(*E)); silk_encoder_state *st = &E->sCmn;
+    silk_init_encoder(E, 0);
+    silk_EncControlStruct ec; memset(&ec, 0, sizeof(ec));
+    ec.nChannelsAPI = ec.nChannelsInternal = 1; ec.API_sampleRate = 48000;
+    ec.maxInternalSampleRate = ec.minInternalSampleRate = ec.desiredInternalSampleRate = fs * 1000;
+    ec.payloadSize_ms = ms; ec.bitRate = rate; ec.complexity = cx;
+    if (silk_control_encoder(E, &ec, 0, 0, 0)) { fprintf(stderr, "control failed\n"); return 1; }
+    silk_control_SNR(st, rate);
+    const opus_int16 *x = (const opus_int16 *)in; size_t ns = n / 2;
+    int fl = st->frame_length;
+    for (size_t p = 0; p + fl <= ns; p += fl) {
+      silk_encoder_control_FLP C; memset(&C, 0, sizeof(C));
+      float res_pitch[2 * MAX_FRAME_LENGTH + LA_PITCH_MAX];
+      memcpy(st->inputBuf + 1, x + p, fl * 2);
+      silk_encode_do_VAD_FLP(E, -1);
+      int cond = 0;
+      st->indices.Seed = st->frameCounter++ & 3;
+      float *xf = E->x_buf + st->ltp_mem_length, *rf = res_pitch + st->ltp_mem_length;
+      silk_LP_variable_cutoff(&st->sLP, st->inputBuf + 1, fl);
+      silk_short2float_array(xf + LA_SHAPE_MS * fs, st->inputBuf + 1, fl);
+      for (int i = 0; i < 8; i++) xf[LA_SHAPE_MS * fs + i * (fl >> 3)] += (1 - (i & 2)) * 1e-6f;
+      silk_find_pitch_lags_FLP(E, &C, res_pitch, xf, 0);
+      silk_noise_shape_analysis_FLP(E, &C, rf, xf);
+      silk_find_pred_coefs_FLP(E, &C, rf, xf, cond);
+      silk_process_gains_FLP(E, &C, cond);
+      int nb = st->nb_subfr, order = st->predictLPCOrder;
+      P(st->speech_activity_Q8); P(st->input_tilt_Q15); P(st->indices.signalType); P(st->indices.quantOffsetType);
+      P(st->indices.lagIndex); P(st->indices.contourIndex); for (int k = 0; k < nb; k++) P(C.pitchL[k]);
+      PF(E->LTPCorr); PF(C.predGain); PF(C.input_quality); PF(C.coding_quality);
+      for (int k = 0; k < nb * MAX_SHAPE_LPC_ORDER; k++) PF(C.AR[k]);
+      for (int k = 0; k < nb; k++) { PF(C.LF_MA_shp[k]); PF(C.LF_AR_shp[k]); PF(C.Tilt[k]); PF(C.HarmShapeGain[k]); }
+      for (int k = 0; k < nb * 5; k++) PF(C.LTPCoef[k]);
+      P(st->indices.PERIndex); for (int k = 0; k < nb; k++) P(st->indices.LTPIndex[k]);
+      P(st->indices.LTP_scaleIndex); PF(C.LTP_scale); PF(C.LTPredCodGain); P(st->sum_log_gain_Q7);
+      P(st->indices.NLSFInterpCoef_Q2); for (int k = 0; k <= order; k++) P(st->indices.NLSFIndices[k]);
+      for (int j = 0; j < 2; j++) for (int k = 0; k < order; k++) PF(C.PredCoef[j][k]);
+      for (int k = 0; k < nb; k++) { PF(C.ResNrg[k]); P(st->indices.GainsIndices[k]); PF(C.Gains[k]); P(C.GainsUnq_Q16[k]); }
+      PF(C.Lambda); P(C.lastGainIndexPrev); P(E->sShape.LastGainIndex);
+      memmove(E->x_buf, &E->x_buf[fl], (st->ltp_mem_length + LA_SHAPE_MS * fs) * sizeof(float));
+      st->prevLag = C.pitchL[nb - 1]; st->prevSignalType = st->indices.signalType; st->first_frame_after_reset = 0;
     }
     return 0;
   }

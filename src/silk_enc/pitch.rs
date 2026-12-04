@@ -401,3 +401,51 @@ pub(crate) fn pitch_analysis_core(
     }
     out
 }
+
+/// `silk_find_pitch_lags_FLP`: whitening LPC of the pitch window, LPC
+/// residual `res` of the whole buffer (`ltp_mem + frame + la_pitch` samples
+/// starting `ltp_mem_length` before `x[x_off]`), and the pitch search.
+pub(crate) fn find_pitch_lags(st: &mut super::state::EncState, ctrl: &mut super::state::EncCtrl, res: &mut [f32], x: &[f32], x_off: usize) {
+    use super::flp;
+    const MAX_ORDER: usize = 16;
+    let buf_len = st.la_pitch + st.frame_length + st.ltp_mem_length;
+    let xb = x_off - st.ltp_mem_length;
+    let win = st.pitch_lpc_win_length;
+    let la = st.la_pitch;
+    let order = st.pitch_estimation_lpc_order;
+    let mut wsig = [0f32; 384];
+    let mut xp = xb + buf_len - win;
+    flp::apply_sine_window(&mut wsig[..la], &x[xp..], 1, la);
+    xp += la;
+    let mid = win - (la << 1);
+    wsig[la..la + mid].copy_from_slice(&x[xp..xp + mid]);
+    xp += mid;
+    flp::apply_sine_window(&mut wsig[la + mid..], &x[xp..], 2, la);
+    let mut ac = [0f32; MAX_ORDER + 1];
+    flp::autocorrelation(&mut ac, &wsig, win, order + 1);
+    ac[0] += ac[0] * 1e-3f32 + 1.0;
+    let mut refl = [0f32; MAX_ORDER];
+    let res_nrg = flp::schur(&mut refl, &ac, order);
+    ctrl.pred_gain = ac[0] / if (res_nrg as f64) > 1.0 { res_nrg } else { 1.0f32 };
+    let mut a = [0f32; MAX_ORDER];
+    flp::k2a(&mut a, &refl, order);
+    flp::bwexpander(&mut a, order, 0.99f32);
+    flp::lpc_analysis_filter(res, &a, &x[xb..], buf_len, order);
+    if st.indices.signal_type != 0 && !st.first_frame_after_reset {
+        let mut thr = 0.6f32;
+        thr -= 0.004f32 * order as f32;
+        thr -= 0.1f32 * st.speech_activity_q8 as f32 * (1.0f32 / 256.0);
+        thr -= 0.15f32 * (st.prev_signal_type >> 1) as f32;
+        thr -= 0.1f32 * st.input_tilt_q15 as f32 * (1.0f32 / 32768.0);
+        let o = pitch_analysis_core(&res[..buf_len], &mut st.ltp_corr, st.prev_lag, st.pitch_estimation_threshold_q16 as f32 / 65536.0f32, thr, st.fs_khz, st.pitch_estimation_complexity, st.nb_subfr);
+        ctrl.pitch_l = o.pitch;
+        st.indices.lag_index = o.lag_index;
+        st.indices.contour_index = o.contour_index;
+        st.indices.signal_type = if o.voiced { 2 } else { 1 };
+    } else {
+        ctrl.pitch_l = [0; 4];
+        st.indices.lag_index = 0;
+        st.indices.contour_index = 0;
+        st.ltp_corr = 0.0;
+    }
+}

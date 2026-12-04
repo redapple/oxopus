@@ -46,7 +46,7 @@ const SUBFR_SMTH_COEF: f32 = 0.4;
 const MIN_QGAIN_DB: i32 = 2;
 
 /// `silk_sigmoid`.
-fn sigmoid(x: f32) -> f32 {
+pub(crate) fn sigmoid(x: f32) -> f32 {
     (1.0 / (1.0 + (-(x as f64)).exp())) as f32
 }
 

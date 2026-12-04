@@ -188,6 +188,94 @@ pub fn run(name: &str, args: &[String], input: &[u8]) -> Result<Vec<u8>, String>
                 fr += 1;
             }
         }
+        "chain" => {
+            let a: Vec<i32> = args.iter().map(|a| a.parse().unwrap_or(0)).collect();
+            if a.len() < 4 {
+                return Err("chain FS_KHZ MS CX RATE".into());
+            }
+            let fs = a[0];
+            let mut st = super::state::EncState::new();
+            let mut ec = super::control::EncControl {
+                n_channels_api: 1,
+                n_channels_internal: 1,
+                api_sample_rate: 48000,
+                max_internal_sample_rate: fs * 1000,
+                min_internal_sample_rate: fs * 1000,
+                desired_internal_sample_rate: fs * 1000,
+                payload_size_ms: a[1],
+                bit_rate: a[3],
+                complexity: a[2],
+                ..Default::default()
+            };
+            super::control::control_encoder(&mut st, &mut ec, false, 0, 0).map_err(|e| format!("{e:?}"))?;
+            super::shape::control_snr(&mut st, a[3]);
+            let x = i16s(input);
+            let fl = st.frame_length;
+            let mut p = 0;
+            let pi = |o: &mut Vec<u8>, v: i32| o.extend(v.to_le_bytes());
+            let pf = |o: &mut Vec<u8>, v: f32| o.extend(v.to_bits().to_le_bytes());
+            while p + fl <= x.len() {
+                let mut c = super::state::EncCtrl::new();
+                st.input_buf[1..1 + fl].copy_from_slice(&x[p..p + fl]);
+                super::frame::do_vad(&mut st, -1);
+                super::frame::analyze(&mut st, &mut c, 0);
+                let (nb, order) = (st.nb_subfr, st.predict_lpc_order);
+                let o = &mut out;
+                pi(o, st.speech_activity_q8);
+                pi(o, st.input_tilt_q15);
+                pi(o, st.indices.signal_type as i32);
+                pi(o, st.indices.quant_offset_type as i32);
+                pi(o, st.indices.lag_index as i32);
+                pi(o, st.indices.contour_index as i32);
+                for k in 0..nb {
+                    pi(o, c.pitch_l[k]);
+                }
+                pf(o, st.ltp_corr);
+                pf(o, c.pred_gain);
+                pf(o, c.input_quality);
+                pf(o, c.coding_quality);
+                for k in 0..nb * super::state::MAX_SHAPE_LPC_ORDER {
+                    pf(o, c.ar[k]);
+                }
+                for k in 0..nb {
+                    pf(o, c.lf_ma_shp[k]);
+                    pf(o, c.lf_ar_shp[k]);
+                    pf(o, c.tilt[k]);
+                    pf(o, c.harm_shape_gain[k]);
+                }
+                for k in 0..nb * 5 {
+                    pf(o, c.ltp_coef[k]);
+                }
+                pi(o, st.indices.per_index as i32);
+                for k in 0..nb {
+                    pi(o, st.indices.ltp_index[k] as i32);
+                }
+                pi(o, st.indices.ltp_scale_index as i32);
+                pf(o, c.ltp_scale);
+                pf(o, c.ltp_red_cod_gain);
+                pi(o, st.sum_log_gain_q7);
+                pi(o, st.indices.nlsf_interp_coef_q2 as i32);
+                for k in 0..=order {
+                    pi(o, st.indices.nlsf[k] as i32);
+                }
+                for j in 0..2 {
+                    for k in 0..order {
+                        pf(o, c.pred_coef[j][k]);
+                    }
+                }
+                for k in 0..nb {
+                    pf(o, c.res_nrg[k]);
+                    pi(o, st.indices.gains[k] as i32);
+                    pf(o, c.gains[k]);
+                    pi(o, c.gains_unq_q16[k]);
+                }
+                pf(o, c.lambda);
+                pi(o, c.last_gain_index_prev as i32);
+                pi(o, st.last_gain_index as i32);
+                super::frame::finish(&mut st, &c);
+                p += fl;
+            }
+        }
         _ => return Err(format!("unknown function {name}")),
     }
     Ok(out)
