@@ -427,6 +427,6 @@ over the speech corpus:
 | 5 encoder API | done 2026-12-03 except per-call allocation (see Phase 5); `enc_sweep.sh api` 0 failures |
 | 6 AUDIO application | done 2026-12-03 (PR #7; SILK/hybrid frames return `Unsupported`, see `docs/MODE_REPORT.md`) |
 | 7 opusenc parity | done 2026-12-03 (`opusenc_sweep.sh full`: 1800 files, 0 differences, 12 SILK/hybrid; oxenc 1.08x opusenc wall time) |
-| 8 SILK/hybrid encoder | S1 entropy coding done (PR #12) |
+| 8 SILK/hybrid encoder | S1, S2 done (forced SILK-only mono, byte-identical); S3 next |
 | 9 speed | not started |
 | 10 band-coder merge | not started |
