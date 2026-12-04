@@ -86,6 +86,7 @@ fn main() {
     });
     enc.set_application(app);
     enc.set_force_mode(force);
+    enc.set_trace(std::env::var_os("OXOPUS_DBG").is_some());
     if fc.is_some() {
         enc.set_force_channels(fc).unwrap_or_else(|e| {
             eprintln!("{e}");

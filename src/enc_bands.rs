@@ -540,6 +540,26 @@ fn quant_band_n1(ctx: &mut Ctx, x: &mut [f32], y: Option<&mut [f32]>, lowband_ou
     1
 }
 
+/// Folding source of a band: `norm[eff..]`. The first folded band of a hybrid
+/// frame (start + 1) is wider than the band before it, so its source runs past
+/// `norm_lo` into the area the band itself will fill (see the special hybrid
+/// folding): a copy is returned in that case, since the output slice is
+/// borrowed mutably afterwards.
+fn folding_source<'a>(norm_lo: &'a [f32], norm_hi: &[f32], eff: i32, n: usize, pad: &'a mut [f32; 176]) -> Option<&'a [f32]> {
+    if eff == -1 {
+        return None;
+    }
+    let src = &norm_lo[(eff as usize).min(norm_lo.len())..];
+    if src.len() >= n {
+        Some(src)
+    } else {
+        pad[..src.len()].copy_from_slice(src);
+        let k = (n - src.len()).min(norm_hi.len());
+        pad[src.len()..src.len() + k].copy_from_slice(&norm_hi[..k]);
+        Some(&pad[..n])
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn quant_band(
     ctx: &mut Ctx,
@@ -844,6 +864,15 @@ pub fn quant_all_bands(
         {
             lowband_offset = i;
         }
+        if resynth && i == start + 1 {
+            // special_hybrid_folding: duplicate enough of the first band's folding
+            // data to fold the second one (nothing is copied for start == 0)
+            let n1 = (m * (eb(start + 1) - eb(start))) as usize;
+            let n2 = (m * (eb(start + 2) - eb(start + 1))) as usize;
+            if n2 > n1 {
+                norm.copy_within(2 * n1 - n2..n1, n1);
+            }
+        }
         ctx.tf_change = tf_res[i];
         let lo = (m * eb(i)) as usize;
         let hi = lo + n as usize;
@@ -898,7 +927,8 @@ pub fn quant_all_bands(
                 let eff = effective_lowband;
                 let split = out_start.min(norm.len());
                 let (norm_lo, norm_hi) = norm.split_at_mut(split);
-                let lowband: Option<&[f32]> = if eff != -1 { Some(&norm_lo[eff as usize..]) } else { None };
+                let mut lb_pad = [0.0f32; 176];
+                let lowband = folding_source(norm_lo, norm_hi, eff, nu, &mut lb_pad);
                 ctx.enc.save_state(&mut ec_save);
                 let ctx_save = ctx.save();
                 x_save[..nu].copy_from_slice(xb);
@@ -966,7 +996,8 @@ pub fn quant_all_bands(
                 let out_start = lo - norm_offset as usize;
                 let split = out_start.min(norm.len());
                 let (norm_lo, norm_hi) = norm.split_at_mut(split);
-                let lowband: Option<&[f32]> = if effective_lowband != -1 { Some(&norm_lo[effective_lowband as usize..]) } else { None };
+                let mut lb_pad = [0.0f32; 176];
+                let lowband = folding_source(norm_lo, norm_hi, effective_lowband, n as usize, &mut lb_pad);
                 x_cm = quant_band_stereo(
                     &mut ctx,
                     xb,
