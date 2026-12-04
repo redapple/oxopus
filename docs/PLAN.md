@@ -184,7 +184,7 @@ script, so every later change is checked the same way.
 
 ## Phase 4: fuzzing (~0.5 day + background runs)
 
-- [ ] Add a `fuzz/` crate (cargo-fuzz, its own workspace) with these targets:
+- [x] Add a `fuzz/` crate (cargo-fuzz, its own workspace) with these targets:
   - `decode_packet`: arbitrary bytes in, no panic, output length matches the
     TOC.
   - `ogg_parse`: arbitrary bytes, no panic.
@@ -196,6 +196,14 @@ script, so every later change is checked the same way.
       `cc` in the fuzz crate (output must be identical, or both reject).
 - [ ] Run each target for 30 min. Every crash gets a fix and a regression
       test in `tests/`.
+- Status (2026-12-04): targets in `src/fuzzing.rs` (plus `oggopus`, the oxenc
+  writer), driven by `fuzz/` (libFuzzer; `fuzz.yml` in CI) and `fuzzlite`
+  (stable). One finding: a usize underflow in `analysis.rs` that wrapped back
+  in release builds but panicked at complexity >= 7 with overflow checks;
+  fixed, `tests/fuzz_regress.rs`, and CI now runs `cargo test --profile fuzz`.
+  Local overflow-checked runs: `decode_packet` and `encode` ~19 min each,
+  clean. The 30 min libFuzzer runs of all four targets are the `fuzz`
+  workflow (started by Paul on 2026-12-04).
 - **Done when:** 30 min per target without findings, and the fuzz commands
   are listed in CLAUDE.md.
 
@@ -409,7 +417,7 @@ over the speech corpus:
 | 1 references, corpus | done 2026-12-03 (SQAM zip supplied by hand: tech.ebu.ch returns 403 to scripts) |
 | 2 sweeps | done 2026-12-03 (full: 75,244 configs, 0 failures, SIMD 1556 s, scalar 570 s) |
 | 3 CI | done 2026-12-03 (PR #3 green; bit-exact on glibc x86-64/arm64, macOS, Windows) |
-| 4 fuzzing | not started |
+| 4 fuzzing | targets, CI workflow and one fix merged (PR #10); waiting on the 30 min `fuzz` workflow run |
 | 5 encoder API | done 2026-12-03 except per-call allocation (see Phase 5); `enc_sweep.sh api` 0 failures |
 | 6 AUDIO application | done 2026-12-03 (PR #7; SILK/hybrid frames return `Unsupported`, see `docs/MODE_REPORT.md`) |
 | 7 opusenc parity | done 2026-12-03 (`opusenc_sweep.sh full`: 1800 files, 0 differences, 12 SILK/hybrid; oxenc 1.08x opusenc wall time) |

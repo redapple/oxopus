@@ -35,6 +35,18 @@ tools/opusenc_sweep.sh quick|full     # oxenc vs opusenc files (full: 1800 files
 tools/trace_cmp.py c.trace r.trace   # first differing tag between libopus-trace and oxopus dumps
 ```
 
+Fuzzing (targets in `src/fuzzing.rs`: `decode_packet`, `ogg_parse`, `encode`, `oggopus`):
+
+```bash
+cargo build --profile fuzz --bin fuzzlite && target/fuzz/fuzzlite encode 1800 [SEED]   # stable, overflow-checked; run from the repo root (seeds from tests/data)
+target/fuzz/fuzzlite encode 0 --repro fuzz-crash-encode-N.bin                          # rerun a saved crash
+cd fuzz && cargo +nightly fuzz run encode -- -max_total_time=1800                      # libFuzzer (cargo install cargo-fuzz)
+cd fuzz && RUSTC_BOOTSTRAP=1 cargo fuzz run --sanitizer none encode -- -max_total_time=600   # same on stable (no nightly needed)
+cargo test --profile fuzz            # whole suite with overflow checks + debug assertions (CI runs it)
+```
+
+CI: `fuzz.yml` runs every target for 60 s on PRs touching the fuzz code, 30 min weekly and on demand (`workflow_dispatch`, input `seconds`). A finding gets a fix and a case in `tests/fuzz_regress.rs`.
+
 Encoder reference: `tools/enc_ref.c` (libopus, RESTRICTED_LOWDELAY, fullband; options `max=BYTES lsb=BITS`, bitrate `auto|max`) writes the expected `.pkts`; see `docs/ENCODER_PLAN.md`. Public encoder API: `OpusEncoder::new(EncoderConfig)` / `encode_float(pcm, out) -> Result<usize, EncodeError>` mirrors `opus_encode_float` incl. `max_data_bytes` handling (`encoder.rs`); the bins use only that.
 
 `tools/` holds C/Python harnesses (not built by cargo): `refdec.c` (libopus reference decoder over `.pkts`), `cmp.py a.f32 b.f32` (bit-exact/SNR/first-diff report, needs numpy), `snr.c`, `ogg2pkts.py`, `bench_libopus.c`, `bench_ffmpeg.c`, `enc_*.c` (generate test streams), `gen_silk_tables.*`.
