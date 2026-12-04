@@ -49,7 +49,7 @@ pub(crate) fn analyze(st: &mut EncState, ctrl: &mut EncCtrl, cond_coding: i32) {
     st.frame_counter = st.frame_counter.wrapping_add(1);
     let fl = st.frame_length;
     let xf = st.ltp_mem_length; // x_frame offset in x_buf
-    assert_eq!(st.s_lp.mode, 0, "silk_LP_variable_cutoff not ported yet");
+    debug_assert_eq!(st.s_lp.mode, 0, "rejected by the caller: silk_LP_variable_cutoff not ported");
     let la = LA_SHAPE_MS * st.fs_khz;
     for i in 0..fl {
         st.x_buf[xf + la + i] = st.input_buf[1 + i] as f32;

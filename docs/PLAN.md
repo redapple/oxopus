@@ -443,8 +443,22 @@ over the speech corpus:
       final range of SILK/hybrid packets (`tests/fuzz_regress.rs`).
       Still `Unsupported`: SILK bandwidth switches (`silk_bw_switch`, needs the
       mid-stream internal-rate change), hybrid 40/60 ms, automatic mode.
-- [ ] S7: `--app audio` without forced mode, plus the full `opusenc_sweep.sh`
-      on speech and music, including 24–48 kb/s.
+- [x] S7: `--app audio` without forced mode, plus the full `opusenc_sweep.sh`
+      on speech and music, including 24–48 kb/s. Automatic SILK/hybrid/CELT
+      decision (`ol::mode_is_celt` with the ±4000 hysteresis on `prev_mode`),
+      rate-dependent bandwidth for the actual mode (`ol::auto_bandwidth`,
+      `limit_to_detected`; SILK only re-decides when `allow_bandwidth_switch`,
+      WB clamp until `in_wb_mode_without_variable_lp`), peak energy for the
+      activity decision in every audio frame. Checked: `enc_sweep.sh audio`
+      (6720), `audio-music` (2159), `audio-api` (10530) and `opusenc_sweep.sh
+      full` (3888: 9 SQAM items + 6 speech files, 24–192 kb/s, 3 rate modes,
+      3 complexities) all byte-identical, 0 stopped at Unsupported
+      (`enc_sweep.sh` now counts those); fixtures `tests/data/enc_auto_*.pkts`
+      + `tests/encoder.rs::automatic_mode_and_bandwidth`; the `encode` fuzz
+      target runs automatic mode with bitrate swings. Still `Unsupported` (the
+      fuzzer finds these, the corpora do not): SILK internal-rate changes
+      (`silk_LP_variable_cutoff`, x_buf resampling, `opus_can_switch`
+      redundancy), hybrid 40/60 ms.
 - Out of scope unless asked: FEC/LBRR (opusenc's default packet-loss
   setting is 0, which disables it; verify), DTX, 80–120 ms frames.
 - **Done when:** both sweeps (`enc_sweep.sh` with modes, `opusenc_sweep.sh`)
@@ -498,6 +512,6 @@ over the speech corpus:
 | 5 encoder API | done 2026-12-03 except per-call allocation (see Phase 5); `enc_sweep.sh api` 0 failures |
 | 6 AUDIO application | done 2026-12-03 (PR #7; SILK/hybrid frames return `Unsupported`, see `docs/MODE_REPORT.md`) |
 | 7 opusenc parity | done 2026-12-03 (`opusenc_sweep.sh full`: 1800 files, 0 differences, 12 SILK/hybrid; oxenc 1.08x opusenc wall time) |
-| 8 SILK/hybrid encoder | S1–S6 done (forced SILK-only and hybrid, mono and stereo, mode switches, byte-identical); S7 next |
+| 8 SILK/hybrid encoder | S1–S7 done (SILK-only, hybrid, automatic mode/bandwidth, mode switches, byte-identical on both sweeps); open: SILK internal-rate switches, hybrid 40/60 ms |
 | 9 speed | not started |
 | 10 band-coder merge | not started |

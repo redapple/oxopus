@@ -153,6 +153,10 @@ impl SilkEncoder {
             let nfp = self.st.n_frames_per_packet;
             let st = self.chan(n);
             control_encoder(st, c, allow, n, force_fs).map_err(SilkError::Control)?;
+            if st.s_lp.mode != 0 {
+                // silk_LP_variable_cutoff (the fade between internal rates) is not ported
+                return Err(SilkError::Control(ControlError::RateChange));
+            }
             if st.first_frame_after_reset || transition {
                 for i in 0..nfp {
                     st.lbrr_flags[i] = 0;

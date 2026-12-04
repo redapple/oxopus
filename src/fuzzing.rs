@@ -108,7 +108,8 @@ pub fn encode(data: &[u8]) {
     let rate_mode = [RateMode::Cbr, RateMode::Vbr, RateMode::Cvbr, RateMode::Cvbr][(c0 >> 3 & 3) as usize];
     let raw = c0 & 0x20 != 0;
     let audio = c0 & 0x40 != 0;
-    let (mut forced, mut switch_every) = (None, 0usize);
+    let (mut forced, mut switch_every, mut auto) = (None, 0usize, false);
+    let bitrate_alt = (c2 as u16) << 8 | c1 as u16;
     let complexity = (c1 % 11) as i32;
     let lsb_depth = 8 + (c1 >> 4) as i32 % 17;
     let bitrate = match c2 & 3 {
@@ -128,10 +129,15 @@ pub fn encode(data: &[u8]) {
         } else if c0 & 0x80 != 0 {
             // forced SILK-only / hybrid, optionally switching to CELT and back every few frames
             let c3 = b.u8();
-            forced = Some(if c3 & 1 == 0 { ForceMode::Silk } else { ForceMode::Hybrid });
             switch_every = (c3 >> 1 & 7) as usize;
-            enc.set_force_mode(forced);
+            if c3 & 0x80 == 0 {
+                forced = Some(if c3 & 1 == 0 { ForceMode::Silk } else { ForceMode::Hybrid });
+                enc.set_force_mode(forced);
+            }
         }
+        // otherwise libopus's own mode, bandwidth and channel decisions; every few frames
+        // (`switch_every`) the bitrate alternates so that they cross their thresholds
+        auto = forced.is_none() && c2 & 0x80 == 0;
     }
     let mut dec = OpusDecoder::new();
     let mut pcm = Vec::new();
@@ -155,13 +161,13 @@ pub fn encode(data: &[u8]) {
                         // packets libopus emits when there is no room (padded or not) set
                         // the encoder's to 0 and are a lost frame to the decoder.
                         let coded = packet::split(p).is_ok_and(|(_, fr)| fr.iter().all(|f| f.len() > 1));
-                        if coded && (p[0] >> 3 >= 16 || forced.is_some()) {
+                        if coded && (p[0] >> 3 >= 16 || forced.is_some() || auto) {
                             assert_eq!(dec.final_range(), enc.final_range(), "final range, {n}-byte packet {frames}, toc {:#04x}", p[0]);
                         }
                     }
                     // A mono/stereo or bandwidth change is fine. A mode switch whose redundancy
                     // frame did not fit is one the decoder cannot follow (it needs PLC).
-                    Err(DecodeError::Unsupported(_)) if forced.is_some() => dec = OpusDecoder::new(),
+                    Err(DecodeError::Unsupported(_)) if forced.is_some() || auto => dec = OpusDecoder::new(),
                     Err(e) => panic!("encoder packet does not decode: {e:?}"),
                 }
             }
@@ -174,7 +180,12 @@ pub fn encode(data: &[u8]) {
         frames += 1;
         if switch_every != 0 && frames.is_multiple_of(switch_every) {
             celt = !celt;
-            enc.set_force_mode(if celt { Some(ForceMode::Celt) } else { forced });
+            if auto {
+                let r = if celt { Bitrate::Bits(bitrate_alt as i32 * 12 + 1) } else { bitrate };
+                let _ = enc.set_bitrate(r);
+            } else {
+                enc.set_force_mode(if celt { Some(ForceMode::Celt) } else { forced });
+            }
         }
     }
 }

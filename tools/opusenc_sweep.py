@@ -55,6 +55,19 @@ def make_inputs(items):
     out = []
     for it in items:
         orig = os.path.join(CORPUS, "orig", it + ".wav")
+        if it.startswith("speech_"):
+            # 16 kHz mono originals: the 16 kHz file itself plus 48 kHz mono/stereo versions
+            names = {f"{it}_16m": None, f"{it}_48s": None, f"{it}_48m": None}
+            if not all(os.path.exists(os.path.join(WORK, n + ".wav")) for n in names):
+                x, rate, ch = read_wav16(orig)
+                assert rate == 16000 and ch == 1, (orig, rate, ch)
+                open(os.path.join(WORK, f"{it}_16m.wav"), "wb").write(wav_bytes(x.reshape(-1), 16000, 1))
+                for sfx, c in (("s", 2), ("m", 1)):
+                    f48 = np.fromfile(os.path.join(CORPUS, "f32", f"{it}_{sfx}.f32"), dtype="<f4")
+                    pcm = np.clip(np.round(f48 * 32768), -32768, 32767).astype(np.int32)
+                    open(os.path.join(WORK, f"{it}_48{sfx}.wav"), "wb").write(wav_bytes(pcm.reshape(-1), 48000, c))
+            out += [os.path.join(WORK, n + ".wav") for n in names]
+            continue
         names = {f"{it}_441s": None, f"{it}_441m": None, f"{it}_48s": None, f"{it}_48m": None}
         if not all(os.path.exists(os.path.join(WORK, n + ".wav")) for n in names):
             x, rate, ch = read_wav16(orig)
@@ -166,14 +179,16 @@ def main():
     ap.add_argument("--keep", action="store_true", help="keep failing oxenc files in corpus/opusenc/")
     a = ap.parse_args()
     os.makedirs(CACHE, exist_ok=True)
-    items = sorted(f[:-4] for f in os.listdir(os.path.join(CORPUS, "orig")) if f.startswith("sqam_") and f.endswith(".wav"))
+    items = sorted(f[:-4] for f in os.listdir(os.path.join(CORPUS, "orig")) if f.startswith(("sqam_", "speech_")) and f.endswith(".wav"))
+    if not a.items:
+        items = [i for i in items if i != "speech_long"]
     if a.items:
         items = [i for i in items if any(s in i for s in a.items.split(","))]
     if a.kind == "quick":
-        items = items[:2]
-        matrix = list(itertools.product((64, 128), ("vbr", "cbr"), (10,)))
+        items = [i for i in items if i.startswith(("sqam_11", "speech_01"))]
+        matrix = list(itertools.product((32, 64, 128), ("vbr", "cbr"), (10,)))
     else:
-        matrix = list(itertools.product((32, 64, 96, 128, 192), ("vbr", "cvbr", "cbr"), (0, 5, 10)))
+        matrix = list(itertools.product((24, 32, 40, 48, 64, 96, 128, 192), ("vbr", "cvbr", "cbr"), (0, 5, 10)))
     inputs = make_inputs(items)
     cfgs = [(inp, br, mode, cx) for inp in inputs for br, mode, cx in matrix]
     t0 = time.time()

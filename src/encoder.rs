@@ -1135,8 +1135,8 @@ pub enum EncodeError {
     InvalidFrameSize,
     /// The output buffer is empty.
     BufferTooSmall,
-    /// libopus would code this frame as SILK or hybrid, which is not ported yet
-    /// (docs/PLAN.md Phase 8). The encoder state is unspecified afterwards:
+    /// libopus would switch SILK's internal rate or code a 40/60 ms hybrid frame,
+    /// which is not ported yet (docs/PLAN.md Phase 8). The encoder state is unspecified afterwards:
     /// call `reset()`.
     Unsupported,
 }
@@ -1206,6 +1206,11 @@ pub enum Bandwidth {
 }
 
 impl Bandwidth {
+    /// Wider than wideband (`Auto` counts as fullband).
+    fn above_wb(self) -> bool {
+        matches!(self, Bandwidth::SuperWideband | Bandwidth::Fullband | Bandwidth::Auto)
+    }
+
     /// CELT end band and the bandwidth field of the TOC byte (0..=3).
     fn end_band(self) -> usize {
         match self {
@@ -1371,6 +1376,8 @@ pub struct OpusEncoder {
     bandwidth: Bandwidth,
     /// `st->bandwidth` after the last full frame (never `Auto`).
     last_bw: Bandwidth,
+    /// `st->bandwidth`: persists between frames (SILK only re-decides when it may switch).
+    st_bw: Bandwidth,
     /// Bandwidth coded in the frame being encoded.
     cur_bw: Bandwidth,
     /// `st->auto_bandwidth`.
@@ -1570,7 +1577,7 @@ impl OpusEncoder {
             self.voice_ratio = -1;
         }
         // Peak energy for the activity decision (only SILK uses it).
-        if self.force_mode.is_some() && self.application == Application::Audio {
+        if self.application == Application::Audio {
             let a = &self.cur_analysis;
             if (!a.valid || a.activity_probability > 0.1f32) && !is_silence {
                 let e = frame_energy(pcm);
@@ -1670,7 +1677,7 @@ impl OpusEncoder {
         let (mut sc, cur_bw);
         let mut mode = Mode::Celt;
         let mut red = Trans::default();
-        let mut sel_bw = self.bandwidth;
+        let sel_bw;
         if self.application == Application::Audio {
             let w = stereo_w;
             let voice_est = ol::voice_estimate(self.voice_ratio);
@@ -1682,12 +1689,13 @@ impl OpusEncoder {
                 _ => ch,
             };
             equiv = ol::compute_equiv_rate(bitrate, sc as i32, fr, vbr, EquivMode::Unknown, self.complexity);
+            let prev_celt = (!self.first).then_some(self.prev_mode == Mode::Celt);
             mode = match self.force_mode {
                 Some(ForceMode::Celt) => Mode::Celt,
                 Some(ForceMode::Silk) => Mode::Silk,
                 Some(ForceMode::Hybrid) => Mode::Hybrid,
-                None if ol::mode_is_celt(equiv, voice_est, w, !self.first, max_data, frame) => Mode::Celt,
-                None => return Err(EncodeError::Unsupported),
+                None if ol::mode_is_celt(equiv, voice_est, w, prev_celt, max_data, frame) => Mode::Celt,
+                None => Mode::Silk,
             };
             // frames shorter than 10 ms cannot use SILK
             if mode != Mode::Celt && frame < 480 {
@@ -1707,23 +1715,6 @@ impl OpusEncoder {
                     }
                 }
             }
-            if mode != Mode::Celt {
-                // explicit bandwidth: up to wideband is SILK-only, above it hybrid
-                sel_bw = self.bandwidth;
-                // no hybrid at unsafe CBR / max_data_bytes rates
-                if matches!(sel_bw, Bandwidth::SuperWideband | Bandwidth::Fullband) && bits_to_bitrate(max_data * 8, frame) < 15000 {
-                    sel_bw = Bandwidth::Wideband;
-                }
-                match sel_bw {
-                    Bandwidth::Narrowband | Bandwidth::Mediumband | Bandwidth::Wideband => mode = Mode::Silk,
-                    Bandwidth::SuperWideband | Bandwidth::Fullband => mode = Mode::Hybrid,
-                    _ => return Err(EncodeError::Unsupported),
-                }
-            }
-            // 40/60 ms hybrid frames are repacketized 20 ms frames
-            if mode == Mode::Hybrid && frame > 960 {
-                return Err(EncodeError::Unsupported);
-            }
             // delay a stereo -> mono transition by one frame so that SILK can downmix smoothly
             if sc == 1 && self.prev_channels == 2 && !self.silk_ctl.to_mono && mode != Mode::Celt && self.prev_mode != Mode::Celt {
                 self.silk_ctl.to_mono = true;
@@ -1731,29 +1722,54 @@ impl OpusEncoder {
             } else {
                 self.silk_ctl.to_mono = false;
             }
-            if mode != Mode::Celt {
-                cur_bw = sel_bw;
-            } else {
-                let equiv_celt = ol::compute_equiv_rate(bitrate, sc as i32, fr, vbr, EquivMode::Celt, self.complexity);
-                let (auto, bw) = ol::bandwidth(
-                    equiv_celt,
-                    voice_est,
-                    ch == 2 && self.force_ch != Some(1),
-                    self.first,
-                    self.auto_bw,
-                    self.bandwidth,
-                    self.detected_bw,
-                    sc as i32,
-                );
+            // bandwidth: rate-dependent while CELT codes the frame or SILK may switch its
+            // internal rate; otherwise the previous one stays
+            let celt = mode == Mode::Celt;
+            let equiv_mode = compute_equiv_rate_mode(bitrate, sc as i32, fr, vbr, celt, self.complexity);
+            let mut bw = self.st_bw;
+            if celt || self.first || self.silk_ctl.allow_bandwidth_switch {
+                let auto = ol::auto_bandwidth(equiv_mode, voice_est, ch == 2 && self.force_ch != Some(1), self.first, self.auto_bw);
                 self.auto_bw = auto;
-                cur_bw = bw;
+                bw = auto;
+                // no switch to SWB/FB before SILK has fully switched to WB with the variable LP off
+                if !self.first && !celt && !self.silk_ctl.in_wb_mode_without_variable_lp && bw.above_wb() {
+                    bw = Bandwidth::Wideband;
+                }
             }
+            if self.bandwidth != Bandwidth::Auto {
+                bw = self.bandwidth;
+            }
+            // no hybrid at unsafe CBR / max_data_bytes rates
+            if !celt && bits_to_bitrate(max_data * 8, frame) < 15000 && bw.above_wb() {
+                bw = Bandwidth::Wideband;
+            }
+            if self.bandwidth == Bandwidth::Auto {
+                if let Some(d) = self.detected_bw {
+                    bw = ol::limit_to_detected(bw, equiv_mode, d, sc as i32, celt);
+                }
+            }
+            // CELT has no mediumband: libopus widens it to wideband
+            if celt && bw == Bandwidth::Mediumband {
+                bw = Bandwidth::Wideband;
+            }
+            self.st_bw = bw;
+            sel_bw = bw;
+            // SILK-only up to wideband, hybrid above (never to/from CELT)
+            if mode != Mode::Celt {
+                mode = if bw.above_wb() { Mode::Hybrid } else { Mode::Silk };
+            }
+            // 40/60 ms hybrid frames are repacketized 20 ms frames
+            if mode == Mode::Hybrid && frame > 960 {
+                return Err(EncodeError::Unsupported);
+            }
+            cur_bw = sel_bw;
         } else {
             sc = match self.force_ch {
                 Some(c) if ch == 2 => c,
                 _ => ch,
             };
             cur_bw = self.bandwidth_now();
+            self.st_bw = cur_bw;
         }
         // CELT has no mediumband: libopus widens it to wideband
         let cur_bw = if mode == Mode::Celt && cur_bw == Bandwidth::Mediumband { Bandwidth::Wideband } else { cur_bw };
@@ -2009,7 +2025,7 @@ impl OpusEncoder {
         self.prev_channels = sc;
         self.mode = Mode::Silk;
         self.prev_mode = if red.to_celt { Mode::Celt } else { Mode::Silk };
-        self.last_bw = self.bandwidth;
+        self.last_bw = self.st_bw;
         self.first = false;
         if nb == 0 {
             self.final_range = 0;
@@ -2353,6 +2369,7 @@ impl OpusEncoder {
             prev_hb_gain: 1.0,
             bandwidth: Bandwidth::Auto,
             last_bw: Bandwidth::Fullband,
+            st_bw: Bandwidth::Fullband,
             cur_bw: Bandwidth::Fullband,
             auto_bw: Bandwidth::Fullband,
             first: true,
@@ -3501,4 +3518,10 @@ fn patch_transient_decision(new_e: &[f32], old_e: &[f32], start: usize, end: usi
     }
     mean_diff /= (c * (end - 1 - start.max(2))) as f32;
     mean_diff > 1.0f32
+}
+
+/// `compute_equiv_rate` once the mode is known (CELT-only or SILK/hybrid).
+fn compute_equiv_rate_mode(bitrate: i32, channels: i32, frame_rate: i32, vbr: bool, celt: bool, complexity: i32) -> i32 {
+    use crate::opus_layer::{compute_equiv_rate, EquivMode};
+    compute_equiv_rate(bitrate, channels, frame_rate, vbr, if celt { EquivMode::Celt } else { EquivMode::Silk }, complexity)
 }
