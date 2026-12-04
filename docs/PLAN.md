@@ -351,10 +351,19 @@ over the speech corpus:
             `decode_pulses`; encoder tables added to `gen_silk_tables.c`.
       - [ ] packet framing (VAD/LBRR flags, `silk_Encode` payload layout):
             lands with S2's first packets, checked with `refdec`.
-- [ ] S2: SILK-only, mono, WB, 20 ms, fixed bitrate, complexity 0 → 10:
+- [x] S2: SILK-only, mono, WB, 20 ms, fixed bitrate, complexity 0 → 10:
       VAD, pitch analysis, LPC/NLSF quantisation, LTP, noise shaping, NSQ
       and delayed-decision NSQ (which complexity uses which, from
       `control_codec.c`).
+      Landed: every stage is checked per function against libopus
+      (`tools/silk_unit.sh`, `src/silk_enc/`), the rate loop and `silk_Encode`
+      too, and `OpusEncoder` codes forced SILK-only mono packets
+      (`set_force_mode(Some(ForceMode::Silk))` + explicit NB/MB/WB bandwidth,
+      10/20 ms, CBR/VBR/CVBR, complexity 0–10, `max=`/`lsb=` edges) that are
+      byte-identical with `enc_ref force=silk`: `tools/enc_sweep.sh silk`
+      (13.9k configs, SIMD and scalar) and `tests/encoder.rs::silk_only_mono`.
+      Still `Unsupported`: stereo, automatic bandwidth, CELT↔SILK switches,
+      a mid-stream internal-rate change, LBRR and `LP_variable_cutoff`.
 - [ ] S3: NB/MB, 10/40/60 ms frames, and the encoder-side resampler
       (downsamplers; the decoder only ported the upsamplers).
 - [ ] S4: stereo (mid/side prediction, `stereo_LR_to_MS`).

@@ -16,6 +16,7 @@ Use through tools/enc_sweep.sh (it builds first). Modes:
   audio            OPUS_APPLICATION_AUDIO with every automatic decision (channels, mode,
                    bandwidth) on real music; frames libopus sends to SILK/hybrid must be
                    reported as Unsupported at exactly that packet
+  silk             forced SILK-only (Phase 8 S2): mono, bw=nb|mb|wb, 10/20 ms, whole packets compared
   audio-api        AUDIO at the API edges: bitrate auto/max/clamped, max_data_bytes, lsb_depth
   audio-music      AUDIO on every SQAM item, full length, 10/20 ms, stereo 64-160 kb/s, mono 48-96 kb/s
   one IN CH BR CX MS [cbr|vbr|cvbr] [max=N] [lsb=N] [bw=..] [app=..]    a single config with diagnostics
@@ -169,7 +170,7 @@ def run_one(c, scalar, use_cache):
     ours = os.path.join(FAILDIR, tag + ".ours.pkts")
     os.makedirs(FAILDIR, exist_ok=True)
     r = subprocess.run([ENCPKTS, c.inp, ours] + c.args(), capture_output=True, env=env, timeout=1800)
-    if "app=audio" in c.extra:
+    if "app=audio" in c.extra and "force=silk" not in c.extra:
         # automatic mode decision: libopus may switch to SILK/hybrid, which oxopus
         # reports as Unsupported (exit 3) at the first such frame; everything before
         # it must be identical
@@ -252,6 +253,20 @@ def build_matrix(kind, secs):
                 for cx, ms, br, mode in itertools.product((0, 3, 7, 10), ("2.5", "5", "10", "20"),
                                                        (8000, 16000, 24000, 32000, 48000, 64000, 96000, 128000, 256000, 510000), MODES):
                     cfgs.append(Cfg(inp, ch, br, cx, ms, mode, ["app=audio"]))
+        return cfgs
+    if kind == "silk":
+        # Phase 8 S2: forced SILK-only, mono, explicit bandwidth, 10/20 ms
+        names = ["speech_01", "speech_02", "speech_03", "speech_04", "sqam_69_abba", "sqam_27_castanets", "burst", "sweep", "pink"]
+        for inp in music_inputs(names, 1, secs):
+            for bw, cx, ms, br, mode in itertools.product(("nb", "mb", "wb"), (0, 1, 2, 5, 7, 10), ("10", "20"),
+                                                         (6000, 12000, 24000, 40000, "auto", "max"), MODES):
+                cfgs.append(Cfg(inp, 1, br, cx, ms, mode, ["app=audio", "force=silk", f"bw={bw}"]))
+            for bw, cx, ms, mode in itertools.product(("nb", "wb"), (0, 3, 10), ("10", "20"), MODES):
+                for mx in (1, 2, 3, 5, 8, 12, 20, 60, 400, 1275, 1277):
+                    for br in (24000, "max"):
+                        cfgs.append(Cfg(inp, 1, br, cx, ms, mode, ["app=audio", "force=silk", f"bw={bw}", f"max={mx}"]))
+                for lsb in (8, 16, 24):
+                    cfgs.append(Cfg(inp, 1, 24000, cx, ms, mode, ["app=audio", "force=silk", f"bw={bw}", f"lsb={lsb}"]))
         return cfgs
     if kind == "audio-api":
         # AUDIO application at the API edges: bitrate auto/max/clamped, tiny and huge
@@ -422,12 +437,12 @@ def main():
         rest = a[6:]
         mode = next((x for x in rest if x in MODES), "cbr")
         cfgs = [Cfg(os.path.abspath(inp), ch, br, cx, ms, mode, [x for x in rest if "=" in x])]
-    elif kind in ("quick", "full", "api", "bw", "audio", "audio-api", "audio-music"):
+    elif kind in ("quick", "full", "api", "bw", "audio", "audio-api", "audio-music", "silk"):
         # quick works with synthetic inputs alone (CI); full needs the real corpus
         need = "syn" if kind in ("quick", "api", "bw") else "f32"
         if not os.path.isdir(os.path.join(CORPUS, need)):
             die("no corpus: run tools/fetch_corpus.sh" + (" or tools/gen_signals.py" if kind == "quick" else ""))
-        cfgs = build_matrix(kind, secs if secs is not None else (10 if kind == "quick" else 3 if kind in ("api", "bw", "audio-api") else 0 if kind == "audio-music" else 20))
+        cfgs = build_matrix(kind, secs if secs is not None else (10 if kind == "quick" else 3 if kind in ("api", "bw", "audio-api", "silk") else 0 if kind == "audio-music" else 20))
     else:
         die(__doc__)
     if sample and sample < len(cfgs):

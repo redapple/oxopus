@@ -2,7 +2,7 @@
  * (RESTRICTED_LOWDELAY), fixed configuration so that the packets are a pure
  * function of the input PCM.
  *
- *   enc_ref in.f32 out.pkts channels bitrate complexity frame_ms [vbr|cvbr] [max=BYTES] [lsb=BITS] [app=audio|voip|lowdelay] [force=celt|silk|hybrid] [bw=nb|wb|swb|fb] [fc=1|2]
+ *   enc_ref in.f32 out.pkts channels bitrate complexity frame_ms [vbr|cvbr] [max=BYTES] [lsb=BITS] [app=audio|voip|lowdelay] [force=celt|silk|hybrid] [bw=nb|mb|wb|swb|fb] [fc=1|2]
  *
  * in.f32: 48 kHz interleaved f32le with `channels` channels.
  * out.pkts: u32le length + packet, like the decoder fixtures.
@@ -32,7 +32,7 @@ int main(int argc, char **argv) {
     else if (!strncmp(argv[i], "lsb=", 4)) lsb = atoi(argv[i] + 4);
     else if (!strncmp(argv[i], "app=", 4)) app = !strcmp(argv[i] + 4, "audio") ? OPUS_APPLICATION_AUDIO : !strcmp(argv[i] + 4, "voip") ? OPUS_APPLICATION_VOIP : OPUS_APPLICATION_RESTRICTED_LOWDELAY;
     else if (!strncmp(argv[i], "fc=", 3)) fc = atoi(argv[i] + 3); /* forced channels of a stereo input (lowdelay) */
-    else if (!strncmp(argv[i], "bw=", 3)) bw = !strcmp(argv[i] + 3, "nb") ? OPUS_BANDWIDTH_NARROWBAND : !strcmp(argv[i] + 3, "wb") ? OPUS_BANDWIDTH_WIDEBAND : !strcmp(argv[i] + 3, "swb") ? OPUS_BANDWIDTH_SUPERWIDEBAND : OPUS_BANDWIDTH_FULLBAND;
+    else if (!strncmp(argv[i], "bw=", 3)) bw = !strcmp(argv[i] + 3, "nb") ? OPUS_BANDWIDTH_NARROWBAND : !strcmp(argv[i] + 3, "mb") ? OPUS_BANDWIDTH_MEDIUMBAND : !strcmp(argv[i] + 3, "wb") ? OPUS_BANDWIDTH_WIDEBAND : !strcmp(argv[i] + 3, "swb") ? OPUS_BANDWIDTH_SUPERWIDEBAND : OPUS_BANDWIDTH_FULLBAND;
     else if (!strncmp(argv[i], "force=", 6)) force_mode = !strcmp(argv[i] + 6, "silk") ? 1000 : !strcmp(argv[i] + 6, "hybrid") ? 1001 : 1002; /* MODE_* */
     else { vbr = 1; cvbr = !strcmp(argv[i], "cvbr"); }
   }
