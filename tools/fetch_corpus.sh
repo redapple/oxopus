@@ -7,6 +7,13 @@
 #                       (input for enc_ref / enc_sweep)
 #   corpus/syn/*.f32    synthetic signals from tools/gen_signals.py
 #
+# Sources: the archives below (LibriSpeech dev-clean, EBU SQAM zip) are taken
+# from the private repo github.com/redapple/oxopus-assets (src/<set>/*.partNN,
+# split under 100 MB, rejoined and checked against tools/corpus.sha256).
+# OXOPUS_ASSETS_DIR=/path uses an existing checkout instead of cloning
+# (OXOPUS_ASSETS_URL overrides the clone URL). If the repo is unreachable the
+# original URLs are the fallback (openslr.org; SQAM by hand, see below).
+#
 # Speech: LibriSpeech dev-clean (openslr.org/12): 6 utterances (first six
 # speakers in sorted order) plus a >10 min concatenation of the first 120
 # utterances, for drift tests.
@@ -23,13 +30,28 @@ C="$ROOT/corpus"
 mkdir -p "$C/dl" "$C/orig" "$C/f32" "$C/syn"
 FF=(ffmpeg -nostdin -loglevel error -y -bitexact)
 
+# --- source archives from oxopus-assets ------------------------------------------
+ASSETS_URL="${OXOPUS_ASSETS_URL:-https://github.com/redapple/oxopus-assets}"
+ASSETS_DIR="${OXOPUS_ASSETS_DIR:-$C/dl/assets}"
+fetch_asset() { # dest-file set-dir: rejoin src/<set-dir>/<name>.partNN; fails if unavailable
+  local dest="$1" name; name="$(basename "$1")"
+  [ -f "$dest" ] && return 0
+  if [ ! -d "$ASSETS_DIR/src" ]; then
+    rm -rf "$ASSETS_DIR"
+    GIT_TERMINAL_PROMPT=0 git clone -q --depth 1 "$ASSETS_URL" "$ASSETS_DIR" 2>/dev/null \
+      || { echo "note: $ASSETS_URL not reachable" >&2; return 1; }
+  fi
+  ls "$ASSETS_DIR/src/$2/$name".part* >/dev/null 2>&1 || return 1
+  cat "$ASSETS_DIR/src/$2/$name".part* > "$dest.tmp" && mv "$dest.tmp" "$dest"
+}
+
 # --- LibriSpeech -----------------------------------------------------------
 # OXOPUS_SKIP_SPEECH=1 skips this part (e.g. when www.openslr.org is not reachable).
 LS_URL=https://www.openslr.org/resources/12/dev-clean.tar.gz
 LS_TGZ="$C/dl/dev-clean.tar.gz"
 LS_SUM=$(awk '$2=="dev-clean.tar.gz"{print $1}' "$ROOT/tools/corpus.sha256")
 if [ -z "${OXOPUS_SKIP_SPEECH:-}" ] && [ ! -f "$C/orig/speech_long.wav" ]; then
-  [ -f "$LS_TGZ" ] || curl -fL --retry 3 "$LS_URL" -o "$LS_TGZ" || { echo "FAILED host: www.openslr.org" >&2; exit 1; }
+  [ -f "$LS_TGZ" ] || fetch_asset "$LS_TGZ" librispeech || curl -fL --retry 3 "$LS_URL" -o "$LS_TGZ" || { echo "FAILED host: www.openslr.org" >&2; exit 1; }
   if [ -n "$LS_SUM" ]; then echo "$LS_SUM  $LS_TGZ" | sha256sum -c --quiet - || { echo "checksum mismatch: $LS_TGZ" >&2; exit 1; }
   else echo "note: no checksum pinned for dev-clean.tar.gz; got $(sha256sum "$LS_TGZ" | cut -d' ' -f1)" >&2; fi
   tar -tzf "$LS_TGZ" | grep '\.flac$' | LC_ALL=C sort > "$C/dl/flac.list"
@@ -49,7 +71,7 @@ if [ -z "${OXOPUS_SKIP_SPEECH:-}" ] && [ ! -f "$C/orig/speech_long.wav" ]; then
 fi
 
 # --- music (SQAM zip and/or local files) -------------------------------------
-# SQAM: MANUAL DOWNLOAD. Get TECH3253_SQAM_FLAC.zip from tech.ebu.ch
+# SQAM: normally rejoined from oxopus-assets; otherwise MANUAL DOWNLOAD. Get TECH3253_SQAM_FLAC.zip from tech.ebu.ch
 # (https://tech.ebu.ch/publications/sqamcd) and put it at
 # corpus/dl/TECH3253_SQAM_FLAC.zip, or point OXOPUS_SQAM_ZIP at it.
 # Items (track numbers, titles from the FLAC tags): 11 double-bass, 27 castanets,
@@ -58,6 +80,11 @@ fi
 # is "not for commercial use": the corpus stays out of git.
 SQAM_ZIP="${OXOPUS_SQAM_ZIP:-$C/dl/TECH3253_SQAM_FLAC.zip}"
 SQAM_ITEMS="11:doublebass 27:castanets 31:cymbal 35:glockenspiel 40:harpsichord 60:piano_schubert 63:soloists_verdi 65:orchestra_strauss 69:abba 70:eddie_rabbitt"
+[ -f "$SQAM_ZIP" ] || fetch_asset "$SQAM_ZIP" sqam || true
+SQAM_SUM=$(awk '$2=="TECH3253_SQAM_FLAC.zip"{print $1}' "$ROOT/tools/corpus.sha256")
+if [ -f "$SQAM_ZIP" ] && [ -n "$SQAM_SUM" ]; then
+  echo "$SQAM_SUM  $SQAM_ZIP" | sha256sum -c --quiet - || { echo "checksum mismatch: $SQAM_ZIP" >&2; exit 1; }
+fi
 if [ -f "$SQAM_ZIP" ] && [ ! -d "$C/dl/sqam" ]; then
   python3 -I -c "import zipfile,sys;zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" "$SQAM_ZIP" "$C/dl/sqam"
 fi
@@ -96,7 +123,7 @@ done
 # --- verify pinned checksums of the files we have ------------------------------------
 # (orig/*.wav are lossless decodes of the downloads, so they are reproducible;
 # f32 files depend on the ffmpeg resampler version and are not pinned)
-( cd "$C" && grep -v ' dev-clean.tar.gz$' "$ROOT/tools/corpus.sha256" | while read -r sum f; do
+( cd "$C" && grep -Ev ' (dev-clean.tar.gz|TECH3253_SQAM_FLAC.zip)$' "$ROOT/tools/corpus.sha256" | while read -r sum f; do
     [ -f "$f" ] && echo "$sum  $f"; done > "$C/dl/present.sha256"
   [ ! -s "$C/dl/present.sha256" ] || sha256sum -c --quiet "$C/dl/present.sha256" ) || { echo "corpus checksum mismatch" >&2; exit 1; }
 echo "corpus: $(ls "$C/orig" | wc -l) originals, $(ls "$C/f32" | wc -l) f32, $(ls "$C/syn" | wc -l) synthetic"

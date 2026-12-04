@@ -46,8 +46,9 @@ Code environment network access, either full access or an allowlist with:
 | release tarballs (fallback) | `downloads.xiph.org`, `ftp.osuosl.org` |
 | Rust tooling (`cargo install cargo-fuzz`, rustup targets) | `crates.io`, `index.crates.io`, `static.crates.io`, `static.rust-lang.org` |
 | apt packages (cmake, pkg-config, autotools, libflac-dev, ffmpeg dev headers) | the distro mirrors |
-| music corpus: EBU SQAM | `tech.ebu.ch` (check the current download URL when you run it) |
-| speech corpus: LibriSpeech `dev-clean` subset | `openslr.org`, `us.openslr.org` |
+| corpus sources (LibriSpeech dev-clean, EBU SQAM zip; split parts, checksummed) | `github.com` (private repo `redapple/oxopus-assets`, attach it with `add_repo` or set `OXOPUS_ASSETS_DIR`) |
+| fallback if the assets repo is unreachable: LibriSpeech | `openslr.org`, `us.openslr.org` |
+| fallback: EBU SQAM (blocks scripts, download by hand) | `tech.ebu.ch` |
 
 Optional: add a `SessionStart` hook in `.claude/settings.json` that runs
 `tools/setup_references.sh && tools/fetch_corpus.sh`. Both must be idempotent
