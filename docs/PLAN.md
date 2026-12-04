@@ -417,10 +417,32 @@ over the speech corpus:
       the stereo theta RDO). Fixtures `tests/data/enc_hyb_*.pkts` +
       `tests/encoder.rs::hybrid_mono/hybrid_stereo`. `tools/enc_sweep.sh
       hybrid` (22.2k configs, `--part K/N`): 0 differences, SIMD and scalar.
-      Still `Unsupported`: hybrid 40/60 ms (repacketizer), switches between
-      CELT/SILK/hybrid, automatic bandwidth/mode.
-- [ ] S6: mode transitions: redundancy frames (CELT↔SILK), state resets,
+      Still `Unsupported` after S5: hybrid 40/60 ms (repacketizer), switches
+      between CELT/SILK/hybrid (done in S6), automatic bandwidth/mode.
+- [x] S6: mode transitions: redundancy frames (CELT↔SILK), state resets,
       and the transition delays in `opus_encoder.c`.
+      Landed: switches between CELT and SILK-only/hybrid in both directions
+      (`Trans` in `encode_float_ahead`, `encode_silk_frame`, `finish_hybrid`).
+      A switch to CELT of a >= 10 ms frame is delayed by one SILK/hybrid
+      frame that carries a SILK->CELT redundancy frame; a switch away from CELT
+      first codes a CELT->SILK redundancy frame. `compute_redundancy_bytes`,
+      the redundancy flag/length fields (SILK-only: length inferred; hybrid:
+      flag + `uint(256)`), SILK `maxBits` reduction, `final_range ^=
+      redundant_rng`, `prev_mode`/`to_celt`. State handling: SILK re-init +
+      `prefill` (faded delay buffer through `silk.encode(prefill=1)`), CELT
+      `OPUS_RESET_STATE` (`reset_celt`, which also clears the CELT copies of the
+      analysis and SILK info) + a 2.5 ms prefill frame (`tmp_prefill`) and
+      `CELT_SET_PREDICTION(0)` (`force_intra`/`disable_pf`), the `HB_gain`
+      fade-in on the CELT frame after hybrid, stereo width state for SILK-only
+      frames. The decoder's `final_range` now includes the redundancy frame's
+      range like libopus (`rangeFinal = dec.rng ^ redundant_rng`).
+      `enc_ref`/`encpkts` take `fmsw=N` (flip the forced mode between the
+      given one and CELT every N frames); `tools/enc_sweep.sh trans`; fixtures
+      `tests/data/enc_trans_*.pkts` + `tests/encoder.rs::mode_switches_*`; the
+      `encode` fuzz target forces SILK/hybrid with switching and now checks the
+      final range of SILK/hybrid packets (`tests/fuzz_regress.rs`).
+      Still `Unsupported`: SILK bandwidth switches (`silk_bw_switch`, needs the
+      mid-stream internal-rate change), hybrid 40/60 ms, automatic mode.
 - [ ] S7: `--app audio` without forced mode, plus the full `opusenc_sweep.sh`
       on speech and music, including 24–48 kb/s.
 - Out of scope unless asked: FEC/LBRR (opusenc's default packet-loss
@@ -476,6 +498,6 @@ over the speech corpus:
 | 5 encoder API | done 2026-12-03 except per-call allocation (see Phase 5); `enc_sweep.sh api` 0 failures |
 | 6 AUDIO application | done 2026-12-03 (PR #7; SILK/hybrid frames return `Unsupported`, see `docs/MODE_REPORT.md`) |
 | 7 opusenc parity | done 2026-12-03 (`opusenc_sweep.sh full`: 1800 files, 0 differences, 12 SILK/hybrid; oxenc 1.08x opusenc wall time) |
-| 8 SILK/hybrid encoder | S1–S5 done (forced SILK-only and hybrid, mono and stereo, byte-identical); S6 next |
+| 8 SILK/hybrid encoder | S1–S6 done (forced SILK-only and hybrid, mono and stereo, mode switches, byte-identical); S7 next |
 | 9 speed | not started |
 | 10 band-coder merge | not started |

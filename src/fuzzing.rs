@@ -6,7 +6,7 @@
 #![allow(unknown_lints, clippy::chunks_exact_to_as_chunks)] // keep MSRV low
 
 use crate::decoder::{DecodeError, OpusDecoder};
-use crate::encoder::{Application, Bandwidth, Bitrate, EncodeError, EncoderConfig, OpusEncoder, RateMode};
+use crate::encoder::{Application, Bandwidth, Bitrate, EncodeError, EncoderConfig, ForceMode, OpusEncoder, RateMode};
 use crate::oggopus_enc::{OggOpusWriter, WriteError, WriterConfig};
 use crate::packet;
 
@@ -108,6 +108,7 @@ pub fn encode(data: &[u8]) {
     let rate_mode = [RateMode::Cbr, RateMode::Vbr, RateMode::Cvbr, RateMode::Cvbr][(c0 >> 3 & 3) as usize];
     let raw = c0 & 0x20 != 0;
     let audio = c0 & 0x40 != 0;
+    let (mut forced, mut switch_every) = (None, 0usize);
     let complexity = (c1 % 11) as i32;
     let lsb_depth = 8 + (c1 >> 4) as i32 % 17;
     let bitrate = match c2 & 3 {
@@ -124,12 +125,19 @@ pub fn encode(data: &[u8]) {
         enc.set_bandwidth(bw);
         if c2 & 0x80 != 0 {
             enc.set_force_celt(true);
+        } else if c0 & 0x80 != 0 {
+            // forced SILK-only / hybrid, optionally switching to CELT and back every few frames
+            let c3 = b.u8();
+            forced = Some(if c3 & 1 == 0 { ForceMode::Silk } else { ForceMode::Hybrid });
+            switch_every = (c3 >> 1 & 7) as usize;
+            enc.set_force_mode(forced);
         }
     }
     let mut dec = OpusDecoder::new();
     let mut pcm = Vec::new();
     let mut out = Vec::new();
     let mut packet = vec![0u8; 1276 * 3];
+    let (mut frames, mut celt) = (0usize, false);
     while !b.is_empty() {
         let max = 1 + b.u16() as usize % packet.len();
         let need = frame * ch * if raw { 4 } else { 2 };
@@ -147,12 +155,13 @@ pub fn encode(data: &[u8]) {
                         // packets libopus emits when there is no room (padded or not) set
                         // the encoder's to 0 and are a lost frame to the decoder.
                         let coded = packet::split(p).is_ok_and(|(_, fr)| fr.iter().all(|f| f.len() > 1));
-                        if coded && p[0] >> 3 >= 16 {
-                            assert_eq!(dec.final_range(), enc.final_range(), "final range, {n}-byte packet");
+                        if coded && (p[0] >> 3 >= 16 || forced.is_some()) {
+                            assert_eq!(dec.final_range(), enc.final_range(), "final range, {n}-byte packet {frames}, toc {:#04x}", p[0]);
                         }
                     }
-                    // A mono/stereo or bandwidth change is fine; a mode switch
-                    // the decoder cannot follow (none expected: CELT only) is not.
+                    // A mono/stereo or bandwidth change is fine. A mode switch whose redundancy
+                    // frame did not fit is one the decoder cannot follow (it needs PLC).
+                    Err(DecodeError::Unsupported(_)) if forced.is_some() => dec = OpusDecoder::new(),
                     Err(e) => panic!("encoder packet does not decode: {e:?}"),
                 }
             }
@@ -161,6 +170,11 @@ pub fn encode(data: &[u8]) {
                 dec = OpusDecoder::new();
             }
             Err(e) => panic!("encode_float failed: {e:?}"),
+        }
+        frames += 1;
+        if switch_every != 0 && frames.is_multiple_of(switch_every) {
+            celt = !celt;
+            enc.set_force_mode(if celt { Some(ForceMode::Celt) } else { forced });
         }
     }
 }

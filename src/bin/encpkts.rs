@@ -38,7 +38,7 @@ fn main() {
     let mut bw = None;
     let mut force = None;
     let mut fc = None;
-    let (mut fcsw, mut brsw, mut br2) = (0u64, 0u64, 0i32);
+    let (mut fmsw, mut fcsw, mut brsw, mut br2) = (0u64, 0u64, 0u64, 0i32);
     let mut app = Application::RestrictedLowDelay;
     for x in &a[7..] {
         match x.as_str() {
@@ -48,6 +48,7 @@ fn main() {
                 Some(("max", v)) => max_bytes = v.parse().expect("max="),
                 Some(("lsb", v)) => lsb = v.parse().expect("lsb="),
                 Some(("app", v)) => app = if v == "audio" { Application::Audio } else { Application::RestrictedLowDelay },
+                Some(("fmsw", v)) => fmsw = v.parse().expect("fmsw="),
                 Some(("fcsw", v)) => fcsw = v.parse().expect("fcsw="),
                 Some(("brsw", v)) => {
                     let (n, r) = v.split_once(':').expect("brsw=N:RATE");
@@ -106,6 +107,7 @@ fn main() {
         .map(|h| (h.parse::<f64>().expect("ENCPKTS_HOURS") * 3600.0 * 48000.0 / fs as f64) as u64);
     let mut frames = 0u64;
     let mut alt = false;
+    let mut to_celt = false;
     let mut p = 0;
     loop {
         if p + fs > n {
@@ -134,6 +136,10 @@ fn main() {
         if ch == 2 && fcsw != 0 && frames.is_multiple_of(fcsw) {
             fc = Some(3 - fc.unwrap_or(2));
             enc.set_force_channels(fc).unwrap();
+        }
+        if fmsw != 0 && frames.is_multiple_of(fmsw) {
+            to_celt = !to_celt;
+            enc.set_force_mode(if to_celt { Some(ForceMode::Celt) } else { force });
         }
         if brsw != 0 && frames.is_multiple_of(brsw) {
             alt = !alt;

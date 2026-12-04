@@ -27,3 +27,13 @@ fn analysis_band_index_underflow() {
     // oggopus: stereo 44.1 kHz, complexity 10.
     fuzzing::oggopus(&input(&[0x0f, 0x0a, 0x00, 0x40], 4));
 }
+
+/// fuzzlite, 2026-12-04, forced SILK-only / hybrid switching to CELT every few frames: the
+/// CELT redundancy frame of a SILK-only packet was coded with the requested bandwidth's end
+/// band while the packet signalled the narrower one SILK ended up with (wrong final range at
+/// the decoder). The decoder's `final_range` also lacked the redundancy frame's part
+/// (`dec.rng ^ redundant_rng`).
+#[test]
+fn silk_redundancy_frame_follows_silk_bandwidth() {
+    fuzzing::encode(include_bytes!("data/fuzz_encode_silk_redundancy.bin"));
+}
