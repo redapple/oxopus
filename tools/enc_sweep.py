@@ -173,22 +173,8 @@ def run_one(c, scalar, use_cache):
     ours = os.path.join(FAILDIR, tag + ".ours.pkts")
     os.makedirs(FAILDIR, exist_ok=True)
     r = subprocess.run([ENCPKTS, c.inp, ours] + c.args(), capture_output=True, env=env, timeout=1800)
-    if "app=audio" in c.extra and "force=silk" not in c.extra and "force=hybrid" not in c.extra:
-        # automatic mode decision: libopus may switch to SILK/hybrid, which oxopus
-        # reports as Unsupported (exit 3) at the first such frame; everything before
-        # it must be identical
-        pa = read_pkts(ref)
-        k = next((i for i, p in enumerate(pa) if p and p[0] < 0x80 and has_frame_data(p)), None)
-        if k is not None:
-            pb = read_pkts(ours) if os.path.exists(ours) else []
-            if r.returncode != 3 or pb != pa[:k]:
-                return "fail", (f"FAIL {tag}: libopus leaves CELT-only at packet {k}; oxopus exit {r.returncode}, "
-                                f"{len(pb)} packets ({'identical prefix' if pb == pa[:k] else 'prefix differs'})\n"
-                                f"  config: in={c.inp} ch={c.ch} br={c.br} cx={c.cx} ms={c.ms} mode={c.mode} {c.extra}\n  reference: {ref}\n  oxopus:    {ours}")
-            os.remove(ours)
-            return "ok", f"non-celt at packet {k}"
-    if r.returncode == 3 and any(e.startswith("brsw=") for e in c.extra):
-        # a bitrate change can make SILK switch its internal rate (not ported yet): the
+    if r.returncode == 3 and ("app=audio" in c.extra or any(e.startswith("brsw=") for e in c.extra)):
+        # SILK may switch its internal rate mid-stream (not ported yet): the
         # packets before that frame must still be identical
         pa = read_pkts(ref)
         pb = read_pkts(ours) if os.path.exists(ours) else []
@@ -405,6 +391,7 @@ def sweep(cfgs, scalar_modes, jobs, use_cache):
     if os.path.isdir(FAILDIR):  # artifacts of earlier runs
         for f in os.listdir(FAILDIR):
             os.remove(os.path.join(FAILDIR, f))
+    partial = 0
     for scalar in scalar_modes:
         print(f"== {len(cfgs)} configs, {'scalar' if scalar else 'SIMD'}", flush=True)
         with cf.ThreadPoolExecutor(jobs) as ex:
@@ -419,9 +406,11 @@ def sweep(cfgs, scalar_modes, jobs, use_cache):
                     print(msg, flush=True)
                 elif st == "skip":
                     skipped += 1
+                elif msg.startswith("unsupported"):
+                    partial += 1
                 if done % 500 == 0:
                     print(f"   {done}/{len(cfgs)} ({total_fail} failures)", flush=True)
-    print(f"{total} configs, {total_fail} failures, {skipped} skipped (libopus rejected), {time.time() - t0:.0f} s")
+    print(f"{total} configs, {total_fail} failures, {skipped} skipped (libopus rejected), {partial} stopped at Unsupported, {time.time() - t0:.0f} s")
     return total_fail
 
 

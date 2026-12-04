@@ -130,15 +130,18 @@ pub fn stream_channels(equiv_rate: i32, voice_est: i32, prev_stream_channels: us
     if equiv_rate > threshold { 2 } else { 1 }
 }
 
-/// True if libopus would code this frame as CELT-only (the only mode oxopus
-/// can produce). `prev_celt`: a previous frame was coded (always CELT here).
-pub fn mode_is_celt(equiv_rate: i32, voice_est: i32, stereo_width: f32, prev_celt: bool, max_data_bytes: i32, frame_size: i32) -> bool {
+/// True if libopus would code this frame as CELT-only rather than SILK/hybrid (before the
+/// transition rules). `prev_celt`: `None` for the first frame, else whether the previous
+/// frame's mode (`prev_mode`) was CELT.
+pub fn mode_is_celt(equiv_rate: i32, voice_est: i32, stereo_width: f32, prev_celt: Option<bool>, max_data_bytes: i32, frame_size: i32) -> bool {
     let w = stereo_width;
     let mode_voice = ((1.0f32 - w) * MODE_THRESHOLDS[0][0] as f32 + w * MODE_THRESHOLDS[1][0] as f32) as i32;
     let mode_music = ((1.0f32 - w) * MODE_THRESHOLDS[1][1] as f32 + w * MODE_THRESHOLDS[1][1] as f32) as i32;
     let mut threshold = mode_music + ((voice_est * voice_est * (mode_voice - mode_music)) >> 14);
-    if prev_celt {
-        threshold -= 4000;
+    match prev_celt {
+        Some(true) => threshold -= 4000,
+        Some(false) => threshold += 4000,
+        None => {}
     }
     let mut celt = equiv_rate >= threshold;
     // below 6 kb/s (9 kb/s for frames shorter than 20 ms) of buffer: CELT
@@ -188,21 +191,10 @@ fn from_level(l: i32) -> Bandwidth {
     }
 }
 
-/// Automatic bandwidth selection for a CELT-only frame. `first`: no frame coded
-/// yet; `auto_bw`: the previous automatic choice. Returns the new automatic
-/// choice (mediumband mapped to wideband) and the bandwidth to code once the
-/// user override, the detected bandwidth and the CELT mediumband rule apply.
-#[allow(clippy::too_many_arguments)]
-pub fn bandwidth(
-    equiv_rate: i32,
-    voice_est: i32,
-    stereo_input_not_mono: bool,
-    first: bool,
-    auto_bw: Bandwidth,
-    user_bw: Bandwidth,
-    detected: Option<Bandwidth>,
-    stream_channels: i32,
-) -> (Bandwidth, Bandwidth) {
+/// Rate-dependent bandwidth decision (thresholds interpolated between music and voice,
+/// with hysteresis around the previous automatic choice `auto_bw`; `first`: no frame coded
+/// yet). Mediumband is never chosen automatically.
+pub fn auto_bandwidth(equiv_rate: i32, voice_est: i32, stereo_input_not_mono: bool, first: bool, auto_bw: Bandwidth) -> Bandwidth {
     let (voice, music) = if stereo_input_not_mono { (&STEREO_VOICE_BW, &STEREO_MUSIC_BW) } else { (&MONO_VOICE_BW, &MONO_MUSIC_BW) };
     let mut t = [0i32; 8];
     for i in 0..8 {
@@ -230,33 +222,25 @@ pub fn bandwidth(
     if bw == 1102 {
         bw = 1103;
     }
-    let auto = from_level(bw);
-    let mut out = bw;
-    if user_bw != Bandwidth::Auto {
-        out = level(user_bw);
-    }
-    if let Some(d) = detected {
-        if user_bw == Bandwidth::Auto {
-            let sc = stream_channels;
-            let min_detected = if equiv_rate <= 18000 * sc {
-                1101
-            } else if equiv_rate <= 24000 * sc {
-                1102
-            } else if equiv_rate <= 30000 * sc {
-                1103
-            } else if equiv_rate <= 44000 * sc {
-                1104
-            } else {
-                1105
-            };
-            let d = level(d).max(min_detected);
-            out = out.min(d);
-        }
-    }
-    if out == 1102 {
-        out = 1103; // CELT has no mediumband
-    }
-    (auto, from_level(out))
+    from_level(bw)
+}
+
+/// Limits `bw` to the bandwidth the analysis detected in the signal (made more
+/// conservative at low rates; SILK/hybrid never go below wideband).
+pub fn limit_to_detected(bw: Bandwidth, equiv_rate: i32, detected: Bandwidth, stream_channels: i32, celt: bool) -> Bandwidth {
+    let sc = stream_channels;
+    let min_detected = if celt && equiv_rate <= 18000 * sc {
+        1101
+    } else if celt && equiv_rate <= 24000 * sc {
+        1102
+    } else if equiv_rate <= 30000 * sc {
+        1103
+    } else if equiv_rate <= 44000 * sc {
+        1104
+    } else {
+        1105
+    };
+    from_level(level(bw).min(level(detected).max(min_detected)))
 }
 
 /// `compute_silk_rate_for_hybrid` (no FEC): the SILK share of the hybrid rate.

@@ -359,14 +359,42 @@ fn hybrid_stereo() {
     h("tests/data/enc_hyb_st_swb_20ms_c7_cbr_40000_fcsw7.pkts", Bandwidth::SuperWideband, 960, 40000, 7, None, 7);
 }
 
-#[test]
-fn silk_unsupported_cases_are_reported() {
-    let mut enc = OpusEncoder::new(EncoderConfig { channels: 1, bitrate: Bitrate::Bits(24000), complexity: 5, rate_mode: RateMode::Vbr, lsb_depth: 24 }).unwrap();
+/// `--app audio` without a forced mode: libopus decides SILK-only / hybrid / CELT-only, the
+/// bandwidth and the channel count itself. The bitrate alternates between `br` and `br2` every
+/// `brsw` frames so that the decisions cross their thresholds (mode switches in both directions,
+/// bandwidth changes, mono <-> stereo).
+#[allow(clippy::too_many_arguments)]
+fn check_auto(input: &str, channels: usize, want: &str, frame: usize, bitrate: i32, complexity: i32, vbr: Option<bool>, brsw: usize, br2: i32) {
+    let pcm = read_f32(input);
+    let want = read_pkts(want);
+    let rate_mode = match vbr {
+        None => RateMode::Cbr,
+        Some(false) => RateMode::Vbr,
+        Some(true) => RateMode::Cvbr,
+    };
+    let cfg = EncoderConfig { channels, bitrate: Bitrate::Bits(bitrate), complexity, rate_mode, lsb_depth: 24 };
+    let mut enc = OpusEncoder::new(cfg).unwrap();
     enc.set_application(Application::Audio);
-    enc.set_force_mode(Some(ForceMode::Silk));
     let mut buf = [0u8; 4000];
-    // automatic bandwidth (would need the SILK threshold table) is not ported
-    assert_eq!(enc.encode_float(&[0.0; 960], &mut buf), Err(EncodeError::Unsupported));
+    let mut alt = false;
+    for (k, w) in want.iter().enumerate() {
+        let n = enc.encode_float(&pcm[k * frame * channels..(k + 1) * frame * channels], &mut buf).unwrap();
+        assert_eq!(&buf[..n], &w[..], "{input} packet {k}");
+        if brsw != 0 && (k + 1).is_multiple_of(brsw) {
+            alt = !alt;
+            enc.set_bitrate(Bitrate::Bits(if alt { br2 } else { bitrate })).unwrap();
+        }
+    }
+}
+
+#[test]
+fn automatic_mode_and_bandwidth() {
+    let m = "tests/data/enc_mono_40f.f32";
+    let st = "tests/data/enc_stereo_60f.f32";
+    check_auto(m, 1, "tests/data/enc_auto_mono_20ms_c10_vbr_24000_brsw4_96000.pkts", 960, 24000, 10, Some(false), 4, 96000);
+    check_auto(m, 1, "tests/data/enc_auto_mono_10ms_c5_cvbr_20000_brsw6_128000.pkts", 480, 20000, 5, Some(true), 6, 128000);
+    check_auto(st, 2, "tests/data/enc_auto_st_20ms_c10_vbr_40000_brsw5_128000.pkts", 960, 40000, 10, Some(false), 5, 128000);
+    check_auto(st, 2, "tests/data/enc_auto_st_20ms_c7_cbr_32000.pkts", 960, 32000, 7, None, 0, 0);
 }
 
 /// Mode switches between CELT and SILK-only/hybrid: CELT redundancy frames in both directions
