@@ -265,6 +265,11 @@ fn reset_restores_a_fresh_encoder_and_final_range_matches_the_decoder() {
 /// forced channel count (2 <-> 1) every that many frames, like `enc_ref fcsw=`.
 #[allow(clippy::too_many_arguments)]
 fn check_silk_ch(input: &str, channels: usize, want: &str, bw: Bandwidth, frame: usize, bitrate: i32, complexity: i32, vbr: Option<bool>, fc: Option<usize>, fcsw: usize) {
+    check_forced(ForceMode::Silk, input, channels, want, bw, frame, bitrate, complexity, vbr, fc, fcsw);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_forced(mode: ForceMode, input: &str, channels: usize, want: &str, bw: Bandwidth, frame: usize, bitrate: i32, complexity: i32, vbr: Option<bool>, fc: Option<usize>, fcsw: usize) {
     let pcm = read_f32(input);
     let want = read_pkts(want);
     let rate_mode = match vbr {
@@ -275,7 +280,7 @@ fn check_silk_ch(input: &str, channels: usize, want: &str, bw: Bandwidth, frame:
     let cfg = EncoderConfig { channels, bitrate: Bitrate::Bits(bitrate), complexity, rate_mode, lsb_depth: 24 };
     let mut enc = OpusEncoder::new(cfg).unwrap();
     enc.set_application(Application::Audio);
-    enc.set_force_mode(Some(ForceMode::Silk));
+    enc.set_force_mode(Some(mode));
     enc.set_bandwidth(bw);
     let mut fc = fc;
     if fc.is_some() {
@@ -320,12 +325,35 @@ fn silk_only_stereo() {
     check_silk_ch(i, 2, "tests/data/enc_silk_st_wb_40ms_c2_cbr_20000_fc1.pkts", Bandwidth::Wideband, 1920, 20000, 2, None, Some(1), 0);
 }
 
+/// Forced hybrid (SILK 0-8 kHz, CELT from band 17 on the same range coder): the SILK/CELT rate
+/// split, the weak-transient and hybrid TF/spread/VBR rules, and the special folding of band 18
+/// (the stereo ones run the theta RDO at complexity >= 8). 12 kb/s at 20 ms is below libopus's
+/// hybrid limit and comes out as wideband SILK.
+#[test]
+fn hybrid_mono() {
+    let i = "tests/data/enc_mono_40f.f32";
+    let h = |want, bw, frame, br, cx, vbr| check_forced(ForceMode::Hybrid, i, 1, want, bw, frame, br, cx, vbr, None, 0);
+    h("tests/data/enc_hyb_swb_20ms_c10_vbr_32000.pkts", Bandwidth::SuperWideband, 960, 32000, 10, Some(false));
+    h("tests/data/enc_hyb_fb_10ms_c5_cbr_24000.pkts", Bandwidth::Fullband, 480, 24000, 5, None);
+    h("tests/data/enc_hyb_swb_10ms_c3_cvbr_16000.pkts", Bandwidth::SuperWideband, 480, 16000, 3, Some(true));
+    h("tests/data/enc_hyb_fb_20ms_c5_cbr_12000.pkts", Bandwidth::Fullband, 960, 12000, 5, None);
+}
+
+#[test]
+fn hybrid_stereo() {
+    let i = "tests/data/enc_stereo_60f.f32";
+    let h = |want, bw, frame, br, cx, vbr, fcsw| check_forced(ForceMode::Hybrid, i, 2, want, bw, frame, br, cx, vbr, Some(2), fcsw);
+    h("tests/data/enc_hyb_st_fb_20ms_c10_vbr_64000.pkts", Bandwidth::Fullband, 960, 64000, 10, Some(false), 0);
+    h("tests/data/enc_hyb_st_swb_10ms_c5_cvbr_32000.pkts", Bandwidth::SuperWideband, 480, 32000, 5, Some(true), 0);
+    h("tests/data/enc_hyb_st_swb_20ms_c7_cbr_40000_fcsw7.pkts", Bandwidth::SuperWideband, 960, 40000, 7, None, 7);
+}
+
 #[test]
 fn silk_unsupported_cases_are_reported() {
     let mut enc = OpusEncoder::new(EncoderConfig { channels: 1, bitrate: Bitrate::Bits(24000), complexity: 5, rate_mode: RateMode::Vbr, lsb_depth: 24 }).unwrap();
     enc.set_application(Application::Audio);
     enc.set_force_mode(Some(ForceMode::Silk));
     let mut buf = [0u8; 4000];
-    // automatic bandwidth (would need the SILK threshold table) and wideband+ hybrid are not ported
+    // automatic bandwidth (would need the SILK threshold table) is not ported
     assert_eq!(enc.encode_float(&[0.0; 960], &mut buf), Err(EncodeError::Unsupported));
 }

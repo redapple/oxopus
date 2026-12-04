@@ -397,9 +397,28 @@ over the speech corpus:
       to run it in segments): 0 differences. A bitrate drop that makes SILK
       change its internal rate mid-stream is still `Unsupported`; the sweep
       then requires an identical packet prefix.
-- [ ] S5: hybrid SWB/FB. That means the SILK/CELT bit split
+- [x] S5: hybrid SWB/FB. That means the SILK/CELT bit split
       (`compute_silk_rate_for_hybrid`), CELT starting at band 17 on the same
       range coder, and the hybrid stereo width.
+      Landed: forced hybrid (`set_force_mode(Some(ForceMode::Hybrid))` or
+      forced SILK with an explicit SWB/FB bandwidth), 10/20 ms, mono and
+      stereo. Opus layer (`finish_hybrid`): `silk_rate_for_hybrid`, the SILK
+      settings for hybrid (min internal rate 16 kHz, CBR hybrid turns SILK into
+      capped VBR, CVBR max bits), `HB_gain` fade (`gain_fade`), SILK's stereo
+      width, the redundancy-flag bit, shrink, the "busted SILK budget" PLC
+      packet, no hybrid below 15 kb/s of `max_data_bytes` (falls back to
+      wideband SILK). CELT (`encode_core` with a `HybridIn`): shared range
+      coder, `start = 17`, no silence flag/prefilter/patch-transient/TF
+      analysis, weak transients (slower forward masking in
+      `transient_analysis`), hybrid spread and TF rules, fixed alloc trim,
+      VBR target from the SILK offset (`9*C+4` base, 37-bit redundancy
+      reserve), unconstrained VBR; `dynalloc_analysis` takes `start`;
+      `special_hybrid_folding` in the encoder's `quant_all_bands` (needed by
+      the stereo theta RDO). Fixtures `tests/data/enc_hyb_*.pkts` +
+      `tests/encoder.rs::hybrid_mono/hybrid_stereo`. `tools/enc_sweep.sh
+      hybrid` (22.2k configs, `--part K/N`): 0 differences, SIMD and scalar.
+      Still `Unsupported`: hybrid 40/60 ms (repacketizer), switches between
+      CELT/SILK/hybrid, automatic bandwidth/mode.
 - [ ] S6: mode transitions: redundancy frames (CELT↔SILK), state resets,
       and the transition delays in `opus_encoder.c`.
 - [ ] S7: `--app audio` without forced mode, plus the full `opusenc_sweep.sh`
@@ -457,6 +476,6 @@ over the speech corpus:
 | 5 encoder API | done 2026-12-03 except per-call allocation (see Phase 5); `enc_sweep.sh api` 0 failures |
 | 6 AUDIO application | done 2026-12-03 (PR #7; SILK/hybrid frames return `Unsupported`, see `docs/MODE_REPORT.md`) |
 | 7 opusenc parity | done 2026-12-03 (`opusenc_sweep.sh full`: 1800 files, 0 differences, 12 SILK/hybrid; oxenc 1.08x opusenc wall time) |
-| 8 SILK/hybrid encoder | S1–S4 done (forced SILK-only, mono and stereo, 10–60 ms, byte-identical); S5 next |
+| 8 SILK/hybrid encoder | S1–S5 done (forced SILK-only and hybrid, mono and stereo, byte-identical); S6 next |
 | 9 speed | not started |
 | 10 band-coder merge | not started |

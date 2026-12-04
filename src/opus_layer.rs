@@ -77,6 +77,8 @@ impl StereoWidth {
 pub enum EquivMode {
     Unknown,
     Celt,
+    /// SILK-only or hybrid (they share the SILK complexity penalty)
+    Silk,
 }
 
 /// `compute_equiv_rate` with no packet loss.
@@ -91,6 +93,10 @@ pub fn compute_equiv_rate(bitrate: i32, channels: i32, frame_rate: i32, vbr: boo
     equiv = equiv * (90 + complexity) / 100;
     if mode == EquivMode::Celt && complexity < 5 {
         equiv = equiv * 9 / 10;
+    }
+    // SILK complexity 0-1 uses the non-delayed-decision NSQ, which costs about 20%.
+    if mode == EquivMode::Silk && complexity < 2 {
+        equiv = equiv * 4 / 5;
     }
     equiv
 }
@@ -251,4 +257,51 @@ pub fn bandwidth(
         out = 1103; // CELT has no mediumband
     }
     (auto, from_level(out))
+}
+
+/// `compute_silk_rate_for_hybrid` (no FEC): the SILK share of the hybrid rate.
+pub fn silk_rate_for_hybrid(rate: i32, superwideband: bool, frame20ms: bool, vbr: bool, fec: bool, channels: i32) -> i32 {
+    const RATE_TABLE: [[i32; 5]; 7] = [
+        [0, 0, 0, 0, 0],
+        [12000, 10000, 10000, 11000, 11000],
+        [16000, 13500, 13500, 15000, 15000],
+        [20000, 16000, 16000, 18000, 18000],
+        [24000, 18000, 18000, 21000, 21000],
+        [32000, 22000, 22000, 28000, 28000],
+        [64000, 38000, 38000, 50000, 50000],
+    ];
+    // per-channel allocation
+    let rate = rate / channels;
+    let entry = 1 + frame20ms as usize + 2 * fec as usize;
+    let n = RATE_TABLE.len();
+    let mut i = 1;
+    while i < n {
+        if RATE_TABLE[i][0] > rate {
+            break;
+        }
+        i += 1;
+    }
+    let mut silk_rate;
+    if i == n {
+        silk_rate = RATE_TABLE[i - 1][entry];
+        // give 50% of the extra bits to SILK
+        silk_rate += (rate - RATE_TABLE[i - 1][0]) / 2;
+    } else {
+        let (lo, hi) = (RATE_TABLE[i - 1][entry], RATE_TABLE[i][entry]);
+        let (x0, x1) = (RATE_TABLE[i - 1][0], RATE_TABLE[i][0]);
+        silk_rate = (lo * (x1 - rate) + hi * (rate - x0)) / (x1 - x0);
+    }
+    if !vbr {
+        // tiny boost to SILK for CBR
+        silk_rate += 100;
+    }
+    if superwideband {
+        silk_rate += 300;
+    }
+    silk_rate *= channels;
+    // small adjustment for stereo
+    if channels == 2 && rate >= 12000 {
+        silk_rate -= 1000;
+    }
+    silk_rate
 }
