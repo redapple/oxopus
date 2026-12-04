@@ -1135,8 +1135,8 @@ pub enum EncodeError {
     InvalidFrameSize,
     /// The output buffer is empty.
     BufferTooSmall,
-    /// libopus would switch SILK's internal rate or code a 40/60 ms hybrid frame,
-    /// which is not ported yet (docs/PLAN.md Phase 8). The encoder state is unspecified afterwards:
+    /// libopus would code a hybrid (or CELT) frame longer than 20 ms as repacketized 20 ms
+    /// frames, which is not ported yet (docs/PLAN.md Phase 8). The encoder state is unspecified afterwards:
     /// call `reset()`.
     Unsupported,
 }

@@ -455,10 +455,8 @@ over the speech corpus:
       3 complexities) all byte-identical, 0 stopped at Unsupported
       (`enc_sweep.sh` now counts those); fixtures `tests/data/enc_auto_*.pkts`
       + `tests/encoder.rs::automatic_mode_and_bandwidth`; the `encode` fuzz
-      target runs automatic mode with bitrate swings. Still `Unsupported` (the
-      fuzzer finds these, the corpora do not): SILK internal-rate changes
-      (`silk_LP_variable_cutoff`, x_buf resampling, `opus_can_switch`
-      redundancy), hybrid 40/60 ms.
+      target runs automatic mode with bitrate swings. Still `Unsupported`:
+      hybrid 40/60 ms (and CELT > 20 ms), which libopus codes as repacketized 20 ms frames.
 - [x] S8a: SILK internal-rate switches (NB/MB/WB mid-stream), checked by `enc_sweep.sh rates`
       (speech with the bitrate alternating every 7/25 frames, mono and stereo, 2160 configs)
       and `tests/encoder.rs::automatic_mode_and_bandwidth`: `silk_LP_variable_cutoff`
@@ -519,6 +517,6 @@ over the speech corpus:
 | 5 encoder API | done 2026-12-03 except per-call allocation (see Phase 5); `enc_sweep.sh api` 0 failures |
 | 6 AUDIO application | done 2026-12-03 (PR #7; SILK/hybrid frames return `Unsupported`, see `docs/MODE_REPORT.md`) |
 | 7 opusenc parity | done 2026-12-03 (`opusenc_sweep.sh full`: 1800 files, 0 differences, 12 SILK/hybrid; oxenc 1.08x opusenc wall time) |
-| 8 SILK/hybrid encoder | S1–S7 done (SILK-only, hybrid, automatic mode/bandwidth, mode switches, byte-identical on both sweeps); open: SILK internal-rate switches, hybrid 40/60 ms |
+| 8 SILK/hybrid encoder | S1–S7 done (SILK-only, hybrid, automatic mode/bandwidth, mode switches, byte-identical on both sweeps); open: hybrid 40/60 ms |
 | 9 speed | not started |
 | 10 band-coder merge | not started |

@@ -190,7 +190,7 @@ fn main() {
     };
     if let Err(e) = run() {
         eprintln!("oxenc: {e}");
-        // 3: libopus would switch SILK's internal rate or code a 40/60 ms hybrid frame here (not ported yet).
+        // 3: libopus would code a 40/60 ms hybrid frame here (not ported yet).
         let unsupported = matches!(e.downcast_ref::<WriteError>(), Some(WriteError::Encode(EncodeError::Unsupported)));
         exit(if unsupported { 3 } else { 1 });
     }
