@@ -224,6 +224,9 @@ fn rotation_coefs(len: i32, fk: i32) -> (f32, f32) {
     })
 }
 
+/// Encoder fast mode: bands at least this long use the blocked-scan rotation.
+const ROT_SCAN_MIN: usize = 32;
+
 /// Spreading rotation (`exp_rotation`), decoder direction only needs dir = -1.
 #[allow(clippy::too_many_arguments)]
 pub fn exp_rotation(
@@ -259,11 +262,30 @@ pub fn exp_rotation(
             }
             #[cfg(target_arch = "x86_64")]
             if fast && l >= 2 && crate::fft_avx2::fma_available() {
-                unsafe { crate::fft_avx2::rot1_fma(xs, l, c, s) };
+                unsafe {
+                    if l >= ROT_SCAN_MIN && crate::stock_x86::fast() {
+                        crate::fft_avx2::rot1_scan(xs, c, s)
+                    } else {
+                        crate::fft_avx2::rot1_fma(xs, l, c, s)
+                    }
+                };
                 continue;
             }
             exp_rotation1(xs, l, 1, c, s);
         } else {
+            #[cfg(target_arch = "x86_64")]
+            if fast && l >= 2 && crate::fft_avx2::fma_available() {
+                unsafe {
+                    if l >= ROT_SCAN_MIN && crate::stock_x86::fast() {
+                        crate::fft_avx2::rot1_scan(xs, c, -s)
+                    } else {
+                        crate::fft_avx2::rot1_fma(xs, l, c, -s)
+                    }
+                };
+            } else {
+                exp_rotation1(xs, l, 1, c, -s);
+            }
+            #[cfg(not(target_arch = "x86_64"))]
             exp_rotation1(xs, l, 1, c, -s);
             if stride2 != 0 {
                 exp_rotation1(xs, l, stride2, s, -c);

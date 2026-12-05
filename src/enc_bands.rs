@@ -298,7 +298,7 @@ fn alg_quant(
 ) -> u32 {
     let n = x.len();
     let iy = &mut pvq.iy;
-    exp_rotation(x, n, 1, b, k as usize, spread, false);
+    exp_rotation(x, n, 1, b, k as usize, spread, crate::stock_x86::fast());
     #[cfg(target_arch = "x86_64")]
     let yy = if crate::stock_x86::active() {
         crate::stock_x86::op_pvq_search(x, &mut iy[..n], k, &mut pvq.stock)
@@ -314,7 +314,7 @@ fn alg_quant(
         for j in 0..n {
             x[j] = iy[j] as f32 * g;
         }
-        exp_rotation(x, n, -1, b, k as usize, spread, false);
+        exp_rotation(x, n, -1, b, k as usize, spread, crate::stock_x86::fast());
     }
     cm
 }

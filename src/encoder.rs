@@ -359,6 +359,15 @@ fn transient_unmask<const C: usize>(chs: [&[f32]; C], forward_decay: f32) -> [i3
     // len2 = (N + overlap) / 2 <= 540
     let mut tmp = [[0.0f32; 544]; C];
     assert!(len2 <= 544);
+    #[cfg(target_arch = "x86_64")]
+    if crate::stock_x86::fast() && len2 >= 16 {
+        let mut out = [0i32; C];
+        for c in 0..C {
+            let (mean, max_e) = transient_energy_fast(&chs[c][..2 * len2], forward_decay, &mut tmp[c][..len2]);
+            out[c] = unmask_metric(&tmp[c][..len2], mean, max_e, &INV_TABLE);
+        }
+        return out;
+    }
     let (mut mem0, mut mem1) = ([0.0f32; C], [0.0f32; C]);
     let mut mean = [0.0f32; C];
     let mut memf = [0.0f32; C];
@@ -394,26 +403,100 @@ fn transient_unmask<const C: usize>(chs: [&[f32]; C], forward_decay: f32) -> [i3
     }
     let mut out = [0i32; C];
     for c in 0..C {
-        let m = (((mean[c] * max_e[c]) as f64 * 0.5f64) * len2 as f64).sqrt() as f32;
-        let norm = len2 as f32 / (1e-15f32 + m);
-        let mut unmask: i32 = 0;
-        let mut i = 12;
-        while i < len2 - 5 {
-            // floor(), then MIN(127, MAX(0, .)) with f64 min/max (NaN -> 127), without libm
-            let t = 64.0f32 * norm * (tmp[c][i] + 1e-15f32);
-            let id = if t.is_nan() || t >= 127.0 {
-                127
-            } else if t < 0.0 {
-                0
-            } else {
-                t as i32
-            };
-            unmask += INV_TABLE[id as usize] as i32;
-            i += 4;
-        }
-        out[c] = 64 * unmask * 4 / (6 * (len2 as i32 - 17));
+        out[c] = unmask_metric(&tmp[c][..len2], mean[c], max_e[c], &INV_TABLE);
     }
     out
+}
+
+fn unmask_metric(tmp: &[f32], mean: f32, max_e: f32, inv_table: &[u8; 128]) -> i32 {
+    let len2 = tmp.len();
+    let m = (((mean * max_e) as f64 * 0.5f64) * len2 as f64).sqrt() as f32;
+    let norm = len2 as f32 / (1e-15f32 + m);
+    let mut unmask: i32 = 0;
+    let mut i = 12;
+    while i < len2 - 5 {
+        // floor(), then MIN(127, MAX(0, .)) with f64 min/max (NaN -> 127), without libm
+        let t = 64.0f32 * norm * (tmp[i] + 1e-15f32);
+        let id = if t.is_nan() || t >= 127.0 {
+            127
+        } else if t < 0.0 {
+            0
+        } else {
+            t as i32
+        };
+        unmask += inv_table[id as usize] as i32;
+        i += 4;
+    }
+    64 * unmask * 4 / (6 * (len2 as i32 - 17))
+}
+
+/// Fast mode: sum in eight lanes (reassociated).
+#[inline(always)]
+pub(crate) fn sum8(v: &[f32]) -> f32 {
+    let mut a = [0.0f32; 8];
+    let (ch, rest) = v.as_chunks::<8>();
+    for c in ch {
+        for k in 0..8 {
+            a[k] += c[k];
+        }
+    }
+    let mut t = ((a[0] + a[4]) + (a[1] + a[5])) + ((a[2] + a[6]) + (a[3] + a[7]));
+    for &r in rest {
+        t += r;
+    }
+    t
+}
+
+/// Fast mode: the transient high-pass, pair energies and the forward / backward masking
+/// recursions of `transient_unmask` for one channel as blocked scans. Writes the masked
+/// energy to `tmp`, returns (mean, max_e).
+#[cfg(target_arch = "x86_64")]
+fn transient_energy_fast(x: &[f32], forward_decay: f32, tmp: &mut [f32]) -> (f32, f32) {
+    crate::fft_avx2::with_scratch(|sc| {
+        let (u, rest) = sc.split_at_mut(1088);
+        let (s, rest) = rest.split_at_mut(1088);
+        let (e, rest) = rest.split_at_mut(544);
+        // SAFETY: fast mode implies AVX2+FMA.
+        unsafe { transient_energy_fast_impl(x, forward_decay, tmp, u, s, e, &mut rest[..544]) }
+    })
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn transient_energy_fast_impl(
+    x: &[f32],
+    forward_decay: f32,
+    tmp: &mut [f32],
+    u: &mut [f32],
+    s: &mut [f32],
+    e: &mut [f32],
+    f: &mut [f32],
+) -> (f32, f32) {
+    use crate::fft_avx2::{lin_rec2, max_pos, pair_energy, rev_scale};
+    let n = x.len();
+    let len2 = n / 2;
+    // m0[k+1] = m0[k] - 0.5 m0[k-1] + 0.5 x[k-1] - x[k]; y[k] = m0[k] + x[k] (m0[0] = 0)
+    u[0] = -x[0];
+    for k in 1..n {
+        u[k] = 0.5f32 * x[k - 1] - x[k];
+    }
+    unsafe { lin_rec2(1.0, -0.5, &u[..n], &mut s[..n], (0.0, 0.0)) };
+    // y into u: y[0] = x[0], y[k] = s[k-1] + x[k]
+    u[0] = x[0];
+    for k in 1..n {
+        u[k] = s[k - 1] + x[k];
+    }
+    unsafe { pair_energy(&u[..2 * len2], &mut e[..len2]) };
+    e[..6.min(len2)].fill(0.0);
+    let mean = sum8(&e[..len2]);
+    unsafe { lin_rec2(1.0f32 - forward_decay, 0.0, &e[..len2], &mut f[..len2], (0.0, 0.0)) };
+    // backward: memb[i] = fd * f[i] + 0.875 memb[i+1], on the reversed sequence
+    unsafe { rev_scale(&f[..len2], &mut e[..len2], forward_decay) };
+    unsafe { lin_rec2(0.875, 0.0, &e[..len2], &mut f[..len2], (0.0, 0.0)) };
+    unsafe { rev_scale(&f[..len2], &mut tmp[..len2], 0.125) };
+    let max_e = unsafe { max_pos(&tmp[..len2]) };
+    (mean, max_e)
 }
 
 /// `transient_analysis` (float build). Returns (is_transient, tf_estimate,
@@ -1469,6 +1552,8 @@ pub struct OpusEncoder {
     force_mode: Option<ForceMode>,
     /// Stock x86 libopus kernels instead of plain C (see `set_stock_x86_kernels`).
     stock_x86: bool,
+    /// Experimental fast mode (see `set_fast`).
+    fast: bool,
     /// `st->prev_mode`: the mode the next frame transitions from (CELT after a
     /// delayed switch to CELT, whatever was coded); meaningless while `first`.
     prev_mode: Mode,
@@ -1648,6 +1733,7 @@ impl OpusEncoder {
     /// Clears the coding state (like `OPUS_RESET_STATE`), keeping the settings.
     pub fn reset(&mut self) {
         let (bitrate, complexity, vbr, lsb, trace, bw, fc, app, fm, sx) = (self.bitrate, self.complexity, self.vbr, self.lsb_depth, self.dbg.on, self.bandwidth, self.force_ch, self.application, self.force_mode, self.stock_x86);
+        let fast = self.fast;
         *self = Self::build(self.ch);
         self.bitrate = bitrate;
         self.complexity = complexity;
@@ -1658,6 +1744,7 @@ impl OpusEncoder {
         self.application = app;
         self.force_mode = fm;
         self.stock_x86 = sx;
+        self.fast = fast;
         self.dbg.on = trace;
     }
 
@@ -1675,6 +1762,16 @@ impl OpusEncoder {
     pub fn set_stock_x86_kernels(&mut self, on: bool) -> bool {
         self.stock_x86 = on && crate::stock_x86::supported();
         self.stock_x86
+    }
+
+    /// **EXPERIMENTAL** fast mode (x86-64 with AVX2+FMA; returns whether it is on): the
+    /// stock x86 kernels plus FMA on the stride-1 spreading rotation and blocked
+    /// linear-recurrence scans for the IIR chains (transient analysis, analysis
+    /// downsampler). Packets are valid Opus but match no libopus build and have no
+    /// reference to be checked against; the mode may change or be removed.
+    pub fn set_fast(&mut self, on: bool) -> bool {
+        self.fast = on && crate::stock_x86::supported();
+        self.fast
     }
 
     /// Final range coder state of the last packet (`OPUS_GET_FINAL_RANGE`);
@@ -1710,7 +1807,8 @@ impl OpusEncoder {
     /// tonality analysis reads all of it, as libopus does with
     /// `analysis_frame_size` (libopusenc passes its whole buffer, up to 2 s).
     pub fn encode_float_ahead(&mut self, pcm_ahead: &[f32], frame_size: usize, out: &mut [u8]) -> Result<usize, EncodeError> {
-        let _kernels = crate::stock_x86::Guard::new(self.stock_x86);
+        let _kernels = crate::stock_x86::Guard::new(self.stock_x86 || self.fast);
+        let _fast = crate::stock_x86::FastGuard::new(self.fast);
         let ch = self.ch;
         if !pcm_ahead.len().is_multiple_of(ch) || pcm_ahead.len() < frame_size * ch {
             return Err(EncodeError::InvalidPcmLength);
@@ -2515,6 +2613,7 @@ impl OpusEncoder {
             prev_channels: 0,
             force_ch: None,
             stock_x86: false,
+            fast: false,
             force_mode: None,
             prev_mode: Mode::Celt,
             force_intra: false,

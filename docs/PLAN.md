@@ -558,6 +558,17 @@ over the speech corpus:
         copies (theta-RDO save/restore, as libopus; ~0.2% removable), the forward MDCT (already
         AVX2; scalar fold loop 0.55%), `exp_rotation` stride 1 (3.5%, a mul+add latency chain
         per element, no exact reordering). `OXOPUS_STOCK=0` now means off in `appbench`/`encpkts`.
+  - [x] **EXPERIMENTAL: encoder fast mode (2026-12-05, PR #29)**. Opt-in, off by default, not checked against any reference; not part of the bit-exactness contract. `set_fast(true)` /
+        `OXOPUS_FAST=1`: stock kernels + FMA stride-1 rotation (blocked scan for bands >= 32) +
+        blocked linear-recurrence scans (`fft_avx2::lin_rec2`) for the transient high-pass and
+        masking recursions and the analysis down2 allpasses, reassociated sums/max. 483 s music,
+        c10, mean of 8: 64/128/192 kb/s exact 2015/2809/3258 ms, stock 1779/2476/2866, fast
+        1670/2316/2721 (17% under exact, 4-6% under stock). Instructions (callgrind, 60 s):
+        fast -10.5..-13% vs exact, only -2.5% vs stock (the scans add work; the gain is latency).
+        Decoded audio vs input identical to 0.01 dB; fast diverges from exact as much as stock
+        libopus does (36-38 dB SNR between decodes) and from stock by 73 dB. `dc_reject` as a
+        scan was slower than the exact two-channel lock-step loop (dropped); scans for bands < 32
+        slower than FMA.
   - [ ] **Decoder, high bitrates (planned; the one place oxopus is not clearly ahead).** Same music
         set, 128 kb/s packets, exact mode, ms: 64 kb/s oxopus 4227 vs FFmpeg 4475 (-6%); 128k 5912 vs
         6112 (-3%); 160k 6900 vs 6988 (-1%); 192k 7572 vs 7546 (+0.3%, noise-level, trend real).
@@ -580,9 +591,12 @@ over the speech corpus:
        full test suite and the 1.65 GB comparison pass, and do it after Phase 10 only if the
        generic band coder allows both passes to share code.
     4. Fuzz (`decode_packet`) and run `cargo test --profile fuzz` before merging.
-  - Not pursued: an encoder fast mode. libopus `-ffast-math -DOPUS_FLOAT_APPROX=ON` is
-    only 6-10% faster than the same AVX2 code built exact, and the packets would no
-    longer have any reference to be checked against.
+  - Encoder fast mode: built as an experiment (entry above) after first being set aside
+    (libopus `-ffast-math -DOPUS_FLOAT_APPROX=ON` is only 6-10% faster than the same AVX2
+    code built exact). It stays experimental: its packets have no reference to be checked
+    against, so it is covered only by bounds/decodability checks (robust sweep, fuzzing)
+    and the > 20 dB SNR-vs-exact test. Do not build further optimisations on it, and drop
+    it rather than let it constrain changes to the exact or stock paths.
 
 ## Phase 10: merge the band coders (last)
 
