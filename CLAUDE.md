@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 `oxopus` is a dependency-free Rust Opus decoder (CELT, SILK and hybrid; mono/stereo; all frame sizes) and CELT encoder whose goal is to be **bit-exact with plain-C float libopus** (`-DOPUS_DISABLE_INTRINSICS=ON`, no `FLOAT_APPROX`): decoded samples and encoded packets identical to libopus, the decoder as fast as FFmpeg's native one, the encoder faster than libopus. Out of scope: PLC/CNG/DTX, multistream. Mode switches without a redundancy frame return `Unsupported`. See `README.md` for status and benchmark tables, `docs/HYBRID_PLAN.md` for the hybrid/SILK plan, `docs/ENCODER_PLAN.md` for the encoder (reference config, milestones, what was tried).
 
-**Current work: follow `docs/PLAN.md`** (phases, ground rules, network needs). Take the first unfinished phase unless told otherwise, work on a `plan/pN-*` branch, and update its status table when a phase lands.
+**Fresh session: read `docs/HANDOFF.md` first.** **Current work: follow `docs/PLAN.md`** (phases, ground rules, network needs). Take the first unfinished phase unless told otherwise, work on a `plan/pN-*` branch, and update its status table when a phase lands.
 
 ## Commands
 
