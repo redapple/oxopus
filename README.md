@@ -3,8 +3,9 @@
 A contained Opus decoder and CELT encoder in Rust, both bit-exact with libopus
 (plain C, float build): the decoder's output samples and the encoder's packets
 are identical to libopus. Started as an exercise in building a decoder as fast
-as FFmpeg's native one for offline decoding; the encoder is faster than libopus
-at the same settings.
+as FFmpeg's native one for offline decoding; the encoder is faster than plain-C
+libopus at the same settings, but not yet than a stock (SIMD) libopus build (see
+[Against stock libopus](#against-stock-libopus-and-the-redapple-avx2-series-2026-12-05)).
 
 Decoder scope: all three Opus modes (CELT, SILK, hybrid), mono or stereo, all
 frame sizes, including mode switches as libopus encoders produce them.
@@ -92,6 +93,83 @@ reason (runs average under two dimensions).
 
 Measured with `tools/bench_ffmpeg.c`, `tools/bench_libopus.c` and
 `cargo run --release --bin bench`.
+
+### Against stock libopus and the redapple AVX2 series (2026-12-05)
+
+Same Xeon @ 2.3 GHz, one core, gcc 13, best of 3 rounds x 5 (decoder) or
+2 rounds x 2 (encoder), interleaved. Inputs: the 10 EBU SQAM stereo items
+concatenated (483 s) and 120 s of LibriSpeech (mono). Streams and encodes
+use `OPUS_APPLICATION_AUDIO`, VBR, 20 ms (opusenc's defaults).
+
+libopus builds (all static, CMake Release):
+
+- **plain C**: v1.6.1, `-DOPUS_DISABLE_INTRINSICS=ON` (oxopus's reference);
+- **stock**: redapple/opus `main` at the AVX2 series' merge base
+  (v1.6.1-106), CMake defaults: SSE/SSE4.1/AVX2 kernels with run-time
+  detection, as distributions ship it;
+- **+AVX2**: redapple/opus `avx2-denorm` (the 14-commit series), same flags;
+- **+AVX2 -march=v3**: the same with `-march=x86-64-v3 -ffp-contract=off`;
+- **+AVX2 fast-math**: `-march=x86-64-v3 -ffast-math -DOPUS_FLOAT_APPROX=ON`
+  (FMA contraction, reassociation, approximate exp/log), as a ceiling for
+  what dropping exactness buys at the compiler level.
+
+`oxopus v3` is built with `RUSTFLAGS="-C target-cpu=x86-64-v3"`; Rust never
+contracts to FMA on its own, so it stays bit-exact (checked).
+
+**Decoder** (ms; m64/m128: SQAM at 64/128 kb/s stereo, all CELT;
+s24: speech at 24 kb/s mono, SILK and hybrid):
+
+| decoder | m64 | m128 | s24 | output vs plain-C libopus |
+|---|---:|---:|---:|---|
+| oxopus fast mode | **428** | **637** | 87 | 141.5 dB (m64), 155 dB (s24) |
+| oxopus v3, fast mode | 433 | 640 | 85 | same |
+| libopus +AVX2 fast-math | 444 | 640 | 120 | not exact |
+| oxopus | 448 | 659 | 88 | **identical** |
+| oxopus v3 | 449 | 656 | **85** | **identical** |
+| libopus +AVX2 -march=v3 | 450 | 657 | 126 | 143.2 dB |
+| libopus +AVX2 | 464 | 674 | 126 | 143.2 dB |
+| FFmpeg 6.1 native (Ubuntu) | 524 | 716 | 123 | ≈ 53 dB |
+| libopus stock | 557 | 766 | 147 | 143.2 dB |
+| libopus plain C | 569 | 779 | 144 | reference |
+
+The stock libopus decoder is itself not bit-exact with the plain-C build
+(143 dB, from its SSE kernels); the AVX2 series does not change its output.
+On CELT, oxopus, the AVX2 libopus and all fast-math variants land within
+3-5% of each other. On SILK/hybrid oxopus is 1.4-1.5x faster than every
+libopus build: the SILK decoder is fixed point, so exactness costs nothing
+there.
+
+**Encoder** (ms; stereo SQAM, speech mono):
+
+| encoder | 64 kb/s c10 | 128 kb/s c5 | speech 24 kb/s c10 | packets |
+|---|---:|---:|---:|---|
+| libopus +AVX2 fast-math | **1543** | **1342** | 828 | differ from all others |
+| libopus +AVX2 -march=v3 | 1650 | 1457 | 805 | = stock |
+| libopus +AVX2 | 1728 | 1495 | **802** | = stock |
+| libopus stock | 2377 | 1962 | 878 | differ from plain C |
+| oxopus | 2534 | 2223 | 1186 | **= plain C** |
+| oxopus v3 | 2544 | 2360 | 1071 | = plain C |
+| libopus plain C | 2929 | 2685 | 1257 | reference |
+
+oxopus is 1.15-1.2x faster than plain-C libopus but 7-13% slower than stock
+libopus, and the AVX2 series is 1.47x faster than oxopus at c10. callgrind
+at 64 kb/s c10 (15 s): 907 M instructions for oxopus vs 571 M for the AVX2
+libopus; the difference is spread over band quantisation (250 vs 195 M),
+pitch (99 vs 67 M), transform (84 vs 37 M), tonality analysis (96 vs 65 M)
+and per-frame `calloc`/`memset` (~60 M, none in libopus).
+
+Packets are not portable across libopus builds either: stock libopus
+encodes different bytes from plain C (the SSE inner products sum in four
+lanes, `op_pvq_search_sse2` uses `rcpps`/`rsqrtps` approximations), and
+the same stock library built without its AVX2 kernels (`-DOPUS_X86_MAY_HAVE_AVX2=OFF`)
+diverges from the AVX2-dispatched one after 1905 frames of a 60 s item.
+Plain C is the only libopus output that is the same on every CPU. Quality
+is unaffected: on a 60 s SQAM excerpt at 64 kb/s, plain C, stock and
+fast-math encodes give 25.05, 25.12 and 25.12 dB waveform SNR.
+
+Encoder timings: `tools/app_bench.c` (libopus) and `cargo run --release --bin
+appbench` (same arguments, same `.pkts` output, so the packets can be
+`cmp`ed).
 
 ## SILK and hybrid
 
