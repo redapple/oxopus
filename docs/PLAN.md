@@ -547,6 +547,14 @@ over the speech corpus:
   - [ ] Remaining CELT items (each 1-4% of a c10 encode): `remove_doubling`'s `dots8` (8 dot
         products, a transpose would vectorise it), `tone_detect` (latency-bound serial sums),
         `downmix_and_resample` (serial IIR, as in libopus), `exp_rotation` strides 2-3.
+  - [x] **Encoder last pass (2026-12-05)**: `find_best_pitch` stops at the last positive xcorr,
+        runs the `syy` recurrence as plain adds (redone with the 1.0 clamp if any step goes below
+        it) and scans eight lags per AVX2 op with serial replay after a hit (test
+        `find_best_pitch_matches_scalar`): 1.45% -> 0.90% of a c10 encode, ~1% wall time at c10,
+        ~3% at c5 (plain), bytes identical in both modes. Checked and dropped: the remaining
+        copies (theta-RDO save/restore, as libopus; ~0.2% removable), the forward MDCT (already
+        AVX2; scalar fold loop 0.55%), `exp_rotation` stride 1 (3.5%, a mul+add latency chain
+        per element, no exact reordering). `OXOPUS_STOCK=0` now means off in `appbench`/`encpkts`.
   - [ ] Decoder, speculative: split CELT band decoding into a range-decoding pass (theta,
         CWRS indices: only bit budgets depend on earlier bands) and a vector pass, then
         expand two bands' CWRS indices in lock-step to overlap the per-dimension
