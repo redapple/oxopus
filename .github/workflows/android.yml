@@ -1,0 +1,26 @@
+name: android
+on:
+  workflow_dispatch:
+  push:
+    branches: [android-bench]
+permissions:
+  contents: write
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: "17" }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: "8.9" }
+      - run: rustup target add aarch64-linux-android
+      - run: sudo apt-get update && sudo apt-get install -y cmake
+      - run: ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME" android/native/build.sh
+      - run: gradle -p android :app:assembleDebug
+      - run: cp android/app/build/outputs/apk/debug/app-debug.apk opus-bench.apk
+      - uses: actions/upload-artifact@v4
+        with: { name: opus-bench, path: opus-bench.apk }
+      - name: Publish as a pre-release (direct download on the phone)
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: gh release create "apk-${{ github.run_number }}" opus-bench.apk --prerelease --target "$GITHUB_SHA" --title "Opus bench APK ${{ github.run_number }}" --notes "Debug build for arm64."

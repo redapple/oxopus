@@ -1,0 +1,156 @@
+package net.oxopus.bench
+
+import android.app.Activity
+import android.content.Intent
+import android.graphics.Typeface
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioTrack
+import android.os.Bundle
+import android.view.WindowManager
+import android.widget.*
+import java.io.File
+import java.io.RandomAccessFile
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import kotlin.concurrent.thread
+
+class MainActivity : Activity() {
+    private lateinit var log: TextView
+    private lateinit var pick: Button
+    private lateinit var players: LinearLayout
+    private lateinit var bitrate: EditText
+    @Volatile private var generation = 0
+    @Volatile private var position = 0L // frames, kept when switching versions
+
+    override fun onCreate(saved: Bundle?) {
+        super.onCreate(saved)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(24, 24, 24, 24) }
+        bitrate = EditText(this).apply { setText("128"); hint = "kb/s"; inputType = 2 }
+        pick = Button(this).apply {
+            text = "Choose a FLAC file"
+            setOnClickListener {
+                startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), 1)
+            }
+        }
+        players = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        log = TextView(this).apply { typeface = Typeface.MONOSPACE; textSize = 12f; setTextIsSelectable(true) }
+        root.addView(TextView(this).apply { text = "Bitrate (kb/s)" })
+        listOf(bitrate, pick, players, log).forEach { root.addView(it) }
+        setContentView(ScrollView(this).apply { addView(root); fitsSystemWindows = true })
+    }
+
+    override fun onActivityResult(request: Int, result: Int, data: Intent?) {
+        val uri = data?.data ?: return
+        if (result != RESULT_OK) return
+        val kbps = (bitrate.text.toString().toIntOrNull() ?: 128).coerceIn(16, 510)
+        stopAudio(); position = 0
+        players.removeAllViews(); log.text = ""; pick.isEnabled = false
+        thread {
+            try {
+                File(cacheDir, "in.flac").outputStream().use { o -> contentResolver.openInputStream(uri)!!.use { it.copyTo(o) } }
+                bench(kbps * 1000)
+            } catch (e: Exception) {
+                say("ERROR: ${e.message}")
+            }
+            runOnUiThread { pick.isEnabled = true }
+        }
+    }
+
+    private fun say(s: String) = runOnUiThread { log.append(s + "\n") }
+    private fun path(name: String) = File(cacheDir, name).absolutePath
+
+    private fun run(program: String, vararg args: String, pin: Boolean = true): String {
+        val cmd = mutableListOf("${applicationInfo.nativeLibraryDir}/lib$program.so", *args)
+        if (pin && canPin) cmd.addAll(0, listOf("taskset", BIG_CORES))
+        val p = ProcessBuilder(cmd).redirectErrorStream(true).start()
+        val out = p.inputStream.bufferedReader().readText().trim()
+        val code = p.waitFor()
+        if (code != 0) throw RuntimeException("$program exit $code: ${out.takeLast(300)}")
+        return out
+    }
+
+    private val canPin by lazy {
+        try { ProcessBuilder("taskset", BIG_CORES, "true").start().waitFor() == 0 } catch (e: Exception) { false }
+    }
+
+    private fun bench(rate: Int) {
+        val pcm = path("in.f32")
+        say("Converting FLAC to 48 kHz stereo float...")
+        run("ffmpeg_cli", "-y", "-v", "error", "-i", path("in.flac"), "-ac", "2", "-ar", "48000", "-f", "f32le", pcm, pin = false)
+        val seconds = File(pcm).length() / (48000.0 * 8)
+        say("%.1f s of audio, %d kb/s, CBR, complexity 10, 20 ms".format(seconds, rate / 1000))
+        say(if (canPin) "pinned to cores mask $BIG_CORES" else "NOT pinned (taskset refused)")
+        addPlayer("original", "in.f32")
+
+        val r = rate.toString()
+        say("\nENCODE (best of $REPS)")
+        for (name in listOf("opus_c", "opus_neon", "oxopus", "ffmpeg")) {
+            try {
+                val out = path("$name.pkts")
+                val res = if (name == "ffmpeg") run("enc_ffmpeg", pcm, "2", r, "$REPS", out)
+                else run("enc_$name", pcm, "2", r, "10", "rld", "cbr", "$REPS", out)
+                say("%-10s %s".format(name, res))
+                run("refdec", out, path("$name.f32"), pin = false)
+                addPlayer("$name encode", "$name.f32")
+            } catch (e: Exception) { say("$name: ${e.message}") }
+        }
+        val ref = File(path("opus_c.pkts"))
+        val ox = File(path("oxopus.pkts"))
+        if (ref.exists() && ox.exists()) {
+            say("oxopus packets identical to libopus plain C: ${ref.readBytes().contentEquals(ox.readBytes())}")
+        }
+
+        say("\nDECODE (same libopus packets, best of $REPS)")
+        for (name in listOf("opus_c", "opus_neon", "oxopus", "ffmpeg")) {
+            try {
+                // bench programs expect a .pkts name
+                val res = run("dec_$name", path("opus_neon.pkts"), "$REPS")
+                say("%-10s %s".format(name, res.replace(Regex("^(c|rust|ffmpeg)\\s+"), "")))
+            } catch (e: Exception) { say("$name: ${e.message}") }
+        }
+        say("\nDone. Timings drift if the phone is hot; run twice.")
+    }
+
+    private fun addPlayer(label: String, file: String) = runOnUiThread {
+        if (players.childCount == 0) players.addView(Button(this).apply { text = "Stop"; setOnClickListener { stopAudio(); position = 0 } })
+        players.addView(Button(this).apply { text = "Play $label"; setOnClickListener { play(File(cacheDir, file)) } })
+    }
+
+    private fun stopAudio() { generation++ }
+
+    // Streams f32 stereo, resuming where the previous version was (codec delay is not compensated).
+    private fun play(file: File) {
+        val mine = ++generation
+        thread {
+            val t = AudioTrack.Builder()
+                .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build())
+                .setAudioFormat(AudioFormat.Builder().setSampleRate(48000).setEncoding(AudioFormat.ENCODING_PCM_FLOAT)
+                    .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO).build())
+                .setBufferSizeInBytes(48000).build()
+            t.play()
+            RandomAccessFile(file, "r").use { f ->
+                if (position * 8 >= f.length()) position = 0
+                f.seek(position * 8)
+                val bytes = ByteArray(8 * 960)
+                val floats = FloatArray(2 * 960)
+                while (generation == mine) {
+                    val n = f.read(bytes)
+                    if (n < 8) break
+                    ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer().get(floats)
+                    t.write(floats, 0, n / 8 * 2, AudioTrack.WRITE_BLOCKING)
+                    position += n / 8
+                }
+            }
+            t.stop(); t.release()
+        }
+    }
+
+    override fun onDestroy() { stopAudio(); super.onDestroy() }
+
+    companion object {
+        const val REPS = 5
+        const val BIG_CORES = "c0" // cpu6-7: the S10e's two fastest cores
+    }
+}

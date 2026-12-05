@@ -1,0 +1,5 @@
+native/work/
+app/src/main/jniLibs/
+build/
+app/build/
+.gradle/
