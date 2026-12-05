@@ -550,6 +550,14 @@ over the speech corpus:
         AVX2 lanes (PR #26, both modes, test `tone_tests_avx2`). Stock mode now level with the AVX2
         libopus on a 12-track, 4291 s music set (c10: 64/80/128/160/192 kb/s = 15083/17182/21227/23862/25229 ms
         vs 15097/17347/21455/24278/25414). No encoder item left above 3%.
+  - [x] **Encoder last pass (2026-12-05)**: `find_best_pitch` stops at the last positive xcorr,
+        runs the `syy` recurrence as plain adds (redone with the 1.0 clamp if any step goes below
+        it) and scans eight lags per AVX2 op with serial replay after a hit (test
+        `find_best_pitch_matches_scalar`): 1.45% -> 0.90% of a c10 encode, ~1% wall time at c10,
+        ~3% at c5 (plain), bytes identical in both modes. Checked and dropped: the remaining
+        copies (theta-RDO save/restore, as libopus; ~0.2% removable), the forward MDCT (already
+        AVX2; scalar fold loop 0.55%), `exp_rotation` stride 1 (3.5%, a mul+add latency chain
+        per element, no exact reordering). `OXOPUS_STOCK=0` now means off in `appbench`/`encpkts`.
   - [ ] **Decoder, high bitrates (planned; the one place oxopus is not clearly ahead).** Same music
         set, 128 kb/s packets, exact mode, ms: 64 kb/s oxopus 4227 vs FFmpeg 4475 (-6%); 128k 5912 vs
         6112 (-3%); 160k 6900 vs 6988 (-1%); 192k 7572 vs 7546 (+0.3%, noise-level, trend real).
