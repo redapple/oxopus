@@ -92,6 +92,10 @@ fn main() {
         eprintln!("OXOPUS_STOCK: this CPU lacks AVX2+FMA");
         std::process::exit(2);
     }
+    if std::env::var("OXOPUS_FAST").is_ok_and(|v| !v.is_empty() && v != "0") && !enc.set_fast(true) {
+        eprintln!("OXOPUS_FAST: this CPU lacks AVX2+FMA");
+        std::process::exit(2);
+    }
     if fc.is_some() {
         enc.set_force_channels(fc).unwrap_or_else(|e| {
             eprintln!("{e}");

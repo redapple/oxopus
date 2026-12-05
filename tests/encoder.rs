@@ -414,3 +414,47 @@ fn mode_switches_celt_silk_hybrid() {
     check_switching(ForceMode::Hybrid, st, 2, "tests/data/enc_trans_st_hyb_fb_20ms_c10_vbr_64000_fmsw5.pkts", Bandwidth::Fullband, 960, 64000, 10, Some(false), Some(2), 0, 5);
     check_switching(ForceMode::Silk, st, 2, "tests/data/enc_trans_st_silk_wb_10ms_c7_cbr_40000_fmsw2.pkts", Bandwidth::Wideband, 480, 40000, 7, None, Some(2), 0, 2);
 }
+
+/// Experimental fast mode: not bit-exact, so check that the packets decode and that the
+/// decoded signal stays close to the exact-mode decode (same input, same settings).
+#[test]
+fn fast_mode_close_to_exact() {
+    use oxopus::decoder::OpusDecoder;
+    let pcm = read_f32("tests/data/enc_stereo_60f.f32");
+    let bad = read_f32("tests/data/enc_bad_inputs.f32");
+    let mut decoded = Vec::new();
+    for fast in [false, true] {
+        for (cx, br, app) in [(10, 128000, Application::Audio), (5, 64000, Application::Audio), (10, 32000, Application::RestrictedLowDelay)] {
+            let cfg = EncoderConfig { channels: 2, bitrate: Bitrate::Bits(br), complexity: cx, rate_mode: RateMode::Vbr, lsb_depth: 24 };
+            let mut enc = OpusEncoder::new(cfg).unwrap();
+            enc.set_application(app);
+            if fast && !enc.set_fast(true) {
+                return; // no AVX2+FMA: fast mode unavailable
+            }
+            let mut dec = OpusDecoder::new();
+            let (mut buf, mut out) = ([0u8; 4000], Vec::new());
+            for f in pcm.chunks_exact(1920) {
+                let n = enc.encode_float(f, &mut buf).unwrap();
+                dec.decode_packet(&buf[..n], &mut out).unwrap();
+            }
+            decoded.push(out);
+            // NaN / Inf / huge input must not panic and must stay decodable
+            let mut enc = OpusEncoder::new(EncoderConfig { channels: 1, ..cfg }).unwrap();
+            enc.set_application(app);
+            enc.set_fast(fast);
+            for f in bad.chunks_exact(960) {
+                let n = enc.encode_float(f, &mut buf).unwrap();
+                dec.decode_packet(&buf[..n], &mut Vec::new()).unwrap();
+            }
+        }
+    }
+    let half = decoded.len() / 2;
+    for k in 0..half {
+        let (a, b) = (&decoded[k], &decoded[half + k]);
+        assert_eq!(a.len(), b.len());
+        let sig: f64 = a.iter().map(|&v| (v as f64).powi(2)).sum();
+        let err: f64 = a.iter().zip(b).map(|(&x, &y)| (x as f64 - y as f64).powi(2)).sum();
+        let snr = 10.0 * (sig / err.max(1e-30)).log10();
+        assert!(snr > 20.0, "config {k}: fast vs exact decode SNR {snr:.1} dB");
+    }
+}

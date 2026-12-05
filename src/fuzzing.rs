@@ -121,6 +121,16 @@ pub fn encode(data: &[u8]) {
     let Ok(mut enc) = OpusEncoder::new(EncoderConfig { channels: ch, bitrate, complexity, rate_mode, lsb_depth }) else {
         return;
     };
+    // kernel mode from a hash of the header bytes (exact, stock x86, fast; no-ops without AVX2+FMA)
+    match (c0 ^ c1 ^ c2) % 3 {
+        1 => {
+            enc.set_stock_x86_kernels(true);
+        }
+        2 => {
+            enc.set_fast(true);
+        }
+        _ => {}
+    }
     if audio {
         enc.set_application(Application::Audio);
         enc.set_bandwidth(bw);
