@@ -141,6 +141,10 @@ control (CBR shrink / VBR `compute_vbr`), stereo analysis (C = 2).
    tonality loop, `spreading_decision` counting loop, `maxabs`, preemphasis,
    `haar1`, `pitch_downsample` (`celt_fir5` + stride-2 smoothing). Others:
    `exp_rotation` strides 2-3 (stride 1 and >= 4 are done), `deinterleave_hadamard`, resampler `down2_hp`.
+   Third round (2026-12-05, see README "Encoder round" and PLAN Phase 9): padded AVX2 PVQ
+   scan with vector replay, AVX2 tonality per-bin loop, `cvtss2si` float2int, AVX2 frame
+   checks, lock-step stereo `dc_reject`, AVX2 `pitch_downsample`/`celt_fir5`, itheta reuse in
+   the theta RDO. Full SQAM c10 64 kb/s stereo: 2556 -> 2031 ms; speech 1154 -> 1055 ms.
 8. SIMD (AVX2) for the proven hot spots only after the scalar path is exact.
 
 Profile libopus (callgrind) before milestone 6 to confirm the hot spots:

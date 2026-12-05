@@ -97,60 +97,72 @@ fn stereo_split(x: &mut [f32], y: &mut [f32]) {
     }
 }
 
-/// Scans `j = 1..` in blocks of 8 for the pulse position of `op_pvq_search_c`
-/// and returns the first index it did not handle. The scalar loop only changes
-/// the running best at a `j` where `best_den * rxy > ryy * best_num` holds
-/// against the *current* best, so a block in which no lane satisfies it leaves
-/// the best untouched, and a block with a hit is replayed scalar from its
-/// first lane. Every lane uses the same separate IEEE multiplies/adds as the
-/// scalar code (no FMA), so the result is bit-identical.
+/// Padded length of the PVQ search scratch: the largest band (176) rounded
+/// up so that the last 8-lane block starting at any `j >= 1` stays inside.
+const PVQ_PAD: usize = 184;
+
+/// One pulse of `op_pvq_search_c`'s search over `j = 1..n`, 8 lanes at a time.
+/// `xa`/`ya` are padded past `n` with `x = 0, y = +inf`: such a lane never
+/// passes the test (`best_den * rxy > inf * best_num` is false, or NaN when
+/// `best_num == 0`), so every band size uses whole blocks.
+///
+/// The scalar loop replaces the running best at `j` when
+/// `best_den * rxy_j > ryy_j * best_num` holds against the *current* best.
+/// Lanes of a block that fail the test against the best at block start leave
+/// it unchanged; at the first lane that passes, the best changes exactly as in
+/// the scalar loop, and the remaining lanes of the block are tested again
+/// against the new best. Every lane uses the same separate IEEE multiplies and
+/// adds as the scalar code (no FMA), so the result is bit-identical.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[allow(clippy::too_many_arguments)]
-unsafe fn scan_avx2(
-    x: &[f32],
-    y: &[f32],
-    n: usize,
-    xy: f32,
-    yy: f32,
-    best_id: &mut usize,
-    best_den: &mut f32,
-    best_num: &mut f32,
-) -> usize {
+unsafe fn scan_avx2(xa: &[f32; PVQ_PAD], ya: &[f32; PVQ_PAD], n: usize, xy: f32, yy: f32, best_id: &mut usize, best_den: &mut f32, best_num: &mut f32) {
     use std::arch::x86_64::*;
-    debug_assert!(x.len() >= n && y.len() >= n);
     let vxy = _mm256_set1_ps(xy);
     let vyy = _mm256_set1_ps(yy);
     let mut vden = _mm256_set1_ps(*best_den);
     let mut vnum = _mm256_set1_ps(*best_num);
     let mut j = 1usize;
-    while j + 8 <= n {
-        let rxy = _mm256_add_ps(vxy, _mm256_loadu_ps(x.as_ptr().add(j)));
+    while j < n {
+        // SAFETY: j + 8 <= n + 7 <= PVQ_PAD (n <= 176, j >= 1).
+        let rxy = _mm256_add_ps(vxy, _mm256_loadu_ps(xa.as_ptr().add(j)));
         let rxy2 = _mm256_mul_ps(rxy, rxy);
-        let ryy = _mm256_add_ps(vyy, _mm256_loadu_ps(y.as_ptr().add(j)));
-        let gt = _mm256_cmp_ps::<_CMP_GT_OQ>(_mm256_mul_ps(vden, rxy2), _mm256_mul_ps(ryy, vnum));
-        if _mm256_movemask_ps(gt) != 0 {
-            for jj in j..j + 8 {
-                let mut r = xy + x[jj];
-                let ry = yy + y[jj];
-                r = r * r;
-                if *best_den * r > ry * *best_num {
-                    *best_den = ry;
-                    *best_num = r;
-                    *best_id = jj;
+        let ryy = _mm256_add_ps(vyy, _mm256_loadu_ps(ya.as_ptr().add(j)));
+        let mut m = _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_GT_OQ>(_mm256_mul_ps(vden, rxy2), _mm256_mul_ps(ryy, vnum)));
+        if m != 0 {
+            let mut r2 = [0.0f32; 8];
+            let mut ry = [0.0f32; 8];
+            _mm256_storeu_ps(r2.as_mut_ptr(), rxy2);
+            _mm256_storeu_ps(ry.as_mut_ptr(), ryy);
+            loop {
+                let h = m.trailing_zeros() as usize;
+                *best_den = ry[h];
+                *best_num = r2[h];
+                *best_id = j + h;
+                vden = _mm256_set1_ps(*best_den);
+                vnum = _mm256_set1_ps(*best_num);
+                let later = (0xffu32 << (h + 1)) as i32 & 0xff;
+                if later == 0 {
+                    break;
+                }
+                m = _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_GT_OQ>(_mm256_mul_ps(vden, rxy2), _mm256_mul_ps(ryy, vnum))) & later;
+                if m == 0 {
+                    break;
                 }
             }
-            vden = _mm256_set1_ps(*best_den);
-            vnum = _mm256_set1_ps(*best_num);
         }
         j += 8;
     }
-    j
 }
 
 /// `op_pvq_search_c` (float build). `x` is destroyed (abs / replaced).
-fn op_pvq_search(x: &mut [f32], iy: &mut [i32], k: i32, y: &mut [f32; 176], signx: &mut [bool; 176]) -> f32 {
+fn op_pvq_search(x: &mut [f32], iy: &mut [i32], k: i32, pvq_y: &mut [f32; PVQ_PAD], signx: &mut [bool; 176], xa: &mut [f32; PVQ_PAD]) -> f32 {
+    op_pvq_search_impl(x, iy, k, pvq_y, signx, xa, true)
+}
+
+fn op_pvq_search_impl(x: &mut [f32], iy: &mut [i32], k: i32, pvq_y: &mut [f32; PVQ_PAD], signx: &mut [bool; 176], xa: &mut [f32; PVQ_PAD], allow_simd: bool) -> f32 {
     let n = x.len();
+    let y = pvq_y;
     for j in 0..n {
         signx[j] = x[j] < 0.0;
         x[j] = x[j].abs();
@@ -189,7 +201,16 @@ fn op_pvq_search(x: &mut [f32], iy: &mut [i32], k: i32, y: &mut [f32; 176], sign
         pulses_left = 0;
     }
     #[cfg(target_arch = "x86_64")]
-    let use_simd = n >= 9 && crate::fft_avx2::available();
+    let use_simd = allow_simd && n >= 4 && pulses_left > 0 && crate::fft_avx2::available();
+    #[cfg(not(target_arch = "x86_64"))]
+    let use_simd = { let _ = allow_simd; false };
+    if use_simd {
+        // the last block starts at most at n - 1 and reads up to n + 6
+        let pad = (n + 7).min(PVQ_PAD);
+        xa[..n].copy_from_slice(x);
+        xa[n..pad].fill(0.0);
+        y[n..pad].fill(f32::INFINITY);
+    }
     for _ in 0..pulses_left {
         let mut best_id = 0usize;
         yy += 1.0;
@@ -198,23 +219,22 @@ fn op_pvq_search(x: &mut [f32], iy: &mut [i32], k: i32, y: &mut [f32; 176], sign
         rxy = rxy * rxy;
         let mut best_den = ryy;
         let mut best_num = rxy;
-        #[cfg(target_arch = "x86_64")]
-        let mut j = 1;
-        #[cfg(target_arch = "x86_64")]
         if use_simd {
-            // SAFETY: AVX2 detected; `scan_avx2` only reads x[..n], y[..n].
-            j = unsafe { scan_avx2(x, y, n, xy, yy, &mut best_id, &mut best_den, &mut best_num) };
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        let j = 1;
-        for j in j..n {
-            let mut rxy = xy + x[j];
-            let ryy = yy + y[j];
-            rxy = rxy * rxy;
-            if best_den * rxy > ryy * best_num {
-                best_den = ryy;
-                best_num = rxy;
-                best_id = j;
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: AVX2 detected; reads stay inside the padded arrays.
+            unsafe {
+                scan_avx2(xa, y, n, xy, yy, &mut best_id, &mut best_den, &mut best_num)
+            };
+        } else {
+            for j in 1..n {
+                let mut rxy = xy + x[j];
+                let ryy = yy + y[j];
+                rxy = rxy * rxy;
+                if best_den * rxy > ryy * best_num {
+                    best_den = ryy;
+                    best_num = rxy;
+                    best_id = j;
+                }
             }
         }
         xy += x[best_id];
@@ -223,9 +243,9 @@ fn op_pvq_search(x: &mut [f32], iy: &mut [i32], k: i32, y: &mut [f32; 176], sign
         iy[best_id] += 1;
     }
     for j in 0..n {
-        if signx[j] {
-            iy[j] = -iy[j];
-        }
+        // branch-free: signs are random, a branch mispredicts half the time
+        let s = signx[j] as i32;
+        iy[j] = (iy[j] ^ -s) + s;
     }
     yy
 }
@@ -283,7 +303,7 @@ fn alg_quant(
     let n = x.len();
     let iy = &mut pvq.iy;
     exp_rotation(x, n, 1, b, k as usize, spread, false);
-    let yy = op_pvq_search(x, &mut iy[..n], k, &mut pvq.y, &mut pvq.signx);
+    let yy = op_pvq_search(x, &mut iy[..n], k, &mut pvq.y, &mut pvq.signx, &mut pvq.xa);
     let cm = extract_collapse_mask(&iy[..n], b);
     encode_pulses(&iy[..n], n, k as usize, enc);
     if resynth {
@@ -299,8 +319,9 @@ fn alg_quant(
 /// Per-frame scratch that is fully rewritten before each use (no re-zeroing).
 struct PvqScratch {
     iy: [i32; 176],
-    y: [f32; 176],
+    y: [f32; PVQ_PAD],
     signx: [bool; 176],
+    xa: [f32; PVQ_PAD],
 }
 
 struct Ctx<'a> {
@@ -318,6 +339,9 @@ struct Ctx<'a> {
     theta_round: i32,
     /// Set when the stereo angle was coded with a rounding direction (qn != 1).
     theta_rounded: bool,
+    /// The stereo angle of the RDO's first trial: the second trial starts from
+    /// the same restored X/Y, so `stereo_itheta` would give the same value.
+    itheta_trial: Option<i32>,
     tmp: [f32; 176],
 }
 
@@ -377,7 +401,18 @@ fn compute_theta(
     if stereo && i as i32 >= ctx.intensity {
         qn = 1;
     }
-    let mut itheta = if stereo { stereo_itheta(x, y) } else { split_itheta(x, y) } >> 16;
+    let raw = if !stereo {
+        split_itheta(x, y)
+    } else if let (1, Some(v)) = (ctx.theta_round, ctx.itheta_trial) {
+        v
+    } else {
+        let v = stereo_itheta(x, y);
+        if ctx.theta_round == -1 {
+            ctx.itheta_trial = Some(v);
+        }
+        v
+    };
+    let mut itheta = raw >> 16;
     let tell = ctx.enc.tell_frac() as i32;
     let mut inv = false;
     if qn != 1 {
@@ -823,7 +858,7 @@ pub fn quant_all_bands(
     let mut update_lowband = true;
     let mut ctx = Ctx {
         enc,
-        pvq: PvqScratch { iy: [0; 176], y: [0.0; 176], signx: [false; 176] },
+        pvq: PvqScratch { iy: [0; 176], y: [0.0; PVQ_PAD], signx: [false; 176], xa: [0.0; PVQ_PAD] },
         band_e,
         intensity,
         i: 0,
@@ -835,6 +870,7 @@ pub fn quant_all_bands(
         resynth,
         theta_round: 0,
         theta_rounded: false,
+        itheta_trial: None,
         tmp: [0.0; 176],
     };
     let mut lb_scratch = [0.0f32; 176];
@@ -935,6 +971,7 @@ pub fn quant_all_bands(
                 y_save[..nu].copy_from_slice(yb);
                 ctx.theta_round = -1;
                 ctx.theta_rounded = false;
+                ctx.itheta_trial = None;
                 x_cm = quant_band_stereo(
                     &mut ctx,
                     xb,
@@ -1024,4 +1061,42 @@ pub fn quant_all_bands(
         ctx.avoid_split_noise = false;
     }
     *seed = ctx.seed;
+}
+
+#[cfg(test)]
+mod simd_tests {
+    use super::*;
+
+    fn lcg(seed: &mut u32) -> f32 {
+        *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (*seed >> 8) as f32 / (1 << 24) as f32 - 0.5
+    }
+
+    /// The padded AVX2 scan with vector replay picks the same pulses as the scalar search,
+    /// for every band size CELT uses, sparse to dense K, ties and near-ties included.
+    #[test]
+    fn pvq_search_avx2_matches_scalar() {
+        let mut seed = 11u32;
+        for n in 2usize..=176 {
+            for trial in 0..40 {
+                let k = [1i32, 2, 3, 5, 8, (n / 2) as i32, n as i32, 2 * n as i32 + 5, 40, 128][trial % 10].max(1);
+                let x0: Vec<f32> = (0..n)
+                    .map(|j| match trial % 4 {
+                        0 => lcg(&mut seed),
+                        1 => if j % 3 == 0 { 0.25 } else { -0.25 },   // exact ties
+                        2 => (lcg(&mut seed) * 4.0).round() * 0.125, // many equal magnitudes
+                        _ => if j == trial % n { 1.0 } else { 1e-6 * lcg(&mut seed) },
+                    })
+                    .collect();
+                let run = |simd: bool| {
+                    let mut x = x0.clone();
+                    let mut iy = vec![0i32; n];
+                    let (mut y, mut signx, mut xa) = ([0.0f32; PVQ_PAD], [false; 176], [0.0f32; PVQ_PAD]);
+                    let yy = op_pvq_search_impl(&mut x, &mut iy, k, &mut y, &mut signx, &mut xa, simd);
+                    (iy, yy.to_bits())
+                };
+                assert_eq!(run(true), run(false), "n {n} k {k} trial {trial}");
+            }
+        }
+    }
 }

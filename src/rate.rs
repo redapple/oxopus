@@ -72,11 +72,10 @@ pub fn bits2pulses(band: usize, lm: i32, mut bits: i32) -> i32 {
     bits -= 1;
     for _ in 0..LOG_MAX_PSEUDO {
         let mid = (lo + hi + 1) >> 1;
-        if cache[mid as usize] as i32 >= bits {
-            hi = mid;
-        } else {
-            lo = mid;
-        }
+        // select, not branch: the outcome is data-dependent and unpredictable
+        let ge = cache[mid as usize] as i32 >= bits;
+        hi = if ge { mid } else { hi };
+        lo = if ge { lo } else { mid };
     }
     let lo_bits = if lo == 0 {
         -1

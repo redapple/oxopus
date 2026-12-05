@@ -4,7 +4,8 @@ A contained Opus decoder and CELT encoder in Rust, both bit-exact with libopus
 (plain C, float build): the decoder's output samples and the encoder's packets
 are identical to libopus. Started as an exercise in building a decoder as fast
 as FFmpeg's native one for offline decoding; the encoder is faster than plain-C
-libopus at the same settings, but not yet than a stock (SIMD) libopus build (see
+and stock (SIMD) libopus on music at the same settings, still behind libopus
+with the redapple AVX2 series and behind stock libopus on speech (see
 [Against stock libopus](#against-stock-libopus-and-the-redapple-avx2-series-2026-12-05)).
 
 Decoder scope: all three Opus modes (CELT, SILK, hybrid), mono or stereo, all
@@ -146,17 +147,48 @@ there.
 | libopus +AVX2 fast-math | **1543** | **1342** | 828 | differ from all others |
 | libopus +AVX2 -march=v3 | 1650 | 1457 | 805 | = stock |
 | libopus +AVX2 | 1728 | 1495 | **802** | = stock |
+| oxopus (after the 2026-12-05 encoder round) | 2031 | 1894 | 1055 | **= plain C** |
 | libopus stock | 2377 | 1962 | 878 | differ from plain C |
-| oxopus | 2534 | 2223 | 1186 | **= plain C** |
-| oxopus v3 | 2544 | 2360 | 1071 | = plain C |
+| oxopus (before) | 2534 | 2223 | 1186 | **= plain C** |
+| oxopus v3 (before) | 2544 | 2360 | 1071 | = plain C |
 | libopus plain C | 2929 | 2685 | 1257 | reference |
 
-oxopus is 1.15-1.2x faster than plain-C libopus but 7-13% slower than stock
-libopus, and the AVX2 series is 1.47x faster than oxopus at c10. callgrind
-at 64 kb/s c10 (15 s): 907 M instructions for oxopus vs 571 M for the AVX2
-libopus; the difference is spread over band quantisation (250 vs 195 M),
-pitch (99 vs 67 M), transform (84 vs 37 M), tonality analysis (96 vs 65 M)
-and per-frame `calloc`/`memset` (~60 M, none in libopus).
+Before the encoder round below, oxopus was 1.15-1.2x faster than plain-C
+libopus, 7-13% slower than stock libopus, and the AVX2 series was 1.47x faster
+than oxopus at c10. callgrind at 64 kb/s c10 (15 s): 907 M instructions for
+oxopus vs 571 M for the AVX2 libopus, but `perf` showed that the instruction
+counts misled: per-frame `calloc`/`memset` and the transforms were ~1% and ~3%
+of the wall time, while the PVQ search, the tonality analysis and a software
+`rintf` were the real costs.
+
+**Encoder round, 2026-12-05** (all bit-exact; second interleaved run, best of
+2x2, oxopus "after" row above): 64 kb/s c10 2556 -> 2031 ms (-21%), 128 kb/s
+c5 2237 -> 1894 ms (-15%), speech 1154 -> 1055 ms (-9%). oxopus is now ahead
+of stock libopus on music (but not on speech), and the AVX2 libopus leads by
+1.15-1.25x on music and 1.28x on speech. What changed:
+
+- PVQ search (`op_pvq_search`): the AVX2 scan runs on padded scratch
+  (`x = 0, y = +inf` past the band, a lane that can never win), so every band
+  of 4+ coefficients uses whole 8-lane blocks, and a block with a hit is no
+  longer replayed scalar: the remaining lanes are re-tested in vector form
+  against each new best. Sign restore and `bits2pulses` are branch-free.
+- Tonality analysis: the per-bin phase/tonality loop eight bins at a time
+  (`tonality_bins_avx2`; both `fast_atan2f` branches evaluated and blended,
+  `cvtps2dq` for `float2int`, a block that overflows falls back to scalar).
+- `float2int`/SILK `float2int` through `cvtss2si` (`mathops::lrint`) instead
+  of `round_ties_even`, which is a software `rintf` call on baseline x86-64
+  (2% of the encode at c10).
+- Frame-level checks: NaN-aware AVX2 `maxabs` (scalar fallback on NaN), the
+  "ridiculous signal" sum of squares decided lane-wise unless within 1% of the
+  threshold, stereo `dc_reject` with both channels in lock-step.
+- `pitch_downsample` and `celt_fir5` 8 outputs per step (the FIR reads only
+  inputs), a libm `floor` call removed from `transient_analysis`, and the theta
+  RDO reuses the first trial's `stereo_itheta` (same restored X/Y).
+
+Not kept: an AVX2 `short_prediction` for the SILK NSQ (exact, but no faster
+with the per-call coefficient setup). The SILK gap is the delayed-decision NSQ
+(`SilkEncoder::encode` is 45% of a speech encode): libopus's
+`NSQ_del_dec_avx2` runs its 4 states in lanes; porting it is the next item.
 
 Packets are not portable across libopus builds either: stock libopus
 encodes different bytes from plain C (the SSE inner products sum in four
