@@ -607,6 +607,139 @@ over the speech corpus:
       1140× realtime on the reference track) must not drop. If a generic
       version costs speed, keep the two ports and write down why.
 
+## Phase 11: release (first public version, 0.1.0)
+
+Goal: someone who has never seen this repo can `cargo add oxopus` or
+`cargo install oxopus`, read a README that fits on two screens, know the
+license, and trust what the numbers mean. Audit of 2026-12-05 (main at `d33511c`)
+found these gaps; each item below closes one.
+
+Ground rules for this phase: **no behaviour change** to decoder samples or
+encoder bytes (CI sweeps and `cargo test` must stay green after every step);
+API narrowing is the only breaking change and happens once, before 0.1.0;
+experimental modes stay labelled experimental.
+
+**Decisions for Paul (block the matching steps):**
+- License and copyright holder (step R1). The code is a port of libopus,
+  libopusenc and the speex resampler (all BSD-3-Clause), so it must carry their
+  notices; the proposal is BSD-3-Clause for oxopus with the upstream notices in `NOTICE`.
+- Crate name `oxopus` on crates.io: the sandbox cannot reach crates.io, so check it
+  by hand (`cargo search oxopus`, or try the publish dry-run on your machine).
+- Whether the repo goes public as-is: `redapple/oxopus-assets` (corpus) stays private, so the
+  full sweeps are only reproducible with your corpus (see R6).
+- Support policy to write in the README: best-effort, bit-exactness bugs are always in scope.
+
+### R1. Legal and metadata (blocking everything else)
+
+- [ ] `LICENSE` file (none exists today although `Cargo.toml` says `BSD-3-Clause`), `NOTICE` with the
+      Xiph.Org / Skype / Broadcom / Mozilla copyright notices for the ported libopus code, the
+      libopusenc and speex-resampler parts (`resampler.rs`, `oggopus_enc.rs`), and the generated tables
+      (`modes.rs`, `tables.rs`, `silk_tables.rs`, `pvq_table.rs`, `analysis_tables.rs`). Add a short
+      header to each ported source file naming the libopus file it mirrors.
+- [ ] `Cargo.toml`: `repository`, `readme`, `keywords`, `categories` (`multimedia::audio`,
+      `multimedia::encoding`), `rust-version`, `documentation` (docs.rs default), better `description`
+      (it still says "decoder"; now: Opus decoder and encoder, bit-exact with libopus, no dependencies),
+      `exclude`/`include` so only `src/`, `tests/` (+ `tests/data`), docs and licenses ship. Today
+      `cargo package` is 244 files / 12.4 MiB because it picks up my untracked `target-v3/`; add it
+      and the stray `IS_SANDBOX=1` file to `.gitignore`/delete them, and keep `tests/data` (2.6 MB) only
+      if the packaged tests run from it (otherwise exclude and say so in the README).
+- [ ] MSRV: the code uses `as_chunks` (recent stable). Decide the floor (default: the stable that
+      ships it), set `rust-version`, add a CI job on exactly that toolchain, and drop the stale
+      `// keep MSRV low` allow in `tests/encoder.rs` if it no longer applies.
+- [ ] Fix the `cargo doc` warning (unresolved link to `i`) and add `RUSTDOCFLAGS=-D warnings cargo doc` to CI.
+
+### R2. Public API (one breaking pass, before 0.1.0)
+
+Today every module is `pub` (about 220 public items in 35 modules), including internals such as
+`bands`, `vq`, `range`, `silk`, `fft_avx2`, `stock_x86`, `fuzzing`. Anything public is a promise.
+
+- [ ] Stable surface, documented with examples (doctests run in CI): `decoder::OpusDecoder`
+      (+ `DecodeError`), `encoder::{OpusEncoder, EncoderConfig, Application, Bitrate, Bandwidth,
+      ForceMode, RateMode, EncodeError}`, `ogg::{parse, OpusHead, OggOpus, OggWriter, write_opus}`,
+      `packet::split`, `oggopus_enc` (the opusenc-compatible file writer behind `oxenc`).
+- [ ] Everything else `pub(crate)`; what the dev bins, fuzz target and integration tests need goes
+      behind a `#[doc(hidden)] pub mod internals` (or an `unstable-internals` cargo feature) so it is
+      not part of the semver promise. Move `fuzzing.rs` under that gate.
+- [ ] Errors: `impl std::error::Error + Display` for `DecodeError`/`EncodeError`; `ogg::parse` returns
+      a real error type instead of `String`. Review the `#[non_exhaustive]` candidates (error and
+      config enums).
+- [ ] Decoder ergonomics that every user otherwise rewrites: a helper that applies pre-skip, output gain
+      and end-of-stream trimming (granule position) over a parsed `OggOpus`, `OpusDecoder::reset`,
+      and an honest doc line for the fixed 48 kHz stereo f32 output (no 8/12/16/24 kHz or mono output, no PLC).
+- [ ] Experimental surface is named as such in rustdoc: `OpusEncoder::set_fast` (EXPERIMENTAL),
+      `set_stock_x86_kernels` (stable, x86-64 AVX2+FMA only), decoder `set_fast`.
+- [ ] Dev dependency check: still zero dependencies (`cargo tree`), keep it that way.
+
+### R3. Binaries people actually run
+
+`cargo install oxopus` installs every `[[bin]]` (13 today: `decode`, `bench`, `dump`, `rawdump`, `andump`,
+`encdbg`, `encpkts`, `appbench`, `encbench`, `silkunit`, `fuzzlite`, `encode`, `oxenc`).
+
+- [ ] User tools only: `oxenc` (exists; WAV in, opusenc-compatible file out) and a new `oxdec`
+      (Ogg Opus in, 16-bit or float WAV out, pre-skip/gain/trim applied; `--raw` stays a dev option).
+      Name them so they do not clash with common tools (`decode`, `bench`, `encode` are too generic).
+- [ ] All dev tools get `required-features = ["devtools"]` (feature off by default) so `cargo install` and
+      `cargo build` skip them; CI builds with `--all-features`. Update `CLAUDE.md` and the README commands.
+- [ ] `--help`/`--version` and exit codes on `oxenc`/`oxdec`; clear errors for unsupported input (multistream,
+      mapping family != 0, sample rates other than what `oxenc` resamples).
+- [ ] Optional: FLAC input in `oxenc` is out of scope (no dependencies); document `ffmpeg -i x.flac -f wav -` piping instead.
+
+### R4. Documentation
+
+The README is a 34 KB development log. Users need a front page; the log stays, in `docs/`.
+
+- [ ] New `README.md` (target: two screens): what it is, status table (what is supported / not: PLC, DTX, multistream,
+      decoder output format), install, 10-line decoder and encoder examples, the two CLI tools, the one-paragraph
+      meaning of "bit-exact" (vs plain-C libopus; stock-x86 and fast modes explained in two lines), platforms
+      (x86-64 AVX2 fast paths; aarch64/others run the scalar path, no NEON yet; CI covers Linux x86-64/arm64,
+      macOS, Windows; exactness needs the platform libm to match glibc for `exp/log/cos`), headline speed numbers
+      with one table and a link, license, contributing.
+- [ ] Move the current README body to `docs/BENCHMARKS.md` (speed tables, comparisons, per-machine notes, what was
+      tried) and `docs/DESIGN.md` (layout, checking against libopus, references and corpus). Keep numbers dated and
+      reproducible: each table names the command and the corpus. Re-run the headline tables once on the final
+      0.1.0 commit (music set of 4,291 s at 64/80/128/160/192 kb/s, exact and stock modes, decoder vs FFmpeg).
+- [ ] `docs/HANDOFF.md`, `docs/PLAN.md`, `docs/*_PLAN.md`, `CLAUDE.md` are internal: keep, but link them from one
+      "Development" section only; make sure nothing user-facing links into them.
+- [ ] `CONTRIBUTING.md` (the bit-exactness rule, which sweeps to run, how to get the references), `SECURITY.md`
+      (decoder input is untrusted: fuzz status, how to report), `CHANGELOG.md` (Keep a Changelog; 0.1.0 entry).
+- [ ] Small fix: `CLAUDE.md` invariants line is missing a comma between the decoder and encoder `set_fast`/stock items.
+
+### R5. CI and release machinery
+
+- [ ] CI additions: MSRV job, `cargo doc -D warnings`, `cargo package --locked` (and check the file list size),
+      `cargo publish --dry-run`, `cargo test --doc`, `--all-features` build, `cargo deny`/`cargo audit` not needed
+      (no dependencies).
+- [ ] `release.yml` on tags `v*`: build `oxenc` and `oxdec` for x86_64 Linux (glibc), aarch64 Linux, x86_64/aarch64
+      macOS, x86_64 Windows; attach archives + SHA256SUMS to the GitHub release. Do not enable `target-cpu=native`
+      (runtime detection already selects AVX2).
+- [ ] Full gates, run once on the release commit and quoted in the release notes: `enc_sweep.sh full --both` and
+      `--stock`, `opusenc_sweep.sh full`, `enc_sweep.sh api`, `robust --long`, `cargo test --profile fuzz`, the 30 min
+      `fuzz` workflow (this also closes Phase 4), decoder 1.65 GB comparison against `refdec` on the music set.
+- [ ] Stock x86 mode caveat resolved or written down: only verified on Intel (rcpps/rsqrtps are vendor-defined);
+      either run `enc_sweep.sh quick --stock` on a Zen machine or state "Intel-verified" in the README and rustdoc.
+- [ ] Publish: `cargo publish` (needs Paul's crates.io token), tag `v0.1.0`, GitHub release notes from the changelog.
+
+### R6. Making the checks reproducible for others
+
+- [ ] `tools/setup_references.sh` and `tools/fetch_corpus.sh` work from a clean clone using only public sources
+      (libopus, opus-tools, libopusenc from GitHub; LibriSpeech from openslr; EBU SQAM by hand). `oxopus-assets`
+      stays optional and is only a mirror. Test it in a clean container and write the exact commands in
+      CONTRIBUTING.
+- [ ] The sweeps that need the private corpus say so in their `--help`; the synthetic-only `quick` sweep is what
+      contributors run (it is what CI runs).
+- [ ] Delete stale remote branches (`encoder`, `renaming`, `plan/p6-audio-app`, `perf-experiments`, merged
+      `plan/*` and `exp/*`) and the `target-v3`/sandbox leftovers; Paul does the remote deletions.
+
+### R7. After 0.1.0 (not blocking)
+
+- [ ] Phase 10 (band-coder merge) and the decoder high-bitrate item from Phase 9 can follow; neither changes the API.
+- [ ] aarch64 NEON kernels (the scalar path is exact but slower there), `no_std` + `alloc`, WASM build, a C ABI
+      (`opus_decode_float`-shaped) if people want a drop-in; each is its own phase and decided on demand.
+- [ ] Semver policy: 0.x while the internals gate settles; 1.0 after one release cycle without API changes.
+
+Order: R1 (needs Paul's license answer) -> R2 -> R3 -> R4 -> R5 -> R6 in parallel with R4 -> final gates -> publish.
+About 3-4 days of work plus the long sweeps, which run in the background.
+
 ---
 
 ## Status
@@ -624,3 +757,4 @@ over the speech corpus:
 | 8 SILK/hybrid encoder | S1–S8a done (SILK-only, hybrid, automatic mode/bandwidth, mode switches, byte-identical on both sweeps); open: hybrid 40/60 ms |
 | 9 speed | in progress (encoder at libopus+AVX2 parity in stock mode; open: decoder high-bitrate band decoding, speech tail, PGO) |
 | 10 band-coder merge | not started |
+| 11 release | planned (audit 2026-12-05: no LICENSE file, package pulls untracked build dirs, all modules public, 13 bins installed by `cargo install`, README is a dev log) |
