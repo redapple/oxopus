@@ -247,6 +247,20 @@ libopus can differ between CPU vendors.
 | oxopus (plain-C exact) | 386 | 349 | 427 |
 | stock libopus 1.6.1 | 474 | 392 | 440 |
 
+**Full-set check at 128 kb/s c5 (2026-12-05).** On the whole 483 s SQAM set
+stock mode first trailed the AVX2 libopus by 5% (1590 vs 1513 ms). Matching
+libopus's hot loops by instruction pattern against oxopus's profile put the
+difference in `tone_detect`: ~116 ms vs ~81 ms. Three quarters of the frames
+retry `tone_lpc` with longer delays (a quarter go to 16 or 32), and oxopus's
+one-pass 11-chain retry was slower than libopus's average 3.1 short passes.
+`tone_sums_avx2` now computes every delay at once from eight running sums
+`x[i] * x[i + off]`, `off` in {0, 1, 2, 4, 8, 16, 32, 64}, one AVX2 lane each,
+read at each delay's end (`r02` of delay d and `r01` of delay 2d are the same
+sum stopped at different points): bit-identical, both modes. Side by side:
+c5 128 kb/s 1578 vs 1575 ms, c10 64 kb/s 1760 vs 1780 ms. Left: the forward
+MDCT/FFT (~90 vs ~65 ms) and libc copies (~59 vs ~23 ms); band coding and pitch
+are already faster than libopus's.
+
 Stock mode is level with the AVX2 libopus (within the noise of this shared
 machine). Getting there also needed fixes that help both modes: a per-frame
 copy of the input made only for the debug trace, the prefilter's four

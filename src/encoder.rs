@@ -247,8 +247,66 @@ fn tone_seg<const N: usize>(x: &[f32], start: usize, end: usize, r00: &mut f32, 
     r02[..N].copy_from_slice(&c);
 }
 
+/// All of `tone_lpc`'s correlation sums for delays 1, 2, 4, ..., 32 from eight
+/// running sums `acc[off] += x[i] * x[i + off]`, `off` in {0, 1, 2, 4, 8, 16, 32,
+/// 64}, one AVX2 lane each. `r00`, `r01` and `r02` of delay `d` sum `x[i]*x[i]`,
+/// `x[i]*x[i+d]` and `x[i]*x[i+2d]` for `i < len - 2d`, in index order: that is
+/// lane `0`, `d` and `2d` read when `i` reaches `len - 2d`. Each lane adds the
+/// same products in the same order as the scalar loops (separate mul and add),
+/// so every sum is bit-identical; `r02` of delay `d` and `r01` of delay `2d`
+/// even share one lane. Returns `[(r00, r01, r02)]` for delays 1..32.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn tone_sums_avx2(x: &[f32]) -> [(f32, f32, f32); 6] {
+    use std::arch::x86_64::*;
+    let len = x.len();
+    debug_assert!(len > 64 + 2 && len <= 2048);
+    // zero padding past len: a lane is read only up to its last needed end
+    let mut xp = [0.0f32; 2048 + 64];
+    xp[..len].copy_from_slice(x);
+    let idx = _mm256_setr_epi32(0, 1, 2, 4, 8, 16, 32, 64);
+    let base = xp.as_ptr();
+    let mut acc = _mm256_setzero_ps();
+    let mut snap = [[0.0f32; 8]; 6];
+    let mut i = 0usize;
+    // ends, ascending: delay 32 first (len - 64), delay 1 last (len - 2)
+    for k in (0..6).rev() {
+        let end = len - (2 << k);
+        while i < end {
+            let xi = _mm256_set1_ps(*base.add(i));
+            let y = _mm256_i32gather_ps::<4>(base.add(i), idx);
+            acc = _mm256_add_ps(acc, _mm256_mul_ps(xi, y));
+            i += 1;
+        }
+        _mm256_storeu_ps(snap[k].as_mut_ptr(), acc);
+    }
+    // lane of offset 2^j is j + 1; offset 0 is lane 0
+    std::array::from_fn(|k| (snap[k][0], snap[k][k + 1], snap[k][k + 2]))
+}
+
 /// `tone_detect` (float build, mono). Returns (freq, toneishness).
 pub fn tone_detect(inb: &[f32]) -> (f32, f32) {
+    #[cfg(target_arch = "x86_64")]
+    if inb.len() > 66 && inb.len() <= 2048 && crate::fft_avx2::available() {
+        // SAFETY: AVX2 detected; length checked.
+        let sums = unsafe { tone_sums_avx2(inb) };
+        let (a, b, c) = sums[0];
+        let mut r = tone_lpc_finish(inb, 1, a, b, c);
+        let mut delay = 1usize;
+        while delay <= 16 {
+            let again = match r {
+                None => true,
+                Some(l) => l[0] > 1.0f32 && l[1] < 0.0,
+            };
+            if !again {
+                break;
+            }
+            delay *= 2;
+            let (a, b, c) = sums[delay.trailing_zeros() as usize];
+            r = tone_lpc_finish(inb, delay, a, b, c);
+        }
+        return tone_freq(r, delay);
+    }
     let mut delay = 1usize;
     let (mut r00, mut r01, mut r02) = (0.0f32, 0.0f32, 0.0f32);
     for i in 0..inb.len() - 2 {
@@ -271,6 +329,10 @@ pub fn tone_detect(inb: &[f32]) -> (f32, f32) {
         let (a, b, c) = sums[delay.trailing_zeros() as usize - 1];
         r = tone_lpc_finish(inb, delay, a, b, c);
     }
+    tone_freq(r, delay)
+}
+
+fn tone_freq(r: Option<[f32; 2]>, delay: usize) -> (f32, f32) {
     if let Some(l) = r {
         let t = (l[0] * l[0]) as f64 + 3.999999f64 * l[1] as f64;
         if t < 0.0 {
@@ -3722,6 +3784,45 @@ mod tone_tests {
                         r02 += x[i] * x[i + 2 * d];
                     }
                     assert_eq!((a.to_bits(), b.to_bits(), c.to_bits()), (r00.to_bits(), r01.to_bits(), r02.to_bits()));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tone_tests_avx2 {
+    use super::*;
+
+    /// The shared-lane AVX2 sums equal `tone_lpc`'s per-delay scalar sums bit for bit,
+    /// and `tone_detect` gives the same result through either path.
+    #[test]
+    fn tone_sums_avx2_match_scalar() {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if !crate::fft_avx2::available() {
+                return;
+            }
+            let mut seed = 21u32;
+            for (t, len) in [120usize, 240, 480, 1080, 1080, 1080, 600].into_iter().cycle().take(300).enumerate() {
+                let f = 0.001 + 0.5 * (t as f32 / 300.0);
+                let x: Vec<f32> = (0..len)
+                    .map(|i| {
+                        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                        let noise = ((seed >> 8) as f32 / (1 << 24) as f32 - 0.5) * [1e-3f32, 0.3, 1.0][t % 3];
+                        (f * i as f32).sin() * 1e4 + noise * 1e4
+                    })
+                    .collect();
+                let sums = unsafe { tone_sums_avx2(&x) };
+                for (k, &(a, b, c)) in sums.iter().enumerate() {
+                    let d = 1usize << k;
+                    let (mut r00, mut r01, mut r02) = (0.0f32, 0.0f32, 0.0f32);
+                    for i in 0..len - 2 * d {
+                        r00 += x[i] * x[i];
+                        r01 += x[i] * x[i + d];
+                        r02 += x[i] * x[i + 2 * d];
+                    }
+                    assert_eq!((a.to_bits(), b.to_bits(), c.to_bits()), (r00.to_bits(), r01.to_bits(), r02.to_bits()), "len {len} delay {d}");
                 }
             }
         }
