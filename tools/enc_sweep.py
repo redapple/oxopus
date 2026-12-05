@@ -32,7 +32,9 @@ Use through tools/enc_sweep.sh (it builds first). Modes:
 
 Options: --part K/N (every Nth config from K), --scalar (OXOPUS_NO_SIMD=1), --both (SIMD then scalar), --sample N
 (deterministic random subset of the matrix), --secs S (input cap, 0 = whole),
---jobs N, --no-cache (recompute libopus packets), --seed K.
+--jobs N, --no-cache (recompute libopus packets), --seed K,
+--stock (the encoder's stock x86 mode, OXOPUS_STOCK=1, against enc_ref_stock: libopus
+with its x86 SIMD; needs an AVX2+FMA CPU).
 
 Reference packets are cached in corpus/refcache keyed by input, arguments and
 the enc_ref binary; they come from libopus only. On a mismatch the config, the
@@ -56,6 +58,7 @@ ENC_REF = os.path.join(BIN, "enc_ref")
 ENCPKTS = os.path.join(ROOT, "target", "release", "encpkts")
 FAILDIR = os.path.join(ROOT, "target", "sweep-fail")
 MODES = ("cbr", "vbr", "cvbr")
+STOCK = False
 
 
 def die(msg):
@@ -168,6 +171,8 @@ def run_one(c, scalar, use_cache):
     env = dict(os.environ)
     if scalar:
         env["OXOPUS_NO_SIMD"] = "1"
+    if STOCK:
+        env["OXOPUS_STOCK"] = "1"
     ref, _ = ref_packets(c, use_cache)
     if ref is None:
         return "skip", f"{c.name()}: libopus rejected the config"
@@ -504,6 +509,9 @@ def main():
         return False
 
     scalar, both, nocache = flag("--scalar"), flag("--both"), flag("--no-cache")
+    global ENC_REF, STOCK
+    if flag("--stock"):
+        STOCK, ENC_REF = True, os.path.join(BIN, "enc_ref_stock")
     sample, seed = opt("--sample", 0, int), opt("--seed", 1, int)
     secs, jobs = opt("--secs", None, int), opt("--jobs", os.cpu_count(), int)
     long_run = flag("--long")

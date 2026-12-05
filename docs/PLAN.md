@@ -534,6 +534,14 @@ over the speech corpus:
         autocorrelation per order: speech 1047 -> 857 ms (24 kb/s). Full `silk --both` sweep
         (55.7k configs) and sampled silk-st/hybrid/trans/audio/quick `--both`: 0 differences.
         2 states in lanes: no gain (kept scalar, as libopus).
+  - [x] **Encoder stock x86 mode (2026-12-05)**: `set_stock_x86_kernels(true)` / `oxenc --stock-x86` /
+        `OXOPUS_STOCK=1` runs the float kernels of a stock x86-64 libopus (AVX2+FMA dispatch) instruction
+        for instruction (`stock_x86.rs`) plus the `NSQ_del_dec_avx2` roundings that differ from its C;
+        packets equal stock libopus 1.6.1 (`enc_ref_stock`, `tools/enc_sweep.sh <kind> --stock`): ~39k
+        sampled configs (trans 8000, silk 4000, hybrid 2000, audio 2000, full 2000, all `--both`;
+        audio-music 400, api 1500, quick), 0 differences. Full SQAM c10 64 kb/s 1772 ms vs 1740 for libopus
+        + AVX2 series, 1983 plain mode, 2364 stock libopus. Shared wins (both modes): no trace copy of the
+        input, lock-step prefilter |x| sums, fixed transient buffers, in-place preemphasis.
   - [ ] Speech, remaining ~4% vs the exact libopus: warped autocorrelation (serial f64 recurrence;
         a 2-4 sample skewed wavefront in lanes would keep the op order), NLSF del-dec quant.
   - [ ] Remaining CELT items (each 1-4% of a c10 encode): `remove_doubling`'s `dots8` (8 dot

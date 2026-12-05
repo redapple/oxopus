@@ -48,5 +48,6 @@ pub mod resampler;
 pub mod silk;
 pub mod silk_enc;
 pub mod silk_tables;
+pub mod stock_x86;
 pub mod tables;
 pub mod vq;

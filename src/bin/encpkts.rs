@@ -88,6 +88,10 @@ fn main() {
     enc.set_application(app);
     enc.set_force_mode(force);
     enc.set_trace(std::env::var_os("OXOPUS_DBG").is_some());
+    if std::env::var_os("OXOPUS_STOCK").is_some() && !enc.set_stock_x86_kernels(true) {
+        eprintln!("OXOPUS_STOCK: this CPU lacks AVX2+FMA");
+        std::process::exit(2);
+    }
     if fc.is_some() {
         enc.set_force_channels(fc).unwrap_or_else(|e| {
             eprintln!("{e}");

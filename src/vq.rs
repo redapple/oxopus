@@ -311,11 +311,8 @@ pub fn alg_unquant(
 
 /// Scales `x` to norm `gain` (`renormalise_vector`).
 pub fn renormalise_vector(x: &mut [f32], gain: f32) {
-    let mut e = 0f32;
-    for v in x.iter() {
-        e += v * v;
-    }
-    let e = 1e-15f32 + e;
+    // celt_inner_prod_norm(X, X): serial (plain C) or SSE (encoder stock x86 mode)
+    let e = 1e-15f32 + crate::mathops::celt_inner_prod(x, x);
     let g = celt_rsqrt(e) * gain;
     for v in x.iter_mut() {
         *v *= g;

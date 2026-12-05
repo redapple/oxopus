@@ -222,6 +222,38 @@ libopus. Full SQAM / 120 s speech, ms:
   specialised per shaping order. Speech 1047 -> 857 ms (-18%), now 4% behind
   the exact libopus and 1.08x behind the AVX2 one.
 
+**Stock x86 mode: libopus + AVX2 speed (2026-12-05).** The music lead above
+comes from four stock kernels that change the float order. The encoder can
+run them too: `OpusEncoder::set_stock_x86_kernels(true)` (off by default;
+`OXOPUS_STOCK=1` for `appbench`/`encpkts`) ports instruction for instruction
+the float kernels a **stock x86-64 libopus** dispatches to on an AVX2+FMA CPU:
+`celt_inner_prod_sse`, `dual_inner_prod_sse`, `celt_pitch_xcorr_avx2` (FMA),
+`comb_filter_const_sse`, `op_pvq_search_sse2` (`rcpps`/`rsqrtps`) and
+`silk_inner_product_FLP_avx2` (FMA), plus the roundings where libopus's
+`NSQ_del_dec_avx2` differs from its own C version (64-bit
+`silk_sar_round_smulww` for the output samples, add-then-shift rounding; found
+when one mono NB SILK config at maximum bitrate diverged). Packets are then
+identical to that stock libopus on the same CPU (`tools/enc_sweep.sh <kind>
+--stock`, against `references/bin/enc_ref_stock`). They are not plain-C
+packets: `rsqrtps`/`rcpps` estimates are implementation-defined, so even stock
+libopus can differ between CPU vendors.
+
+100 s SQAM mix and 60 s speech, ms, best of 3x3 interleaved:
+
+| encoder | 64 kb/s c10 | 128 kb/s c5 | speech 24 kb/s c10 |
+|---|---:|---:|---:|
+| oxopus, stock x86 mode | 339 | **296** | |
+| libopus + redapple AVX2 series | **335** | 298 | **406** |
+| oxopus (plain-C exact) | 386 | 349 | 427 |
+| stock libopus 1.6.1 | 474 | 392 | 440 |
+
+Stock mode is level with the AVX2 libopus (within the noise of this shared
+machine). Getting there also needed fixes that help both modes: a per-frame
+copy of the input made only for the debug trace, the prefilter's four
+`before`/`after` |x| sums run side by side (each still sequential), fixed
+buffers instead of `Vec` pushes in `transient_analysis`, and an in-place
+preemphasis (`x[i] - coef * x[i-1]` has no recurrence).
+
 Packets are not portable across libopus builds either: stock libopus
 encodes different bytes from plain C (the SSE inner products sum in four
 lanes, `op_pvq_search_sse2` uses `rcpps`/`rsqrtps` approximations), and

@@ -30,6 +30,10 @@ fn main() {
         let cfg = EncoderConfig { channels: ch, bitrate: Bitrate::Bits(bitrate), complexity, rate_mode, lsb_depth: 24 };
         let mut enc = OpusEncoder::new(cfg).unwrap();
         enc.set_application(app);
+        if std::env::var_os("OXOPUS_STOCK").is_some() && !enc.set_stock_x86_kernels(true) {
+            eprintln!("OXOPUS_STOCK: this CPU lacks AVX2+FMA");
+            std::process::exit(2);
+        }
         let mut out = if r == 0 { a.get(8).map(|p| std::io::BufWriter::new(std::fs::File::create(p).unwrap())) } else { None };
         let mut buf = [0u8; 4000];
         bytes = 0;

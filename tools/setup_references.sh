@@ -48,6 +48,18 @@ if [ "$(cat "$REF/build-opus-c/.stamp" 2>/dev/null)" != "$OPUS_REV" ]; then
   echo "$OPUS_REV" > "$REF/build-opus-c/.stamp"
 fi
 LIBOPUS="$REF/build-opus-c/libopus.a"
+# the same revision with CMake defaults (SSE presumed, AVX2/FMA at run time): the
+# reference of the encoder's stock x86 mode (enc_ref_stock, enc_sweep.sh --stock)
+if [ -f "$REF/build-opus-stock/CMakeCache.txt" ] && ! grep -q "^CMAKE_HOME_DIRECTORY:INTERNAL=$REF/opus\$" "$REF/build-opus-stock/CMakeCache.txt"; then
+  rm -rf "$REF/build-opus-stock"
+fi
+if [ "$(cat "$REF/build-opus-stock/.stamp" 2>/dev/null)" != "$OPUS_REV" ]; then
+  cmake -S "$REF/opus" -B "$REF/build-opus-stock" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
+    -DOPUS_BUILD_PROGRAMS=OFF -DOPUS_BUILD_TESTING=OFF >/dev/null
+  cmake --build "$REF/build-opus-stock" --target opus -j"$(nproc)" >/dev/null
+  echo "$OPUS_REV" > "$REF/build-opus-stock/.stamp"
+fi
+LIBOPUS_STOCK="$REF/build-opus-stock/libopus.a"
 
 # xiph release tarballs: name url sha256, built static into $PFX
 tarball() {
@@ -93,6 +105,7 @@ LIBOPUS_TRACE="$REF/build-opus-trace/libopus.a"
 gcc "${CFLAGS[@]}" "$ROOT/tools/refdec.c"        "$LIBOPUS" -lm -o "$BIN/refdec"
 gcc "${CFLAGS[@]}" "$ROOT/tools/bench_libopus.c" "$LIBOPUS" -lm -o "$BIN/bench_libopus" 2>/dev/null
 gcc "${CFLAGS[@]}" "$ROOT/tools/enc_ref.c"       "$LIBOPUS" -lm -o "$BIN/enc_ref"
+gcc "${CFLAGS[@]}" "$ROOT/tools/enc_ref.c"       "$LIBOPUS_STOCK" -lm -o "$BIN/enc_ref_stock"
 gcc "${CFLAGS[@]}" "$ROOT/tools/enc_ref.c"       "$LIBOPUS_TRACE" -lm -o "$BIN/enc_ref_trace"
 gcc "${CFLAGS[@]}" "$ROOT/tools/enc_bench.c"     "$LIBOPUS" -lm -o "$BIN/enc_bench"
 gcc -O2 "$ROOT/tools/snr.c" -lm -o "$BIN/snr"

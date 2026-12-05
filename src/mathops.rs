@@ -84,6 +84,34 @@ pub fn isqrt32(mut val: u32) -> u32 {
     g
 }
 
+/// `celt_inner_prod` as the active libopus flavour computes it: the serial
+/// plain-C sum, or `celt_inner_prod_sse` in the encoder's stock x86 mode
+/// (`crate::stock_x86`). Also stands for `celt_inner_prod_norm(_shift)`, which
+/// the float build defines as `celt_inner_prod`.
+#[inline]
+pub fn celt_inner_prod(x: &[f32], y: &[f32]) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    if crate::stock_x86::active() {
+        return crate::stock_x86::inner_prod(x, y);
+    }
+    inner_prod(x, y)
+}
+
+/// `dual_inner_prod`: `(sum x*y01, sum x*y02)`, plain C or `dual_inner_prod_sse`.
+#[inline]
+pub fn dual_inner_prod(x: &[f32], y01: &[f32], y02: &[f32]) -> (f32, f32) {
+    #[cfg(target_arch = "x86_64")]
+    if crate::stock_x86::active() {
+        return crate::stock_x86::dual_inner_prod(x, y01, y02);
+    }
+    let (mut a, mut b) = (0.0f32, 0.0f32);
+    for i in 0..x.len() {
+        a += x[i] * y01[i];
+        b += x[i] * y02[i];
+    }
+    (a, b)
+}
+
 /// `!(celt_inner_prod(x, x) < limit) || NaN`, the "ridiculous signal" test of
 /// `opus_encode_native`, without the serial sum when the answer is clear.
 /// All terms are >= 0 (or NaN), so a lane-wise sum differs from the serial
@@ -91,6 +119,11 @@ pub fn isqrt32(mut val: u32) -> u32 {
 /// than 1% away from `limit` decides the comparison the same way. Inf and NaN
 /// propagate in both orders. Otherwise the serial sum decides.
 pub fn sumsq_not_below(x: &[f32], limit: f32) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if crate::stock_x86::active() {
+        let sum = crate::stock_x86::inner_prod(x, x);
+        return !(sum < limit) || sum.is_nan();
+    }
     #[cfg(target_arch = "x86_64")]
     if x.len() <= 1 << 14 && crate::fft_avx2::available() {
         // SAFETY: AVX2 detected.

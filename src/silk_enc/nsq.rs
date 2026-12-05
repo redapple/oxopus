@@ -91,7 +91,7 @@ pub(crate) fn nsq_wrapper(st: &mut EncState, c: &EncCtrl, x: &[f32]) {
     }
     let mut nsq = std::mem::replace(&mut st.nsq, NsqState::new());
     let mut pulses = [0i8; MAX_FRAME_LENGTH];
-    if (st.n_states_delayed_decision == 3 || st.n_states_delayed_decision == 4) && lanes_available() {
+    if (st.n_states_delayed_decision == 3 || st.n_states_delayed_decision == 4) && (lanes_available() || stock_active()) {
         nsq_del_dec_lanes(st, &mut nsq, &x16, &mut pulses, &p);
     } else if st.n_states_delayed_decision > 1 || st.warping_q16 > 0 {
         nsq_del_dec(st, &mut nsq, &x16, &mut pulses, &p);
@@ -312,7 +312,7 @@ fn scale_states(st: &EncState, nsq: &mut NsqState, x16: &[i16], x_sc_q10: &mut [
     let lag = p.pitch_l[subfr];
     let g = p.gains_q16[subfr];
     let mut inv_gain_q31 = inverse32_varq(g.max(1), 47);
-    let inv_gain_q26 = rshift_round(inv_gain_q31, 5);
+    let inv_gain_q26 = if matches!(dd, DdStates::Lanes(..)) && stock_active() { sar_round_32(inv_gain_q31, 5) } else { rshift_round(inv_gain_q31, 5) };
     for i in 0..st.subfr_length {
         x_sc_q10[i] = smulww(x16[i] as i32, inv_gain_q26);
     }
@@ -731,6 +731,59 @@ fn quantizer_del_dec(nsq: &mut NsqState, dd: &mut [DelDec], signal_type: i32, x_
 // With 3 states the fourth lane is computed but never selected: the winner,
 // worst and best searches and the final winner only look at lanes `< n`.
 
+fn stock_active() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::stock_x86::active()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// `silk_sar_round_32` of `NSQ_del_dec_avx2.c`: add half, then shift (wraps near
+/// `i32::MAX`, where `silk_RSHIFT_ROUND` does not).
+#[inline(always)]
+fn sar_round_32(a: i32, bits: u32) -> i32 {
+    a.wrapping_add(1 << (bits - 1)) >> bits
+}
+
+#[inline(always)]
+fn round_q10(q: i32, stock: bool) -> i32 {
+    if stock { sar_round_32(q, 10) } else { rshift_round(q, 10) }
+}
+
+/// The output sample `sat16(round(xq * gain >> (16 + bits)))`: plain C rounds the
+/// 32-bit `silk_SMULWW` (which wraps); `NSQ_del_dec_avx2` rounds the full 64-bit
+/// product (`silk_sar_round_smulww`) and truncates to 32 bits before saturating.
+#[inline(always)]
+fn xq_out(xq: i32, gain: i32, bits: u32, stock: bool) -> i16 {
+    if stock {
+        let t = (xq as i64 * gain as i64).wrapping_add(1i64 << (bits + 15)) >> (bits + 16);
+        sat16(t as i32) as i16
+    } else {
+        sat16(rshift_round(smulww(xq, gain), bits)) as i16
+    }
+}
+
+/// `rewhiten` with `silk_LPC_analysis_filter_avx2`'s final rounding (`silk_sar_round_32`).
+fn rewhiten_stock(st: &EncState, nsq: &NsqState, s_ltp: &mut [i16], a_q12: &[i16], lag: i32, k: usize) {
+    let start = st.ltp_mem_length - lag as usize - st.predict_lpc_order - LTP_ORDER / 2;
+    let len = st.ltp_mem_length - start;
+    let d = st.predict_lpc_order;
+    let (out, inp) = (&mut s_ltp[start..], &nsq.xq[start + k * st.subfr_length..]);
+    for ix in d..len {
+        let mut acc = smulbb(inp[ix - 1] as i32, a_q12[0] as i32);
+        for j in 1..d {
+            acc = acc.wrapping_add(smulbb(inp[ix - 1 - j] as i32, a_q12[j] as i32));
+        }
+        let o = ((inp[ix] as i32).wrapping_shl(12)).wrapping_sub(acc);
+        out[ix] = sat16(sar_round_32(o, 12)) as i16;
+    }
+    out[..d].fill(0);
+}
+
 /// Lane layout of `DelDec`: `x[row][state]`.
 struct DdLanes {
     s_lpc: [[i32; 4]; MAX_SUB_FRAME_LENGTH + NSQ_LPC_BUF_LENGTH],
@@ -811,6 +864,7 @@ fn lanes_available() -> bool {
 fn nsq_del_dec_lanes(st: &mut EncState, nsq: &mut NsqState, x16: &[i16], pulses: &mut [i8], p: &NsqParams) {
     let n_states = st.n_states_delayed_decision;
     debug_assert!(n_states == 3 || n_states == 4);
+    let stock = stock_active();
     let signal_type = st.indices.signal_type as i32;
     let mut lag = nsq.lag_prev;
     let mut dd = Box::new(DdLanes {
@@ -880,14 +934,18 @@ fn nsq_del_dec_lanes(st: &mut EncState, nsq: &mut NsqState, x16: &[i16], pulses:
                     let base = k * sub;
                     for i in 0..delay {
                         last = (last + DECISION_DELAY - 1) % DECISION_DELAY;
-                        pulses[base + i - delay] = rshift_round(dd.q_q10[last][winner], 10) as i8;
-                        nsq.xq[lm + base + i - delay] = sat16(rshift_round(smulww(dd.xq_q14[last][winner], p.gains_q16[1]), 14)) as i16;
+                        pulses[base + i - delay] = round_q10(dd.q_q10[last][winner], stock) as i8;
+                        nsq.xq[lm + base + i - delay] = xq_out(dd.xq_q14[last][winner], p.gains_q16[1], 14, stock);
                         let si = nsq.s_ltp_shp_buf_idx as usize;
                         nsq.s_ltp_shp_q14[si - delay + i] = dd.shape_q14[last][winner];
                     }
                     subfr = 0;
                 }
-                rewhiten(st, nsq, &mut s_ltp, a_q12, lag, k);
+                if stock {
+                    rewhiten_stock(st, nsq, &mut s_ltp, a_q12, lag, k);
+                } else {
+                    rewhiten(st, nsq, &mut s_ltp, a_q12, lag, k);
+                }
                 nsq.s_ltp_buf_idx = lm as i32;
                 nsq.rewhite_flag = 1;
             }
@@ -911,6 +969,7 @@ fn nsq_del_dec_lanes(st: &mut EncState, nsq: &mut NsqState, x16: &[i16], pulses:
             warping_q16: st.warping_q16,
             delay,
             n_states,
+            stock,
         };
         #[cfg(target_arch = "x86_64")]
         // SAFETY: only reached when AVX2 was detected (`lanes_available`).
@@ -928,8 +987,8 @@ fn nsq_del_dec_lanes(st: &mut EncState, nsq: &mut NsqState, x16: &[i16], pulses:
     let end = st.frame_length;
     for i in 0..delay {
         last = (last + DECISION_DELAY - 1) % DECISION_DELAY;
-        pulses[end + i - delay] = rshift_round(dd.q_q10[last][winner], 10) as i8;
-        nsq.xq[lm + end + i - delay] = sat16(rshift_round(smulww(dd.xq_q14[last][winner], gain_q10), 8)) as i16;
+        pulses[end + i - delay] = round_q10(dd.q_q10[last][winner], stock) as i8;
+        nsq.xq[lm + end + i - delay] = xq_out(dd.xq_q14[last][winner], gain_q10, 8, stock);
         let si = nsq.s_ltp_shp_buf_idx as usize;
         nsq.s_ltp_shp_q14[si - delay + i] = dd.shape_q14[last][winner];
     }
@@ -966,6 +1025,8 @@ struct QuantArgs {
     warping_q16: i32,
     delay: usize,
     n_states: usize,
+    /// Encoder stock x86 mode: the roundings of libopus `NSQ_del_dec_avx2`.
+    stock: bool,
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1035,7 +1096,7 @@ fn quantizer_lanes(nsq: &mut NsqState, dd: &mut DdLanes, x_q10: &[i32], pulses: 
             n_lf[l] = n_lf[l].wrapping_shl(2);
             let t1 = n_ar[l].saturating_add(n_lf[l]);
             let t2 = n_ltp_q14.wrapping_add(lpc_pred[l]);
-            let t = rshift_round(t2.saturating_sub(t1), 4);
+            let t = if q.stock { sar_round_32(t2.saturating_sub(t1), 4) } else { rshift_round(t2.saturating_sub(t1), 4) };
             let mut r = xq10.wrapping_sub(t);
             if seed[l] < 0 {
                 r = r.wrapping_neg();
@@ -1103,8 +1164,8 @@ fn quantizer_lanes(nsq: &mut NsqState, dd: &mut DdLanes, x_q10: &[i32], pulses: 
             ss_exc[0][d] = ss_exc[1][s];
         }
         if q.subfr > 0 || i >= delay {
-            pulses[q.p_off + i - delay] = rshift_round(dd.q_q10[last][winner], 10) as i8;
-            nsq.xq[q.xq_off + i - delay] = sat16(rshift_round(smulww(dd.xq_q14[last][winner], delayed_gain_q10[last]), 8)) as i16;
+            pulses[q.p_off + i - delay] = round_q10(dd.q_q10[last][winner], q.stock) as i8;
+            nsq.xq[q.xq_off + i - delay] = xq_out(dd.xq_q14[last][winner], delayed_gain_q10[last], 8, q.stock);
             let si = nsq.s_ltp_shp_buf_idx as usize;
             nsq.s_ltp_shp_q14[si - delay] = dd.shape_q14[last][winner];
             s_ltp_q15[nsq.s_ltp_buf_idx as usize - delay] = dd.pred_q15[last][winner];
@@ -1120,7 +1181,7 @@ fn quantizer_lanes(nsq: &mut NsqState, dd: &mut DdLanes, x_q10: &[i32], pulses: 
         let mut seed = dd.seed;
         for l in 0..4 {
             dd.pred_q15[sb][l] = ss_exc[0][l].wrapping_shl(1);
-            seed[l] = seed[l].wrapping_add(rshift_round(ss_q[0][l], 10));
+            seed[l] = seed[l].wrapping_add(round_q10(ss_q[0][l], q.stock));
         }
         dd.seed = seed;
         dd.shape_q14[sb] = ss_shp[0];
