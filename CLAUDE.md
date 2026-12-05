@@ -22,6 +22,7 @@ OXOPUS_NO_SIMD=1 cargo run ...      # force scalar path (must give identical out
 cargo test --release --test encoder  # encoder packets vs libopus fixtures (tests/data/enc_*.pkts)
 cargo run --release --bin encode -- in.f32 out.opus [bitrate] [cx] [cbr|vbr|cvbr] [ch]   # f32 -> Ogg Opus (CELT only)
 CH=2 CX=9 cargo run --release --bin encbench -- in.f32 [reps]   # encode-only throughput
+cargo run --release --bin appbench -- in.f32 ch bitrate cx audio|rld cbr|vbr|cvbr reps [out.pkts]   # same args/output as tools/app_bench.c (libopus), to time and cmp against any libopus build
 cargo run --release --bin oxenc -- [--bitrate K --vbr|--cvbr|--hard-cbr --comp N --serial N] in.wav out.opus   # same bytes as opusenc (but OpusTags)
 ```
 

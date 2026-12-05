@@ -508,6 +508,33 @@ over the speech corpus:
 - [ ] Once Phase 7 is done, profile `oxenc` against `opusenc` end to end
       (the resampler and Ogg writing included).
 
+- [x] **Speed against stock libopus and the redapple AVX2 series** (2026-12-05, README
+      "Against stock libopus"). Decoder: oxopus exact is level with the AVX2 libopus on CELT
+      (448 vs 464 ms on 483 s at 64 kb/s) and 1.45x faster on SILK/hybrid; fast mode and
+      libopus `-ffast-math` gain only 3-5% more, so on the decoder the exactness constraint
+      costs ~4% and the single-thread bag of tricks is close to empty. Encoder: oxopus is
+      7-13% slower than *stock* libopus and the AVX2 libopus is 1.47x faster than oxopus at
+      c10, so the encoder still has exact-compatible headroom. Open items, by expected gain:
+  - [ ] SILK encoder: port libopus's integer SSE4.1/AVX2 kernels (`NSQ_del_dec_avx2`,
+        `NSQ_sse4_1`, `VQ_WMat_EC_sse4_1`, `VAD_sse4_1`); integer, so exact. Speech c10
+        is 1186 ms vs 802 for the AVX2 libopus. `target-cpu=x86-64-v3` alone gives 10%
+        on speech (1071 ms) but costs ~6% on CELT c5, so multiversion the SILK functions
+        only (`#[target_feature]`), not the crate.
+  - [ ] Per-frame `vec![0.0; ..]` / `calloc` + `memset` in `encode_core`, `transform`,
+        `mdct_forward` (~60 M of 907 M instructions at c10; the Phase 5 item).
+  - [ ] The redapple AVX2 kernels not yet ported, all lane-exact: per-bin tonality loop,
+        `spreading_decision` counting, `maxabs`, preemphasis, `haar1`, `pitch_downsample`
+        (`celt_fir5`), `denormalise_bands`. Transform is 84 M vs 37 M instructions in
+        libopus: compare `mdct_forward`/`fft_impl` with `kf_bfly*_avx2` first.
+  - [ ] Decoder, speculative: split CELT band decoding into a range-decoding pass (theta,
+        CWRS indices: only bit budgets depend on earlier bands) and a vector pass, then
+        expand two bands' CWRS indices in lock-step to overlap the per-dimension
+        dependency chains. Exact by construction; folding and anti-collapse run in the
+        second pass.
+  - Not pursued: an encoder fast mode. libopus `-ffast-math -DOPUS_FLOAT_APPROX=ON` is
+    only 6-10% faster than the same AVX2 code built exact, and the packets would no
+    longer have any reference to be checked against.
+
 ## Phase 10: merge the band coders (last)
 
 - [ ] One generic `quant_partition`/`quant_band`/`quant_band_stereo` for
@@ -532,5 +559,5 @@ over the speech corpus:
 | 6 AUDIO application | done 2026-12-03 (PR #7; SILK/hybrid frames return `Unsupported`, see `docs/MODE_REPORT.md`) |
 | 7 opusenc parity | done 2026-12-03 (`opusenc_sweep.sh full`: 1800 files, 0 differences, 12 SILK/hybrid; oxenc 1.08x opusenc wall time) |
 | 8 SILK/hybrid encoder | S1–S8a done (SILK-only, hybrid, automatic mode/bandwidth, mode switches, byte-identical on both sweeps); open: hybrid 40/60 ms |
-| 9 speed | not started |
+| 9 speed | in progress (triage, oxenc vs opusenc, LPC AVX2, stock libopus comparison done) |
 | 10 band-coder merge | not started |
