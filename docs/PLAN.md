@@ -545,13 +545,33 @@ over the speech corpus:
   - [ ] Speech, remaining ~4% vs the exact libopus: warped autocorrelation (serial f64 recurrence;
         a 2-4 sample skewed wavefront in lanes would keep the op order), NLSF del-dec quant.
   - [ ] Remaining CELT items (each 1-4% of a c10 encode): `remove_doubling`'s `dots8` (8 dot
-        products, a transpose would vectorise it), `tone_detect` (latency-bound serial sums),
-        `downmix_and_resample` (serial IIR, as in libopus), `exp_rotation` strides 2-3.
-  - [ ] Decoder, speculative: split CELT band decoding into a range-decoding pass (theta,
-        CWRS indices: only bit budgets depend on earlier bands) and a vector pass, then
-        expand two bands' CWRS indices in lock-step to overlap the per-dimension
-        dependency chains. Exact by construction; folding and anti-collapse run in the
-        second pass.
+        products, a transpose would vectorise it), `downmix_and_resample` (serial IIR, as in libopus), `exp_rotation` strides 2-3.
+  - [x] **Encoder round 5 (2026-12-05)**: `tone_detect` takes every retry delay from eight shared
+        AVX2 lanes (PR #26, both modes, test `tone_tests_avx2`). Stock mode now level with the AVX2
+        libopus on a 12-track, 4291 s music set (c10: 64/80/128/160/192 kb/s = 15083/17182/21227/23862/25229 ms
+        vs 15097/17347/21455/24278/25414). No encoder item left above 3%.
+  - [ ] **Decoder, high bitrates (planned; the one place oxopus is not clearly ahead).** Same music
+        set, 128 kb/s packets, exact mode, ms: 64 kb/s oxopus 4227 vs FFmpeg 4475 (-6%); 128k 5912 vs
+        6112 (-3%); 160k 6900 vs 6988 (-1%); 192k 7572 vs 7546 (+0.3%, noise-level, trend real).
+        perf at 128k: `quant_partition` 47%, `decode_frame_ec` 15%, `compute_theta` 13%, range
+        decoder 5%, `quant_band` 4%, transforms ~8%. Goal: stay >= 3% ahead of FFmpeg at 192 kb/s,
+        bytes unchanged (`cargo test --release`, 1.65 GB cmp vs `refdec` on the music set).
+        Steps, each measured at 64 and 192 kb/s before keeping it (drop if < 1%):
+    1. perf annotate `quant_partition` at 192 kb/s: split time between `alg_unquant`/CWRS
+       (`vq.rs`), `exp_rotation`, `renormalise_vector`, folding and the range decoder. Write the
+       split here before changing code.
+    2. Cheap wins first: CWRS `pvq_u/v` row lookups hoisted per band (K and N are fixed within a
+       band), `ec_dec_bits`/`uint` fast path when the range has >= 16 bits of headroom,
+       `exp_rotation` strides 2-3 in AVX2.
+    3. If steps 1-2 leave a serial chain dominating: the speculative two-pass split. Pass 1 runs the
+       range decoder only (theta, pulse counts, CWRS indices: only bit budgets depend on earlier
+       bands, never on the shape values); pass 2 expands the indices of two bands in lock-step
+       (overlaps the per-dimension dependency chains), then does folding, spreading, renormalise
+       and anti-collapse. Exact by construction. It is a large `unsafe` rewrite of the core
+       band loop (aliasing as in libopus), so keep the single-pass path behind a flag until the
+       full test suite and the 1.65 GB comparison pass, and do it after Phase 10 only if the
+       generic band coder allows both passes to share code.
+    4. Fuzz (`decode_packet`) and run `cargo test --profile fuzz` before merging.
   - Not pursued: an encoder fast mode. libopus `-ffast-math -DOPUS_FLOAT_APPROX=ON` is
     only 6-10% faster than the same AVX2 code built exact, and the packets would no
     longer have any reference to be checked against.
@@ -580,5 +600,5 @@ over the speech corpus:
 | 6 AUDIO application | done 2026-12-03 (PR #7; SILK/hybrid frames return `Unsupported`, see `docs/MODE_REPORT.md`) |
 | 7 opusenc parity | done 2026-12-03 (`opusenc_sweep.sh full`: 1800 files, 0 differences, 12 SILK/hybrid; oxenc 1.08x opusenc wall time) |
 | 8 SILK/hybrid encoder | S1–S8a done (SILK-only, hybrid, automatic mode/bandwidth, mode switches, byte-identical on both sweeps); open: hybrid 40/60 ms |
-| 9 speed | in progress (triage, oxenc vs opusenc, LPC AVX2, stock libopus comparison done) |
+| 9 speed | in progress (encoder at libopus+AVX2 parity in stock mode; open: decoder high-bitrate band decoding, speech tail, PGO) |
 | 10 band-coder merge | not started |
