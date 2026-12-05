@@ -1764,10 +1764,11 @@ impl OpusEncoder {
         self.stock_x86
     }
 
-    /// Experimental fast mode (needs AVX2+FMA; returns whether it is on): the stock x86
-    /// kernels plus FMA on the stride-1 spreading rotation and blocked linear-recurrence
-    /// scans for the IIR chains (DC reject, transient analysis, analysis downsampler).
-    /// Packets are valid Opus but match no libopus build.
+    /// **EXPERIMENTAL** fast mode (x86-64 with AVX2+FMA; returns whether it is on): the
+    /// stock x86 kernels plus FMA on the stride-1 spreading rotation and blocked
+    /// linear-recurrence scans for the IIR chains (transient analysis, analysis
+    /// downsampler). Packets are valid Opus but match no libopus build and have no
+    /// reference to be checked against; the mode may change or be removed.
     pub fn set_fast(&mut self, on: bool) -> bool {
         self.fast = on && crate::stock_x86::supported();
         self.fast

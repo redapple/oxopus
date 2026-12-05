@@ -558,7 +558,7 @@ over the speech corpus:
         copies (theta-RDO save/restore, as libopus; ~0.2% removable), the forward MDCT (already
         AVX2; scalar fold loop 0.55%), `exp_rotation` stride 1 (3.5%, a mul+add latency chain
         per element, no exact reordering). `OXOPUS_STOCK=0` now means off in `appbench`/`encpkts`.
-  - [x] **Experiment: encoder fast mode (2026-12-05, `exp/encoder-fast`, draft)**. `set_fast(true)` /
+  - [x] **EXPERIMENTAL: encoder fast mode (2026-12-05, PR #29)**. Opt-in, off by default, not checked against any reference; not part of the bit-exactness contract. `set_fast(true)` /
         `OXOPUS_FAST=1`: stock kernels + FMA stride-1 rotation (blocked scan for bands >= 32) +
         blocked linear-recurrence scans (`fft_avx2::lin_rec2`) for the transient high-pass and
         masking recursions and the analysis down2 allpasses, reassociated sums/max. 483 s music,
@@ -591,9 +591,12 @@ over the speech corpus:
        full test suite and the 1.65 GB comparison pass, and do it after Phase 10 only if the
        generic band coder allows both passes to share code.
     4. Fuzz (`decode_packet`) and run `cargo test --profile fuzz` before merging.
-  - Not pursued: an encoder fast mode. libopus `-ffast-math -DOPUS_FLOAT_APPROX=ON` is
-    only 6-10% faster than the same AVX2 code built exact, and the packets would no
-    longer have any reference to be checked against.
+  - Encoder fast mode: built as an experiment (entry above) after first being set aside
+    (libopus `-ffast-math -DOPUS_FLOAT_APPROX=ON` is only 6-10% faster than the same AVX2
+    code built exact). It stays experimental: its packets have no reference to be checked
+    against, so it is covered only by bounds/decodability checks (robust sweep, fuzzing)
+    and the > 20 dB SNR-vs-exact test. Do not build further optimisations on it, and drop
+    it rather than let it constrain changes to the exact or stock paths.
 
 ## Phase 10: merge the band coders (last)
 
