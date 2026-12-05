@@ -118,6 +118,33 @@ fn celt_lpc4(lpc: &mut [f32; 4], ac: &[f32; 5]) {
 }
 
 fn celt_fir5(x: &mut [f32], num: &[f32; 5], n: usize) {
+    // An FIR: every output reads only inputs, so blocks of outputs are
+    // independent. The AVX2 path computes 8 outputs per step from a copy of the
+    // input, with the scalar sum order per lane.
+    #[cfg(target_arch = "x86_64")]
+    if (16..=1024).contains(&n) && crate::fft_avx2::available() {
+        let mut src = [0.0f32; 1029];
+        src[5..5 + n].copy_from_slice(&x[..n]);
+        // SAFETY: AVX2 detected; src has 5 leading zeros (the zero memories) and n + 5 <= 1029.
+        let done = unsafe { fir5_avx2(&src, x, num, n) };
+        let (mut mem0, mut mem1, mut mem2, mut mem3, mut mem4) = (src[done + 4], src[done + 3], src[done + 2], src[done + 1], src[done]);
+        for i in done..n {
+            let xi = src[i + 5];
+            let mut sum = xi;
+            sum += num[0] * mem0;
+            sum += num[1] * mem1;
+            sum += num[2] * mem2;
+            sum += num[3] * mem3;
+            sum += num[4] * mem4;
+            mem4 = mem3;
+            mem3 = mem2;
+            mem2 = mem1;
+            mem1 = mem0;
+            mem0 = xi;
+            x[i] = sum;
+        }
+        return;
+    }
     let (mut mem0, mut mem1, mut mem2, mut mem3, mut mem4) = (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
     for i in 0..n {
         let mut sum = x[i];
@@ -135,19 +162,91 @@ fn celt_fir5(x: &mut [f32], num: &[f32; 5], n: usize) {
     }
 }
 
+/// `src[i + 5]` is input sample `i`, `src[0..5]` are zeros. Returns the number of
+/// outputs written (a multiple of 8).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn fir5_avx2(src: &[f32; 1029], x: &mut [f32], num: &[f32; 5], n: usize) -> usize {
+    use std::arch::x86_64::*;
+    let k: [__m256; 5] = std::array::from_fn(|j| _mm256_set1_ps(num[j]));
+    let p = src.as_ptr();
+    let mut i = 0;
+    while i + 8 <= n {
+        let mut sum = _mm256_loadu_ps(p.add(i + 5));
+        for (j, kj) in k.iter().enumerate() {
+            // mem_j = x[i - 1 - j]
+            sum = _mm256_add_ps(sum, _mm256_mul_ps(*kj, _mm256_loadu_ps(p.add(i + 4 - j))));
+        }
+        _mm256_storeu_ps(x.as_mut_ptr().add(i), sum);
+        i += 8;
+    }
+    i
+}
+
+/// `x_lp[i] (+)= 0.25 * x[2i - 1] + 0.25 * x[2i + 1] + 0.5 * x[2i]` for `i` in
+/// `1..`, 8 outputs per step (per lane the scalar expression). Returns the first
+/// `i` left to the scalar loop.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn downsample2_avx2(x: &[f32], x_lp: &mut [f32], len: usize, accumulate: bool) -> usize {
+    use std::arch::x86_64::*;
+    let q = _mm256_set1_ps(0.25);
+    let h = _mm256_set1_ps(0.5);
+    let idx = _mm256_setr_epi32(0, 2, 4, 6, 1, 3, 5, 7);
+    let mut i = 1;
+    // reads x[2i - 1 ..= 2i + 16]
+    while i + 8 <= len && 2 * i + 17 <= x.len() {
+        let p = x.as_ptr().add(2 * i - 1);
+        // a = x[2i-1+0..8], b = x[2i-1+8..16]: odd offsets are x[2i-1+2m], even x[2i+2m]
+        let a = _mm256_permutevar8x32_ps(_mm256_loadu_ps(p), idx);
+        let b = _mm256_permutevar8x32_ps(_mm256_loadu_ps(p.add(8)), idx);
+        // lo halves hold elements 0,2,4,6 (x[2i-1+2m]); hi halves 1,3,5,7 (x[2i+2m])
+        let prev = _mm256_permute2f128_ps::<0x20>(a, b); // x[2(i+l) - 1]
+        let mid = _mm256_permute2f128_ps::<0x31>(a, b); // x[2(i+l)]
+        let c = _mm256_permutevar8x32_ps(_mm256_loadu_ps(p.add(2)), idx);
+        let d = _mm256_permutevar8x32_ps(_mm256_loadu_ps(p.add(10)), idx);
+        let nxt = _mm256_permute2f128_ps::<0x20>(c, d); // x[2(i+l) + 1]
+        let v = _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(q, prev), _mm256_mul_ps(q, nxt)), _mm256_mul_ps(h, mid));
+        let o = x_lp.as_mut_ptr().add(i);
+        if accumulate {
+            _mm256_storeu_ps(o, _mm256_add_ps(_mm256_loadu_ps(o), v));
+        } else {
+            _mm256_storeu_ps(o, v);
+        }
+        i += 8;
+    }
+    i
+}
+
 /// `pitch_downsample` with factor 2: `x` holds one slice per channel.
 pub fn pitch_downsample(x: &[&[f32]], x_lp: &mut [f32], len: usize) {
     let c = x.len();
     let factor = 2;
     let offset = factor / 2;
     let x0 = x[0];
-    for i in 1..len {
+    #[cfg(target_arch = "x86_64")]
+    let simd = crate::fft_avx2::available();
+    #[cfg(not(target_arch = "x86_64"))]
+    let simd = false;
+    let mut first = 1;
+    #[cfg(target_arch = "x86_64")]
+    if simd {
+        // SAFETY: AVX2 detected; reads stay at or below index 2 * i + 16 < x0.len().
+        first = unsafe { downsample2_avx2(x0, x_lp, len, false) };
+    }
+    for i in first..len {
         x_lp[i] = 0.25f32 * x0[factor * i - offset] + 0.25f32 * x0[factor * i + offset] + 0.5f32 * x0[factor * i];
     }
     x_lp[0] = 0.25f32 * x0[offset] + 0.5f32 * x0[0];
     if c == 2 {
         let x1 = x[1];
-        for i in 1..len {
+        let mut first = 1;
+        #[cfg(target_arch = "x86_64")]
+        if simd {
+            // SAFETY: as above.
+            first = unsafe { downsample2_avx2(x1, x_lp, len, true) };
+        }
+        for i in first..len {
             x_lp[i] += 0.25f32 * x1[factor * i - offset] + 0.25f32 * x1[factor * i + offset] + 0.5f32 * x1[factor * i];
         }
         x_lp[0] += 0.25f32 * x1[offset] + 0.5f32 * x1[0];
@@ -393,4 +492,87 @@ pub fn remove_doubling(
         *t0_ = minperiod0;
     }
     pg
+}
+
+#[cfg(test)]
+mod simd_tests {
+    use super::*;
+
+    fn lcg(seed: &mut u32) -> f32 {
+        *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (*seed >> 8) as f32 / (1 << 24) as f32 - 0.5
+    }
+
+    fn fir5_ref(x: &mut [f32], num: &[f32; 5], n: usize) {
+        let (mut mem0, mut mem1, mut mem2, mut mem3, mut mem4) = (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        for i in 0..n {
+            let mut sum = x[i];
+            sum += num[0] * mem0;
+            sum += num[1] * mem1;
+            sum += num[2] * mem2;
+            sum += num[3] * mem3;
+            sum += num[4] * mem4;
+            mem4 = mem3;
+            mem3 = mem2;
+            mem2 = mem1;
+            mem1 = mem0;
+            mem0 = x[i];
+            x[i] = sum;
+        }
+    }
+
+    #[test]
+    fn fir5_matches_scalar() {
+        let mut seed = 13u32;
+        for n in [1usize, 15, 16, 17, 23, 512, 991, 992, 1024] {
+            for _ in 0..50 {
+                let num: [f32; 5] = std::array::from_fn(|_| lcg(&mut seed) * 2.0);
+                let x0: Vec<f32> = (0..n).map(|_| lcg(&mut seed) * 6e4).collect();
+                let (mut a, mut b) = (x0.clone(), x0.clone());
+                celt_fir5(&mut a, &num, n);
+                fir5_ref(&mut b, &num, n);
+                assert_eq!(a.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), b.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "n {n}");
+            }
+        }
+    }
+
+    /// `pitch_downsample` (both channel counts) against the plain scalar loops.
+    #[test]
+    fn downsample_matches_scalar() {
+        let mut seed = 17u32;
+        for len in [8usize, 9, 100, 992] {
+            for c in [1usize, 2] {
+                let chans: Vec<Vec<f32>> = (0..c).map(|_| (0..2 * len).map(|_| lcg(&mut seed) * 3e4).collect()).collect();
+                let refs: Vec<&[f32]> = chans.iter().map(|v| &v[..]).collect();
+                let mut got = vec![0.0f32; len];
+                pitch_downsample(&refs, &mut got, len);
+                // reference: the scalar first stage, then the same LPC/FIR tail
+                let mut want = vec![0.0f32; len];
+                for (ci, x) in refs.iter().enumerate() {
+                    for i in 1..len {
+                        let v = 0.25f32 * x[2 * i - 1] + 0.25f32 * x[2 * i + 1] + 0.5f32 * x[2 * i];
+                        if ci == 0 { want[i] = v } else { want[i] += v }
+                    }
+                    let v0 = 0.25f32 * x[1] + 0.5f32 * x[0];
+                    if ci == 0 { want[0] = v0 } else { want[0] += v0 }
+                }
+                let mut ac = [0.0f32; 5];
+                celt_autocorr4(&want, &mut ac, len);
+                ac[0] *= 1.0001f32;
+                for i in 1..=4 {
+                    ac[i] -= ac[i] * (0.008f32 * i as f32) * (0.008f32 * i as f32);
+                }
+                let mut lpc = [0.0f32; 4];
+                celt_lpc4(&mut lpc, &ac);
+                let mut tmp = 1.0f32;
+                for l in lpc.iter_mut() {
+                    tmp *= 0.9f32;
+                    *l *= tmp;
+                }
+                let lpc2 = [lpc[0] + 0.8f32, lpc[1] + 0.8f32 * lpc[0], lpc[2] + 0.8f32 * lpc[1], lpc[3] + 0.8f32 * lpc[2], 0.8f32 * lpc[3]];
+                fir5_ref(&mut want, &lpc2, len);
+                assert_eq!(got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "len {len} c {c}");
+            }
+        }
+    }
 }

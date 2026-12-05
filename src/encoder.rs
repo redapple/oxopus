@@ -62,6 +62,19 @@ pub fn dc_reject(input: &[f32], out: &mut [f32], hp_mem: &mut [f32; 2], ch: usiz
     let coef: f32 = 6.3f32 * 3.0f32 / 48000.0f32;
     let coef2: f32 = 1.0f32 - coef;
     const VERY_SMALL: f32 = 1e-30;
+    if ch == 2 {
+        // both channels in lock-step: two independent recurrences, same per-channel order
+        let (mut m0, mut m1) = (hp_mem[0], hp_mem[1]);
+        for (o, x) in out.as_chunks_mut::<2>().0.iter_mut().zip(input.as_chunks::<2>().0) {
+            let [x0, x1] = *x;
+            o[0] = x0 - m0;
+            o[1] = x1 - m1;
+            m0 = coef * x0 + VERY_SMALL + coef2 * m0;
+            m1 = coef * x1 + VERY_SMALL + coef2 * m1;
+        }
+        *hp_mem = [m0, m1];
+        return;
+    }
     for c in 0..ch {
         let mut m0 = hp_mem[c];
         let mut k = c;
@@ -325,8 +338,15 @@ fn transient_unmask<const C: usize>(chs: [&[f32]; C], forward_decay: f32) -> [i3
         let mut unmask: i32 = 0;
         let mut i = 12;
         while i < len2 - 5 {
-            let v = ((64.0f32 * norm * (tmp[c][i] + 1e-15f32)) as f64).floor();
-            let id = v.min(127.0).max(0.0) as i32;
+            // floor(), then MIN(127, MAX(0, .)) with f64 min/max (NaN -> 127), without libm
+            let t = 64.0f32 * norm * (tmp[c][i] + 1e-15f32);
+            let id = if t.is_nan() || t >= 127.0 {
+                127
+            } else if t < 0.0 {
+                0
+            } else {
+                t as i32
+            };
             unmask += INV_TABLE[id as usize] as i32;
             i += 4;
         }
@@ -402,14 +422,7 @@ impl Frontend {
         let ch = self.ch;
         let n = pcm.len() / ch;
         // MAX/MIN as libopus writes them (`a > b ? a : b`): a NaN input propagates.
-        let maxabs = |s: &[f32]| {
-            let (mut mx, mut mn) = (0.0f32, 0.0f32);
-            for &v in s {
-                mx = if mx > v { mx } else { v };
-                mn = if mn < v { mn } else { v };
-            }
-            if mx > -mn { mx } else { -mn }
-        };
+        let maxabs = crate::mathops::maxabs_seq;
         // libopus measures `C` (stream channels) * N samples of the interleaved input
         let c = stream_ch;
         let sample_max = maxabs(&pcm[..c * (n - OVERLAP)]);
@@ -1636,13 +1649,7 @@ impl OpusEncoder {
         };
         // `voice_ratio` is kept through digitally silent frames.
         let is_silence = {
-            let mut mx = 0.0f32;
-            let mut mn = 0.0f32;
-            for &v in pcm {
-                mx = if mx > v { mx } else { v };
-                mn = if mn < v { mn } else { v };
-            }
-            let m = if mx > -mn { mx } else { -mn };
+            let m = crate::mathops::maxabs_seq(pcm);
             m <= 1.0f32 / (1u32 << self.lsb_depth) as f32
         };
         if !is_silence {
@@ -2043,8 +2050,7 @@ impl OpusEncoder {
         let mut buf = vec![0.0f32; pcm.len()];
         dc_reject(pcm, &mut buf, &mut self.hp_mem, cc);
         {
-            let sum = crate::mathops::inner_prod(&buf, &buf);
-            if !(sum < 1e9f32) || sum.is_nan() {
+            if crate::mathops::sumsq_not_below(&buf, 1e9f32) {
                 buf.fill(0.0);
                 self.hp_mem = [0.0; 2];
             }
@@ -2536,8 +2542,7 @@ impl OpusEncoder {
             dc_reject(pcm, &mut buf, &mut self.hp_mem, cc);
             // opus_encode_native (float API): filters out NaNs and ridiculous signals
             // by clearing the frame and the high-pass memory.
-            let sum = crate::mathops::inner_prod(&buf, &buf);
-            if !(sum < 1e9f32) || sum.is_nan() {
+            if crate::mathops::sumsq_not_below(&buf, 1e9f32) {
                 buf.fill(0.0);
                 self.hp_mem = [0.0; 2];
             }

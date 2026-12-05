@@ -515,17 +515,30 @@ over the speech corpus:
       costs ~4% and the single-thread bag of tricks is close to empty. Encoder: oxopus is
       7-13% slower than *stock* libopus and the AVX2 libopus is 1.47x faster than oxopus at
       c10, so the encoder still has exact-compatible headroom. Open items, by expected gain:
-  - [ ] SILK encoder: port libopus's integer SSE4.1/AVX2 kernels (`NSQ_del_dec_avx2`,
-        `NSQ_sse4_1`, `VQ_WMat_EC_sse4_1`, `VAD_sse4_1`); integer, so exact. Speech c10
-        is 1186 ms vs 802 for the AVX2 libopus. `target-cpu=x86-64-v3` alone gives 10%
-        on speech (1071 ms) but costs ~6% on CELT c5, so multiversion the SILK functions
-        only (`#[target_feature]`), not the crate.
-  - [ ] Per-frame `vec![0.0; ..]` / `calloc` + `memset` in `encode_core`, `transform`,
-        `mdct_forward` (~60 M of 907 M instructions at c10; the Phase 5 item).
-  - [ ] The redapple AVX2 kernels not yet ported, all lane-exact: per-bin tonality loop,
-        `spreading_decision` counting, `maxabs`, preemphasis, `haar1`, `pitch_downsample`
-        (`celt_fir5`), `denormalise_bands`. Transform is 84 M vs 37 M instructions in
-        libopus: compare `mdct_forward`/`fft_impl` with `kf_bfly*_avx2` first.
+  - [x] **Encoder round 1 (2026-12-05, `plan/p9-encoder-speed`)**, all bit-exact: padded AVX2 PVQ
+        scan with vector replay, AVX2 tonality per-bin loop, `cvtss2si` instead of software `rintf`,
+        AVX2 maxabs / sum-of-squares checks, lock-step stereo `dc_reject`, AVX2 `pitch_downsample` and
+        `celt_fir5`, itheta reuse in the theta RDO, branch-free sign restore and `bits2pulses`. Full
+        SQAM (483 s): c10 64 kb/s 2556 -> 2031 ms, c5 128 kb/s 2237 -> 1894, speech 1154 -> 1055.
+        Ahead of stock libopus on music; the AVX2 libopus still leads 1.15-1.28x. Randomised
+        SIMD-vs-scalar unit tests (`simd_tests` in mathops, enc_bands, pitch, analysis); sampled
+        sweeps: audio/silk/full `--both`, audio-music, hybrid, trans, ~13.4k configs, 0 differences.
+        Note: profile with `perf` (works in cloud sessions: `apt install linux-tools-generic`,
+        `/usr/lib/linux-tools/*/perf record`); callgrind instruction counts pointed at allocations
+        and transforms, which are ~1% and ~3% of the wall time.
+  - [x] **Encoder round 4: the AVX2 libopus lead (2026-12-05)**. An exact-kernels-only libopus
+        (AVX2 series + stock order-changing kernels routed to C) gives plain-C packets and is the
+        exact ceiling. Music: oxopus beats it by 10-15%; the AVX2 lead (1.2x) is entirely the
+        non-exact kernels (PVQ search 35%, pitch xcorr 28%, inner_prod 18%, dual_inner_prod 13%).
+        Speech: ported `NSQ_del_dec_avx2` as `DdLanes` (3-4 states in lanes, exact), warped
+        autocorrelation per order: speech 1047 -> 857 ms (24 kb/s). Full `silk --both` sweep
+        (55.7k configs) and sampled silk-st/hybrid/trans/audio/quick `--both`: 0 differences.
+        2 states in lanes: no gain (kept scalar, as libopus).
+  - [ ] Speech, remaining ~4% vs the exact libopus: warped autocorrelation (serial f64 recurrence;
+        a 2-4 sample skewed wavefront in lanes would keep the op order), NLSF del-dec quant.
+  - [ ] Remaining CELT items (each 1-4% of a c10 encode): `remove_doubling`'s `dots8` (8 dot
+        products, a transpose would vectorise it), `tone_detect` (latency-bound serial sums),
+        `downmix_and_resample` (serial IIR, as in libopus), `exp_rotation` strides 2-3.
   - [ ] Decoder, speculative: split CELT band decoding into a range-decoding pass (theta,
         CWRS indices: only bit budgets depend on earlier bands) and a vector pass, then
         expand two bands' CWRS indices in lock-step to overlap the per-dimension

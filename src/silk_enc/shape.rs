@@ -117,6 +117,43 @@ fn limit_coefs(coefs: &mut [f32], limit: f32, order: usize) {
 
 /// `silk_warped_autocorrelation_FLP`.
 fn warped_autocorrelation(corr: &mut [f32], input: &[f32], warping: f32, length: usize, order: usize) {
+    // the shaping orders of the complexity table, as constants so that the
+    // section loop unrolls; same operations either way
+    match order {
+        12 => warped_autocorrelation_n::<12>(corr, input, warping, length),
+        14 => warped_autocorrelation_n::<14>(corr, input, warping, length),
+        16 => warped_autocorrelation_n::<16>(corr, input, warping, length),
+        20 => warped_autocorrelation_n::<20>(corr, input, warping, length),
+        24 => warped_autocorrelation_n::<24>(corr, input, warping, length),
+        _ => warped_autocorrelation_dyn(corr, input, warping, length, order),
+    }
+}
+
+fn warped_autocorrelation_n<const O: usize>(corr: &mut [f32], input: &[f32], warping: f32, length: usize) {
+    let w = warping as f64;
+    let mut state = [0f64; MAX_SHAPE_LPC_ORDER + 1];
+    let mut c = [0f64; MAX_SHAPE_LPC_ORDER + 1];
+    for &x in &input[..length] {
+        let mut t1 = x as f64;
+        let mut i = 0;
+        while i < O {
+            let t2 = state[i] + w * state[i + 1] - w * t1;
+            state[i] = t1;
+            c[i] += state[0] * t1;
+            t1 = state[i + 1] + w * state[i + 2] - w * t2;
+            state[i + 1] = t2;
+            c[i + 1] += state[0] * t2;
+            i += 2;
+        }
+        state[O] = t1;
+        c[O] += state[0] * t1;
+    }
+    for i in 0..=O {
+        corr[i] = c[i] as f32;
+    }
+}
+
+fn warped_autocorrelation_dyn(corr: &mut [f32], input: &[f32], warping: f32, length: usize, order: usize) {
     let w = warping as f64;
     let mut state = [0f64; MAX_SHAPE_LPC_ORDER + 1];
     let mut c = [0f64; MAX_SHAPE_LPC_ORDER + 1];
@@ -261,5 +298,29 @@ pub(crate) fn noise_shape_analysis(st: &mut EncState, ctrl: &mut EncCtrl, pitch_
         ctrl.harm_shape_gain[k] = st.harm_shape_gain_smth;
         st.tilt_smth += SUBFR_SMTH_COEF * (tilt - st.tilt_smth);
         ctrl.tilt[k] = st.tilt_smth;
+    }
+}
+
+#[cfg(test)]
+mod wa_tests {
+    use super::*;
+
+    #[test]
+    fn warped_autocorrelation_const_matches_dyn() {
+        let mut seed = 5u32;
+        let x: Vec<f32> = (0..400)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                ((seed >> 8) as f32 / (1 << 24) as f32 - 0.5) * 3e4
+            })
+            .collect();
+        for order in [12usize, 14, 16, 20, 24] {
+            for w in [0.0f32, 0.12, 0.31] {
+                let (mut a, mut b) = ([0f32; 25], [0f32; 25]);
+                warped_autocorrelation(&mut a, &x, w, 400, order);
+                warped_autocorrelation_dyn(&mut b, &x, w, 400, order);
+                assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits), "order {order} w {w}");
+            }
+        }
     }
 }

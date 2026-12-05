@@ -84,6 +84,147 @@ pub fn isqrt32(mut val: u32) -> u32 {
     g
 }
 
+/// `!(celt_inner_prod(x, x) < limit) || NaN`, the "ridiculous signal" test of
+/// `opus_encode_native`, without the serial sum when the answer is clear.
+/// All terms are >= 0 (or NaN), so a lane-wise sum differs from the serial
+/// one by a relative error of at most ~`len * 2^-24`; a lane-wise result more
+/// than 1% away from `limit` decides the comparison the same way. Inf and NaN
+/// propagate in both orders. Otherwise the serial sum decides.
+pub fn sumsq_not_below(x: &[f32], limit: f32) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if x.len() <= 1 << 14 && crate::fft_avx2::available() {
+        // SAFETY: AVX2 detected.
+        let s = unsafe { sumsq_avx2(x) };
+        if s.is_nan() || s == f32::INFINITY {
+            return true;
+        }
+        if s < 0.99f32 * limit {
+            return false;
+        }
+        if s > 1.01f32 * limit {
+            return true;
+        }
+    }
+    let sum = inner_prod(x, x);
+    !(sum < limit) || sum.is_nan()
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn sumsq_avx2(x: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    let mut a = _mm256_setzero_ps();
+    let mut b = _mm256_setzero_ps();
+    let n16 = x.len() & !15;
+    let mut i = 0;
+    while i < n16 {
+        let u = _mm256_loadu_ps(x.as_ptr().add(i));
+        let v = _mm256_loadu_ps(x.as_ptr().add(i + 8));
+        a = _mm256_add_ps(a, _mm256_mul_ps(u, u));
+        b = _mm256_add_ps(b, _mm256_mul_ps(v, v));
+        i += 16;
+    }
+    let mut t = [0.0f32; 8];
+    _mm256_storeu_ps(t.as_mut_ptr(), _mm256_add_ps(a, b));
+    let mut s = t.iter().sum::<f32>();
+    for &v in &x[n16..] {
+        s += v * v;
+    }
+    s
+}
+
+/// `lrintf` as x86 compiles it (`cvtss2si`, round half to even): out-of-range
+/// values and NaN give `i32::MIN`. Avoids the software `rintf` that
+/// `f32::round_ties_even` becomes on the baseline x86-64 target.
+#[inline(always)]
+pub fn lrint(x: f32) -> i32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::{_mm_cvtss_si32, _mm_set_ss};
+        // SAFETY: SSE is part of the x86-64 baseline.
+        unsafe { _mm_cvtss_si32(_mm_set_ss(x)) }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let r = x.round_ties_even();
+        if (-2147483648.0..2147483648.0).contains(&r) { r as i32 } else { i32::MIN }
+    }
+}
+
+/// `x.round_ties_even() as i32` (saturating, NaN -> 0), through [`lrint`].
+#[inline(always)]
+pub fn round_even_sat(x: f32) -> i32 {
+    let r = lrint(x);
+    if r != i32::MIN {
+        r
+    } else {
+        x.round_ties_even() as i32
+    }
+}
+
+/// `max(|min|, max)` over `s` exactly as libopus's `celt_maxabs16` loop writes
+/// it (`mx = mx > v ? mx : v`, starting from 0), including its NaN behaviour.
+/// Without NaN the result is order-independent, so the AVX2 path reduces
+/// lanes freely and falls back to the scalar loop when it sees a NaN.
+pub fn maxabs_seq(s: &[f32]) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    if s.len() >= 16 && crate::fft_avx2::available() {
+        // SAFETY: AVX2 detected.
+        if let Some(m) = unsafe { maxabs_avx2(s) } {
+            return m;
+        }
+    }
+    maxabs_scalar(s)
+}
+
+fn maxabs_scalar(s: &[f32]) -> f32 {
+    let (mut mx, mut mn) = (0.0f32, 0.0f32);
+    for &v in s {
+        mx = if mx > v { mx } else { v };
+        mn = if mn < v { mn } else { v };
+    }
+    if mx > -mn { mx } else { -mn }
+}
+
+/// `None` when a NaN is present (the scalar loop then decides).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn maxabs_avx2(s: &[f32]) -> Option<f32> {
+    use std::arch::x86_64::*;
+    let mut vmx = _mm256_setzero_ps();
+    let mut vmn = _mm256_setzero_ps();
+    let mut nan = _mm256_setzero_ps();
+    let n8 = s.len() & !7;
+    let mut i = 0;
+    while i < n8 {
+        let v = _mm256_loadu_ps(s.as_ptr().add(i));
+        nan = _mm256_or_ps(nan, _mm256_cmp_ps::<_CMP_UNORD_Q>(v, v));
+        vmx = _mm256_max_ps(vmx, v);
+        vmn = _mm256_min_ps(vmn, v);
+        i += 8;
+    }
+    if _mm256_movemask_ps(nan) != 0 {
+        return None;
+    }
+    let mut a = [0.0f32; 8];
+    let mut b = [0.0f32; 8];
+    _mm256_storeu_ps(a.as_mut_ptr(), vmx);
+    _mm256_storeu_ps(b.as_mut_ptr(), vmn);
+    let (mut mx, mut mn) = (0.0f32, 0.0f32);
+    for k in 0..8 {
+        mx = if mx > a[k] { mx } else { a[k] };
+        mn = if mn < b[k] { mn } else { b[k] };
+    }
+    for &v in &s[n8..] {
+        if v.is_nan() {
+            return None;
+        }
+        mx = if mx > v { mx } else { v };
+        mn = if mn < v { mn } else { v };
+    }
+    Some(if mx > -mn { mx } else { -mn })
+}
+
 /// `floorf(x) as i32` (saturating, NaN -> 0) without the libm call: the
 /// baseline x86-64 target has no `roundss`, so `f32::floor` is a function call.
 #[inline(always)]
@@ -93,5 +234,70 @@ pub fn floor_i32(x: f32) -> i32 {
         t.saturating_sub(1)
     } else {
         t
+    }
+}
+
+#[cfg(test)]
+mod simd_tests {
+    use super::*;
+
+    fn lcg(seed: &mut u32) -> f32 {
+        *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (*seed >> 8) as f32 / (1 << 24) as f32 - 0.5
+    }
+
+    #[test]
+    fn lrint_matches_round_ties_even() {
+        let specials = [0.5f32, 1.5, 2.5, -0.5, -1.5, -2.5, 0.49999997, 1e10, -1e10, 2147483520.0, -2147483648.0, 2147483648.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.0, 8388609.0];
+        let mut seed = 1u32;
+        let vals = specials.iter().copied().chain((0..100_000).map(|i| lcg(&mut seed) * [4.0f32, 1e3, 1e7, 1e9][i % 4]));
+        for x in vals {
+            let r = x.round_ties_even();
+            let want = if (-2147483648.0..2147483648.0).contains(&r) { r as i32 } else { i32::MIN };
+            assert_eq!(lrint(x), want, "lrint({x})");
+            assert_eq!(round_even_sat(x), x.round_ties_even() as i32, "round_even_sat({x})");
+        }
+    }
+
+    /// Same value as the scalar loop (up to the sign of a zero result), NaN where it gives NaN.
+    #[test]
+    fn maxabs_seq_matches_scalar() {
+        let mut seed = 3u32;
+        for len in [0usize, 1, 7, 15, 16, 17, 33, 960, 1919, 1920] {
+            for trial in 0..200 {
+                let mut v: Vec<f32> = (0..len).map(|_| lcg(&mut seed) * 70000.0).collect();
+                if len > 0 {
+                    match trial % 6 {
+                        0 => v[trial % len] = f32::NAN,
+                        1 => v[len - 1] = f32::NAN,
+                        2 => v[(trial * 7) % len] = f32::INFINITY,
+                        3 => v.iter_mut().for_each(|x| *x = if *x < 0.0 { -0.0 } else { 0.0 }),
+                        _ => {}
+                    }
+                }
+                let (a, b) = (maxabs_seq(&v), maxabs_scalar(&v));
+                assert!(a == b || (a.is_nan() && b.is_nan()), "len {len} trial {trial}: {a} vs {b}");
+            }
+        }
+    }
+
+    #[test]
+    fn sumsq_not_below_matches_serial() {
+        let mut seed = 5u32;
+        for len in [1usize, 15, 16, 240, 1920] {
+            for trial in 0..400 {
+                // amplitudes that put the sum of squares around 1e9
+                let amp = (1e9f32 / len as f32).sqrt() * [0.5f32, 0.995, 1.0, 1.005, 1.2, 3.46][trial % 6];
+                let mut v: Vec<f32> = (0..len).map(|_| lcg(&mut seed) * amp * 3.46).collect();
+                if trial % 50 == 7 {
+                    v[trial % len] = f32::NAN;
+                }
+                if trial % 50 == 8 {
+                    v[trial % len] = 3e38;
+                }
+                let sum = inner_prod(&v, &v);
+                assert_eq!(sumsq_not_below(&v, 1e9), !(sum < 1e9f32) || sum.is_nan(), "len {len} trial {trial}");
+            }
+        }
     }
 }

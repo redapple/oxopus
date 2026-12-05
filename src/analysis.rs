@@ -180,10 +180,177 @@ fn fast_atan2f(y: f32, x: f32) -> f32 {
     }
 }
 
+/// The per-bin phase/tonality loop of `tonality_analysis` for bins `first..240`.
+#[allow(clippy::too_many_arguments)]
+fn tonality_bins(
+    out: &[Cpx; 480],
+    angle_st: &mut [f32; 240],
+    d_angle_st: &mut [f32; 240],
+    d2_angle_st: &mut [f32; 240],
+    tonality: &mut [f32; 240],
+    noisiness: &mut [f32; 240],
+    tonality2: &mut [f32; 240],
+    pi4: f32,
+    half_over_pi: f32,
+    first: usize,
+) {
+    const N: usize = 480;
+    for i in first..240 {
+        let x1r = out[i].r + out[N - i].r;
+        let x1i = out[i].i - out[N - i].i;
+        let x2r = out[i].i + out[N - i].i;
+        let x2i = out[N - i].r - out[i].r;
+        let angle = half_over_pi * fast_atan2f(x1i, x1r);
+        let d_angle = angle - angle_st[i];
+        let d2_angle = d_angle - d_angle_st[i];
+        let angle2 = half_over_pi * fast_atan2f(x2i, x2r);
+        let d_angle2 = angle2 - angle;
+        let d2_angle2 = d_angle2 - d_angle;
+        let mut mod1 = d2_angle - float2int(d2_angle) as f32;
+        noisiness[i] = mod1.abs();
+        mod1 *= mod1;
+        mod1 *= mod1;
+        let mut mod2 = d2_angle2 - float2int(d2_angle2) as f32;
+        noisiness[i] += mod2.abs();
+        mod2 *= mod2;
+        mod2 *= mod2;
+        let avg_mod = 0.25f32 * (d2_angle_st[i] + mod1 + 2.0f32 * mod2);
+        tonality[i] = 1.0f32 / (1.0f32 + 40.0f32 * 16.0f32 * pi4 * avg_mod) - 0.015f32;
+        tonality2[i] = 1.0f32 / (1.0f32 + 40.0f32 * 16.0f32 * pi4 * mod2) - 0.015f32;
+        angle_st[i] = angle2;
+        d_angle_st[i] = d_angle2;
+        d2_angle_st[i] = mod2;
+    }
+}
+
+/// The per-bin phase/tonality loop of `tonality_analysis` (bins `1..`) eight
+/// bins at a time. Each lane performs the scalar code's operations in its
+/// order: `fast_atan2f` evaluates both branches with the same expressions and
+/// selects, divisions are IEEE `divps`, and `float2int` is `cvtps2dq` (round to
+/// nearest even, the scalar `lrint`); a block where that conversion overflows
+/// (NaN or huge input) is left to the scalar loop, which uses the saturating
+/// conversion. Returns the first bin left to the scalar loop.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn tonality_bins_avx2(
+    out: &[Cpx; 480],
+    angle_st: &mut [f32; 240],
+    d_angle_st: &mut [f32; 240],
+    d2_angle_st: &mut [f32; 240],
+    tonality: &mut [f32; 240],
+    noisiness: &mut [f32; 240],
+    tonality2: &mut [f32; 240],
+    pi4: f32,
+    half_over_pi: f32,
+) -> usize {
+    use std::arch::x86_64::*;
+    const N: usize = 480;
+    #[inline(always)]
+    unsafe fn deint(p: *const f32) -> (__m256, __m256) {
+        // 8 complex values at p -> (re[0..8], im[0..8])
+        let a = _mm256_loadu_ps(p);
+        let b = _mm256_loadu_ps(p.add(8));
+        let re = _mm256_shuffle_ps::<0x88>(a, b);
+        let im = _mm256_shuffle_ps::<0xDD>(a, b);
+        (
+            _mm256_castpd_ps(_mm256_permute4x64_pd::<0xD8>(_mm256_castps_pd(re))),
+            _mm256_castpd_ps(_mm256_permute4x64_pd::<0xD8>(_mm256_castps_pd(im))),
+        )
+    }
+    #[inline(always)]
+    unsafe fn atan2(y: __m256, x: __m256) -> __m256 {
+        const CA: f32 = 0.43157974;
+        const CB: f32 = 0.67848403;
+        const CC: f32 = 0.08595542;
+        let ce = _mm256_set1_ps((3.1415926535897931f64 as f32) / 2.0);
+        let zero = _mm256_setzero_ps();
+        let x2 = _mm256_mul_ps(x, x);
+        let y2 = _mm256_mul_ps(y, y);
+        let tiny = _mm256_cmp_ps::<_CMP_LT_OQ>(_mm256_add_ps(x2, y2), _mm256_set1_ps(1e-18));
+        let sel_a = _mm256_cmp_ps::<_CMP_LT_OQ>(x2, y2);
+        let neg_y = _mm256_cmp_ps::<_CMP_LT_OQ>(y, zero);
+        let ce_y = _mm256_blendv_ps(ce, _mm256_sub_ps(zero, ce), neg_y);
+        let xy = _mm256_mul_ps(x, y);
+        // x2 < y2: -x * y * (y2 + CA * x2) / den + (y < 0 ? -ce : ce)
+        let den_a = _mm256_mul_ps(
+            _mm256_add_ps(y2, _mm256_mul_ps(_mm256_set1_ps(CB), x2)),
+            _mm256_add_ps(y2, _mm256_mul_ps(_mm256_set1_ps(CC), x2)),
+        );
+        let nx = _mm256_xor_ps(x, _mm256_set1_ps(-0.0));
+        let num_a = _mm256_mul_ps(_mm256_mul_ps(nx, y), _mm256_add_ps(y2, _mm256_mul_ps(_mm256_set1_ps(CA), x2)));
+        let ra = _mm256_add_ps(_mm256_div_ps(num_a, den_a), ce_y);
+        // else: x * y * (x2 + CA * y2) / den + (y < 0 ? -ce : ce) - (x * y < 0 ? -ce : ce)
+        let den_b = _mm256_mul_ps(
+            _mm256_add_ps(x2, _mm256_mul_ps(_mm256_set1_ps(CB), y2)),
+            _mm256_add_ps(x2, _mm256_mul_ps(_mm256_set1_ps(CC), y2)),
+        );
+        let num_b = _mm256_mul_ps(xy, _mm256_add_ps(x2, _mm256_mul_ps(_mm256_set1_ps(CA), y2)));
+        let ce_xy = _mm256_blendv_ps(ce, _mm256_sub_ps(zero, ce), _mm256_cmp_ps::<_CMP_LT_OQ>(xy, zero));
+        let rb = _mm256_sub_ps(_mm256_add_ps(_mm256_div_ps(num_b, den_b), ce_y), ce_xy);
+        let r = _mm256_blendv_ps(rb, ra, sel_a);
+        _mm256_blendv_ps(r, zero, tiny)
+    }
+    let rev = _mm256_setr_epi32(7, 6, 5, 4, 3, 2, 1, 0);
+    let abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fff_ffff));
+    let hop = _mm256_set1_ps(half_over_pi);
+    let k = _mm256_set1_ps(40.0f32 * 16.0f32 * pi4);
+    let one = _mm256_set1_ps(1.0);
+    let c015 = _mm256_set1_ps(0.015);
+    let quarter = _mm256_set1_ps(0.25);
+    let two = _mm256_set1_ps(2.0);
+    let ovf = _mm256_set1_epi32(i32::MIN);
+    let base = out.as_ptr() as *const f32;
+    let mut i = 1usize;
+    while i + 8 <= 240 {
+        let (ar, ai) = deint(base.add(2 * i));
+        // out[N - i - 7 ..= N - i], reversed so that lane l holds out[N - (i + l)]
+        let (br, bi) = deint(base.add(2 * (N - i - 7)));
+        let br = _mm256_permutevar8x32_ps(br, rev);
+        let bi = _mm256_permutevar8x32_ps(bi, rev);
+        let x1r = _mm256_add_ps(ar, br);
+        let x1i = _mm256_sub_ps(ai, bi);
+        let x2r = _mm256_add_ps(ai, bi);
+        let x2i = _mm256_sub_ps(br, ar);
+        let angle = _mm256_mul_ps(hop, atan2(x1i, x1r));
+        let d_angle = _mm256_sub_ps(angle, _mm256_loadu_ps(angle_st.as_ptr().add(i)));
+        let d2_angle = _mm256_sub_ps(d_angle, _mm256_loadu_ps(d_angle_st.as_ptr().add(i)));
+        let angle2 = _mm256_mul_ps(hop, atan2(x2i, x2r));
+        let d_angle2 = _mm256_sub_ps(angle2, angle);
+        let d2_angle2 = _mm256_sub_ps(d_angle2, d_angle);
+        let i1 = _mm256_cvtps_epi32(d2_angle);
+        let i2 = _mm256_cvtps_epi32(d2_angle2);
+        let bad = _mm256_or_si256(_mm256_cmpeq_epi32(i1, ovf), _mm256_cmpeq_epi32(i2, ovf));
+        if _mm256_movemask_epi8(bad) != 0 {
+            return i;
+        }
+        let mut mod1 = _mm256_sub_ps(d2_angle, _mm256_cvtepi32_ps(i1));
+        let nz1 = _mm256_and_ps(mod1, abs_mask);
+        mod1 = _mm256_mul_ps(mod1, mod1);
+        mod1 = _mm256_mul_ps(mod1, mod1);
+        let mut mod2 = _mm256_sub_ps(d2_angle2, _mm256_cvtepi32_ps(i2));
+        let nz = _mm256_add_ps(nz1, _mm256_and_ps(mod2, abs_mask));
+        mod2 = _mm256_mul_ps(mod2, mod2);
+        mod2 = _mm256_mul_ps(mod2, mod2);
+        let d2_old = _mm256_loadu_ps(d2_angle_st.as_ptr().add(i));
+        let avg_mod = _mm256_mul_ps(quarter, _mm256_add_ps(_mm256_add_ps(d2_old, mod1), _mm256_mul_ps(two, mod2)));
+        let t1 = _mm256_sub_ps(_mm256_div_ps(one, _mm256_add_ps(one, _mm256_mul_ps(k, avg_mod))), c015);
+        let t2 = _mm256_sub_ps(_mm256_div_ps(one, _mm256_add_ps(one, _mm256_mul_ps(k, mod2))), c015);
+        _mm256_storeu_ps(noisiness.as_mut_ptr().add(i), nz);
+        _mm256_storeu_ps(tonality.as_mut_ptr().add(i), t1);
+        _mm256_storeu_ps(tonality2.as_mut_ptr().add(i), t2);
+        _mm256_storeu_ps(angle_st.as_mut_ptr().add(i), angle2);
+        _mm256_storeu_ps(d_angle_st.as_mut_ptr().add(i), d_angle2);
+        _mm256_storeu_ps(d2_angle_st.as_mut_ptr().add(i), mod2);
+        i += 8;
+    }
+    i
+}
+
 /// `float2int` = `lrintf` (round half to even).
 #[inline(always)]
 fn float2int(x: f32) -> i32 {
-    x.round_ties_even() as i32
+    crate::mathops::round_even_sat(x)
 }
 
 /// `downmix_float` (c2 = -2: sum of all channels) with the +/-6 dBFS cap.
@@ -383,32 +550,15 @@ impl TonalityAnalysis {
         let mut tonality = [0.0f32; 240];
         let mut noisiness = [0.0f32; 240];
         let mut tonality2 = [0.0f32; 240];
-        for i in 1..N2 {
-            let x1r = out[i].r + out[N - i].r;
-            let x1i = out[i].i - out[N - i].i;
-            let x2r = out[i].i + out[N - i].i;
-            let x2i = out[N - i].r - out[i].r;
-            let angle = half_over_pi * fast_atan2f(x1i, x1r);
-            let d_angle = angle - self.angle[i];
-            let d2_angle = d_angle - self.d_angle[i];
-            let angle2 = half_over_pi * fast_atan2f(x2i, x2r);
-            let d_angle2 = angle2 - angle;
-            let d2_angle2 = d_angle2 - d_angle;
-            let mut mod1 = d2_angle - float2int(d2_angle) as f32;
-            noisiness[i] = mod1.abs();
-            mod1 *= mod1;
-            mod1 *= mod1;
-            let mut mod2 = d2_angle2 - float2int(d2_angle2) as f32;
-            noisiness[i] += mod2.abs();
-            mod2 *= mod2;
-            mod2 *= mod2;
-            let avg_mod = 0.25f32 * (self.d2_angle[i] + mod1 + 2.0f32 * mod2);
-            tonality[i] = 1.0f32 / (1.0f32 + 40.0f32 * 16.0f32 * pi4 * avg_mod) - 0.015f32;
-            tonality2[i] = 1.0f32 / (1.0f32 + 40.0f32 * 16.0f32 * pi4 * mod2) - 0.015f32;
-            self.angle[i] = angle2;
-            self.d_angle[i] = d_angle2;
-            self.d2_angle[i] = mod2;
+        let mut first = 1;
+        #[cfg(target_arch = "x86_64")]
+        if crate::fft_avx2::available() {
+            // SAFETY: AVX2 detected.
+            first = unsafe {
+                tonality_bins_avx2(&out, &mut self.angle, &mut self.d_angle, &mut self.d2_angle, &mut tonality, &mut noisiness, &mut tonality2, pi4, half_over_pi)
+            };
         }
+        tonality_bins(&out, &mut self.angle, &mut self.d_angle, &mut self.d2_angle, &mut tonality, &mut noisiness, &mut tonality2, pi4, half_over_pi, first);
         for i in 2..N2 - 1 {
             let tt = min32(tonality2[i], max32(tonality2[i - 1], tonality2[i + 1]));
             tonality[i] = 0.9f32 * max32(tonality[i], tt - 0.1f32);
@@ -805,5 +955,54 @@ impl TonalityAnalysis {
         out.music_prob_min = prob_min;
         out.music_prob_max = prob_max;
         out
+    }
+}
+
+#[cfg(test)]
+mod simd_tests {
+    use super::*;
+
+    fn lcg(seed: &mut u32) -> f32 {
+        *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (*seed >> 8) as f32 / (1 << 24) as f32 - 0.5
+    }
+
+    /// The AVX2 per-bin loop (plus the scalar tail) equals the scalar loop bit for bit,
+    /// over several frames of state, including zero, tiny and huge bins.
+    #[test]
+    fn tonality_bins_avx2_matches_scalar() {
+        #[cfg(target_arch = "x86_64")]
+        if !crate::fft_avx2::available() {
+            return;
+        }
+        let pi4 = (M_PI * M_PI * M_PI * M_PI) as f32;
+        let hop = (0.5f64 / M_PI) as f32;
+        let mut seed = 7u32;
+        let mut st_a = ([0.0f32; 240], [0.0f32; 240], [0.0f32; 240]);
+        let mut st_b = st_a;
+        for frame in 0..200 {
+            let mut out = [Cpx::default(); 480];
+            let scale = [1e-12f32, 1.0, 3e4, 1e18][frame % 4];
+            for (k, c) in out.iter_mut().enumerate() {
+                c.r = lcg(&mut seed) * scale;
+                c.i = lcg(&mut seed) * scale;
+                if k % 37 == frame % 37 {
+                    *c = Cpx::default();
+                }
+            }
+            let (mut t_a, mut n_a, mut t2_a) = ([0.0f32; 240], [0.0f32; 240], [0.0f32; 240]);
+            let (mut t_b, mut n_b, mut t2_b) = ([0.0f32; 240], [0.0f32; 240], [0.0f32; 240]);
+            tonality_bins(&out, &mut st_a.0, &mut st_a.1, &mut st_a.2, &mut t_a, &mut n_a, &mut t2_a, pi4, hop, 1);
+            #[cfg(target_arch = "x86_64")]
+            let first = unsafe { tonality_bins_avx2(&out, &mut st_b.0, &mut st_b.1, &mut st_b.2, &mut t_b, &mut n_b, &mut t2_b, pi4, hop) };
+            #[cfg(not(target_arch = "x86_64"))]
+            let first = 1;
+            tonality_bins(&out, &mut st_b.0, &mut st_b.1, &mut st_b.2, &mut t_b, &mut n_b, &mut t2_b, pi4, hop, first);
+            let bits = |v: &[f32; 240]| v.map(f32::to_bits);
+            assert_eq!(bits(&t_a), bits(&t_b), "tonality, frame {frame}");
+            assert_eq!(bits(&n_a), bits(&n_b), "noisiness, frame {frame}");
+            assert_eq!(bits(&t2_a), bits(&t2_b), "tonality2, frame {frame}");
+            assert_eq!((bits(&st_a.0), bits(&st_a.1), bits(&st_a.2)), (bits(&st_b.0), bits(&st_b.1), bits(&st_b.2)));
+        }
     }
 }
