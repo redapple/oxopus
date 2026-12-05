@@ -91,7 +91,9 @@ pub(crate) fn nsq_wrapper(st: &mut EncState, c: &EncCtrl, x: &[f32]) {
     }
     let mut nsq = std::mem::replace(&mut st.nsq, NsqState::new());
     let mut pulses = [0i8; MAX_FRAME_LENGTH];
-    if st.n_states_delayed_decision > 1 || st.warping_q16 > 0 {
+    if (st.n_states_delayed_decision == 3 || st.n_states_delayed_decision == 4) && lanes_available() {
+        nsq_del_dec_lanes(st, &mut nsq, &x16, &mut pulses, &p);
+    } else if st.n_states_delayed_decision > 1 || st.warping_q16 > 0 {
         nsq_del_dec(st, &mut nsq, &x16, &mut pulses, &p);
     } else {
         nsq_plain(st, &mut nsq, &x16, &mut pulses, &p);
@@ -216,7 +218,7 @@ fn nsq_plain(st: &EncState, nsq: &mut NsqState, x16: &[i16], pulses: &mut [i8], 
                 nsq.s_ltp_buf_idx = st.ltp_mem_length as i32;
             }
         }
-        scale_states(st, nsq, &x16[k * sub..], &mut x_sc_q10, &s_ltp, &mut s_ltp_q15, k, p, signal_type, None);
+        scale_states(st, nsq, &x16[k * sub..], &mut x_sc_q10, &s_ltp, &mut s_ltp_q15, k, p, signal_type, DdStates::None);
         quantizer(nsq, signal_type, &x_sc_q10, &mut pulses[k * sub..], st.ltp_mem_length + k * sub, &mut s_ltp_q15, a_q12, b_q14, ar, lag, hp, p.tilt_q14[k], p.lf_shp_q14[k], p.gains_q16[k], p.lambda_q10, offset_q10, sub, st.shaping_lpc_order, st.predict_lpc_order);
     }
     nsq.lag_prev = p.pitch_l[st.nb_subfr - 1];
@@ -298,7 +300,15 @@ fn quantizer(nsq: &mut NsqState, signal_type: i32, x_sc_q10: &[i32], pulses: &mu
 /// `silk_nsq_scale_states` / `silk_nsq_del_dec_scale_states` (the latter
 /// when `dd` is given: per-state buffers and the decision delay).
 #[allow(clippy::too_many_arguments)]
-fn scale_states(st: &EncState, nsq: &mut NsqState, x16: &[i16], x_sc_q10: &mut [i32], s_ltp: &[i16], s_ltp_q15: &mut [i32], subfr: usize, p: &NsqParams, signal_type: i32, dd: Option<(&mut [DelDec], usize)>) {
+/// Delayed-decision states seen by `scale_states`: none (plain NSQ), one struct
+/// per state, or the lane layout of the 3-4 state path.
+enum DdStates<'a> {
+    None,
+    Aos(&'a mut [DelDec], usize),
+    Lanes(&'a mut DdLanes, usize),
+}
+
+fn scale_states(st: &EncState, nsq: &mut NsqState, x16: &[i16], x_sc_q10: &mut [i32], s_ltp: &[i16], s_ltp_q15: &mut [i32], subfr: usize, p: &NsqParams, signal_type: i32, dd: DdStates) {
     let lag = p.pitch_l[subfr];
     let g = p.gains_q16[subfr];
     let mut inv_gain_q31 = inverse32_varq(g.max(1), 47);
@@ -321,7 +331,10 @@ fn scale_states(st: &EncState, nsq: &mut NsqState, x16: &[i16], x_sc_q10: &mut [
         for v in &mut nsq.s_ltp_shp_q14[si - st.ltp_mem_length..si] {
             *v = smulww(adj, *v);
         }
-        let delay = dd.as_ref().map_or(0, |d| d.1);
+        let delay = match &dd {
+            DdStates::None => 0,
+            DdStates::Aos(_, d) | DdStates::Lanes(_, d) => *d,
+        };
         if signal_type == TYPE_VOICED && nsq.rewhite_flag == 0 {
             let bi = nsq.s_ltp_buf_idx as usize;
             for v in &mut s_ltp_q15[bi - lag as usize - LTP_ORDER / 2..bi - delay] {
@@ -329,7 +342,7 @@ fn scale_states(st: &EncState, nsq: &mut NsqState, x16: &[i16], x_sc_q10: &mut [
             }
         }
         match dd {
-            None => {
+            DdStates::None => {
                 nsq.s_lf_ar_shp_q14 = smulww(adj, nsq.s_lf_ar_shp_q14);
                 nsq.s_diff_shp_q14 = smulww(adj, nsq.s_diff_shp_q14);
                 for v in &mut nsq.s_lpc_q14[..NSQ_LPC_BUF_LENGTH] {
@@ -339,7 +352,24 @@ fn scale_states(st: &EncState, nsq: &mut NsqState, x16: &[i16], x_sc_q10: &mut [
                     *v = smulww(adj, *v);
                 }
             }
-            Some((states, _)) => {
+            DdStates::Lanes(d, _) => {
+                // every lane, as the scalar loop does for every state (unused lanes are harmless)
+                for l in 0..4 {
+                    d.lf_ar[l] = smulww(adj, d.lf_ar[l]);
+                    d.diff[l] = smulww(adj, d.diff[l]);
+                    for row in &mut d.s_lpc[..NSQ_LPC_BUF_LENGTH] {
+                        row[l] = smulww(adj, row[l]);
+                    }
+                    for row in &mut d.s_ar2 {
+                        row[l] = smulww(adj, row[l]);
+                    }
+                    for i in 0..DECISION_DELAY {
+                        d.pred_q15[i][l] = smulww(adj, d.pred_q15[i][l]);
+                        d.shape_q14[i][l] = smulww(adj, d.shape_q14[i][l]);
+                    }
+                }
+            }
+            DdStates::Aos(states, _) => {
                 for d in states {
                     d.lf_ar_q14 = smulww(adj, d.lf_ar_q14);
                     d.diff_q14 = smulww(adj, d.diff_q14);
@@ -495,7 +525,7 @@ fn nsq_del_dec(st: &mut EncState, nsq: &mut NsqState, x16: &[i16], pulses: &mut 
                 nsq.rewhite_flag = 1;
             }
         }
-        scale_states(st, nsq, &x16[k * sub..], &mut x_sc_q10, &s_ltp, &mut s_ltp_q15, k, p, signal_type, Some((&mut dd[..n_states], delay)));
+        scale_states(st, nsq, &x16[k * sub..], &mut x_sc_q10, &s_ltp, &mut s_ltp_q15, k, p, signal_type, DdStates::Aos(&mut dd[..n_states], delay));
         quantizer_del_dec(nsq, &mut dd[..n_states], signal_type, &x_sc_q10, pulses, k * sub, lm + k * sub, &mut s_ltp_q15, &mut delayed_gain_q10, a_q12, b_q14, ar, lag, hp, p.tilt_q14[k], p.lf_shp_q14[k], p.gains_q16[k], p.lambda_q10, offset_q10, sub, subfr, st.shaping_lpc_order, st.predict_lpc_order, st.warping_q16, &mut smpl_buf_idx, delay);
         subfr += 1;
     }
@@ -687,5 +717,631 @@ fn quantizer_del_dec(nsq: &mut NsqState, dd: &mut [DelDec], signal_type: i32, x_
     }
     for d in dd.iter_mut() {
         d.s_lpc_q14.copy_within(length..length + NSQ_LPC_BUF_LENGTH, 0);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// silk_NSQ_del_dec with the delayed-decision states in lanes
+// (the layout of libopus `NSQ_del_dec_avx2.c`)
+//
+// Each row holds one value for each of 4 states, so every per-state step of
+// `quantizer_del_dec` becomes a loop over 4 lanes doing exactly the scalar
+// integer operations (wrapping/saturating as there), which LLVM turns into
+// AVX2 when the body is compiled inside `#[target_feature(enable = "avx2")]`.
+// With 3 states the fourth lane is computed but never selected: the winner,
+// worst and best searches and the final winner only look at lanes `< n`.
+
+/// Lane layout of `DelDec`: `x[row][state]`.
+struct DdLanes {
+    s_lpc: [[i32; 4]; MAX_SUB_FRAME_LENGTH + NSQ_LPC_BUF_LENGTH],
+    s_ar2: [[i32; 4]; MAX_SHAPE_LPC_ORDER],
+    rand_state: [[i32; 4]; DECISION_DELAY],
+    q_q10: [[i32; 4]; DECISION_DELAY],
+    xq_q14: [[i32; 4]; DECISION_DELAY],
+    pred_q15: [[i32; 4]; DECISION_DELAY],
+    shape_q14: [[i32; 4]; DECISION_DELAY],
+    lf_ar: [i32; 4],
+    diff: [i32; 4],
+    seed: [i32; 4],
+    seed_init: [i32; 4],
+    rd: [i32; 4],
+}
+
+impl DdLanes {
+    /// `dd[dst].copy_from(&dd[src], i)`: the whole state except `s_lpc[..i]`.
+    /// `lf_ar`, `diff` and `rd` are copied too, as the scalar struct copy does,
+    /// although the caller overwrites them right after.
+    fn copy_lane(&mut self, dst: usize, src: usize, i: usize) {
+        for row in &mut self.s_lpc[i..] {
+            row[dst] = row[src];
+        }
+        for row in &mut self.s_ar2 {
+            row[dst] = row[src];
+        }
+        for t in 0..DECISION_DELAY {
+            self.rand_state[t][dst] = self.rand_state[t][src];
+            self.q_q10[t][dst] = self.q_q10[t][src];
+            self.xq_q14[t][dst] = self.xq_q14[t][src];
+            self.pred_q15[t][dst] = self.pred_q15[t][src];
+            self.shape_q14[t][dst] = self.shape_q14[t][src];
+        }
+        self.lf_ar[dst] = self.lf_ar[src];
+        self.diff[dst] = self.diff[src];
+        self.seed[dst] = self.seed[src];
+        self.seed_init[dst] = self.seed_init[src];
+        self.rd[dst] = self.rd[src];
+    }
+}
+
+/// First lane `< n` with the smallest value (strict `<`, as the scalar loops).
+#[inline(always)]
+fn lane_argmin(v: &[i32; 4], n: usize) -> usize {
+    let mut best = 0;
+    for k in 1..n {
+        if v[k] < v[best] {
+            best = k;
+        }
+    }
+    best
+}
+
+#[inline(always)]
+fn lane_argmax(v: &[i32; 4], n: usize) -> usize {
+    let mut best = 0;
+    for k in 1..n {
+        if v[k] > v[best] {
+            best = k;
+        }
+    }
+    best
+}
+
+fn lanes_available() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::fft_avx2::available()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// `nsq_del_dec` for 3 or 4 states with the states in lanes.
+fn nsq_del_dec_lanes(st: &mut EncState, nsq: &mut NsqState, x16: &[i16], pulses: &mut [i8], p: &NsqParams) {
+    let n_states = st.n_states_delayed_decision;
+    debug_assert!(n_states == 3 || n_states == 4);
+    let signal_type = st.indices.signal_type as i32;
+    let mut lag = nsq.lag_prev;
+    let mut dd = Box::new(DdLanes {
+        s_lpc: [[0; 4]; MAX_SUB_FRAME_LENGTH + NSQ_LPC_BUF_LENGTH],
+        s_ar2: [[0; 4]; MAX_SHAPE_LPC_ORDER],
+        rand_state: [[0; 4]; DECISION_DELAY],
+        q_q10: [[0; 4]; DECISION_DELAY],
+        xq_q14: [[0; 4]; DECISION_DELAY],
+        pred_q15: [[0; 4]; DECISION_DELAY],
+        shape_q14: [[0; 4]; DECISION_DELAY],
+        lf_ar: [nsq.s_lf_ar_shp_q14; 4],
+        diff: [nsq.s_diff_shp_q14; 4],
+        seed: [0; 4],
+        seed_init: [0; 4],
+        rd: [0; 4],
+    });
+    for k in 0..4 {
+        dd.seed[k] = (k as i32 + st.indices.seed as i32) & 3;
+        dd.seed_init[k] = dd.seed[k];
+        dd.shape_q14[0][k] = nsq.s_ltp_shp_q14[st.ltp_mem_length - 1];
+        for j in 0..NSQ_LPC_BUF_LENGTH {
+            dd.s_lpc[j][k] = nsq.s_lpc_q14[j];
+        }
+        for j in 0..MAX_SHAPE_LPC_ORDER {
+            dd.s_ar2[j][k] = nsq.s_ar2_q14[j];
+        }
+    }
+    let offset_q10 = QUANTIZATION_OFFSETS_Q10[(signal_type >> 1) as usize * 2 + st.indices.quant_offset_type as usize] as i32;
+    let mut smpl_buf_idx = 0usize;
+    let sub = st.subfr_length;
+    let mut decision_delay = DECISION_DELAY.min(sub) as i32;
+    if signal_type == TYPE_VOICED {
+        for k in 0..st.nb_subfr {
+            decision_delay = decision_delay.min(p.pitch_l[k] - LTP_ORDER as i32 / 2 - 1);
+        }
+    } else if lag > 0 {
+        decision_delay = decision_delay.min(lag - LTP_ORDER as i32 / 2 - 1);
+    }
+    let delay = decision_delay as usize;
+    let lsf_interp = st.indices.nlsf_interp_coef_q2 != 4;
+    let mut s_ltp_q15 = [0i32; 2 * MAX_FRAME_LENGTH];
+    let mut s_ltp = [0i16; 2 * MAX_FRAME_LENGTH];
+    let mut x_sc_q10 = [0i32; MAX_SUB_FRAME_LENGTH];
+    let mut delayed_gain_q10 = [0i32; DECISION_DELAY];
+    let lm = st.ltp_mem_length;
+    nsq.s_ltp_shp_buf_idx = lm as i32;
+    nsq.s_ltp_buf_idx = lm as i32;
+    let mut subfr = 0usize;
+    for k in 0..st.nb_subfr {
+        let a_off = ((k >> 1) | (1 - lsf_interp as usize)) * MAX_LPC_ORDER;
+        let a_q12 = &p.pred_coef_q12[a_off..a_off + MAX_LPC_ORDER];
+        let b_q14 = &p.ltp_coef_q14[k * LTP_ORDER..k * LTP_ORDER + LTP_ORDER];
+        let ar = &p.ar_q13[k * MAX_SHAPE_LPC_ORDER..(k + 1) * MAX_SHAPE_LPC_ORDER];
+        let hp = harm_packed(p.harm_shape_gain_q14[k]);
+        nsq.rewhite_flag = 0;
+        if signal_type == TYPE_VOICED {
+            lag = p.pitch_l[k];
+            if k & (3 - ((lsf_interp as usize) << 1)) == 0 {
+                if k == 2 {
+                    let winner = lane_argmin(&dd.rd, n_states);
+                    for i in 0..n_states {
+                        if i != winner {
+                            dd.rd[i] = dd.rd[i].wrapping_add(i32::MAX >> 4);
+                        }
+                    }
+                    let mut last = smpl_buf_idx + delay;
+                    let base = k * sub;
+                    for i in 0..delay {
+                        last = (last + DECISION_DELAY - 1) % DECISION_DELAY;
+                        pulses[base + i - delay] = rshift_round(dd.q_q10[last][winner], 10) as i8;
+                        nsq.xq[lm + base + i - delay] = sat16(rshift_round(smulww(dd.xq_q14[last][winner], p.gains_q16[1]), 14)) as i16;
+                        let si = nsq.s_ltp_shp_buf_idx as usize;
+                        nsq.s_ltp_shp_q14[si - delay + i] = dd.shape_q14[last][winner];
+                    }
+                    subfr = 0;
+                }
+                rewhiten(st, nsq, &mut s_ltp, a_q12, lag, k);
+                nsq.s_ltp_buf_idx = lm as i32;
+                nsq.rewhite_flag = 1;
+            }
+        }
+        scale_states(st, nsq, &x16[k * sub..], &mut x_sc_q10, &s_ltp, &mut s_ltp_q15, k, p, signal_type, DdStates::Lanes(&mut dd, delay));
+        let q = QuantArgs {
+            signal_type,
+            p_off: k * sub,
+            xq_off: lm + k * sub,
+            lag,
+            harm_packed_q14: hp,
+            tilt_q14: p.tilt_q14[k],
+            lf_shp_q14: p.lf_shp_q14[k],
+            gain_q16: p.gains_q16[k],
+            lambda_q10: p.lambda_q10,
+            offset_q10,
+            length: sub,
+            subfr,
+            shaping_order: st.shaping_lpc_order,
+            predict_order: st.predict_lpc_order,
+            warping_q16: st.warping_q16,
+            delay,
+            n_states,
+        };
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: only reached when AVX2 was detected (`lanes_available`).
+        unsafe {
+            quantizer_lanes_avx2(nsq, &mut dd, &x_sc_q10, pulses, &mut s_ltp_q15, &mut delayed_gain_q10, a_q12, b_q14, ar, &q, &mut smpl_buf_idx)
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        quantizer_lanes(nsq, &mut dd, &x_sc_q10, pulses, &mut s_ltp_q15, &mut delayed_gain_q10, a_q12, b_q14, ar, &q, &mut smpl_buf_idx);
+        subfr += 1;
+    }
+    let winner = lane_argmin(&dd.rd, n_states);
+    st.indices.seed = dd.seed_init[winner] as i8;
+    let mut last = smpl_buf_idx + delay;
+    let gain_q10 = p.gains_q16[st.nb_subfr - 1] >> 6;
+    let end = st.frame_length;
+    for i in 0..delay {
+        last = (last + DECISION_DELAY - 1) % DECISION_DELAY;
+        pulses[end + i - delay] = rshift_round(dd.q_q10[last][winner], 10) as i8;
+        nsq.xq[lm + end + i - delay] = sat16(rshift_round(smulww(dd.xq_q14[last][winner], gain_q10), 8)) as i16;
+        let si = nsq.s_ltp_shp_buf_idx as usize;
+        nsq.s_ltp_shp_q14[si - delay + i] = dd.shape_q14[last][winner];
+    }
+    for j in 0..NSQ_LPC_BUF_LENGTH {
+        nsq.s_lpc_q14[j] = dd.s_lpc[sub + j][winner];
+    }
+    for j in 0..MAX_SHAPE_LPC_ORDER {
+        nsq.s_ar2_q14[j] = dd.s_ar2[j][winner];
+    }
+    nsq.s_lf_ar_shp_q14 = dd.lf_ar[winner];
+    nsq.s_diff_shp_q14 = dd.diff[winner];
+    nsq.lag_prev = p.pitch_l[st.nb_subfr - 1];
+    let fl = st.frame_length;
+    nsq.xq.copy_within(fl..fl + lm, 0);
+    nsq.s_ltp_shp_q14.copy_within(fl..fl + lm, 0);
+}
+
+/// Per-subframe scalars of `quantizer_del_dec`.
+struct QuantArgs {
+    signal_type: i32,
+    p_off: usize,
+    xq_off: usize,
+    lag: i32,
+    harm_packed_q14: i32,
+    tilt_q14: i32,
+    lf_shp_q14: i32,
+    gain_q16: i32,
+    lambda_q10: i32,
+    offset_q10: i32,
+    length: usize,
+    subfr: usize,
+    shaping_order: usize,
+    predict_order: usize,
+    warping_q16: i32,
+    delay: usize,
+    n_states: usize,
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn quantizer_lanes_avx2(nsq: &mut NsqState, dd: &mut DdLanes, x_q10: &[i32], pulses: &mut [i8], s_ltp_q15: &mut [i32], delayed_gain_q10: &mut [i32; DECISION_DELAY], a_q12: &[i16], b_q14: &[i16], ar_shp_q13: &[i16], q: &QuantArgs, smpl_buf_idx: &mut usize) {
+    quantizer_lanes(nsq, dd, x_q10, pulses, s_ltp_q15, delayed_gain_q10, a_q12, b_q14, ar_shp_q13, q, smpl_buf_idx)
+}
+
+/// `quantizer_del_dec` with the states in lanes; see `DdLanes`.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn quantizer_lanes(nsq: &mut NsqState, dd: &mut DdLanes, x_q10: &[i32], pulses: &mut [i8], s_ltp_q15: &mut [i32], delayed_gain_q10: &mut [i32; DECISION_DELAY], a_q12: &[i16], b_q14: &[i16], ar_shp_q13: &[i16], q: &QuantArgs, smpl_buf_idx: &mut usize) {
+    let n_states = q.n_states;
+    let (shaping_order, predict_order, delay) = (q.shaping_order, q.predict_order, q.delay);
+    let mut shp_lag = nsq.s_ltp_shp_buf_idx as isize - q.lag as isize + 1;
+    let mut pred_lag = nsq.s_ltp_buf_idx as isize - q.lag as isize + 2;
+    let gain_q10 = q.gain_q16 >> 6;
+    let a = &a_q12[..predict_order];
+    let ar = &ar_shp_q13[..shaping_order];
+    for i in 0..q.length {
+        let ltp_pred_q14 = if q.signal_type == TYPE_VOICED {
+            let pl = pred_lag as usize;
+            let mut v = 2;
+            for j in 0..LTP_ORDER {
+                v = smlawb(v, s_ltp_q15[pl - j], b_q14[j] as i32);
+            }
+            pred_lag += 1;
+            v.wrapping_shl(1)
+        } else {
+            0
+        };
+        let n_ltp_q14 = if q.lag > 0 {
+            let s = shp_lag as usize;
+            let mut v = smulwb(nsq.s_ltp_shp_q14[s].saturating_add(nsq.s_ltp_shp_q14[s - 2]), q.harm_packed_q14);
+            v = smlawt(v, nsq.s_ltp_shp_q14[s - 1], q.harm_packed_q14);
+            shp_lag += 1;
+            ltp_pred_q14.wrapping_sub(v.wrapping_shl(2))
+        } else {
+            0
+        };
+        let xq10 = x_q10[i];
+        // --- per-state part, one lane per state
+        let mut seed = dd.seed;
+        for l in 0..4 {
+            seed[l] = silk_rand(seed[l]);
+        }
+        dd.seed = seed;
+        // short-term prediction
+        let base = NSQ_LPC_BUF_LENGTH - 1 + i;
+        let mut lpc_pred = x4::short_prediction(&dd.s_lpc[base + 1 - predict_order..=base], a, predict_order);
+        for v in &mut lpc_pred {
+            *v = v.wrapping_shl(4);
+        }
+        // noise shape feedback (warped AR)
+        let (mut n_ar, tmp1) = x4::warped_ar(&mut dd.s_ar2, dd.diff, ar, shaping_order, q.warping_q16);
+        let shape_now = dd.shape_q14[*smpl_buf_idx];
+        let mut n_lf = [0i32; 4];
+        let mut r_q10 = [0i32; 4];
+        let _ = tmp1;
+        for l in 0..4 {
+            n_ar[l] = n_ar[l].wrapping_shl(1);
+            n_ar[l] = smlawb(n_ar[l], dd.lf_ar[l], q.tilt_q14);
+            n_ar[l] = n_ar[l].wrapping_shl(2);
+            n_lf[l] = smulwb(shape_now[l], q.lf_shp_q14);
+            n_lf[l] = smlawt(n_lf[l], dd.lf_ar[l], q.lf_shp_q14);
+            n_lf[l] = n_lf[l].wrapping_shl(2);
+            let t1 = n_ar[l].saturating_add(n_lf[l]);
+            let t2 = n_ltp_q14.wrapping_add(lpc_pred[l]);
+            let t = rshift_round(t2.saturating_sub(t1), 4);
+            let mut r = xq10.wrapping_sub(t);
+            if seed[l] < 0 {
+                r = r.wrapping_neg();
+            }
+            r_q10[l] = r.clamp(-(31 << 10), 30 << 10);
+        }
+        // two candidates per state: [0] the better, [1] the other
+        let mut ss_q = [[0i32; 4]; 2];
+        let mut ss_rd = [[0i32; 4]; 2];
+        for l in 0..4 {
+            let r = r_q10[l];
+            let (q1, q2, rd1, rd2) = quant_candidates(r, q.offset_q10, q.lambda_q10);
+            let rd1 = smlabb(rd1, r - q1, r - q1) >> 10;
+            let rd2 = smlabb(rd2, r - q2, r - q2) >> 10;
+            let first = rd1 < rd2;
+            ss_rd[0][l] = dd.rd[l].wrapping_add(if first { rd1 } else { rd2 });
+            ss_rd[1][l] = dd.rd[l].wrapping_add(if first { rd2 } else { rd1 });
+            ss_q[0][l] = if first { q1 } else { q2 };
+            ss_q[1][l] = if first { q2 } else { q1 };
+        }
+        let mut ss_diff = [[0i32; 4]; 2];
+        let mut ss_shp = [[0i32; 4]; 2];
+        let mut ss_lf_ar = [[0i32; 4]; 2];
+        let mut ss_exc = [[0i32; 4]; 2];
+        let mut ss_xq = [[0i32; 4]; 2];
+        for c in 0..2 {
+            for l in 0..4 {
+                let mut exc_q14 = ss_q[c][l].wrapping_shl(4);
+                if seed[l] < 0 {
+                    exc_q14 = exc_q14.wrapping_neg();
+                }
+                let lpc_exc = exc_q14.wrapping_add(ltp_pred_q14);
+                let xq = lpc_exc.wrapping_add(lpc_pred[l]);
+                let diff = xq.wrapping_sub(xq10.wrapping_shl(4));
+                let s_lf_ar = diff.wrapping_sub(n_ar[l]);
+                ss_diff[c][l] = diff;
+                ss_shp[c][l] = s_lf_ar.saturating_sub(n_lf[l]);
+                ss_lf_ar[c][l] = s_lf_ar;
+                ss_exc[c][l] = lpc_exc;
+                ss_xq[c][l] = xq;
+            }
+        }
+        // --- decisions (lanes < n_states only)
+        *smpl_buf_idx = (*smpl_buf_idx + DECISION_DELAY - 1) % DECISION_DELAY;
+        let last = (*smpl_buf_idx + delay) % DECISION_DELAY;
+        let winner = lane_argmin(&ss_rd[0], n_states);
+        let winner_rand = dd.rand_state[last][winner];
+        for l in 0..n_states {
+            if dd.rand_state[last][l] != winner_rand {
+                ss_rd[0][l] = ss_rd[0][l].wrapping_add(i32::MAX >> 4);
+                ss_rd[1][l] = ss_rd[1][l].wrapping_add(i32::MAX >> 4);
+            }
+        }
+        let rd_max_ind = lane_argmax(&ss_rd[0], n_states);
+        let rd_min_ind = lane_argmin(&ss_rd[1], n_states);
+        if ss_rd[1][rd_min_ind] < ss_rd[0][rd_max_ind] {
+            dd.copy_lane(rd_max_ind, rd_min_ind, i);
+            let (d, s) = (rd_max_ind, rd_min_ind);
+            ss_q[0][d] = ss_q[1][s];
+            ss_rd[0][d] = ss_rd[1][s];
+            ss_xq[0][d] = ss_xq[1][s];
+            ss_lf_ar[0][d] = ss_lf_ar[1][s];
+            ss_diff[0][d] = ss_diff[1][s];
+            ss_shp[0][d] = ss_shp[1][s];
+            ss_exc[0][d] = ss_exc[1][s];
+        }
+        if q.subfr > 0 || i >= delay {
+            pulses[q.p_off + i - delay] = rshift_round(dd.q_q10[last][winner], 10) as i8;
+            nsq.xq[q.xq_off + i - delay] = sat16(rshift_round(smulww(dd.xq_q14[last][winner], delayed_gain_q10[last]), 8)) as i16;
+            let si = nsq.s_ltp_shp_buf_idx as usize;
+            nsq.s_ltp_shp_q14[si - delay] = dd.shape_q14[last][winner];
+            s_ltp_q15[nsq.s_ltp_buf_idx as usize - delay] = dd.pred_q15[last][winner];
+        }
+        nsq.s_ltp_shp_buf_idx += 1;
+        nsq.s_ltp_buf_idx += 1;
+        let sb = *smpl_buf_idx;
+        dd.lf_ar = ss_lf_ar[0];
+        dd.diff = ss_diff[0];
+        dd.s_lpc[NSQ_LPC_BUF_LENGTH + i] = ss_xq[0];
+        dd.xq_q14[sb] = ss_xq[0];
+        dd.q_q10[sb] = ss_q[0];
+        let mut seed = dd.seed;
+        for l in 0..4 {
+            dd.pred_q15[sb][l] = ss_exc[0][l].wrapping_shl(1);
+            seed[l] = seed[l].wrapping_add(rshift_round(ss_q[0][l], 10));
+        }
+        dd.seed = seed;
+        dd.shape_q14[sb] = ss_shp[0];
+        dd.rand_state[sb] = seed;
+        dd.rd = ss_rd[0];
+        delayed_gain_q10[sb] = gain_q10;
+    }
+    let len = q.length;
+    dd.s_lpc.copy_within(len..len + NSQ_LPC_BUF_LENGTH, 0);
+}
+
+/// Lane kernels for `quantizer_lanes`: four `silk_SMLAWB` at once as in libopus
+/// `NSQ_del_dec_avx2.c`. `_mm256_mul_epi32(b, c << 16)` gives `b * c * 2^16` in
+/// a 64-bit lane whose high dword is `(b * c) >> 16` exactly (`floor`, as the
+/// scalar `>> 16`); 32-bit adds on those dwords are the scalar wrapping adds.
+/// Without AVX2 the same functions run the scalar formulas lane by lane.
+mod x4 {
+    use crate::silk::smlawb;
+
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    /// `short_prediction` for 4 states: `rows[k]` is `s_lpc[base - order + 1 + k]`.
+    #[inline(always)]
+    pub(super) fn short_prediction(rows: &[[i32; 4]], coef: &[i16], order: usize) -> [i32; 4] {
+        debug_assert!(rows.len() == order && coef.len() >= order);
+        #[cfg(target_arch = "x86_64")]
+        if super::lanes_available() {
+            // SAFETY: AVX2 detected; rows/coef bounds as asserted.
+            return unsafe { short_prediction_avx2(rows, coef, order) };
+        }
+        let mut out = [(order >> 1) as i32; 4];
+        for j in 0..order {
+            let row = rows[order - 1 - j];
+            for l in 0..4 {
+                out[l] = smlawb(out[l], row[l], coef[j] as i32);
+            }
+        }
+        out
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn short_prediction_avx2(rows: &[[i32; 4]], coef: &[i16], order: usize) -> [i32; 4] {
+        let mut acc = _mm256_set1_epi64x(((order >> 1) as i64) << 32);
+        let top = rows.as_ptr().add(order - 1);
+        for j in 0..order {
+            let v = _mm256_cvtepi32_epi64(_mm_loadu_si128(top.sub(j) as *const __m128i));
+            acc = _mm256_add_epi32(acc, _mm256_mul_epi32(v, _mm256_set1_epi32((coef[j] as i32) << 16)));
+        }
+        high_dwords(acc)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn high_dwords(v: __m256i) -> [i32; 4] {
+        let h = _mm256_castsi256_si128(_mm256_permutevar8x32_epi32(v, _mm256_setr_epi32(1, 3, 5, 7, 1, 3, 5, 7)));
+        let mut out = [0i32; 4];
+        _mm_storeu_si128(out.as_mut_ptr() as *mut __m128i, h);
+        out
+    }
+
+    /// The warped AR noise-shaping filter of `quantizer_del_dec` for 4 states:
+    /// updates `s_ar2` and returns `(n_AR before the << 1, last tmp1)`, with the
+    /// last tap already accumulated.
+    #[inline(always)]
+    pub(super) fn warped_ar(s_ar2: &mut [[i32; 4]], diff: [i32; 4], ar: &[i16], order: usize, w: i32) -> ([i32; 4], [i32; 4]) {
+        #[cfg(target_arch = "x86_64")]
+        if super::lanes_available() {
+            // SAFETY: AVX2 detected; order <= s_ar2.len() - 1 (even, <= 24) and ar.len() >= order.
+            return unsafe { warped_ar_avx2(s_ar2, diff, ar, order, w) };
+        }
+        let mut tmp2 = [0i32; 4];
+        let mut tmp1 = [0i32; 4];
+        for l in 0..4 {
+            tmp2[l] = smlawb(diff[l], s_ar2[0][l], w);
+            tmp1[l] = smlawb(s_ar2[0][l], s_ar2[1][l].wrapping_sub(tmp2[l]), w);
+        }
+        s_ar2[0] = tmp2;
+        let mut n_ar = [(order >> 1) as i32; 4];
+        for l in 0..4 {
+            n_ar[l] = smlawb(n_ar[l], tmp2[l], ar[0] as i32);
+        }
+        let mut j = 2;
+        while j < order {
+            let (sj1, sj, sj_1) = (s_ar2[j - 1], s_ar2[j], s_ar2[j + 1]);
+            for l in 0..4 {
+                tmp2[l] = smlawb(sj1[l], sj[l].wrapping_sub(tmp1[l]), w);
+                n_ar[l] = smlawb(n_ar[l], tmp1[l], ar[j - 1] as i32);
+            }
+            s_ar2[j - 1] = tmp1;
+            for l in 0..4 {
+                tmp1[l] = smlawb(sj[l], sj_1[l].wrapping_sub(tmp2[l]), w);
+                n_ar[l] = smlawb(n_ar[l], tmp2[l], ar[j] as i32);
+            }
+            s_ar2[j] = tmp2;
+            j += 2;
+        }
+        s_ar2[order - 1] = tmp1;
+        for l in 0..4 {
+            n_ar[l] = smlawb(n_ar[l], tmp1[l], ar[order - 1] as i32);
+        }
+        (n_ar, tmp1)
+    }
+
+    /// The recurrence `tmp2 = s[j-1] + ((s[j] - tmp1) * w >> 16)` is the critical path. Its values
+    /// live in the low dwords of 64-bit lanes, which is all `_mm256_mul_epi32` reads, so one step
+    /// is sub, mul, `srli 32`, add (no sign extension or packing on the chain); only the stores
+    /// back to `s_ar2` pack the low dwords.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn warped_ar_avx2(s_ar2: &mut [[i32; 4]], diff: [i32; 4], ar: &[i16], order: usize, w: i32) -> ([i32; 4], [i32; 4]) {
+        let p = s_ar2.as_mut_ptr();
+        // row -> 64-bit lanes (value in the low dword)
+        let ld = |r: *const [i32; 4]| _mm256_cvtepi32_epi64(_mm_loadu_si128(r as *const __m128i));
+        let lo = _mm256_setr_epi32(0, 2, 4, 6, 0, 2, 4, 6);
+        let pack = |v: __m256i| _mm256_castsi256_si128(_mm256_permutevar8x32_epi32(v, lo));
+        let st = |k: usize, v: __m256i| _mm_storeu_si128((*p.add(k)).as_mut_ptr() as *mut __m128i, pack(v));
+        let wv = _mm256_set1_epi32(((w as i16) as i32) << 16);
+        // a + ((b * w) >> 16), low dwords
+        let smlaw = |a: __m256i, b: __m256i| _mm256_add_epi32(a, _mm256_srli_epi64::<32>(_mm256_mul_epi32(b, wv)));
+        let s0 = ld(p);
+        let mut tmp2 = smlaw(ld(diff.as_ptr() as *const [i32; 4]), s0);
+        let mut tmp1 = smlaw(s0, _mm256_sub_epi32(ld(p.add(1)), tmp2));
+        st(0, tmp2);
+        // n_AR in the high dwords of the products, summed as 32-bit lanes
+        let mut acc = _mm256_set1_epi64x(((order >> 1) as i64) << 32);
+        let mac = |acc: __m256i, x: __m256i, c: i16| _mm256_add_epi32(acc, _mm256_mul_epi32(x, _mm256_set1_epi32((c as i32) << 16)));
+        acc = mac(acc, tmp2, ar[0]);
+        let mut j = 2;
+        while j < order {
+            let sj = ld(p.add(j));
+            tmp2 = smlaw(ld(p.add(j - 1)), _mm256_sub_epi32(sj, tmp1));
+            acc = mac(acc, tmp1, ar[j - 1]);
+            st(j - 1, tmp1);
+            tmp1 = smlaw(sj, _mm256_sub_epi32(ld(p.add(j + 1)), tmp2));
+            acc = mac(acc, tmp2, ar[j]);
+            st(j, tmp2);
+            j += 2;
+        }
+        st(order - 1, tmp1);
+        acc = mac(acc, tmp1, ar[order - 1]);
+        let mut t1 = [0i32; 4];
+        _mm_storeu_si128(t1.as_mut_ptr() as *mut __m128i, pack(tmp1));
+        (high_dwords(acc), t1)
+    }
+}
+
+#[cfg(test)]
+mod lane_tests {
+    use super::*;
+
+    fn rng(seed: &mut u64) -> i32 {
+        *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let v = (*seed >> 32) as i32;
+        // mix full-range values with small ones
+        match *seed & 3 {
+            0 => v,
+            1 => v >> 8,
+            2 => v >> 18,
+            _ => [i32::MIN, i32::MAX, -1, 0, 1][(*seed >> 8) as usize % 5],
+        }
+    }
+
+    /// The AVX2 lane kernels equal the scalar `smlawb` formulas bit for bit.
+    #[test]
+    fn x4_kernels_match_scalar() {
+        if !lanes_available() {
+            return;
+        }
+        let mut seed = 99u64;
+        for trial in 0..20_000 {
+            let order = [10usize, 16][trial % 2];
+            let rows: Vec<[i32; 4]> = (0..order).map(|_| std::array::from_fn(|_| rng(&mut seed))).collect();
+            let coef: Vec<i16> = (0..16).map(|_| rng(&mut seed) as i16).collect();
+            let mut want = [(order >> 1) as i32; 4];
+            for j in 0..order {
+                for l in 0..4 {
+                    want[l] = smlawb(want[l], rows[order - 1 - j][l], coef[j] as i32);
+                }
+            }
+            assert_eq!(x4::short_prediction(&rows, &coef, order), want, "short_prediction trial {trial}");
+
+            let sorder = [12usize, 14, 16, 20, 24][trial % 5];
+            let s_ar2: Vec<[i32; 4]> = (0..MAX_SHAPE_LPC_ORDER).map(|_| std::array::from_fn(|_| rng(&mut seed))).collect();
+            let diff: [i32; 4] = std::array::from_fn(|_| rng(&mut seed));
+            let ar: Vec<i16> = (0..MAX_SHAPE_LPC_ORDER).map(|_| rng(&mut seed) as i16).collect();
+            let w = rng(&mut seed);
+            // scalar reference: the loop of `quantizer_del_dec`, per state
+            let mut ref_s = s_ar2.clone();
+            let mut ref_nar = [0i32; 4];
+            let mut ref_t1 = [0i32; 4];
+            for l in 0..4 {
+                let mut sl: Vec<i32> = ref_s.iter().map(|r| r[l]).collect();
+                let mut tmp2 = smlawb(diff[l], sl[0], w);
+                let mut tmp1 = smlawb(sl[0], sl[1].wrapping_sub(tmp2), w);
+                sl[0] = tmp2;
+                let mut n = (sorder >> 1) as i32;
+                n = smlawb(n, tmp2, ar[0] as i32);
+                let mut j = 2;
+                while j < sorder {
+                    tmp2 = smlawb(sl[j - 1], sl[j].wrapping_sub(tmp1), w);
+                    sl[j - 1] = tmp1;
+                    n = smlawb(n, tmp1, ar[j - 1] as i32);
+                    tmp1 = smlawb(sl[j], sl[j + 1].wrapping_sub(tmp2), w);
+                    sl[j] = tmp2;
+                    n = smlawb(n, tmp2, ar[j] as i32);
+                    j += 2;
+                }
+                sl[sorder - 1] = tmp1;
+                n = smlawb(n, tmp1, ar[sorder - 1] as i32);
+                for (r, v) in ref_s.iter_mut().zip(&sl) {
+                    r[l] = *v;
+                }
+                ref_nar[l] = n;
+                ref_t1[l] = tmp1;
+            }
+            let mut got_s = s_ar2.clone();
+            let (n_ar, t1) = x4::warped_ar(&mut got_s, diff, &ar, sorder, w);
+            assert_eq!((n_ar, t1), (ref_nar, ref_t1), "warped_ar trial {trial}");
+            assert_eq!(got_s, ref_s, "warped_ar state, trial {trial}");
+        }
     }
 }

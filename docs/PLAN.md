@@ -526,11 +526,16 @@ over the speech corpus:
         Note: profile with `perf` (works in cloud sessions: `apt install linux-tools-generic`,
         `/usr/lib/linux-tools/*/perf record`); callgrind instruction counts pointed at allocations
         and transforms, which are ~1% and ~3% of the wall time.
-  - [ ] SILK encoder: port libopus's `NSQ_del_dec_avx2` (4 delayed-decision states in lanes,
-        integer, so exact; `SilkEncoder::encode` is 45% of a speech encode at c10). A
-        standalone AVX2 `short_prediction` was tried: exact but no faster. Then `VQ_WMat_EC_sse4_1`,
-        `VAD_sse4_1`. `target-cpu=x86-64-v3` alone gives ~10% on speech but costs on CELT, so
-        multiversion the SILK functions only.
+  - [x] **Encoder round 4: the AVX2 libopus lead (2026-12-05)**. An exact-kernels-only libopus
+        (AVX2 series + stock order-changing kernels routed to C) gives plain-C packets and is the
+        exact ceiling. Music: oxopus beats it by 10-15%; the AVX2 lead (1.2x) is entirely the
+        non-exact kernels (PVQ search 35%, pitch xcorr 28%, inner_prod 18%, dual_inner_prod 13%).
+        Speech: ported `NSQ_del_dec_avx2` as `DdLanes` (3-4 states in lanes, exact), warped
+        autocorrelation per order: speech 1047 -> 857 ms (24 kb/s). Full `silk --both` sweep
+        (55.7k configs) and sampled silk-st/hybrid/trans/audio/quick `--both`: 0 differences.
+        2 states in lanes: no gain (kept scalar, as libopus).
+  - [ ] Speech, remaining ~4% vs the exact libopus: warped autocorrelation (serial f64 recurrence;
+        a 2-4 sample skewed wavefront in lanes would keep the op order), NLSF del-dec quant.
   - [ ] Remaining CELT items (each 1-4% of a c10 encode): `remove_doubling`'s `dots8` (8 dot
         products, a transpose would vectorise it), `tone_detect` (latency-bound serial sums),
         `downmix_and_resample` (serial IIR, as in libopus), `exp_rotation` strides 2-3.

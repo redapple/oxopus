@@ -190,6 +190,38 @@ with the per-call coefficient setup). The SILK gap is the delayed-decision NSQ
 (`SilkEncoder::encode` is 45% of a speech encode): libopus's
 `NSQ_del_dec_avx2` runs its 4 states in lanes; porting it is the next item.
 
+**Where the AVX2 libopus lead comes from (2026-12-05).** A libopus build
+with the redapple AVX2 series but with the stock SSE kernels that change the
+float summation order routed back to C (`op_pvq_search`, `celt_inner_prod`,
+`dual_inner_prod`, `celt_pitch_xcorr`/`xcorr_kernel`, `comb_filter_const`,
+`celt_fir`, `silk_inner_product_FLP`; header `#undef`s) encodes packets
+identical to plain C of the same revision, so it is the fastest *exact*
+libopus. Full SQAM / 120 s speech, ms:
+
+| encoder | 64 kb/s c10 | 128 kb/s c5 | speech 24 kb/s | speech 16 kb/s |
+|---|---:|---:|---:|---:|
+| libopus +AVX2 (stock kernels) | 1689 | 1464 | 797 | 769 |
+| **oxopus (now)** | **2033** | **1826** | **857** | **834** |
+| libopus +AVX2, exact kernels only | 2246 | 2107 | 821 | 813 |
+| libopus stock | 2326 | 1907 | 859 | 841 |
+| oxopus (encoder round 3) | 2017 | 1828 | 1047 | 1015 |
+
+- **Music: the whole lead is the non-exact kernels.** Restoring them one at a
+  time on the 100 s mix at c10 (exact 467 ms -> AVX2 344 ms): the
+  `rcpps`/`rsqrtps` PVQ search -43 ms, the reordered AVX2 pitch
+  cross-correlation -34, 4-lane `celt_inner_prod` -22, `dual_inner_prod` -16,
+  `comb_filter_const` 0. oxopus is 10-15% faster than the exact libopus; the
+  remaining 1.2x is the price of plain-C exactness.
+- **Speech: the lead was reachable.** The exact libopus is within 3% of the
+  AVX2 one; the difference with oxopus was the delayed-decision NSQ, now done
+  as libopus's `NSQ_del_dec_avx2` does it (3-4 states in lanes, `DdLanes` in
+  `silk_enc/nsq.rs`): per-state steps as 4-lane loops, `silk_SMLAWB` through
+  `_mm256_mul_epi32` with `coef << 16` (the high dword of the product is the
+  exact `>> 16`), and the warped AR chain kept in the low dwords of 64-bit
+  lanes so a tap is sub, mul, shift, add. Plus the warped autocorrelation
+  specialised per shaping order. Speech 1047 -> 857 ms (-18%), now 4% behind
+  the exact libopus and 1.08x behind the AVX2 one.
+
 Packets are not portable across libopus builds either: stock libopus
 encodes different bytes from plain C (the SSE inner products sum in four
 lanes, `op_pvq_search_sse2` uses `rcpps`/`rsqrtps` approximations), and
