@@ -17,6 +17,30 @@ use std::cell::Cell;
 
 thread_local! {
     static ACTIVE: Cell<bool> = const { Cell::new(false) };
+    static FAST: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether the current thread is inside an encode call in the experimental fast mode
+/// (`OpusEncoder::set_fast`): stock kernels plus FMA / blocked scans on the serial
+/// recurrences. Not bit-exact with any libopus build.
+#[inline(always)]
+pub fn fast() -> bool {
+    FAST.with(|a| a.get())
+}
+
+/// Sets fast mode for the current thread until dropped.
+pub struct FastGuard(bool);
+
+impl FastGuard {
+    pub fn new(on: bool) -> Self {
+        FastGuard(FAST.with(|a| a.replace(on)))
+    }
+}
+
+impl Drop for FastGuard {
+    fn drop(&mut self) {
+        FAST.with(|a| a.set(self.0));
+    }
 }
 
 /// Whether the current thread is inside an encode call in stock x86 mode.

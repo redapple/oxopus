@@ -558,6 +558,17 @@ over the speech corpus:
         copies (theta-RDO save/restore, as libopus; ~0.2% removable), the forward MDCT (already
         AVX2; scalar fold loop 0.55%), `exp_rotation` stride 1 (3.5%, a mul+add latency chain
         per element, no exact reordering). `OXOPUS_STOCK=0` now means off in `appbench`/`encpkts`.
+  - [x] **Experiment: encoder fast mode (2026-12-05, `exp/encoder-fast`, draft)**. `set_fast(true)` /
+        `OXOPUS_FAST=1`: stock kernels + FMA stride-1 rotation (blocked scan for bands >= 32) +
+        blocked linear-recurrence scans (`fft_avx2::lin_rec2`) for the transient high-pass and
+        masking recursions and the analysis down2 allpasses, reassociated sums/max. 483 s music,
+        c10, mean of 8: 64/128/192 kb/s exact 2015/2809/3258 ms, stock 1779/2476/2866, fast
+        1670/2316/2721 (17% under exact, 4-6% under stock). Instructions (callgrind, 60 s):
+        fast -10.5..-13% vs exact, only -2.5% vs stock (the scans add work; the gain is latency).
+        Decoded audio vs input identical to 0.01 dB; fast diverges from exact as much as stock
+        libopus does (36-38 dB SNR between decodes) and from stock by 73 dB. `dc_reject` as a
+        scan was slower than the exact two-channel lock-step loop (dropped); scans for bands < 32
+        slower than FMA.
   - [ ] **Decoder, high bitrates (planned; the one place oxopus is not clearly ahead).** Same music
         set, 128 kb/s packets, exact mode, ms: 64 kb/s oxopus 4227 vs FFmpeg 4475 (-6%); 128k 5912 vs
         6112 (-3%); 160k 6900 vs 6988 (-1%); 192k 7572 vs 7546 (+0.3%, noise-level, trend real).
