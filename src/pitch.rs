@@ -290,36 +290,122 @@ pub fn pitch_downsample(x: &[&[f32]], x_lp: &mut [f32], len: usize) {
 
 fn find_best_pitch(xcorr: &[f32], y: &[f32], len: usize, max_pitch: usize) -> [usize; 2] {
     let mut syy = 1.0f32;
-    let mut best_num = [-1.0f32, -1.0f32];
-    let mut best_den = [0.0f32, 0.0f32];
-    let mut best_pitch = [0usize, 1usize];
     for j in 0..len {
         syy += y[j] * y[j];
     }
-    for i in 0..max_pitch {
-        if xcorr[i] > 0.0 {
-            let mut xcorr16 = xcorr[i];
-            xcorr16 *= 1e-12f32;
-            let num = xcorr16 * xcorr16;
-            if num * best_den[1] > best_num[1] * syy {
-                if num * best_den[0] > best_num[0] * syy {
-                    best_num[1] = best_num[0];
-                    best_den[1] = best_den[0];
-                    best_pitch[1] = best_pitch[0];
-                    best_num[0] = num;
-                    best_den[0] = syy;
-                    best_pitch[0] = i;
-                } else {
-                    best_num[1] = num;
-                    best_den[1] = syy;
-                    best_pitch[1] = i;
-                }
+    // Lags past the last positive xcorr never change the result (their only effect is on
+    // `syy`, which nothing reads afterwards), so stop there. The second `pitch_search` call
+    // has nonzero xcorr only around twice the coarse picks.
+    let end = xcorr[..max_pitch].iter().rposition(|&v| v > 0.0).map_or(0, |p| p + 1);
+    #[cfg(target_arch = "x86_64")]
+    if (16..=SYY_MAX).contains(&end) && crate::fft_avx2::available() {
+        let mut syys = [0.0f32; SYY_MAX];
+        // The clamp to 1.0 almost never fires (syy is an energy plus 1), so run the
+        // recurrence as plain adds (half the latency of add + max) and redo it with the
+        // clamp if any step went below 1.0 (NaN compares false, as max32 keeps it too).
+        let mut d = [0.0f32; SYY_MAX];
+        for i in 0..end {
+            d[i] = y[i + len] * y[i + len] - y[i] * y[i];
+        }
+        let s0 = syy;
+        let mut low = false;
+        for i in 0..end {
+            syys[i] = syy;
+            syy += d[i];
+            low |= syy < 1.0;
+        }
+        if low {
+            syy = s0;
+            for i in 0..end {
+                syys[i] = syy;
+                syy = max32(1.0, syy + d[i]);
             }
         }
+        // SAFETY: AVX2 detected; `end <= max_pitch <= xcorr.len()` and `end <= SYY_MAX`.
+        return unsafe { best_pitch_scan_avx2(&xcorr[..end], &syys[..end]) };
+    }
+    let mut st = BestPitch::new();
+    for i in 0..end {
+        st.step(xcorr[i], syy, i);
         syy += y[i + len] * y[i + len] - y[i] * y[i];
         syy = max32(1.0, syy);
     }
-    best_pitch
+    st.best_pitch
+}
+
+/// Longest lag range the AVX2 `find_best_pitch` keeps `syy` for (CELT uses at most 490).
+const SYY_MAX: usize = 1024;
+
+struct BestPitch {
+    best_num: [f32; 2],
+    best_den: [f32; 2],
+    best_pitch: [usize; 2],
+}
+
+impl BestPitch {
+    fn new() -> Self {
+        BestPitch { best_num: [-1.0, -1.0], best_den: [0.0, 0.0], best_pitch: [0, 1] }
+    }
+
+    /// One iteration of the `find_best_pitch` loop body (before the `syy` update).
+    #[inline(always)]
+    fn step(&mut self, x: f32, syy: f32, i: usize) {
+        if x > 0.0 {
+            let xcorr16 = x * 1e-12f32;
+            let num = xcorr16 * xcorr16;
+            if num * self.best_den[1] > self.best_num[1] * syy {
+                if num * self.best_den[0] > self.best_num[0] * syy {
+                    self.best_num[1] = self.best_num[0];
+                    self.best_den[1] = self.best_den[0];
+                    self.best_pitch[1] = self.best_pitch[0];
+                    self.best_num[0] = num;
+                    self.best_den[0] = syy;
+                    self.best_pitch[0] = i;
+                } else {
+                    self.best_num[1] = num;
+                    self.best_den[1] = syy;
+                    self.best_pitch[1] = i;
+                }
+            }
+        }
+    }
+}
+
+/// Eight lags at a time: each lane evaluates the scalar test against the best pair as it
+/// stands at the start of the block. Lanes before the first hit would have failed in the
+/// scalar loop too (same operands), and from the first hit on the block is replayed
+/// serially, so the picks are those of the scalar loop.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn best_pitch_scan_avx2(xcorr: &[f32], syys: &[f32]) -> [usize; 2] {
+    use std::arch::x86_64::*;
+    let n = xcorr.len().min(syys.len());
+    let mut st = BestPitch::new();
+    let zero = _mm256_setzero_ps();
+    let scale = _mm256_set1_ps(1e-12f32);
+    let mut i = 0;
+    while i + 8 <= n {
+        // SAFETY: i + 8 <= n bounds both loads.
+        let (x, s) = unsafe {
+            (_mm256_loadu_ps(xcorr.as_ptr().add(i)), _mm256_loadu_ps(syys.as_ptr().add(i)))
+        };
+        let xc = _mm256_mul_ps(x, scale);
+        let num = _mm256_mul_ps(xc, xc);
+        let lhs = _mm256_mul_ps(num, _mm256_set1_ps(st.best_den[1]));
+        let rhs = _mm256_mul_ps(_mm256_set1_ps(st.best_num[1]), s);
+        let hit = _mm256_and_ps(_mm256_cmp_ps::<_CMP_GT_OQ>(x, zero), _mm256_cmp_ps::<_CMP_GT_OQ>(lhs, rhs));
+        let m = _mm256_movemask_ps(hit) as u32;
+        if m != 0 {
+            for j in i + m.trailing_zeros() as usize..i + 8 {
+                st.step(xcorr[j], syys[j], j);
+            }
+        }
+        i += 8;
+    }
+    for j in i..n {
+        st.step(xcorr[j], syys[j], j);
+    }
+    st.best_pitch
 }
 
 /// `pitch_search`: `x_lp` and `y` as in the C code (`y` starts at the same
@@ -534,6 +620,74 @@ pub fn remove_doubling(
 #[cfg(test)]
 mod simd_tests {
     use super::*;
+
+    fn find_best_pitch_ref(xcorr: &[f32], y: &[f32], len: usize, max_pitch: usize) -> [usize; 2] {
+        let mut syy = 1.0f32;
+        let mut best_num = [-1.0f32, -1.0f32];
+        let mut best_den = [0.0f32, 0.0f32];
+        let mut best_pitch = [0usize, 1usize];
+        for j in 0..len {
+            syy += y[j] * y[j];
+        }
+        for i in 0..max_pitch {
+            if xcorr[i] > 0.0 {
+                let xcorr16 = xcorr[i] * 1e-12f32;
+                let num = xcorr16 * xcorr16;
+                if num * best_den[1] > best_num[1] * syy {
+                    if num * best_den[0] > best_num[0] * syy {
+                        best_num[1] = best_num[0];
+                        best_den[1] = best_den[0];
+                        best_pitch[1] = best_pitch[0];
+                        best_num[0] = num;
+                        best_den[0] = syy;
+                        best_pitch[0] = i;
+                    } else {
+                        best_num[1] = num;
+                        best_den[1] = syy;
+                        best_pitch[1] = i;
+                    }
+                }
+            }
+            syy += y[i + len] * y[i + len] - y[i] * y[i];
+            syy = max32(1.0, syy);
+        }
+        best_pitch
+    }
+
+    #[test]
+    fn find_best_pitch_matches_scalar() {
+        let mut seed = 7u32;
+        for &(len, max_pitch) in &[(1usize, 1usize), (16, 7), (64, 15), (128, 245), (240, 245), (480, 490), (100, 1000)] {
+            for trial in 0..300 {
+                let amp = [1.0f32, 1e3, 1e6, 1e-3][trial % 4];
+                let y: Vec<f32> = (0..len + max_pitch).map(|_| lcg(&mut seed) * amp).collect();
+                let mut xc: Vec<f32> = (0..max_pitch).map(|_| lcg(&mut seed) * amp * amp * len as f32).collect();
+                match trial % 5 {
+                    // sparse, as in the second pitch_search call
+                    1 => xc.iter_mut().enumerate().for_each(|(i, v)| if i % 37 > 4 { *v = 0.0 }),
+                    // ties and repeats
+                    2 => xc.iter_mut().for_each(|v| *v = (*v * 4.0).round() / 4.0),
+                    3 => xc.iter_mut().for_each(|v| if *v < 0.0 { *v = -1.0 }),
+                    // energy falls off a cliff: syy hits the 1.0 clamp
+                    4 => {
+                        let mut y2 = y.clone();
+                        y2[len..].iter_mut().for_each(|v| *v = 0.0);
+                        assert_eq!(
+                            find_best_pitch(&xc, &y2, len, max_pitch),
+                            find_best_pitch_ref(&xc, &y2, len, max_pitch),
+                            "clamp: len {len} max_pitch {max_pitch} trial {trial}"
+                        );
+                    }
+                    _ => {}
+                }
+                assert_eq!(
+                    find_best_pitch(&xc, &y, len, max_pitch),
+                    find_best_pitch_ref(&xc, &y, len, max_pitch),
+                    "len {len} max_pitch {max_pitch} trial {trial}"
+                );
+            }
+        }
+    }
 
     fn lcg(seed: &mut u32) -> f32 {
         *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
