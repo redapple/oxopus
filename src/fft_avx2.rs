@@ -707,3 +707,25 @@ pub unsafe fn deemph_fma(
     }
     [coef * t0, coef * t1]
 }
+
+/// `r[ix] = s[ix] - sum_j s[ix-1-j] * a[j]` (taps added left to right, product rounded before
+/// the add: no FMA) for eight consecutive `ix` at a time, starting at `order`. Every lane
+/// performs the scalar operations in the scalar order. Returns the first `ix` not done
+/// (the caller finishes `ix..length` in scalar code).
+#[target_feature(enable = "avx2")]
+pub unsafe fn lpc_analysis_filter(r: &mut [f32], a: &[f32], s: &[f32], length: usize, order: usize) -> usize {
+    assert!(order >= 1 && a.len() >= order && s.len() >= length && r.len() >= length);
+    let mut ix = order;
+    while ix + 8 <= length {
+        let p = s.as_ptr().add(ix - 1);
+        let mut pred = _mm256_mul_ps(_mm256_loadu_ps(p), _mm256_set1_ps(a[0]));
+        for j in 1..order {
+            let v = _mm256_loadu_ps(p.sub(j));
+            pred = _mm256_add_ps(pred, _mm256_mul_ps(v, _mm256_set1_ps(a[j])));
+        }
+        let cur = _mm256_loadu_ps(s.as_ptr().add(ix));
+        _mm256_storeu_ps(r.as_mut_ptr().add(ix), _mm256_sub_ps(cur, pred));
+        ix += 8;
+    }
+    ix
+}

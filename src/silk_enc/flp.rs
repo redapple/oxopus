@@ -111,7 +111,15 @@ pub(crate) fn apply_sine_window(out: &mut [f32], x: &[f32], win_type: i32, lengt
 /// s[ix] - sum_j s[ix-1-j] * a[j], summed left to right in float; the first
 /// `order` outputs are zero.
 pub(crate) fn lpc_analysis_filter(r: &mut [f32], a: &[f32], s: &[f32], length: usize, order: usize) {
-    for ix in order..length {
+    #[allow(unused_mut)]
+    let mut start = order;
+    #[cfg(target_arch = "x86_64")]
+    if length > order && crate::fft_avx2::available() {
+        // SAFETY: AVX2 detected; the kernel checks the slice lengths and only reads
+        // s[ix - order .. ix + 8] with ix + 8 <= length.
+        start = unsafe { crate::fft_avx2::lpc_analysis_filter(r, a, s, length, order) };
+    }
+    for ix in start..length {
         let mut pred = s[ix - 1] * a[0];
         for j in 1..order {
             pred += s[ix - 1 - j] * a[j];
