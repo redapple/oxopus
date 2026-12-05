@@ -471,17 +471,25 @@ over the speech corpus:
 
 ## Phase 9: speed (ongoing, after each phase above)
 
-- [ ] **Triage `perf-experiments`** (decoder; 3 commits based before the
-      encoder): rebase onto `main`, check bit-exactness, benchmark each commit
-      separately (interleaved, best of N). Keep what wins. Record what loses
-      in the README's "tried" notes, then delete the branch.
+- [x] **Triage `perf-experiments`** (done 2026-12-05; branch recovered, based before the
+      encoder). Of its three decoder commits: the sliding synthesis buffer no longer applies
+      (conflicts with the hybrid/redundancy decoder work; not retried); the const cap table and
+      the precomputed allocation base table (`rate.rs`) apply cleanly and stay bit-exact, but
+      gain about 0.5% on a 96 kb/s music file (68.9 vs 69.3 ms) and 1-3% on tiny test files,
+      i.e. noise. Not merged. The branch can be deleted.
 - [ ] **Run the tonality analysis on another thread.** It depends only on the
       input PCM, never on encoder decisions, so a worker can run
       `run_analysis` for frame n+1 while frame n is encoded, and packets stay
       identical. Expect about 10% wall time at c7+. Keep it opt-in
       (`set_threads(2)`), with the single-thread path as the default and
       reference.
-- [ ] **c0–c3** (at parity with libopus today): profile with
+- [ ] **c0–c3** (at parity with libopus today). Done so far: `tone_detect` runs delays
+      2..32 in one pass (the sums keep their scalar order, test `tone_detect_matches_per_delay_calls`):
+      doublebass c0 about 3% faster, castanets unchanged; c0 on doublebass is now 188–195 ms vs
+      libopus 190 ms. Tried and dropped: thread-local zero-free scratch for `mdct_forward`
+      (castanets c0 2% slower, doublebass unchanged). callgrind at c0: `tone_lpc` 13.7%,
+      `quant_partition` 11%, `encode_core` 9%, `memset` of per-frame `vec![0.0; ..]` buffers 7.6%
+      (`buf`, `pb`, `freq`, `x`, `inb`). Open: profile with
       `cargo build --profile profiling` + perf, then try the open AVX2 items
       from `ENCODER_PLAN.md` (pre-emphasis, `haar1`, `pitch_downsample`,
       `spreading_decision`, `exp_rotation` strides 2–3,
@@ -517,6 +525,6 @@ over the speech corpus:
 | 5 encoder API | done 2026-12-03 except per-call allocation (see Phase 5); `enc_sweep.sh api` 0 failures |
 | 6 AUDIO application | done 2026-12-03 (PR #7; SILK/hybrid frames return `Unsupported`, see `docs/MODE_REPORT.md`) |
 | 7 opusenc parity | done 2026-12-03 (`opusenc_sweep.sh full`: 1800 files, 0 differences, 12 SILK/hybrid; oxenc 1.08x opusenc wall time) |
-| 8 SILK/hybrid encoder | S1–S7 done (SILK-only, hybrid, automatic mode/bandwidth, mode switches, byte-identical on both sweeps); open: hybrid 40/60 ms |
+| 8 SILK/hybrid encoder | S1–S8a done (SILK-only, hybrid, automatic mode/bandwidth, mode switches, byte-identical on both sweeps); open: hybrid 40/60 ms |
 | 9 speed | not started |
 | 10 band-coder merge | not started |
