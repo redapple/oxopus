@@ -486,6 +486,12 @@ over the speech corpus:
       from `ENCODER_PLAN.md` (pre-emphasis, `haar1`, `pitch_downsample`,
       `spreading_decision`, `exp_rotation` strides 2–3,
       `deinterleave_hadamard`).
+- [x] End-to-end `oxenc` vs `opusenc` (2026-12-05, best of 5, plain-C libopus): oxenc is 7-16% faster
+      (sqam_65 at 32/64/128 kb/s: 549/375/491 ms vs 603/416/559; speech_01: 67/26/28 vs 72/30/34).
+      callgrind at 32 kb/s is flat: SILK NSQ 12% (+6% inlined integer helpers), `analyze`/shape 9%,
+      `silk.rs` encode 6%, `lpc_analysis_filter` 5%, speex resampler 12%, memset/memcpy 6%.
+      `lpc_analysis_filter` now runs 8 outputs per AVX2 op (`fft_avx2::lpc_analysis_filter`, same
+      mul-then-add order per lane): 1-3% on SILK-heavy files, bytes identical.
 - [ ] **PGO** (cargo-pgo, network for the install): measure decoder and
       encoder. If it wins more than 3%, document a `make pgo`-style recipe.
 - [ ] **Whole-frame `#[target_feature(enable = "avx2,bmi2,lzcnt")]`**
