@@ -518,14 +518,9 @@ unsafe fn quant_band(
 /// `stereo_merge`: M/S -> L/R of one band, `mid` being the mid-channel gain.
 pub(crate) fn stereo_merge(x: &mut [f32], y: &mut [f32], mid: f32) {
     let n = x.len();
-    let mut xp = 0f32;
-    let mut side = 0f32;
-    for j in 0..n {
-        xp += y[j] * x[j];
-    }
-    for j in 0..n {
-        side += y[j] * y[j];
-    }
+    // celt_inner_prod_norm_shift(Y, X) and (Y, Y): serial, or SSE in the encoder's stock x86 mode
+    let mut xp = crate::mathops::celt_inner_prod(y, x);
+    let side = crate::mathops::celt_inner_prod(y, y);
     xp *= mid;
     let el = mid * mid + side - 2.0f32 * xp;
     let er = mid * mid + side + 2.0f32 * xp;

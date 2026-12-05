@@ -2,3 +2,4 @@ target/
 /references/
 /corpus/
 /fuzz-crash-*.bin
+__pycache__/

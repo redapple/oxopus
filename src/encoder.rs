@@ -5,7 +5,7 @@
 
 use crate::analysis::{AnalysisInfo, TonalityAnalysis};
 use crate::energy::{coarse_params, coarse_update, fine_offset, finalise_offset};
-use crate::mathops::{celt_sqrt, floor_i32, inner_prod};
+use crate::mathops::{celt_sqrt, floor_i32};
 use crate::bands::haar1_slice;
 use crate::mdct::mdct_forward;
 use crate::modes::{PREEMPH, WINDOW};
@@ -93,10 +93,7 @@ pub fn compute_band_energies(x: &[f32], band_e: &mut [f32], end: usize, lm: usiz
     for i in 0..end {
         let lo = (EBANDS[i] as usize) << lm;
         let hi = (EBANDS[i + 1] as usize) << lm;
-        let mut xy = 0.0f32;
-        for &v in &x[lo..hi] {
-            xy += v * v;
-        }
+        let xy = crate::mathops::celt_inner_prod(&x[lo..hi], &x[lo..hi]);
         band_e[i] = celt_sqrt(1e-27f32 + xy);
     }
 }
@@ -297,7 +294,9 @@ fn transient_unmask<const C: usize>(chs: [&[f32]; C], forward_decay: f32) -> [i3
     ];
     let len = chs[0].len();
     let len2 = len / 2;
-    let mut tmp = [Vec::with_capacity(len2), Vec::with_capacity(len2)];
+    // len2 = (N + overlap) / 2 <= 540
+    let mut tmp = [[0.0f32; 544]; C];
+    assert!(len2 <= 544);
     let (mut mem0, mut mem1) = ([0.0f32; C], [0.0f32; C]);
     let mut mean = [0.0f32; C];
     let mut memf = [0.0f32; C];
@@ -319,7 +318,7 @@ fn transient_unmask<const C: usize>(chs: [&[f32]; C], forward_decay: f32) -> [i3
             let x2 = y[0] * y[0] + y[1] * y[1];
             mean[c] += x2;
             memf[c] = x2 + (1.0f32 - forward_decay) * memf[c];
-            tmp[c].push(forward_decay * memf[c]);
+            tmp[c][i] = forward_decay * memf[c];
         }
     }
     let mut memb = [0.0f32; C];
@@ -438,7 +437,7 @@ impl Frontend {
         for c in 0..ch {
             let mut p = Vec::with_capacity(n + OVERLAP);
             p.extend_from_slice(&self.prefilter_mem[c][COMBFILTER_MAXPERIOD - OVERLAP..]);
-            let mut mm = self.preemph_mem[c];
+            let mm = self.preemph_mem[c];
             p.extend((0..n).map(|i| {
                 let mut x = pcm[ch * i + c] * 32768.0f32;
                 if need_clip {
@@ -446,11 +445,17 @@ impl Frontend {
                     let t = if 65536.0f32 < x { 65536.0f32 } else { x };
                     x = if -65536.0f32 > t { -65536.0f32 } else { t };
                 }
-                let v = x - mm;
-                mm = PREEMPH * x;
-                v
+                x
             }));
-            self.preemph_mem[c] = mm;
+            // inp[i] = x[i] - m, m = coef * x[i - 1]: no recurrence, so do it in place from
+            // the end (x[i - 1] is still unmodified) and let it vectorise
+            let xs = &mut p[OVERLAP..];
+            let next_mm = PREEMPH * xs[n - 1];
+            for i in (1..n).rev() {
+                xs[i] -= PREEMPH * xs[i - 1];
+            }
+            xs[0] -= mm;
+            self.preemph_mem[c] = next_mm;
             pre.push(p);
         }
         let (tone_freq, mut toneishness) = if ch == 2 {
@@ -471,8 +476,10 @@ impl Frontend {
         toneishness = if toneishness < lim { toneishness } else { lim };
         dbg.f("tone", &[tone_freq]);
         dbg.f("toneish", &[toneishness]);
-        let all: Vec<f32> = pre.iter().flatten().copied().collect();
-        dbg.f("in", &all);
+        if dbg.on {
+            let all: Vec<f32> = pre.iter().flatten().copied().collect();
+            dbg.f("in", &all);
+        }
         Prepared { inb: pre, silence, is_transient, tf_estimate, tf_chan, tone_freq, toneishness, weak_transient }
     }
 
@@ -578,11 +585,9 @@ impl Frontend {
         }
         st.period = st.period.max(15);
         let mut outs: Vec<Vec<f32>> = Vec::with_capacity(ch);
-        let (mut before, mut after) = ([0.0f32; 2], [0.0f32; 2]);
         for c in 0..ch {
             let mut inb = vec![0.0f32; n + OVERLAP];
             inb[..OVERLAP].copy_from_slice(&self.in_mem[c]);
-            before[c] = before_sum(&pre[c][max_period..]);
             // shortMdctSize - overlap == 0: only the overlap part is filtered.
             comb_filter_oop(
                 &mut inb[OVERLAP..],
@@ -596,9 +601,10 @@ impl Frontend {
                 st.tapset,
                 prefilter_tapset,
             );
-            after[c] = before_sum(&inb[OVERLAP..]);
             outs.push(inb);
         }
+        // `before[c]` / `after[c]`: four independent sequential |x| sums, run side by side
+        let (before, after) = abs_sums(&pre, &outs, max_period, n, ch);
         let cancel_pitch = if ch == 2 {
             let g = 0.25f32 * gain1;
             let thresh0 = g * before[0] + 0.01f32 * before[1];
@@ -1353,7 +1359,7 @@ impl Default for EncoderConfig {
 /// `bits_to_bitrate` / `bitrate_to_bits` of celt.h at 48 kHz.
 /// `compute_frame_energy` (float build): mean square of the interleaved frame.
 fn frame_energy(pcm: &[f32]) -> f32 {
-    inner_prod(pcm, pcm) / pcm.len() as f32
+    crate::mathops::celt_inner_prod(pcm, pcm) / pcm.len() as f32
 }
 
 /// `gen_toc`: `framerate` is `Fs / frame_size` (integer division, so 16 for 60 ms).
@@ -1399,6 +1405,8 @@ pub struct OpusEncoder {
     force_ch: Option<usize>,
     /// `OPUS_SET_FORCE_MODE`: skips the automatic CELT/SILK/hybrid decision.
     force_mode: Option<ForceMode>,
+    /// Stock x86 libopus kernels instead of plain C (see `set_stock_x86_kernels`).
+    stock_x86: bool,
     /// `st->prev_mode`: the mode the next frame transitions from (CELT after a
     /// delayed switch to CELT, whatever was coded); meaningless while `first`.
     prev_mode: Mode,
@@ -1577,7 +1585,7 @@ impl OpusEncoder {
 
     /// Clears the coding state (like `OPUS_RESET_STATE`), keeping the settings.
     pub fn reset(&mut self) {
-        let (bitrate, complexity, vbr, lsb, trace, bw, fc, app, fm) = (self.bitrate, self.complexity, self.vbr, self.lsb_depth, self.dbg.on, self.bandwidth, self.force_ch, self.application, self.force_mode);
+        let (bitrate, complexity, vbr, lsb, trace, bw, fc, app, fm, sx) = (self.bitrate, self.complexity, self.vbr, self.lsb_depth, self.dbg.on, self.bandwidth, self.force_ch, self.application, self.force_mode, self.stock_x86);
         *self = Self::build(self.ch);
         self.bitrate = bitrate;
         self.complexity = complexity;
@@ -1587,7 +1595,24 @@ impl OpusEncoder {
         self.force_ch = fc;
         self.application = app;
         self.force_mode = fm;
+        self.stock_x86 = sx;
         self.dbg.on = trace;
+    }
+
+    /// Reproduces a **stock x86-64 libopus** (CMake defaults, AVX2+FMA CPU)
+    /// instead of plain-C libopus: the float kernels that build dispatches to
+    /// (`celt_inner_prod_sse`, `dual_inner_prod_sse`, `celt_pitch_xcorr_avx2`,
+    /// `comb_filter_const_sse`, `op_pvq_search_sse2`,
+    /// `silk_inner_product_FLP_avx2`; see `stock_x86.rs`) sum in a different
+    /// order, use FMA, and the PVQ search uses `rcpps`/`rsqrtps`. Packets then
+    /// match `opus_encode_float` of such a build on the same CPU (the hardware
+    /// reciprocal estimates are implementation-defined), are valid Opus for any
+    /// decoder, and the encoder is faster. Returns whether the mode is on: it
+    /// needs x86-64 with AVX2 and FMA, as stock libopus would otherwise pick
+    /// other kernels. Off by default.
+    pub fn set_stock_x86_kernels(&mut self, on: bool) -> bool {
+        self.stock_x86 = on && crate::stock_x86::supported();
+        self.stock_x86
     }
 
     /// Final range coder state of the last packet (`OPUS_GET_FINAL_RANGE`);
@@ -1623,6 +1648,7 @@ impl OpusEncoder {
     /// tonality analysis reads all of it, as libopus does with
     /// `analysis_frame_size` (libopusenc passes its whole buffer, up to 2 s).
     pub fn encode_float_ahead(&mut self, pcm_ahead: &[f32], frame_size: usize, out: &mut [u8]) -> Result<usize, EncodeError> {
+        let _kernels = crate::stock_x86::Guard::new(self.stock_x86);
         let ch = self.ch;
         if !pcm_ahead.len().is_multiple_of(ch) || pcm_ahead.len() < frame_size * ch {
             return Err(EncodeError::InvalidPcmLength);
@@ -2426,6 +2452,7 @@ impl OpusEncoder {
             stream_ch: ch,
             prev_channels: 0,
             force_ch: None,
+            stock_x86: false,
             force_mode: None,
             prev_mode: Mode::Celt,
             force_intra: false,
@@ -3271,7 +3298,7 @@ fn alloc_trim_analysis(
         let band = |i: usize| {
             let lo = (EBANDS[i] as usize) << lm;
             let hi = (EBANDS[i + 1] as usize) << lm;
-            inner_prod(&x[lo..hi], &x[n0 + lo..n0 + hi])
+            crate::mathops::celt_inner_prod(&x[lo..hi], &x[n0 + lo..n0 + hi])
         };
         let mut sum = 0.0f32;
         for i in 0..8 {
@@ -3422,12 +3449,28 @@ pub fn quant_energy_finalise(
     }
 }
 
-fn before_sum(x: &[f32]) -> f32 {
-    let mut s = 0.0f32;
-    for v in x {
-        s += v.abs();
+/// The prefilter's `before[c] = sum |pre[c][max_period..][i]|` and `after[c] =
+/// sum |out[c][OVERLAP..][i]|`, `i < n`: each a sequential sum in index order as
+/// in libopus, computed in one loop so the CPU overlaps the 2-4 chains.
+fn abs_sums(pre: &[Vec<f32>], outs: &[Vec<f32>], max_period: usize, n: usize, ch: usize) -> ([f32; 2], [f32; 2]) {
+    let (mut before, mut after) = ([0.0f32; 2], [0.0f32; 2]);
+    if ch == 2 {
+        let (b0, b1) = (&pre[0][max_period..max_period + n], &pre[1][max_period..max_period + n]);
+        let (a0, a1) = (&outs[0][OVERLAP..OVERLAP + n], &outs[1][OVERLAP..OVERLAP + n]);
+        for i in 0..n {
+            before[0] += b0[i].abs();
+            after[0] += a0[i].abs();
+            before[1] += b1[i].abs();
+            after[1] += a1[i].abs();
+        }
+    } else {
+        let (b0, a0) = (&pre[0][max_period..max_period + n], &outs[0][OVERLAP..OVERLAP + n]);
+        for i in 0..n {
+            before[0] += b0[i].abs();
+            after[0] += a0[i].abs();
+        }
     }
-    s
+    (before, after)
 }
 
 /// Prefilter state carried between frames.
@@ -3501,6 +3544,11 @@ fn comb_filter_oop(
     if g1 == 0.0 {
         let rest = n - overlap;
         y[overlap..n].copy_from_slice(&x[xoff + overlap..xoff + overlap + rest]);
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if crate::stock_x86::active() {
+        crate::stock_x86::comb_filter_const(&mut y[i..], x, xoff + i, t1 as usize, n - i, g10, g11, g12);
         return;
     }
     let mut x4 = xi(i as isize - t1 - 2);

@@ -9,7 +9,7 @@ use crate::bands::{
     compute_qn, deinterleave_hadamard, fill_band, haar1, interleave_hadamard, split_bits, stereo_merge,
     take_pulse_budget, theta_split,
 };
-use crate::mathops::{bitexact_cos, bitexact_log2tan, celt_rsqrt, celt_sqrt, floor_i32, inner_prod};
+use crate::mathops::{bitexact_cos, bitexact_log2tan, celt_inner_prod, celt_rsqrt, celt_sqrt, floor_i32};
 use crate::modes::LOGN;
 use crate::range_enc::{EncSnapshot, RangeEncoder};
 use crate::rate::{get_pulses, max_cache_bits};
@@ -49,13 +49,9 @@ fn celt_atan2p_norm(y: f32, x: f32) -> f32 {
 
 /// `stereo_itheta` with `stereo == 0` (split of one channel into two halves).
 fn split_itheta(x: &[f32], y: &[f32]) -> i32 {
-    let (mut emid, mut eside) = (0.0f32, 0.0f32);
-    for &v in x {
-        emid += v * v;
-    }
-    for &v in y {
-        eside += v * v;
-    }
+    // libopus: celt_inner_prod_norm_shift(X, X) and (Y, Y)
+    let emid = celt_inner_prod(x, x);
+    let eside = celt_inner_prod(y, y);
     let mid = celt_sqrt(emid);
     let side = celt_sqrt(eside);
     floor_i32(0.5f32 + 65536.0f32 * 16384.0f32 * celt_atan2p_norm(side, mid))
@@ -303,6 +299,13 @@ fn alg_quant(
     let n = x.len();
     let iy = &mut pvq.iy;
     exp_rotation(x, n, 1, b, k as usize, spread, false);
+    #[cfg(target_arch = "x86_64")]
+    let yy = if crate::stock_x86::active() {
+        crate::stock_x86::op_pvq_search(x, &mut iy[..n], k, &mut pvq.stock)
+    } else {
+        op_pvq_search(x, &mut iy[..n], k, &mut pvq.y, &mut pvq.signx, &mut pvq.xa)
+    };
+    #[cfg(not(target_arch = "x86_64"))]
     let yy = op_pvq_search(x, &mut iy[..n], k, &mut pvq.y, &mut pvq.signx, &mut pvq.xa);
     let cm = extract_collapse_mask(&iy[..n], b);
     encode_pulses(&iy[..n], n, k as usize, enc);
@@ -322,6 +325,8 @@ struct PvqScratch {
     y: [f32; PVQ_PAD],
     signx: [bool; 176],
     xa: [f32; PVQ_PAD],
+    #[cfg(target_arch = "x86_64")]
+    stock: crate::stock_x86::PvqScratch,
 }
 
 struct Ctx<'a> {
@@ -858,7 +863,14 @@ pub fn quant_all_bands(
     let mut update_lowband = true;
     let mut ctx = Ctx {
         enc,
-        pvq: PvqScratch { iy: [0; 176], y: [0.0; PVQ_PAD], signx: [false; 176], xa: [0.0; PVQ_PAD] },
+        pvq: PvqScratch {
+            iy: [0; 176],
+            y: [0.0; PVQ_PAD],
+            signx: [false; 176],
+            xa: [0.0; PVQ_PAD],
+            #[cfg(target_arch = "x86_64")]
+            stock: crate::stock_x86::PvqScratch::new(),
+        },
         band_e,
         intensity,
         i: 0,
@@ -985,7 +997,7 @@ pub fn quant_all_bands(
                     Some(&mut lb_scratch),
                     cm as i32,
                 );
-                let dist0 = w[0] * inner_prod(&x_save[..nu], xb) + w[1] * inner_prod(&y_save[..nu], yb);
+                let dist0 = w[0] * celt_inner_prod(&x_save[..nu], xb) + w[1] * celt_inner_prod(&y_save[..nu], yb);
                 // Without a coded angle (qn == 1) both trials are identical and
                 // trial 1 wins the tie: nothing to compare.
                 if ctx.theta_rounded {
@@ -1015,7 +1027,7 @@ pub fn quant_all_bands(
                         Some(&mut lb_scratch),
                         cm as i32,
                     );
-                    let dist1 = w[0] * inner_prod(&x_save[..nu], xb) + w[1] * inner_prod(&y_save[..nu], yb);
+                    let dist1 = w[0] * celt_inner_prod(&x_save[..nu], xb) + w[1] * celt_inner_prod(&y_save[..nu], yb);
                     if dist0 >= dist1 {
                         x_cm = cm2;
                         ctx.enc.restore(&ec_save2);

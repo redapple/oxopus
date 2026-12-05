@@ -91,7 +91,8 @@ fn read_wav(data: &[u8]) -> Result<Wav, String> {
 }
 
 fn usage() -> ! {
-    eprintln!("usage: oxenc [--bitrate KBPS] [--vbr|--cvbr|--hard-cbr] [--comp N] [--serial N] [--max-delay MS] [--comment-padding N] [--quiet] in.wav out.opus");
+    eprintln!("usage: oxenc [--bitrate KBPS] [--vbr|--cvbr|--hard-cbr] [--comp N] [--serial N] [--max-delay MS] [--comment-padding N] [--stock-x86] [--quiet] in.wav out.opus");
+    eprintln!("  --stock-x86  same bytes as opusenc over a stock x86 libopus (AVX2+FMA CPU) instead of plain-C libopus; faster");
     exit(2)
 }
 
@@ -103,6 +104,7 @@ fn main() {
     let mut serial: Option<u32> = None;
     let mut max_delay = 48000u64;
     let mut padding = 512usize;
+    let mut stock = false;
     let mut files = Vec::new();
     while let Some(a) = args.next() {
         let mut val = |name: &str| args.next().unwrap_or_else(|| {
@@ -126,6 +128,7 @@ fn main() {
                 }
             }
             "--quiet" => {}
+            "--stock-x86" => stock = true,
             s if s.starts_with("--") => {
                 eprintln!("unknown option {s}");
                 usage()
@@ -178,6 +181,9 @@ fn main() {
     });
     let run = || -> Result<(), Box<dyn std::error::Error>> {
         let mut w = OggOpusWriter::new(BufWriter::new(out), cfg)?;
+        if stock && !w.set_stock_x86_kernels(true) {
+            return Err("--stock-x86 needs an x86-64 CPU with AVX2 and FMA".into());
+        }
         // opusenc reads and writes 960 frames per call; the result does not
         // depend on the chunking, but keep it anyway.
         for chunk in wav.samples.chunks(960 * ch) {

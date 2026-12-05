@@ -333,6 +333,13 @@ pub struct OggOpusWriter<W: Write> {
 }
 
 impl<W: Write> OggOpusWriter<W> {
+    /// The encoder's stock x86 mode (`OpusEncoder::set_stock_x86_kernels`): the
+    /// packets of opusenc linked against a stock x86 libopus instead of a plain-C
+    /// one. Returns whether it is on (needs AVX2+FMA). Set it before writing.
+    pub fn set_stock_x86_kernels(&mut self, on: bool) -> bool {
+        self.st.enc.set_stock_x86_kernels(on)
+    }
+
     pub fn new(out: W, cfg: WriterConfig) -> Result<Self, EncodeError> {
         let ch = cfg.channels;
         let st = MsStream::new(ch, cfg.bitrate, cfg.rate_mode, cfg.complexity, cfg.lsb_depth)?;

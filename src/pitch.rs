@@ -2,18 +2,36 @@
 //! `_celt_autocorr`, `_celt_lpc`), float build, plain C operation order.
 
 #[inline(always)]
+fn stock() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::stock_x86::active()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+#[inline(always)]
 fn max32(a: f32, b: f32) -> f32 {
     if a > b { a } else { b }
 }
 
+/// `celt_inner_prod` (plain C, or SSE in the encoder's stock x86 mode).
 fn inner_prod(x: &[f32], y: &[f32], n: usize) -> f32 {
-    crate::mathops::inner_prod(&x[..n], &y[..n])
+    crate::mathops::celt_inner_prod(&x[..n], &y[..n])
 }
 
 /// `celt_pitch_xcorr_c`: every output is a sequential sum.
 pub(crate) fn pitch_xcorr(x: &[f32], y: &[f32], xcorr: &mut [f32], len: usize, max_pitch: usize) {
     assert!(x.len() >= len && xcorr.len() >= max_pitch);
     assert!(max_pitch == 0 || y.len() >= max_pitch - 1 + len);
+    #[cfg(target_arch = "x86_64")]
+    if crate::stock_x86::active() {
+        crate::stock_x86::pitch_xcorr(x, y, xcorr, len, max_pitch);
+        return;
+    }
     #[cfg(target_arch = "x86_64")]
     if crate::fft_avx2::available() {
         // SAFETY: AVX2 detected; the asserts above bound every access.
@@ -386,9 +404,13 @@ pub fn remove_doubling(
     {
         let xs = &x[base..base + nn];
         let ys = &x[base - t0 as usize..base - t0 as usize + nn];
-        for i in 0..nn {
-            xx += xs[i] * xs[i];
-            xy += xs[i] * ys[i];
+        if stock() {
+            (xx, xy) = crate::mathops::dual_inner_prod(xs, xs, ys);
+        } else {
+            for i in 0..nn {
+                xx += xs[i] * xs[i];
+                xy += xs[i] * ys[i];
+            }
         }
     }
     yy_lookup[0] = xx;
@@ -430,7 +452,18 @@ pub fn remove_doubling(
     while off < 2 * ncand {
         let mut l8 = [0usize; 8];
         l8.copy_from_slice(&lags[off..off + 8]);
-        let d = dots8(x, base, nn, l8);
+        let d = if stock() {
+            // dual_inner_prod_sse(x, x - T1, x - T1b) per candidate
+            let xs = &x[base..base + nn];
+            let mut d = [0.0f32; 8];
+            for c in 0..4 {
+                let (a, b) = (l8[2 * c], l8[2 * c + 1]);
+                (d[2 * c], d[2 * c + 1]) = crate::mathops::dual_inner_prod(xs, &x[base - a..base - a + nn], &x[base - b..base - b + nn]);
+            }
+            d
+        } else {
+            dots8(x, base, nn, l8)
+        };
         dots[off..off + 8].copy_from_slice(&d);
         off += 8;
     }
@@ -469,13 +502,17 @@ pub fn remove_doubling(
             &x[base - t as usize..base - t as usize + nn],
             &x[base - t as usize - 1..base - t as usize - 1 + nn],
         );
-        let (mut s0, mut s1, mut s2) = (0.0f32, 0.0f32, 0.0f32);
-        for i in 0..nn {
-            s0 += xs[i] * y0[i];
-            s1 += xs[i] * y1[i];
-            s2 += xs[i] * y2[i];
+        if stock() {
+            xcorr = [inner_prod(xs, y0, nn), inner_prod(xs, y1, nn), inner_prod(xs, y2, nn)];
+        } else {
+            let (mut s0, mut s1, mut s2) = (0.0f32, 0.0f32, 0.0f32);
+            for i in 0..nn {
+                s0 += xs[i] * y0[i];
+                s1 += xs[i] * y1[i];
+                s2 += xs[i] * y2[i];
+            }
+            xcorr = [s0, s1, s2];
         }
-        xcorr = [s0, s1, s2];
     }
     let offset = if (xcorr[2] - xcorr[0]) > 0.7f32 * (xcorr[1] - xcorr[0]) {
         1

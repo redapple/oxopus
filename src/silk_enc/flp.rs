@@ -4,6 +4,10 @@
 
 /// `silk_inner_product_FLP_c`.
 pub(crate) fn inner_product(a: &[f32], b: &[f32], n: usize) -> f64 {
+    #[cfg(target_arch = "x86_64")]
+    if crate::stock_x86::active() {
+        return crate::stock_x86::silk_inner_product(a, b, n);
+    }
     let (a, b) = (&a[..n], &b[..n]);
     let mut r = 0.0f64;
     let mut i = 0;
