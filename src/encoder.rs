@@ -65,8 +65,8 @@ pub fn dc_reject(input: &[f32], out: &mut [f32], hp_mem: &mut [f32; 2], ch: usiz
     if ch == 2 {
         // both channels in lock-step: two independent recurrences, same per-channel order
         let (mut m0, mut m1) = (hp_mem[0], hp_mem[1]);
-        for (o, x) in out.chunks_exact_mut(2).zip(input.chunks_exact(2)) {
-            let (x0, x1) = (x[0], x[1]);
+        for (o, x) in out.as_chunks_mut::<2>().0.iter_mut().zip(input.as_chunks::<2>().0) {
+            let [x0, x1] = *x;
             o[0] = x0 - m0;
             o[1] = x1 - m1;
             m0 = coef * x0 + VERY_SMALL + coef2 * m0;
