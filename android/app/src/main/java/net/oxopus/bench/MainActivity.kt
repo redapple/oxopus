@@ -85,12 +85,20 @@ class MainActivity : Activity() {
         addPlayer("original", "in.f32")
 
         val r = rate.toString()
-        say("\nENCODE (best of $REPS)")
+        say("\nDECODE (same libopus packets, best of $REPS)")
         for (name in listOf("opus_c", "opus_neon", "oxopus", "ffmpeg")) {
             try {
+                val res = run("dec_$name", path("opus_neon.pkts"), "$REPS")
+                say("%-10s %s".format(name, res.replace(Regex("^(c|rust|ffmpeg)\\s+"), "")))
+            } catch (e: Exception) { say("$name: ${e.message}") }
+        }
+
+        say("\nENCODE (best of $REPS)")
+        for (name in listOf("opus_c", "opus_neon", "oxopus")) {
+            try {
                 val out = path("$name.pkts")
-                val res = if (name == "ffmpeg") run("enc_ffmpeg", pcm, "2", r, "$REPS", out)
-                else run("enc_$name", pcm, "2", r, "10", "rld", "cbr", "$REPS", out)
+                say("$name running...")
+                val res = run("enc_$name", pcm, "2", r, "10", "rld", "cbr", "$REPS", out)
                 say("%-10s %s".format(name, res))
                 run("refdec", out, path("$name.f32"), pin = false)
                 addPlayer("$name encode", "$name.f32")
@@ -102,14 +110,14 @@ class MainActivity : Activity() {
             say("oxopus packets identical to libopus plain C: ${ref.readBytes().contentEquals(ox.readBytes())}")
         }
 
-        say("\nDECODE (same libopus packets, best of $REPS)")
-        for (name in listOf("opus_c", "opus_neon", "oxopus", "ffmpeg")) {
-            try {
-                // bench programs expect a .pkts name
-                val res = run("dec_$name", path("opus_neon.pkts"), "$REPS")
-                say("%-10s %s".format(name, res.replace(Regex("^(c|rust|ffmpeg)\\s+"), "")))
-            } catch (e: Exception) { say("$name: ${e.message}") }
-        }
+
+        say("\nFFMPEG ENCODE (experimental encoder, 1 run, may be slow)")
+        try {
+            val out = path("ffmpeg.pkts")
+            say("%-10s %s".format("ffmpeg", run("enc_ffmpeg", pcm, "2", r, "1", out)))
+            run("refdec", out, path("ffmpeg.f32"), pin = false)
+            addPlayer("ffmpeg encode", "ffmpeg.f32")
+        } catch (e: Exception) { say("ffmpeg: ${e.message}") }
         say("\nDone. Timings drift if the phone is hot; run twice.")
     }
 
