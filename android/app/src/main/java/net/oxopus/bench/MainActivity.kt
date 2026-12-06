@@ -61,10 +61,10 @@ class MainActivity : Activity() {
     private fun say(s: String) = runOnUiThread { log.append(s + "\n") }
     private fun path(name: String) = File(cacheDir, name).absolutePath
 
-    private fun run(program: String, vararg args: String, pin: Boolean = true): String {
+    private fun run(program: String, vararg args: String, pin: Boolean = true, env: Map<String, String> = emptyMap()): String {
         val cmd = mutableListOf("${applicationInfo.nativeLibraryDir}/lib$program.so", *args)
         fun exec(c: List<String>): Pair<Int, String> {
-            val p = ProcessBuilder(c).redirectErrorStream(true).start()
+            val p = ProcessBuilder(c).redirectErrorStream(true).apply { environment().putAll(env) }.start()
             val out = p.inputStream.bufferedReader().readText().trim()
             return p.waitFor() to out
         }
@@ -87,7 +87,7 @@ class MainActivity : Activity() {
         run("ffmpeg_cli", "-y", "-v", "error", "-i", path("in.flac"), "-ac", "2", "-ar", "48000", "-f", "f32le", pcm, pin = false)
         val seconds = File(pcm).length() / (48000.0 * 8)
         say("%.1f s of audio, %d kb/s, CBR, complexity 10, 20 ms".format(seconds, rate / 1000))
-        listOf("ref.pkts", "opus_c.pkts", "opus_neon.pkts", "oxopus.pkts", "ffmpeg.pkts").forEach { File(cacheDir, it).delete() }
+        listOf("ref.pkts", "opus_c.pkts", "opus_neon.pkts", "oxopus.pkts", "oxopus_fast.pkts", "ffmpeg.pkts").forEach { File(cacheDir, it).delete() }
         canPin = try { ProcessBuilder("taskset", BIG_CORES, "true").start().waitFor() == 0 } catch (e: Exception) { false }
         say(if (canPin) "pinned to cores mask $BIG_CORES" else "NOT pinned (taskset refused)")
         addPlayer("original", "in.f32")
@@ -95,7 +95,7 @@ class MainActivity : Activity() {
         val r = rate.toString()
         // the decoders' input must exist before the encode section runs
         run("enc_opus_neon", pcm, "2", r, "10", "rld", "cbr", "1", path("ref.pkts"), pin = false)
-        val names = listOf("opus_c", "opus_neon", "oxopus")
+        val names = listOf("opus_c", "opus_neon", "oxopus", "oxopus_fast")
         val all = listOf("opus_c", "opus_neon", "oxopus", "ffmpeg")
         val msRe = Regex("([0-9.]+) ms")
         fun ms(res: String) = msRe.find(res)!!.groupValues[1].toDouble()
@@ -108,7 +108,10 @@ class MainActivity : Activity() {
             say("round $round/$REPS ...")
             for (name in names) {
                 try {
-                    val res = run("enc_$name", pcm, "2", r, "10", "rld", "cbr", "1", path("$name.pkts"))
+                    // oxopus_fast: same binary, experimental fast mode (not bit-exact)
+                    val prog = if (name == "oxopus_fast") "enc_oxopus" else "enc_$name"
+                    val env = if (name == "oxopus_fast") mapOf("OXOPUS_FAST" to "1") else emptyMap()
+                    val res = run(prog, pcm, "2", r, "10", "rld", "cbr", "1", path("$name.pkts"), env = env)
                     encBest[name] = minOf(encBest[name] ?: 1e18, ms(res))
                     encSize[name] = res.substringAfterLast("x ")
                 } catch (e: Exception) { say("$name: ${e.message}") }
