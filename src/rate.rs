@@ -38,11 +38,6 @@ impl AllocIo for RangeDecoder<'_> {
 const ALLOC_STEPS: i32 = 6;
 const LOG_MAX_PSEUDO: i32 = 6;
 
-#[inline]
-fn eb(i: usize) -> i32 {
-    EBANDS[i] as i32
-}
-
 pub fn init_caps(cap: &mut [i32; NB_EBANDS], lm: usize, c: usize) {
     for i in 0..NB_EBANDS {
         let n = (eb(i + 1) - eb(i)) << lm;
