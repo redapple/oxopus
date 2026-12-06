@@ -38,8 +38,49 @@ pub(crate) fn pitch_xcorr(x: &[f32], y: &[f32], xcorr: &mut [f32], len: usize, m
         unsafe { xcorr_avx2(x, y, xcorr, len, max_pitch) };
         return;
     }
+    #[cfg(target_arch = "aarch64")]
+    if std::env::var_os("OXOPUS_NO_SIMD").is_none() {
+        // SAFETY: NEON is baseline on aarch64; the asserts above bound every access.
+        unsafe { xcorr_neon(x, y, xcorr, len, max_pitch) };
+        return;
+    }
     for i in 0..max_pitch {
         xcorr[i] = inner_prod(x, &y[i..], len);
+    }
+}
+
+/// NEON counterpart of `xcorr_avx2`: 16, then 4 outputs per step, the rest
+/// scalar. Separate multiply and add (no FMLA), so the result is bit-identical.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn xcorr_neon(x: &[f32], y: &[f32], out: &mut [f32], len: usize, n_out: usize) {
+    use std::arch::aarch64::*;
+    let (xp, yp, op) = (x.as_ptr(), y.as_ptr(), out.as_mut_ptr());
+    let mut i = 0;
+    while i + 16 <= n_out {
+        let mut a = [vdupq_n_f32(0.0); 4];
+        for j in 0..len {
+            let xv = vdupq_n_f32(*xp.add(j));
+            let p = yp.add(i + j);
+            for (k, acc) in a.iter_mut().enumerate() {
+                *acc = vaddq_f32(*acc, vmulq_f32(xv, vld1q_f32(p.add(4 * k))));
+            }
+        }
+        for (k, acc) in a.iter().enumerate() {
+            vst1q_f32(op.add(i + 4 * k), *acc);
+        }
+        i += 16;
+    }
+    while i + 4 <= n_out {
+        let mut a = vdupq_n_f32(0.0);
+        for j in 0..len {
+            a = vaddq_f32(a, vmulq_f32(vdupq_n_f32(*xp.add(j)), vld1q_f32(yp.add(i + j))));
+        }
+        vst1q_f32(op.add(i), a);
+        i += 4;
+    }
+    for i in i..n_out {
+        out[i] = inner_prod(x, &y[i..], len);
     }
 }
 
