@@ -359,6 +359,10 @@ pub fn mdct_backward(input: &[f32], in_off: usize, out: &mut [f32], shift: usize
         if crate::fft_avx2::available() {
             start = unsafe { crate::fft_avx2::mdct_post_rotate(yp, trig, n2, n4) };
         }
+        #[cfg(target_arch = "aarch64")]
+        if std::env::var_os("OXOPUS_NO_SIMD").is_none() {
+            start = crate::imdct_neon::mdct_post_rotate(yp, trig, n2, n4);
+        }
         let mut p0 = 2 * start;
         let mut p1 = n2 - 2 - 2 * start;
         for i in start..(n4 + 1) >> 1 {
@@ -388,6 +392,10 @@ pub fn mdct_backward(input: &[f32], in_off: usize, out: &mut [f32], shift: usize
         #[cfg(target_arch = "x86_64")]
         if crate::fft_avx2::available() {
             start = unsafe { crate::fft_avx2::mdct_mirror(out, &WINDOW, overlap) };
+        }
+        #[cfg(target_arch = "aarch64")]
+        if std::env::var_os("OXOPUS_NO_SIMD").is_none() {
+            start = crate::imdct_neon::mdct_mirror(out, &WINDOW, overlap);
         }
         let mut xp1 = overlap - 1 - start;
         let mut yp1 = start;
