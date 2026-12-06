@@ -55,3 +55,19 @@ jobs:
       - run: python3 -I tools/gen_signals.py corpus/syn
       # synthetic inputs only; the real corpus (LibriSpeech, SQAM) is not in CI
       - run: tools/enc_sweep.sh quick --both
+
+  # RFC 8251 conformance vectors: final range of every packet and output within 1 LSB of the reference.
+  rfc8251:
+    strategy:
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: corpus/rfc8251
+          key: rfc8251-${{ hashFiles('tools/fetch_rfc_vectors.sh') }}
+      - run: tools/fetch_rfc_vectors.sh
+      - run: OXOPUS_RFC_VECTORS=$PWD/corpus/rfc8251 cargo test --release --test rfc8251 -- --nocapture
+      - run: OXOPUS_NO_SIMD=1 OXOPUS_RFC_VECTORS=$PWD/corpus/rfc8251 cargo test --release --test rfc8251
