@@ -188,7 +188,9 @@ mod imp {
                 *s = _mm256_fmadd_ps(x0, _mm256_maskload_ps(yp.add(i + k), m), *s);
             }
         }
-        let p = |a: __m256, b: __m256| _mm256_add_ps(_mm256_permute2f128_ps::<0x20>(a, b), _mm256_permute2f128_ps::<0x31>(a, b));
+        let p = |a: __m256, b: __m256| {
+            _mm256_add_ps(_mm256_permute2f128_ps::<0x20>(a, b), _mm256_permute2f128_ps::<0x31>(a, b))
+        };
         let s0 = p(xs[0], xs[4]);
         let s1 = p(xs[1], xs[5]);
         let s2 = p(xs[2], xs[6]);
@@ -369,12 +371,24 @@ mod imp {
         let mut acc2 = _mm256_setzero_pd();
         let mut i = 0usize;
         while i + 7 < n {
-            acc1 = _mm256_fmadd_pd(_mm256_cvtps_pd(_mm_loadu_ps(pa.add(i))), _mm256_cvtps_pd(_mm_loadu_ps(pb.add(i))), acc1);
-            acc2 = _mm256_fmadd_pd(_mm256_cvtps_pd(_mm_loadu_ps(pa.add(i + 4))), _mm256_cvtps_pd(_mm_loadu_ps(pb.add(i + 4))), acc2);
+            acc1 = _mm256_fmadd_pd(
+                _mm256_cvtps_pd(_mm_loadu_ps(pa.add(i))),
+                _mm256_cvtps_pd(_mm_loadu_ps(pb.add(i))),
+                acc1,
+            );
+            acc2 = _mm256_fmadd_pd(
+                _mm256_cvtps_pd(_mm_loadu_ps(pa.add(i + 4))),
+                _mm256_cvtps_pd(_mm_loadu_ps(pb.add(i + 4))),
+                acc2,
+            );
             i += 8;
         }
         while i + 3 < n {
-            acc1 = _mm256_fmadd_pd(_mm256_cvtps_pd(_mm_loadu_ps(pa.add(i))), _mm256_cvtps_pd(_mm_loadu_ps(pb.add(i))), acc1);
+            acc1 = _mm256_fmadd_pd(
+                _mm256_cvtps_pd(_mm_loadu_ps(pa.add(i))),
+                _mm256_cvtps_pd(_mm_loadu_ps(pb.add(i))),
+                acc1,
+            );
             i += 4;
         }
         acc1 = _mm256_add_pd(acc1, acc2);

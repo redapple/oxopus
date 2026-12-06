@@ -12,7 +12,10 @@ use std::io::Write;
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     if a.len() < 7 {
-        eprintln!("usage: {} in.f32 out.pkts channels bitrate complexity frame_ms [vbr|cvbr] [max=BYTES] [lsb=BITS]", a[0]);
+        eprintln!(
+            "usage: {} in.f32 out.pkts channels bitrate complexity frame_ms [vbr|cvbr] [max=BYTES] [lsb=BITS]",
+            a[0]
+        );
         std::process::exit(2);
     }
     let ch: usize = a[3].parse().expect("channels");
@@ -47,7 +50,9 @@ fn main() {
             _ => match x.split_once('=') {
                 Some(("max", v)) => max_bytes = v.parse().expect("max="),
                 Some(("lsb", v)) => lsb = v.parse().expect("lsb="),
-                Some(("app", v)) => app = if v == "audio" { Application::Audio } else { Application::RestrictedLowDelay },
+                Some(("app", v)) => {
+                    app = if v == "audio" { Application::Audio } else { Application::RestrictedLowDelay }
+                }
                 Some(("fmsw", v)) => fmsw = v.parse().expect("fmsw="),
                 Some(("fcsw", v)) => fcsw = v.parse().expect("fcsw="),
                 Some(("brsw", v)) => {

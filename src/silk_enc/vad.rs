@@ -163,7 +163,11 @@ impl Vad {
         for b in 0..N_BANDS {
             let speech_nrg = xnrg[b] - self.nl[b];
             if speech_nrg > 0 {
-                ratio_q8[b] = if xnrg[b] as u32 & 0xff80_0000 == 0 { (xnrg[b] << 8) / (self.nl[b] + 1) } else { xnrg[b] / ((self.nl[b] >> 8) + 1) };
+                ratio_q8[b] = if xnrg[b] as u32 & 0xff80_0000 == 0 {
+                    (xnrg[b] << 8) / (self.nl[b] + 1)
+                } else {
+                    xnrg[b] / ((self.nl[b] >> 8) + 1)
+                };
                 let mut snr_q7 = lin2log(ratio_q8[b]) - 8 * 128;
                 sum_sq = smlabb(sum_sq, snr_q7, snr_q7);
                 if speech_nrg < 1 << 20 {
@@ -202,7 +206,8 @@ impl Vad {
         }
         let mut quality = [0i32; N_BANDS];
         for b in 0..N_BANDS {
-            self.nrg_ratio_smth_q8[b] = smlawb(self.nrg_ratio_smth_q8[b], ratio_q8[b] - self.nrg_ratio_smth_q8[b], smooth_q16);
+            self.nrg_ratio_smth_q8[b] =
+                smlawb(self.nrg_ratio_smth_q8[b], ratio_q8[b] - self.nrg_ratio_smth_q8[b], smooth_q16);
             let snr_q7 = 3 * (lin2log(self.nrg_ratio_smth_q8[b]) - 8 * 128);
             quality[b] = sigm_q15((snr_q7 - 16 * 128) >> 4);
         }

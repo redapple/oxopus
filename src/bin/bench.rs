@@ -31,9 +31,5 @@ fn main() {
         }
         best = best.min(t.elapsed().as_secs_f64());
     }
-    println!(
-        "rust  {:.3} ms  ({:.0}x realtime)",
-        best * 1e3,
-        samples as f64 / 48000.0 / best
-    );
+    println!("rust  {:.3} ms  ({:.0}x realtime)", best * 1e3, samples as f64 / 48000.0 / best);
 }

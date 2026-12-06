@@ -3,7 +3,7 @@
 
 use crate::bands::{anti_collapse, denormalise_bands, quant_all_bands};
 use crate::celt::decode_prefix;
-use crate::energy::{fine_offset, finalise_offset};
+use crate::energy::{finalise_offset, fine_offset};
 use crate::mdct::mdct_backward;
 use crate::modes::{PREEMPH, WINDOW};
 use crate::packet::{self, Mode};
@@ -200,11 +200,7 @@ impl OpusDecoder {
             redundancy = if hybrid { dec.bit_logp(12) } else { true };
             if redundancy {
                 celt_to_silk = dec.bit_logp(1);
-                red_bytes = if hybrid {
-                    dec.uint(256) as i32 + 2
-                } else {
-                    len - ((dec.tell() + 7) >> 3)
-                };
+                red_bytes = if hybrid { dec.uint(256) as i32 + 2 } else { len - ((dec.tell() + 7) >> 3) };
                 len -= red_bytes;
                 if len * 8 < dec.tell() {
                     len = 0;
@@ -367,21 +363,12 @@ impl OpusDecoder {
                 dynalloc_logp = 2.max(dynalloc_logp - 1);
             }
         }
-        let alloc_trim = if tell + (6 << BITRES) <= total_bits {
-            dec.icdf(&TRIM_ICDF, 7) as i32
-        } else {
-            5
-        };
+        let alloc_trim = if tell + (6 << BITRES) <= total_bits { dec.icdf(&TRIM_ICDF, 7) as i32 } else { 5 };
         let mut bits = ((len * 8) << BITRES) - dec.tell_frac() as i32 - 1;
-        let anti_collapse_rsv = if is_transient && lm >= 2 && bits >= ((lm as i32 + 2) << BITRES) {
-            1 << BITRES
-        } else {
-            0
-        };
+        let anti_collapse_rsv =
+            if is_transient && lm >= 2 && bits >= ((lm as i32 + 2) << BITRES) { 1 << BITRES } else { 0 };
         bits -= anti_collapse_rsv;
-        let alloc = compute_allocation(
-            start, end, &offsets, &cap, alloc_trim, bits, c, lm, dec,
-        );
+        let alloc = compute_allocation(start, end, &offsets, &cap, alloc_trim, bits, c, lm, dec);
 
         // unquant_fine_energy
         for i in start..end {
@@ -471,11 +458,7 @@ impl OpusDecoder {
 
         // celt_synthesis
         let out_off = DECODE_BUFFER_SIZE - n;
-        let (bcount, nb, shift) = if is_transient {
-            (m, SHORT_MDCT_SIZE, 3)
-        } else {
-            (1, n, 3 - lm)
-        };
+        let (bcount, nb, shift) = if is_transient { (m, SHORT_MDCT_SIZE, 3) } else { (1, n, 3 - lm) };
         let mut freq = std::mem::take(&mut self.freq);
         // Mono frame with identical channel state: synthesize channel 0 and
         // the postfilter once, then copy the new samples to channel 1.
@@ -488,34 +471,14 @@ impl OpusDecoder {
             denormalise_bands(&x, &mut freq, &self.old_band_e, start, end, m, silence);
             for ch in 0..if mono_once { 1 } else { cc } {
                 for b in 0..bcount {
-                    mdct_backward(
-                        &freq,
-                        b,
-                        &mut self.decode_mem[ch][out_off + nb * b..],
-                        shift,
-                        bcount,
-                    );
+                    mdct_backward(&freq, b, &mut self.decode_mem[ch][out_off + nb * b..], shift, bcount);
                 }
             }
         } else {
             for ch in 0..cc {
-                denormalise_bands(
-                    &x[ch * nn..],
-                    &mut freq,
-                    &self.old_band_e[ch * NB_EBANDS..],
-                    start,
-                    end,
-                    m,
-                    silence,
-                );
+                denormalise_bands(&x[ch * nn..], &mut freq, &self.old_band_e[ch * NB_EBANDS..], start, end, m, silence);
                 for b in 0..bcount {
-                    mdct_backward(
-                        &freq,
-                        b,
-                        &mut self.decode_mem[ch][out_off + nb * b..],
-                        shift,
-                        bcount,
-                    );
+                    mdct_backward(&freq, b, &mut self.decode_mem[ch][out_off + nb * b..], shift, bcount);
                 }
             }
         }
@@ -578,11 +541,8 @@ impl OpusDecoder {
             self.old_log_e = self.old_band_e;
         } else {
             for i in 0..2 * NB_EBANDS {
-                self.old_log_e[i] = if self.old_log_e[i] < self.old_band_e[i] {
-                    self.old_log_e[i]
-                } else {
-                    self.old_band_e[i]
-                };
+                self.old_log_e[i] =
+                    if self.old_log_e[i] < self.old_band_e[i] { self.old_log_e[i] } else { self.old_band_e[i] };
             }
         }
         for ch in 0..2 {
@@ -601,10 +561,7 @@ impl OpusDecoder {
 
         // deemphasis_stereo_simple
         let coef0 = PREEMPH;
-        let (x0, x1) = (
-            &self.decode_mem[0][out_off..out_off + n],
-            &self.decode_mem[1][out_off..out_off + n],
-        );
+        let (x0, x1) = (&self.decode_mem[0][out_off..out_off + n], &self.decode_mem[1][out_off..out_off + n]);
         if accum {
             // deemphasis() accumulate path: note the different add order.
             let (mut m0, mut m1) = (self.preemph_mem[0], self.preemph_mem[1]);
@@ -624,9 +581,8 @@ impl OpusDecoder {
         }
         #[cfg(target_arch = "x86_64")]
         if self.fast && crate::fft_avx2::fma_available() {
-            self.preemph_mem = unsafe {
-                crate::fft_avx2::deemph_fma(x0, x1, &mut pcm[..2 * n], coef0, self.preemph_mem)
-            };
+            self.preemph_mem =
+                unsafe { crate::fft_avx2::deemph_fma(x0, x1, &mut pcm[..2 * n], coef0, self.preemph_mem) };
             if dec.tell() > 8 * len {
                 return Err(DecodeError::Corrupt);
             }
@@ -690,15 +646,7 @@ fn comb_filter(
     #[cfg(target_arch = "x86_64")]
     if crate::fft_avx2::available() && overlap > 0 {
         i = unsafe {
-            crate::fft_avx2::comb_overlap(
-                buf,
-                off,
-                overlap,
-                t0,
-                t1,
-                [g00, g01, g02, g10, g11, g12],
-                &WINDOW,
-            )
+            crate::fft_avx2::comb_overlap(buf, off, overlap, t0, t1, [g00, g01, g02, g10, g11, g12], &WINDOW)
         };
         // Rolling taps restart from the buffer (all positions read are final).
         x1 = x(buf, i as isize - t1i + 1);

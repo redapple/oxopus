@@ -77,11 +77,7 @@ pub fn bits2pulses(band: usize, lm: i32, mut bits: i32) -> i32 {
         hi = if ge { mid } else { hi };
         lo = if ge { lo } else { mid };
     }
-    let lo_bits = if lo == 0 {
-        -1
-    } else {
-        cache[lo as usize] as i32
-    };
+    let lo_bits = if lo == 0 { -1 } else { cache[lo as usize] as i32 };
     if bits - lo_bits <= cache[hi as usize] as i32 - bits {
         lo
     } else {
@@ -244,8 +240,7 @@ fn interp_bits2pulses(
         if n > 1 {
             excess = (bit - cap[j]).max(0);
             bits[j] = bit - excess;
-            let den =
-                c * n + (c == 2 && n > 2 && !a.dual_stereo && (j as i32) < a.intensity) as i32;
+            let den = c * n + (c == 2 && n > 2 && !a.dual_stereo && (j as i32) < a.intensity) as i32;
             let nclogn = den * (LOGN[j] as i32 + log_m);
             let mut offset = (nclogn >> 1) - den * FINE_OFFSET;
             if n == 2 {
@@ -327,9 +322,7 @@ pub fn compute_allocation(
     for j in start..end {
         let w = eb(j + 1) - eb(j);
         thresh[j] = (c << BITRES).max(((3 * w) << lmi << BITRES) >> 4);
-        trim_offset[j] =
-            (c * w * (alloc_trim - 5 - lmi) * (end as i32 - j as i32 - 1) * (1 << (lmi + BITRES)))
-                >> 6;
+        trim_offset[j] = (c * w * (alloc_trim - 5 - lmi) * (end as i32 - j as i32 - 1) * (1 << (lmi + BITRES))) >> 6;
         if w << lmi == 1 {
             trim_offset[j] -= c << BITRES;
         }

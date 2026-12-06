@@ -3,7 +3,7 @@
 
 use super::resample::DownResampler;
 use super::vad::Vad;
-use crate::silk::{Indices, MAX_FRAME_LENGTH, MAX_LPC_ORDER, MAX_NB_SUBFR, MAX_SUB_FRAME_LENGTH, LTP_ORDER};
+use crate::silk::{Indices, LTP_ORDER, MAX_FRAME_LENGTH, MAX_LPC_ORDER, MAX_NB_SUBFR, MAX_SUB_FRAME_LENGTH};
 
 pub(crate) const MAX_FRAMES_PER_PACKET: usize = 3;
 pub(crate) const MAX_SHAPE_LPC_ORDER: usize = 24;

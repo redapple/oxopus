@@ -34,6 +34,9 @@ fn main() {
     for f in 0..frames {
         let _ = nbytes;
         let n = enc.encode_float(&pcm[f * fsz * ch..(f + 1) * fsz * ch], &mut buf).unwrap();
-        if let Some(w) = &mut outf { w.write_all(&(n as u32).to_le_bytes()).unwrap(); w.write_all(&buf[..n]).unwrap(); }
+        if let Some(w) = &mut outf {
+            w.write_all(&(n as u32).to_le_bytes()).unwrap();
+            w.write_all(&buf[..n]).unwrap();
+        }
     }
 }

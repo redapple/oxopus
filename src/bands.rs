@@ -74,9 +74,7 @@ pub(crate) fn theta_split(itheta: i32, n: i32, bb: i32, fill: &mut i32) -> (i32,
     } else {
         let imid = bitexact_cos(itheta as i16) as i32;
         let iside = bitexact_cos((16384 - itheta) as i16) as i32;
-        let delta = (16384
-            + ((((n - 1) << 7) as i16 as i32) * (bitexact_log2tan(iside, imid) as i16 as i32)))
-            >> 15;
+        let delta = (16384 + ((((n - 1) << 7) as i16 as i32) * (bitexact_log2tan(iside, imid) as i16 as i32))) >> 15;
         (imid, iside, delta)
     }
 }
@@ -127,7 +125,7 @@ pub(crate) unsafe fn fill_band(
         ptr::write_bytes(x, 0, n);
         return 0;
     }
-    
+
     let cm = if lowband.is_null() {
         for j in 0..n {
             *seed = celt_lcg_rand(*seed);
@@ -147,24 +145,10 @@ pub(crate) unsafe fn fill_band(
     cm
 }
 
-fn compute_theta(
-    ctx: &mut Ctx,
-    n: i32,
-    b: &mut i32,
-    bb: i32,
-    b0: i32,
-    lm: i32,
-    stereo: bool,
-    fill: &mut i32,
-) -> Split {
+fn compute_theta(ctx: &mut Ctx, n: i32, b: &mut i32, bb: i32, b0: i32, lm: i32, stereo: bool, fill: &mut i32) -> Split {
     let i = ctx.i;
     let pulse_cap = LOGN[i] as i32 + lm * (1 << BITRES);
-    let offset = (pulse_cap >> 1)
-        - if stereo && n == 2 {
-            QTHETA_OFFSET_TWOPHASE
-        } else {
-            QTHETA_OFFSET
-        };
+    let offset = (pulse_cap >> 1) - if stereo && n == 2 { QTHETA_OFFSET_TWOPHASE } else { QTHETA_OFFSET };
     let mut qn = compute_qn(n, *b, offset, pulse_cap, stereo);
     if stereo && i as i32 >= ctx.intensity {
         qn = 1;
@@ -178,21 +162,9 @@ fn compute_theta(
             let x0 = qn / 2;
             let ft = p0 * (x0 + 1) + x0;
             let fs = ctx.dec.decode(ft as u32) as i32;
-            let x = if fs < (x0 + 1) * p0 {
-                fs / p0
-            } else {
-                x0 + 1 + (fs - (x0 + 1) * p0)
-            };
-            let fl = if x <= x0 {
-                p0 * x
-            } else {
-                (x - 1 - x0) + (x0 + 1) * p0
-            };
-            let fh = if x <= x0 {
-                p0 * (x + 1)
-            } else {
-                (x - x0) + (x0 + 1) * p0
-            };
+            let x = if fs < (x0 + 1) * p0 { fs / p0 } else { x0 + 1 + (fs - (x0 + 1) * p0) };
+            let fl = if x <= x0 { p0 * x } else { (x - 1 - x0) + (x0 + 1) * p0 };
+            let fh = if x <= x0 { p0 * (x + 1) } else { (x - x0) + (x0 + 1) * p0 };
             ctx.dec.update(fl as u32, fh as u32, ft as u32);
             itheta = x;
         } else if b0 > 1 || stereo {
@@ -225,14 +197,7 @@ fn compute_theta(
     let qalloc = ctx.dec.tell_frac() as i32 - tell;
     *b -= qalloc;
     let (imid, iside, delta) = theta_split(itheta, n, bb, fill);
-    Split {
-        inv,
-        imid,
-        iside,
-        delta,
-        itheta,
-        qalloc,
-    }
+    Split { inv, imid, iside, delta, itheta, qalloc }
 }
 
 unsafe fn quant_band_n1(ctx: &mut Ctx, x: *mut f32, y: *mut f32, lowband_out: *mut f32) -> u32 {
@@ -281,11 +246,7 @@ unsafe fn quant_partition(
         let side = (1.0f32 / 32768.0) * s.iside as f32;
         let (mut mbits, mut sbits) = split_bits(b, b0, s.itheta, s.delta, n, lm);
         ctx.remaining_bits -= s.qalloc;
-        let next_lowband2 = if lowband.is_null() {
-            ptr::null_mut()
-        } else {
-            lowband.add(n as usize)
-        };
+        let next_lowband2 = if lowband.is_null() { ptr::null_mut() } else { lowband.add(n as usize) };
         let mut rebalance = ctx.remaining_bits;
         if mbits >= sbits {
             cm = quant_partition(ctx, x, n, mbits, bb, lowband, lm, gain * mid, fill);
@@ -293,29 +254,9 @@ unsafe fn quant_partition(
             if rebalance > 3 << BITRES && s.itheta != 0 {
                 sbits += rebalance - (3 << BITRES);
             }
-            cm |= quant_partition(
-                ctx,
-                y,
-                n,
-                sbits,
-                bb,
-                next_lowband2,
-                lm,
-                gain * side,
-                fill >> bb,
-            ) << (b0 >> 1);
+            cm |= quant_partition(ctx, y, n, sbits, bb, next_lowband2, lm, gain * side, fill >> bb) << (b0 >> 1);
         } else {
-            cm = quant_partition(
-                ctx,
-                y,
-                n,
-                sbits,
-                bb,
-                next_lowband2,
-                lm,
-                gain * side,
-                fill >> bb,
-            ) << (b0 >> 1);
+            cm = quant_partition(ctx, y, n, sbits, bb, next_lowband2, lm, gain * side, fill >> bb) << (b0 >> 1);
             rebalance = sbits - (rebalance - ctx.remaining_bits);
             if rebalance > 3 << BITRES && s.itheta != 16384 {
                 mbits += rebalance - (3 << BITRES);
@@ -389,13 +330,7 @@ pub(crate) unsafe fn deinterleave_hadamard(
     ptr::copy_nonoverlapping(tmp.as_ptr(), x, n);
 }
 
-pub(crate) unsafe fn interleave_hadamard(
-    tmp: &mut [f32; 176],
-    x: *mut f32,
-    n0: usize,
-    stride: usize,
-    hadamard: bool,
-) {
+pub(crate) unsafe fn interleave_hadamard(tmp: &mut [f32; 176], x: *mut f32, n0: usize, stride: usize, hadamard: bool) {
     let n = n0 * stride;
     if hadamard {
         let ordery = &ORDERY_TABLE[stride - 2..];
@@ -429,10 +364,8 @@ unsafe fn quant_band(
     mut fill: i32,
 ) -> u32 {
     const BIT_INTERLEAVE: [i32; 16] = [0, 1, 1, 1, 2, 3, 3, 3, 2, 3, 3, 3, 2, 3, 3, 3];
-    const BIT_DEINTERLEAVE: [u32; 16] = [
-        0x00, 0x03, 0x0C, 0x0F, 0x30, 0x33, 0x3C, 0x3F, 0xC0, 0xC3, 0xCC, 0xCF, 0xF0, 0xF3, 0xFC,
-        0xFF,
-    ];
+    const BIT_DEINTERLEAVE: [u32; 16] =
+        [0x00, 0x03, 0x0C, 0x0F, 0x30, 0x33, 0x3C, 0x3F, 0xC0, 0xC3, 0xCC, 0xCF, 0xF0, 0xF3, 0xFC, 0xFF];
     let n0 = n;
     let mut n_b = n;
     let mut b0 = bb;
@@ -485,13 +418,7 @@ unsafe fn quant_band(
     }
     let mut cm = quant_partition(ctx, x, n, b, bb, lowband, lm, gain, fill);
     if b0 > 1 {
-        interleave_hadamard(
-            &mut ctx.tmp,
-            x,
-            (n_b >> recombine) as usize,
-            (b0 << recombine) as usize,
-            long_blocks,
-        );
+        interleave_hadamard(&mut ctx.tmp, x, (n_b >> recombine) as usize, (b0 << recombine) as usize, long_blocks);
     }
     n_b = n_b0;
     bb = b0;
@@ -575,19 +502,7 @@ unsafe fn quant_band_stereo(
             sign = ctx.dec.bits(1) as i32;
         }
         sign = 1 - 2 * sign;
-        cm = quant_band(
-            ctx,
-            x2,
-            n,
-            mbits,
-            bb,
-            lowband,
-            lm,
-            lowband_out,
-            1.0,
-            lowband_scratch,
-            orig_fill,
-        );
+        cm = quant_band(ctx, x2, n, mbits, bb, lowband, lm, lowband_out, 1.0, lowband_scratch, orig_fill);
         *y2 = (-sign) as f32 * *x2.add(1);
         *y2.add(1) = sign as f32 * *x2;
         *x *= mid;
@@ -606,19 +521,7 @@ unsafe fn quant_band_stereo(
         ctx.remaining_bits -= s.qalloc;
         let mut rebalance = ctx.remaining_bits;
         if mbits >= sbits {
-            cm = quant_band(
-                ctx,
-                x,
-                n,
-                mbits,
-                bb,
-                lowband,
-                lm,
-                lowband_out,
-                1.0,
-                lowband_scratch,
-                fill,
-            );
+            cm = quant_band(ctx, x, n, mbits, bb, lowband, lm, lowband_out, 1.0, lowband_scratch, fill);
             rebalance = mbits - (rebalance - ctx.remaining_bits);
             if rebalance > 3 << BITRES && s.itheta != 0 {
                 sbits += rebalance - (3 << BITRES);
@@ -654,19 +557,7 @@ unsafe fn quant_band_stereo(
             if rebalance > 3 << BITRES && s.itheta != 16384 {
                 mbits += rebalance - (3 << BITRES);
             }
-            cm |= quant_band(
-                ctx,
-                x,
-                n,
-                mbits,
-                bb,
-                lowband,
-                lm,
-                lowband_out,
-                1.0,
-                lowband_scratch,
-                fill,
-            );
+            cm |= quant_band(ctx, x, n, mbits, bb, lowband, lm, lowband_out, 1.0, lowband_scratch, fill);
         }
     }
     if n != 2 {
@@ -735,11 +626,7 @@ pub fn quant_all_bands(
             ctx.i = i;
             let last = i == end - 1;
             let xb = x_.add((m * eb(i)) as usize);
-            let yb = if c == 2 {
-                y_.add((m * eb(i)) as usize)
-            } else {
-                ptr::null_mut()
-            };
+            let yb = if c == 2 { y_.add((m * eb(i)) as usize) } else { ptr::null_mut() };
             let n = m * eb(i + 1) - m * eb(i);
             let tell = ctx.dec.tell_frac() as i32;
             if i != start {
@@ -753,9 +640,7 @@ pub fn quant_all_bands(
             } else {
                 0
             };
-            if (m * eb(i) - n >= m * eb(start) || i == start + 1)
-                && (update_lowband || lowband_offset == 0)
-            {
+            if (m * eb(i) - n >= m * eb(start) || i == start + 1) && (update_lowband || lowband_offset == 0) {
                 lowband_offset = i;
             }
             if i == start + 1 {

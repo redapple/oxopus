@@ -23,7 +23,13 @@ fn limit(a: i32, l1: i32, l2: i32) -> i32 {
 }
 
 /// `silk_gains_quant`: indices into `ind`, quantised gains back into `gain_q16`.
-pub(crate) fn gains_quant(ind: &mut [i8; MAX_NB_SUBFR], gain_q16: &mut [i32], prev_ind: &mut i8, conditional: bool, nb_subfr: usize) {
+pub(crate) fn gains_quant(
+    ind: &mut [i8; MAX_NB_SUBFR],
+    gain_q16: &mut [i32],
+    prev_ind: &mut i8,
+    conditional: bool,
+    nb_subfr: usize,
+) {
     for k in 0..nb_subfr {
         let mut i = smulwb(SCALE_Q16, lin2log(gain_q16[k]) - OFFSET) as i8 as i32;
         if i < *prev_ind as i32 {
@@ -82,8 +88,17 @@ pub(crate) fn process_gains(st: &mut EncState, ctrl: &mut EncCtrl, cond_coding: 
         ctrl.gains[k] = g_q16[k] as f32 / 65536.0f32;
     }
     if st.indices.signal_type == 2 {
-        st.indices.quant_offset_type = if ctrl.ltp_red_cod_gain + st.input_tilt_q15 as f32 * (1.0f32 / 32768.0) > 1.0f32 { 0 } else { 1 };
+        st.indices.quant_offset_type =
+            if ctrl.ltp_red_cod_gain + st.input_tilt_q15 as f32 * (1.0f32 / 32768.0) > 1.0f32 { 0 } else { 1 };
     }
-    let quant_offset = QUANTIZATION_OFFSETS_Q10[(st.indices.signal_type as usize >> 1) * 2 + st.indices.quant_offset_type as usize] as f32 / 1024.0f32;
-    ctrl.lambda = 1.2f32 + -0.05f32 * st.n_states_delayed_decision as f32 + -0.2f32 * st.speech_activity_q8 as f32 * (1.0f32 / 256.0) + -0.1f32 * ctrl.input_quality + -0.2f32 * ctrl.coding_quality + 0.8f32 * quant_offset;
+    let quant_offset = QUANTIZATION_OFFSETS_Q10
+        [(st.indices.signal_type as usize >> 1) * 2 + st.indices.quant_offset_type as usize]
+        as f32
+        / 1024.0f32;
+    ctrl.lambda = 1.2f32
+        + -0.05f32 * st.n_states_delayed_decision as f32
+        + -0.2f32 * st.speech_activity_q8 as f32 * (1.0f32 / 256.0)
+        + -0.1f32 * ctrl.input_quality
+        + -0.2f32 * ctrl.coding_quality
+        + 0.8f32 * quant_offset;
 }

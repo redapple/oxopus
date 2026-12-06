@@ -5,10 +5,10 @@
 //! ratio or quality changes after the first call, which libopusenc never does.
 
 const KAISER10: [f64; 36] = [
-    0.99537781, 1.00000000, 0.99537781, 0.98162644, 0.95908712, 0.92831446, 0.89005583, 0.84522401, 0.79486424, 0.74011713,
-    0.68217934, 0.62226347, 0.56155915, 0.50119680, 0.44221549, 0.38553619, 0.33194107, 0.28205962, 0.23636152, 0.19515633,
-    0.15859932, 0.12670280, 0.09935205, 0.07632451, 0.05731132, 0.04193980, 0.02979584, 0.02044510, 0.01345224, 0.00839739,
-    0.00488951, 0.00257636, 0.00115101, 0.00035515, 0.00000000, 0.00000000,
+    0.99537781, 1.00000000, 0.99537781, 0.98162644, 0.95908712, 0.92831446, 0.89005583, 0.84522401, 0.79486424,
+    0.74011713, 0.68217934, 0.62226347, 0.56155915, 0.50119680, 0.44221549, 0.38553619, 0.33194107, 0.28205962,
+    0.23636152, 0.19515633, 0.15859932, 0.12670280, 0.09935205, 0.07632451, 0.05731132, 0.04193980, 0.02979584,
+    0.02044510, 0.01345224, 0.00839739, 0.00488951, 0.00257636, 0.00115101, 0.00035515, 0.00000000, 0.00000000,
 ];
 const KAISER10_OVERSAMPLE: i32 = 32;
 /// Quality 5 of `quality_map`.
@@ -211,7 +211,13 @@ impl SpeexResampler {
 
     /// `speex_resampler_process_interleaved_float`: returns (frames read,
     /// frames written) as left by the last channel, like the C code.
-    pub fn process_interleaved(&mut self, inp: &[f32], in_len: usize, out: &mut [f32], out_len: usize) -> (usize, usize) {
+    pub fn process_interleaved(
+        &mut self,
+        inp: &[f32],
+        in_len: usize,
+        out: &mut [f32],
+        out_len: usize,
+    ) -> (usize, usize) {
         let mut r = (0, 0);
         for c in 0..self.channels {
             r = self.process_channel(c, inp, in_len as u32, out, out_len as u32);
@@ -219,4 +225,3 @@ impl SpeexResampler {
         (r.0 as usize, r.1 as usize)
     }
 }
-

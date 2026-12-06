@@ -88,7 +88,15 @@ pub fn comb_const(buf: &mut [f32], o: usize, n: usize, t: usize, g10: f32, g11: 
 }
 
 /// Cross-faded part of `comb_filter` (first `overlap` samples).
-pub fn comb_overlap(buf: &mut [f32], off: usize, overlap: usize, t0: usize, t1: usize, g: [f32; 6], window: &[f32]) -> usize {
+pub fn comb_overlap(
+    buf: &mut [f32],
+    off: usize,
+    overlap: usize,
+    t0: usize,
+    t1: usize,
+    g: [f32; 6],
+    window: &[f32],
+) -> usize {
     assert!(t0 >= 6 && t1 >= 6 && off >= t0.max(t1) + 2 && off + overlap <= buf.len() && window.len() >= overlap);
     // SAFETY: as in `comb_const`, for both periods.
     unsafe {

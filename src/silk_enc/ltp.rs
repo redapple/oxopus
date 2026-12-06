@@ -48,7 +48,15 @@ fn scale_vector(v: &mut [f32], g: f32) {
 
 /// `silk_find_LTP_FLP`: per-subframe normalised correlation matrices/vectors
 /// of the pitch residual `r[r_off..]` (history before `r_off`).
-pub(crate) fn find_ltp(xx: &mut [f32], x_x: &mut [f32], r: &[f32], r_off: usize, lag: &[i32], subfr_length: usize, nb_subfr: usize) {
+pub(crate) fn find_ltp(
+    xx: &mut [f32],
+    x_x: &mut [f32],
+    r: &[f32],
+    r_off: usize,
+    lag: &[i32],
+    subfr_length: usize,
+    nb_subfr: usize,
+) {
     let mut rp = r_off;
     for k in 0..nb_subfr {
         let lp = rp - (lag[k] as usize + LTP_ORDER / 2);
@@ -67,7 +75,16 @@ pub(crate) fn find_ltp(xx: &mut [f32], x_x: &mut [f32], r: &[f32], r_off: usize,
 
 /// `silk_VQ_WMat_EC_c`: returns (index, res_nrg_Q15, rate_dist_Q8, gain_Q7).
 #[allow(clippy::too_many_arguments)]
-fn vq_wmat_ec(xx: &[i32], x_x: &[i32], cb_q7: &[i8], cb_gain_q7: &[u8], cl_q5: &[u8], subfr_len: i32, max_gain_q7: i32, l: usize) -> (i8, i32, i32, i32) {
+fn vq_wmat_ec(
+    xx: &[i32],
+    x_x: &[i32],
+    cb_q7: &[i8],
+    cb_gain_q7: &[u8],
+    cl_q5: &[u8],
+    subfr_len: i32,
+    max_gain_q7: i32,
+    l: usize,
+) -> (i8, i32, i32, i32) {
     let neg: [i32; 5] = core::array::from_fn(|i| x_x[i].wrapping_shl(7).wrapping_neg());
     let mut rate_dist = i32::MAX;
     let mut res_nrg = i32::MAX;
@@ -128,7 +145,16 @@ fn ltp_tables(k: usize) -> (&'static [i8], &'static [u8], &'static [u8]) {
 
 /// `silk_quant_LTP_gains_FLP` (+ `silk_quant_LTP_gains`): returns the LTP prediction gain in dB.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn quant_ltp_gains(b: &mut [f32], cbk_index: &mut [i8; MAX_NB_SUBFR], periodicity_index: &mut i8, sum_log_gain_q7: &mut i32, xx: &[f32], x_x: &[f32], subfr_len: usize, nb_subfr: usize) -> f32 {
+pub(crate) fn quant_ltp_gains(
+    b: &mut [f32],
+    cbk_index: &mut [i8; MAX_NB_SUBFR],
+    periodicity_index: &mut i8,
+    sum_log_gain_q7: &mut i32,
+    xx: &[f32],
+    x_x: &[f32],
+    subfr_len: usize,
+    nb_subfr: usize,
+) -> f32 {
     let mut xx_q17 = [0i32; MAX_NB_SUBFR * LTP_ORDER * LTP_ORDER];
     let mut xv_q17 = [0i32; MAX_NB_SUBFR * LTP_ORDER];
     for i in 0..nb_subfr * LTP_ORDER * LTP_ORDER {
@@ -149,7 +175,16 @@ pub(crate) fn quant_ltp_gains(b: &mut [f32], cbk_index: &mut [i8; MAX_NB_SUBFR],
         let mut slg = *sum_log_gain_q7;
         for j in 0..nb_subfr {
             let max_gain_q7 = log2lin((5333 - slg) + 896) - gain_safety;
-            let (ind, rn, rd, g) = vq_wmat_ec(&xx_q17[j * 25..], &xv_q17[j * 5..], cbk, cbk_gain, cl, subfr_len as i32, max_gain_q7, cbk_gain.len());
+            let (ind, rn, rd, g) = vq_wmat_ec(
+                &xx_q17[j * 25..],
+                &xv_q17[j * 5..],
+                cbk,
+                cbk_gain,
+                cl,
+                subfr_len as i32,
+                max_gain_q7,
+                cbk_gain.len(),
+            );
             temp_idx[j] = ind;
             res_nrg = add_pos_sat32(res_nrg, rn);
             rate_dist = add_pos_sat32(rate_dist, rd);
@@ -198,7 +233,17 @@ pub(crate) fn ltp_scale_ctrl(st: &mut EncState, ctrl: &mut EncCtrl, cond_coding:
 /// `silk_LTP_analysis_filter_FLP`: `x[x_off..]` with history before; output
 /// `nb_subfr` blocks of `subfr_length + pre_length`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn ltp_analysis_filter(res: &mut [f32], x: &[f32], x_off: usize, b: &[f32], pitch_l: &[i32], inv_gains: &[f32], subfr_length: usize, nb_subfr: usize, pre_length: usize) {
+pub(crate) fn ltp_analysis_filter(
+    res: &mut [f32],
+    x: &[f32],
+    x_off: usize,
+    b: &[f32],
+    pitch_l: &[i32],
+    inv_gains: &[f32],
+    subfr_length: usize,
+    nb_subfr: usize,
+    pre_length: usize,
+) {
     let mut xp = x_off;
     let mut rp = 0;
     for k in 0..nb_subfr {

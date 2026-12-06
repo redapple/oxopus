@@ -77,20 +77,30 @@ impl SilkEncoder {
             let mut pitch_freq_log_q7 = lin2log(pitch_freq_hz_q16) - (16 << 7);
             let quality_q15 = st.input_quality_bands_q15[0];
             let min_log = lin2log(60 << 16) - (16 << 7);
-            pitch_freq_log_q7 = smlawb(pitch_freq_log_q7, smulwb((-quality_q15) << 2, quality_q15), pitch_freq_log_q7 - min_log);
+            pitch_freq_log_q7 =
+                smlawb(pitch_freq_log_q7, smulwb((-quality_q15) << 2, quality_q15), pitch_freq_log_q7 - min_log);
             let mut delta_freq_q7 = pitch_freq_log_q7 - (st.variable_hp_smth1_q15 >> 8);
             if delta_freq_q7 < 0 {
                 delta_freq_q7 *= 3;
             }
             delta_freq_q7 = delta_freq_q7.clamp(-51, 51);
-            st.variable_hp_smth1_q15 = smlawb(st.variable_hp_smth1_q15, smulbb(st.speech_activity_q8, delta_freq_q7), 6554);
+            st.variable_hp_smth1_q15 =
+                smlawb(st.variable_hp_smth1_q15, smulbb(st.speech_activity_q8, delta_freq_q7), 6554);
             st.variable_hp_smth1_q15 = st.variable_hp_smth1_q15.clamp(lin2log(60) << 8, lin2log(100) << 8);
         }
     }
 
     /// `silk_Encode`; returns `nBytesOut`. `samples` holds
     /// `n_samples_in * n_channels_api` floats at the API rate.
-    pub(crate) fn encode(&mut self, c: &mut EncControl, samples: &[f32], n_samples_in: usize, enc: &mut RangeEncoder, prefill: i32, activity: i32) -> Result<i32, SilkError> {
+    pub(crate) fn encode(
+        &mut self,
+        c: &mut EncControl,
+        samples: &[f32],
+        n_samples_in: usize,
+        enc: &mut RangeEncoder,
+        prefill: i32,
+        activity: i32,
+    ) -> Result<i32, SilkError> {
         let (nch_api, nch_int) = (c.n_channels_api, c.n_channels_internal);
         if c.reduced_dependency {
             for n in 0..nch_api {
@@ -143,7 +153,10 @@ impl SilkEncoder {
                 st.controlled_since_last_payload = false;
                 st.prefill_flag = true;
             }
-        } else if n_blocks_of_10ms * c.api_sample_rate != 100 * n_samples_in || n_samples_in < 0 || 1000 * n_samples_in > c.payload_size_ms * c.api_sample_rate {
+        } else if n_blocks_of_10ms * c.api_sample_rate != 100 * n_samples_in
+            || n_samples_in < 0
+            || 1000 * n_samples_in > c.payload_size_ms * c.api_sample_rate
+        {
             return Err(SilkError::InvalidNoOfSamples);
         }
         for n in 0..nch_int {
@@ -184,7 +197,8 @@ impl SilkEncoder {
                 let ix = self.st.input_buf_ix + 2;
                 self.st.input_buf[ix..ix + out_len].copy_from_slice(&tmp[..out_len]);
                 self.st.input_buf_ix += out_len;
-                let n_to_buffer1 = ((self.st1.frame_length - self.st1.input_buf_ix) as i32).min(n_to_buffer_max) as usize;
+                let n_to_buffer1 =
+                    ((self.st1.frame_length - self.st1.input_buf_ix) as i32).min(n_to_buffer_max) as usize;
                 for n in 0..n_from_input {
                     buf[n] = float2int16(samples[pos + 2 * n + 1]);
                 }
@@ -208,9 +222,14 @@ impl SilkEncoder {
                     // then whatever it held before
                     let ix1 = self.st1.input_buf_ix + 2;
                     let out1 = n_from_input * self.st1.fs_khz / 48;
-                    self.st1.resampler.as_mut().expect("resampler").process(&mut self.st1.input_buf[ix1..ix1 + out1], &buf[..n_from_input]);
+                    self.st1
+                        .resampler
+                        .as_mut()
+                        .expect("resampler")
+                        .process(&mut self.st1.input_buf[ix1..ix1 + out1], &buf[..n_from_input]);
                     for n in 0..self.st.frame_length {
-                        self.st.input_buf[ix + n] = ((self.st.input_buf[ix + n] as i32 + self.st1.input_buf[ix1 + n] as i32) >> 1) as i16;
+                        self.st.input_buf[ix + n] =
+                            ((self.st.input_buf[ix + n] as i32 + self.st1.input_buf[ix1 + n] as i32) >> 1) as i16;
                     }
                 }
                 self.st.input_buf_ix += out_len;
@@ -263,13 +282,27 @@ impl SilkEncoder {
                     let bits_balance = enc.tell() - self.n_bits_used_lbrr - n_bits * self.st.n_frames_encoded as i32;
                     target_rate -= bits_balance * 1000 / BITRESERVOIR_DECAY_TIME_MS;
                 }
-                target_rate = if c.bit_rate > 5000 { target_rate.clamp(5000, c.bit_rate) } else { target_rate.clamp(c.bit_rate, 5000) };
+                target_rate = if c.bit_rate > 5000 {
+                    target_rate.clamp(5000, c.bit_rate)
+                } else {
+                    target_rate.clamp(c.bit_rate, 5000)
+                };
                 let fl = self.st.frame_length;
                 let fi = self.st.n_frames_encoded;
                 let mut ms_rates = [0i32; 2];
                 if nch_int == 2 {
                     let sa = self.st.speech_activity_q8;
-                    ms_rates = lr_to_ms(&mut self.stereo, &mut self.st.input_buf, &mut self.st1.input_buf, fi, target_rate, sa, c.to_mono, fs_khz, fl);
+                    ms_rates = lr_to_ms(
+                        &mut self.stereo,
+                        &mut self.st.input_buf,
+                        &mut self.st1.input_buf,
+                        fi,
+                        target_rate,
+                        sa,
+                        c.to_mono,
+                        fs_khz,
+                        fl,
+                    );
                     if self.stereo.mid_only_flags[fi] == 0 {
                         // reset the side channel's memory for the first frame with side coding
                         if self.prev_decode_only_middle == 1 {
@@ -404,6 +437,8 @@ impl SilkEncoder {
         }
         let st = &mut self.st;
         c.signal_type = st.indices.signal_type as i32;
-        c.offset = QUANTIZATION_OFFSETS_Q10[(st.indices.signal_type as usize >> 1) * 2 + st.indices.quant_offset_type as usize] as i32;
+        c.offset = QUANTIZATION_OFFSETS_Q10
+            [(st.indices.signal_type as usize >> 1) * 2 + st.indices.quant_offset_type as usize]
+            as i32;
     }
 }

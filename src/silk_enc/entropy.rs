@@ -3,8 +3,9 @@
 
 use crate::range_enc::RangeEncoder;
 use crate::silk::{
-    nlsf_cb, nlsf_unpack, pitch_contour_icdf, pitch_low_bits_icdf, Indices, CODE_CONDITIONALLY, CODE_INDEPENDENTLY, MAX_LPC_ORDER, MAX_NB_SUBFR, NLSF_QUANT_MAX_AMPLITUDE,
-    N_RATE_LEVELS, SHELL_CODEC_FRAME_LENGTH, SILK_MAX_PULSES, TYPE_VOICED,
+    nlsf_cb, nlsf_unpack, pitch_contour_icdf, pitch_low_bits_icdf, Indices, CODE_CONDITIONALLY, CODE_INDEPENDENTLY,
+    MAX_LPC_ORDER, MAX_NB_SUBFR, NLSF_QUANT_MAX_AMPLITUDE, N_RATE_LEVELS, SHELL_CODEC_FRAME_LENGTH, SILK_MAX_PULSES,
+    TYPE_VOICED,
 };
 use crate::silk_tables::*;
 
@@ -159,7 +160,13 @@ fn combine_and_check(buf: &mut [i32; 16], from_input: Option<&[i32]>, max: i32, 
 /// `silk_encode_pulses` (including `silk_encode_signs`). `pulses` holds
 /// `frame_length` values, padded to a multiple of 16 with zeros by the caller
 /// for 10 ms at 12 kHz (C writes the padding into the caller's buffer).
-pub(crate) fn encode_pulses(enc: &mut RangeEncoder, signal_type: usize, quant_offset_type: usize, pulses: &[i8], frame_length: usize) {
+pub(crate) fn encode_pulses(
+    enc: &mut RangeEncoder,
+    signal_type: usize,
+    quant_offset_type: usize,
+    pulses: &[i8],
+    frame_length: usize,
+) {
     let mut iter = frame_length >> 4;
     if iter * SHELL_CODEC_FRAME_LENGTH < frame_length {
         iter += 1;
@@ -204,7 +211,8 @@ pub(crate) fn encode_pulses(enc: &mut RangeEncoder, signal_type: usize, quant_of
         let nbits = &PULSES_PER_BLOCK_BITS_Q5[k * row..];
         let mut bits = RATE_LEVELS_BITS_Q5[(signal_type >> 1) * (N_RATE_LEVELS - 1) + k] as i32;
         for i in 0..iter {
-            bits += if n_rshifts[i] > 0 { nbits[SILK_MAX_PULSES as usize + 1] } else { nbits[sum_pulses[i] as usize] } as i32;
+            bits += if n_rshifts[i] > 0 { nbits[SILK_MAX_PULSES as usize + 1] } else { nbits[sum_pulses[i] as usize] }
+                as i32;
         }
         if bits < min_bits {
             min_bits = bits;
@@ -285,7 +293,14 @@ mod tests {
         }
     }
 
-    fn random_indices(r: &mut Lcg, fs_khz: usize, nb_subfr: usize, cond: i32, prev_voiced: bool, prev_lag: i16) -> Indices {
+    fn random_indices(
+        r: &mut Lcg,
+        fs_khz: usize,
+        nb_subfr: usize,
+        cond: i32,
+        prev_voiced: bool,
+        prev_lag: i16,
+    ) -> Indices {
         let mut ix = Indices { signal_type: r.next(3) as i8, quant_offset_type: r.next(2) as i8, ..Default::default() };
         ix.gains[0] = if cond == CODE_CONDITIONALLY { r.next(41) } else { r.next(64) } as i8;
         for g in &mut ix.gains[1..nb_subfr] {
@@ -332,8 +347,19 @@ mod tests {
             let mut enc = RangeEncoder::new(4000);
             let mut sent = Vec::new();
             for f in 0..40 {
-                let cond = if f == 0 { CODE_INDEPENDENTLY } else { [CODE_INDEPENDENTLY, CODE_INDEPENDENTLY_NO_LTP_SCALING, CODE_CONDITIONALLY][r.next(3) as usize] };
-                let ix = random_indices(&mut r, fs_khz, nb_subfr, cond, st.ec_prev_signal_type == TYPE_VOICED, st.ec_prev_lag_index);
+                let cond = if f == 0 {
+                    CODE_INDEPENDENTLY
+                } else {
+                    [CODE_INDEPENDENTLY, CODE_INDEPENDENTLY_NO_LTP_SCALING, CODE_CONDITIONALLY][r.next(3) as usize]
+                };
+                let ix = random_indices(
+                    &mut r,
+                    fs_khz,
+                    nb_subfr,
+                    cond,
+                    st.ec_prev_signal_type == TYPE_VOICED,
+                    st.ec_prev_lag_index,
+                );
                 st.encode_indices(&mut enc, &ix, false, cond);
                 sent.push((ix, cond));
             }

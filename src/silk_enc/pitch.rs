@@ -25,8 +25,11 @@ const PE_FLATCONTOUR_BIAS: f32 = 0.05;
 pub(crate) const SILK_PE_MIN_COMPLEX: usize = 0;
 const SCRATCH_SIZE: usize = 22;
 
-const LAG_RANGE_STAGE3: [[[i8; 2]; 4]; 3] =
-    [[[-5, 8], [-1, 6], [-1, 6], [-4, 10]], [[-6, 10], [-2, 6], [-1, 6], [-5, 10]], [[-9, 12], [-3, 7], [-2, 7], [-7, 13]]];
+const LAG_RANGE_STAGE3: [[[i8; 2]; 4]; 3] = [
+    [[-5, 8], [-1, 6], [-1, 6], [-4, 10]],
+    [[-6, 10], [-2, 6], [-1, 6], [-5, 10]],
+    [[-9, 12], [-3, 7], [-2, 7], [-7, 13]],
+];
 const LAG_RANGE_STAGE3_10MS: [[i8; 2]; 2] = [[-3, 7], [-2, 7]];
 const NB_CBK_SEARCHS_STAGE3: [usize; 3] = [16, 24, 34];
 
@@ -177,10 +180,18 @@ pub(crate) fn pitch_analysis_core(
     let mut tp = sf_length_4khz << 2;
     for _ in 0..nb_subfr >> 1 {
         let target = &frame_4khz[tp..];
-        crate::pitch::pitch_xcorr(target, &frame_4khz[tp - max_lag_4khz..], &mut xcorr, sf_length_8khz, max_lag_4khz - min_lag_4khz + 1);
+        crate::pitch::pitch_xcorr(
+            target,
+            &frame_4khz[tp - max_lag_4khz..],
+            &mut xcorr,
+            sf_length_8khz,
+            max_lag_4khz - min_lag_4khz + 1,
+        );
         let mut bp = tp - min_lag_4khz;
         let cross = xcorr[max_lag_4khz - min_lag_4khz] as f64;
-        let mut normalizer = flp::energy(target, sf_length_8khz) + flp::energy(&frame_4khz[bp..], sf_length_8khz) + (sf_length_8khz as f32 * 4000.0f32) as f64;
+        let mut normalizer = flp::energy(target, sf_length_8khz)
+            + flp::energy(&frame_4khz[bp..], sf_length_8khz)
+            + (sf_length_8khz as f32 * 4000.0f32) as f64;
         c[0][min_lag_4khz] += (2.0 * cross / normalizer) as f32;
         for d in min_lag_4khz + 1..=max_lag_4khz {
             bp -= 1;
@@ -198,7 +209,12 @@ pub(crate) fn pitch_analysis_core(
     }
     let mut length_d_srch = 4 + 2 * complexity;
     let mut d_srch = [0i32; PE_D_SRCH_LENGTH];
-    flp::insertion_sort_decreasing(&mut c[0][min_lag_4khz..], &mut d_srch, max_lag_4khz - min_lag_4khz + 1, length_d_srch);
+    flp::insertion_sort_decreasing(
+        &mut c[0][min_lag_4khz..],
+        &mut d_srch,
+        max_lag_4khz - min_lag_4khz + 1,
+        length_d_srch,
+    );
     let cmax = c[0][min_lag_4khz];
     if cmax < 0.2f32 {
         return unvoiced(ltp_corr);
@@ -277,7 +293,11 @@ pub(crate) fn pitch_analysis_core(
         0.0
     };
     let (cbk_size, lag_cb, nb_cbk_search): (usize, &[i8], usize) = if nb_subfr == PE_MAX_NB_SUBFR {
-        (PE_NB_CBKS_STAGE2_EXT, &CB_LAGS_STAGE2, if fs_khz == 8 && complexity > SILK_PE_MIN_COMPLEX { PE_NB_CBKS_STAGE2_EXT } else { PE_NB_CBKS_STAGE2 })
+        (
+            PE_NB_CBKS_STAGE2_EXT,
+            &CB_LAGS_STAGE2,
+            if fs_khz == 8 && complexity > SILK_PE_MIN_COMPLEX { PE_NB_CBKS_STAGE2_EXT } else { PE_NB_CBKS_STAGE2 },
+        )
     } else {
         (PE_NB_CBKS_STAGE2_10MS, &CB_LAGS_STAGE2_10MS, PE_NB_CBKS_STAGE2_10MS)
     };
@@ -326,7 +346,9 @@ pub(crate) fn pitch_analysis_core(
         let mut lag_new = lag as usize;
         let mut cbimax = 0usize;
         let mut ccmax = -1000.0f32;
-        let (nb_cbk_search, cbk_size, lag_cb, lag_range): (usize, usize, &[i8], &[[i8; 2]]) = if nb_subfr == PE_MAX_NB_SUBFR {
+        let (nb_cbk_search, cbk_size, lag_cb, lag_range): (usize, usize, &[i8], &[[i8; 2]]) = if nb_subfr
+            == PE_MAX_NB_SUBFR
+        {
             (NB_CBK_SEARCHS_STAGE3[complexity], PE_NB_CBKS_STAGE3_MAX, &CB_LAGS_STAGE3, &LAG_RANGE_STAGE3[complexity])
         } else {
             (PE_NB_CBKS_STAGE3_10MS, PE_NB_CBKS_STAGE3_10MS, &CB_LAGS_STAGE3_10MS, &LAG_RANGE_STAGE3_10MS)
@@ -388,13 +410,15 @@ pub(crate) fn pitch_analysis_core(
             }
         }
         for k in 0..nb_subfr {
-            out.pitch[k] = (lag_new as i32 + lag_cb[k * cbk_size + cbimax] as i32).clamp(min_lag as i32, (PE_MAX_LAG_MS * fs_khz) as i32);
+            out.pitch[k] = (lag_new as i32 + lag_cb[k * cbk_size + cbimax] as i32)
+                .clamp(min_lag as i32, (PE_MAX_LAG_MS * fs_khz) as i32);
         }
         out.lag_index = (lag_new - min_lag) as i16;
         out.contour_index = cbimax as i8;
     } else {
         for k in 0..nb_subfr {
-            out.pitch[k] = (lag + lag_cb[k * cbk_size + cbimax] as i32).clamp(min_lag_8khz as i32, (PE_MAX_LAG_MS * 8) as i32);
+            out.pitch[k] =
+                (lag + lag_cb[k * cbk_size + cbimax] as i32).clamp(min_lag_8khz as i32, (PE_MAX_LAG_MS * 8) as i32);
         }
         out.lag_index = (lag - min_lag_8khz as i32) as i16;
         out.contour_index = cbimax as i8;
@@ -405,7 +429,13 @@ pub(crate) fn pitch_analysis_core(
 /// `silk_find_pitch_lags_FLP`: whitening LPC of the pitch window, LPC
 /// residual `res` of the whole buffer (`ltp_mem + frame + la_pitch` samples
 /// starting `ltp_mem_length` before `x[x_off]`), and the pitch search.
-pub(crate) fn find_pitch_lags(st: &mut super::state::EncState, ctrl: &mut super::state::EncCtrl, res: &mut [f32], x: &[f32], x_off: usize) {
+pub(crate) fn find_pitch_lags(
+    st: &mut super::state::EncState,
+    ctrl: &mut super::state::EncCtrl,
+    res: &mut [f32],
+    x: &[f32],
+    x_off: usize,
+) {
     use super::flp;
     const MAX_ORDER: usize = 16;
     let buf_len = st.la_pitch + st.frame_length + st.ltp_mem_length;
@@ -437,7 +467,16 @@ pub(crate) fn find_pitch_lags(st: &mut super::state::EncState, ctrl: &mut super:
         thr -= 0.1f32 * st.speech_activity_q8 as f32 * (1.0f32 / 256.0);
         thr -= 0.15f32 * (st.prev_signal_type >> 1) as f32;
         thr -= 0.1f32 * st.input_tilt_q15 as f32 * (1.0f32 / 32768.0);
-        let o = pitch_analysis_core(&res[..buf_len], &mut st.ltp_corr, st.prev_lag, st.pitch_estimation_threshold_q16 as f32 / 65536.0f32, thr, st.fs_khz, st.pitch_estimation_complexity, st.nb_subfr);
+        let o = pitch_analysis_core(
+            &res[..buf_len],
+            &mut st.ltp_corr,
+            st.prev_lag,
+            st.pitch_estimation_threshold_q16 as f32 / 65536.0f32,
+            thr,
+            st.fs_khz,
+            st.pitch_estimation_complexity,
+            st.nb_subfr,
+        );
         ctrl.pitch_l = o.pitch;
         st.indices.lag_index = o.lag_index;
         st.indices.contour_index = o.contour_index;

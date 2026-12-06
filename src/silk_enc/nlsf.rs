@@ -4,7 +4,9 @@
 use super::pred::interpolate;
 use super::sigproc::{lin2log, smlabb};
 use super::state::EncState;
-use crate::silk::{div32_varq, nlsf2a, nlsf_decode, nlsf_stabilize, nlsf_unpack, smlawb, smulbb, NlsfCb, MAX_LPC_ORDER};
+use crate::silk::{
+    div32_varq, nlsf2a, nlsf_decode, nlsf_stabilize, nlsf_unpack, smlawb, smulbb, NlsfCb, MAX_LPC_ORDER,
+};
 
 const NLSF_W_Q: u32 = 2;
 const MAX_AMP: i32 = 4;
@@ -92,7 +94,18 @@ pub(crate) fn insertion_sort_increasing(a: &mut [i32], idx: &mut [usize], l: usi
 
 /// `silk_NLSF_del_dec_quant`: delayed-decision second-stage quantisation.
 #[allow(clippy::too_many_arguments)]
-fn del_dec_quant(indices: &mut [i8], x_q10: &[i16], w_q5: &[i16], pred_coef_q8: &[u8], ec_ix: &[i16], ec_rates_q5: &[u8], quant_step_size_q16: i32, inv_quant_step_size_q6: i16, mu_q20: i32, order: usize) -> i32 {
+fn del_dec_quant(
+    indices: &mut [i8],
+    x_q10: &[i16],
+    w_q5: &[i16],
+    pred_coef_q8: &[u8],
+    ec_ix: &[i16],
+    ec_rates_q5: &[u8],
+    quant_step_size_q16: i32,
+    inv_quant_step_size_q6: i16,
+    mu_q20: i32,
+    order: usize,
+) -> i32 {
     let mut out0_tab = [0i32; 2 * MAX_AMP_EXT as usize];
     let mut out1_tab = [0i32; 2 * MAX_AMP_EXT as usize];
     for i in -MAX_AMP_EXT..MAX_AMP_EXT {
@@ -156,7 +169,8 @@ fn del_dec_quant(indices: &mut [i8], x_q10: &[i16], w_q5: &[i16], pred_coef_q8: 
             let diff = add16(in_q10, -(out0 as i32)) as i32;
             rd[j] = smlabb(rd_tmp.wrapping_add(smulbb(diff, diff).wrapping_mul(w_q5[i] as i32)), mu_q20, rate0);
             let diff = add16(in_q10, -(out1 as i32)) as i32;
-            rd[j + n_states] = smlabb(rd_tmp.wrapping_add(smulbb(diff, diff).wrapping_mul(w_q5[i] as i32)), mu_q20, rate1);
+            rd[j + n_states] =
+                smlabb(rd_tmp.wrapping_add(smulbb(diff, diff).wrapping_mul(w_q5[i] as i32)), mu_q20, rate1);
         }
         if n_states <= DD_STATES / 2 {
             for j in 0..n_states {
@@ -226,7 +240,15 @@ fn del_dec_quant(indices: &mut [i8], x_q10: &[i16], w_q5: &[i16], pred_coef_q8: 
 
 /// `silk_NLSF_encode`: quantises `nlsf_q15` in place (to the decoded NLSFs)
 /// and writes `indices[0..=order]`; returns the RD value.
-pub(crate) fn nlsf_encode(indices: &mut [i8], nlsf_q15: &mut [i16; MAX_LPC_ORDER], cb: &NlsfCb, w_q2: &[i16], mu_q20: i32, n_survivors: usize, signal_type: i32) -> i32 {
+pub(crate) fn nlsf_encode(
+    indices: &mut [i8],
+    nlsf_q15: &mut [i16; MAX_LPC_ORDER],
+    cb: &NlsfCb,
+    w_q2: &[i16],
+    mu_q20: i32,
+    n_survivors: usize,
+    signal_type: i32,
+) -> i32 {
     let o = cb.order;
     nlsf_stabilize(&mut nlsf_q15[..], cb.delta_min_q15, o);
     let mut err_q24 = [0i32; 32];
@@ -250,7 +272,18 @@ pub(crate) fn nlsf_encode(indices: &mut [i8], nlsf_q15: &mut [i16; MAX_LPC_ORDER
         let mut ec_ix = [0i16; MAX_LPC_ORDER];
         let mut pred_q8 = [0u8; MAX_LPC_ORDER];
         nlsf_unpack(&mut ec_ix, &mut pred_q8, cb, ind1);
-        rd_q25[s] = del_dec_quant(&mut temp2[s], &res_q10, &w_adj_q5, &pred_q8, &ec_ix, cb.ec_rates_q5, cb.quant_step_size_q16, cb.inv_quant_step_size_q6, mu_q20, o);
+        rd_q25[s] = del_dec_quant(
+            &mut temp2[s],
+            &res_q10,
+            &w_adj_q5,
+            &pred_q8,
+            &ec_ix,
+            cb.ec_rates_q5,
+            cb.quant_step_size_q16,
+            cb.inv_quant_step_size_q6,
+            mu_q20,
+            o,
+        );
         let icdf = &cb.cb1_icdf[(signal_type as usize >> 1) * cb.n_vectors..];
         let prob_q8 = if ind1 == 0 { 256 - icdf[0] as i32 } else { icdf[ind1 - 1] as i32 - icdf[ind1] as i32 };
         let bits_q7 = (8 << 7) - lin2log(prob_q8);
@@ -266,7 +299,12 @@ pub(crate) fn nlsf_encode(indices: &mut [i8], nlsf_q15: &mut [i16; MAX_LPC_ORDER
 
 /// `silk_process_NLSFs`: quantises `nlsf_q15` (in place) and returns the
 /// predictor for the first (interpolated) and second half of the frame.
-pub(crate) fn process_nlsfs(st: &mut EncState, pred_coef_q12: &mut [[i16; MAX_LPC_ORDER]; 2], nlsf_q15: &mut [i16; MAX_LPC_ORDER], prev_nlsfq_q15: &[i16]) {
+pub(crate) fn process_nlsfs(
+    st: &mut EncState,
+    pred_coef_q12: &mut [[i16; MAX_LPC_ORDER]; 2],
+    nlsf_q15: &mut [i16; MAX_LPC_ORDER],
+    prev_nlsfq_q15: &[i16],
+) {
     let order = st.predict_lpc_order;
     let mut mu_q20 = smlawb(3146, -268434, st.speech_activity_q8);
     if st.nb_subfr == 2 {
