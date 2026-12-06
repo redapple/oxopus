@@ -1,7 +1,7 @@
 # Handoff (2026-12-05)
 
 Start here in a fresh session. `CLAUDE.md` has commands and invariants, `docs/PLAN.md` the phases
-and status table, `README.md` the benchmark tables.
+and status table, `README.md` the overview, `docs/BENCHMARKS.md` the benchmark tables.
 
 ## State
 

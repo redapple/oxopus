@@ -1,0 +1,112 @@
+# History and design notes
+
+The long version of how oxopus got where it is: the early milestones, what
+the SIMD work does and what was tried and did not pay off, and the SILK and
+hybrid verification record. Planning documents: [PLAN.md](PLAN.md),
+[ENCODER_PLAN.md](ENCODER_PLAN.md), [HYBRID_PLAN.md](HYBRID_PLAN.md),
+[OPUSENC_NOTES.md](OPUSENC_NOTES.md), [MODE_REPORT.md](MODE_REPORT.md); current
+state for a fresh session: [HANDOFF.md](HANDOFF.md). Numbers are in
+[BENCHMARKS.md](BENCHMARKS.md).
+
+## Early milestones (decoder)
+
+- [x] Milestone 1: Ogg demux, packet framing, range decoder, CELT frame prefix
+      (silence, postfilter, transient, intra, coarse energy, tf_res, spread).
+      Symbol-for-symbol identical to libopus on 4 music tracks at 64/128 kbps
+      and on 28k random CELT payloads.
+- [x] Milestone 2: full scalar CELT decode. **Bit-exact** with libopus built as
+      pure C (`-DOPUS_DISABLE_INTRINSICS=ON`, no `FLOAT_APPROX`) on real music
+      (64–510 kbps, 2.5–60 ms frames, NB/WB/SWB/FB, mono and stereo, packet
+      codes 0–3) and on 24k random packets. The scalar code keeps `unsafe` to `bands.rs`
+      (which keeps libopus's buffer aliasing on purpose), one f32-to-complex
+      slice cast in `mdct.rs` and the CWRS table lookups in `vq.rs`; the
+      AVX2 modules (`fft_avx2.rs`, parts of `silk.rs`) are `unsafe` throughout.
+- [x] Milestone 3: AVX2 (runtime-detected, still bit-exact): 1.3× faster than
+      libopus pure C, slightly faster than libopus with the redapple AVX2
+      series, ~5% behind FFmpeg's decoder.
+
+
+## SIMD, fast mode and what was tried
+
+All SIMD in oxopus keeps output bit-identical: each vector lane performs the
+same float operations, in the same order, as the scalar code (no FMA).
+Vectorised: FFT butterflies, IMDCT rotations and TDAC mirror, comb
+postfilter, spreading rotations with stride ≥ 4, band scaling.
+
+Mono frames are synthesized once (IMDCT and postfilter on one channel, then
+copied) while both channels' state is identical, about 10% faster on mono
+CELT and still bit-exact; after a stereo frame the full two-channel path runs
+until the next reset.
+
+What remains is mostly serial by construction: CWRS pulse decoding
+(each dimension depends on the previous one), the stride-1 spreading
+rotation and the de-emphasis IIR. Together they are ~40% of the cycles.
+Evaluating those two recurrences as blocked parallel scans was tried first
+and gained only ~1%; FMA (below) is what pays off.
+
+**Fast mode** (`OpusDecoder::set_fast(true)`, needs AVX2 + FMA) drops
+bit-exactness the way FFmpeg does: the spreading rotation and de-emphasis
+recurrences use fused multiply-adds, halving their per-step latency. That is
+5–10% faster than exact mode and on par with FFmpeg, at ~140 dB SNR against
+libopus (FFmpeg's decoder: ~53 dB). `cargo test` checks it stays > 120 dB.
+
+CWRS pulse decoding was also tried in a branch-free form (the codebook-size
+table is monotonic, so each magnitude search becomes an AVX2 compare +
+popcount over a transposed column or the contiguous row). Pulse vectors were
+identical to the scalar walk on every (n, k) CELT can request, but decoding
+was 1–3% slower in all three variants (full, zero-test + count, count only
+when pulses ≥ dimensions): on music at 64 kbps vectors are short and dense
+(n ≈ 14.5, k ≈ 8.9, 36% non-zero), so the extra compare/movemask/popcount
+latency on the per-dimension dependency chain costs more than the branch
+mispredictions it removes. Zero-run skipping was ruled out for the same
+reason (runs average under two dimensions).
+
+Measured with `tools/bench_ffmpeg.c`, `tools/bench_libopus.c` and
+`cargo run --release --bin bench`.
+
+## SILK and hybrid
+
+`src/silk.rs` is a bit-exact port of the libopus SILK decoder (fixed-point, so
+exactness is straightforward): NB/MB/WB, 10/20/40/60 ms, mono and stereo
+(predictor decoding, mid-only frames, MS->LR), LBRR parsed and skipped, and the
+same 48 kHz resampler as libopus. Hybrid frames run SILK and then CELT from
+band 17 on the same range decoder (`special_hybrid_folding`, accumulate
+de-emphasis). `decode_opus_frame()` in `src/decoder.rs` follows
+`opus_decode_frame()`: CELT redundancy frames, CELT/SILK state resets, the
+hybrid->SILK fade-out frame.
+
+Verified bit-identical to plain-C libopus on:
+- 180 forced-hybrid streams (BBC radio and speech, mono/stereo, SWB/FB,
+  10/20 ms, 16–64 kbps);
+- 252 mono and 76 stereo SILK-only streams (all bandwidths and frame sizes,
+  FEC, bandwidth switches), plus ~120k fuzzed mono packets;
+- auto-mode encodes with real mode switching: 60 min BBC Radio 6 Music
+  podcast at 8–48 kbps, mono and stereo, 10–60 ms, FEC (several hundred
+  CELT<->hybrid and SILK<->hybrid switches), and FFmpeg's own libopus encode
+  of the same hour at 32 kbps.
+
+Regression streams: `tests/data/silk_*.pkts`, `tests/data/hyb_*.pkts`.
+
+Speed (one core, best of 5; 10 min of the BBC podcast, 987 s for the speech):
+
+| stream | oxopus | libopus C | libopus SIMD | FFmpeg |
+|---|---|---|---|---|
+| hybrid stereo FB 20 ms 32k | 775 ms | 1168 ms | 1191 ms | 904 ms |
+| hybrid stereo FB 10 ms 48k | 912 ms | 1309 ms | 1395 ms | 1061 ms |
+| hybrid mono SWB 20 ms 24k | 502 ms | 772 ms | 788 ms | 595 ms |
+| SILK stereo WB 20 ms 24k | 504 ms | 694 ms | 680 ms | 681 ms |
+| SILK mono WB 20 ms 24k (speech) | 534 ms | 689 ms | 684 ms | 815 ms |
+| SILK mono NB 60 ms 10k (speech) | 300 ms | 387 ms | 378 ms | 384 ms |
+| FFmpeg-encoded 32k (83% CELT, 17% hybrid) | 607 ms | 760 ms | 878 ms | 527 ms |
+
+SILK SIMD (AVX2, runtime-detected, integer-exact): the resampler's polyphase
+FIR computes 8 outputs per iteration; the LPC synthesis sums taps 2..15 in
+vector lanes using (s*a)>>16 = (s>>16)*a + (((s&0xFFFF)*a)>>16) and keeps the
+two newest taps scalar, off the recurrence's critical path; the stereo
+channels' 2x upsampler IIRs run interleaved.
+
+Not implemented: PLC/CNG (frames of 1 byte or less decode to silence where
+libopus conceals), and mode switches *without* a redundancy frame, which
+libopus handles by running PLC (returns `Unsupported`; libopus encoders always
+send redundancy, so this only shows up after packet loss).
+
