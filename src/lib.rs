@@ -33,6 +33,8 @@ pub mod encoder;
 #[cfg(target_arch = "x86_64")]
 pub mod fft_avx2;
 #[cfg(target_arch = "aarch64")]
+mod fast_neon;
+#[cfg(target_arch = "aarch64")]
 mod fft_neon;
 #[cfg(target_arch = "aarch64")]
 mod imdct_neon;

@@ -480,7 +480,7 @@ fn downmix_float(x: &[f32], y: &mut [f32], subframe: usize, offset: usize, c1: u
 /// `silk_resampler_down2_hp`: returns the high-pass energy.
 fn resampler_down2_hp(s: &mut [f32; 3], out: &mut [f32], input: &[f32], in_len: usize) -> f32 {
     let len2 = in_len / 2;
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     if crate::stock_x86::fast() && (16..=1024).contains(&len2) {
         return resampler_down2_hp_fast(s, out, input, len2);
     }
@@ -507,6 +507,44 @@ fn resampler_down2_hp(s: &mut [f32; 3], out: &mut [f32], input: &[f32], in_len: 
         out[k] = 0.5f32 * out32;
     }
     hp_ener
+}
+
+/// aarch64 fast mode: same as the x86 `down2_hp_fast_impl`, NEON scans.
+#[cfg(target_arch = "aarch64")]
+fn resampler_down2_hp_fast(s: &mut [f32; 3], out: &mut [f32], input: &[f32], len2: usize) -> f32 {
+    use crate::fast_neon::lin_rec2;
+    const C0: f32 = 0.6074371;
+    const C1: f32 = 0.15063;
+    crate::fast_neon::with_scratch(|sc| {
+        let (u, r) = sc.split_at_mut(1024);
+        let (s0, r) = r.split_at_mut(1025);
+        let (s1, r) = r.split_at_mut(1025);
+        let (s2, r) = r.split_at_mut(1025);
+        let hp = &mut r[..len2];
+        (s0[0], s1[0], s2[0]) = (s[0], s[1], s[2]);
+        for k in 0..len2 {
+            u[k] = (1.0 + C0) * input[2 * k];
+        }
+        lin_rec2(-C0, 0.0, &u[..len2], &mut s0[1..=len2], (s[0], 0.0));
+        for k in 0..len2 {
+            u[k] = (1.0 + C1) * input[2 * k + 1];
+        }
+        lin_rec2(-C1, 0.0, &u[..len2], &mut s1[1..=len2], (s[1], 0.0));
+        for k in 0..len2 {
+            u[k] = -u[k];
+        }
+        lin_rec2(-C1, 0.0, &u[..len2], &mut s2[1..=len2], (s[2], 0.0));
+        for k in 0..len2 {
+            let (e, o) = (input[2 * k], input[2 * k + 1]);
+            let (p0, p1, p2) = (s0[k], s1[k], s2[k]);
+            let o0 = p0 + C0 * (e - p0);
+            out[k] = 0.5f32 * (o0 + p1 + C1 * (o - p1));
+            let h = o0 + p2 + C1 * (-o - p2);
+            hp[k] = h * h;
+        }
+        *s = [s0[len2], s1[len2], s2[len2]];
+        crate::encoder::sum8(hp)
+    })
 }
 
 /// Fast mode: each first-order allpass state s' = (1 + c) in - c s as a blocked scan.

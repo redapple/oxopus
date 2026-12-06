@@ -7,7 +7,11 @@ fn stock() -> bool {
     {
         crate::stock_x86::active()
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    {
+        crate::stock_x86::fast()
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         false
     }
@@ -36,6 +40,11 @@ pub(crate) fn pitch_xcorr(x: &[f32], y: &[f32], xcorr: &mut [f32], len: usize, m
     if crate::fft_avx2::available() {
         // SAFETY: AVX2 detected; the asserts above bound every access.
         unsafe { xcorr_avx2(x, y, xcorr, len, max_pitch) };
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if crate::stock_x86::fast() {
+        crate::fast_neon::pitch_xcorr(x, y, xcorr, len, max_pitch);
         return;
     }
     #[cfg(target_arch = "aarch64")]
