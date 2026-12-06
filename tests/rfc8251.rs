@@ -23,7 +23,7 @@ fn rfc8251_vectors() {
         let name = format!("testvector{v:02}");
         let bit = std::fs::read(dir.join(format!("{name}.bit"))).unwrap();
         let dec = std::fs::read(dir.join(format!("{name}.dec"))).unwrap();
-        let reference: Vec<i16> = dec.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
+        let reference: Vec<i16> = dec.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b)).collect();
         let mut d = OpusDecoder::new();
         let mut pcm = vec![0f32; 2 * 5760];
         let mut out: Vec<i32> = Vec::with_capacity(reference.len());
