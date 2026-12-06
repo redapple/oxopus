@@ -169,31 +169,40 @@ fn scan_neon(xa: &[f32; PVQ_PAD], ya: &[f32; PVQ_PAD], n: usize, xy: f32, yy: f3
             let rxy2 = vmulq_f32(rxy, rxy);
             let ryy = vaddq_f32(vyy, vld1q_f32(ya.as_ptr().add(j)));
             let m = vcgtq_f32(vmulq_f32(vden, rxy2), vmulq_f32(ryy, vnum));
-            if vmaxvq_u32(m) != 0 {
+            let mut mask = lane_mask(m);
+            if mask != 0 {
                 let mut r2 = [0.0f32; 4];
                 let mut ry = [0.0f32; 4];
                 vst1q_f32(r2.as_mut_ptr(), rxy2);
                 vst1q_f32(ry.as_mut_ptr(), ryy);
-                let mut mm = [0u32; 4];
-                vst1q_u32(mm.as_mut_ptr(), m);
-                let mut h = 0;
-                while h < 4 {
-                    if mm[h] != 0 {
-                        *best_den = ry[h];
-                        *best_num = r2[h];
-                        *best_id = j + h;
-                        vden = vdupq_n_f32(*best_den);
-                        vnum = vdupq_n_f32(*best_num);
-                        // lanes after h are tested again against the new best
-                        let m2 = vcgtq_f32(vmulq_f32(vden, rxy2), vmulq_f32(ryy, vnum));
-                        vst1q_u32(mm.as_mut_ptr(), m2);
+                while mask != 0 {
+                    // lowest lane that beats the current best; later lanes are re-tested against it
+                    let h = (mask.trailing_zeros() / 16) as usize;
+                    *best_den = ry[h];
+                    *best_num = r2[h];
+                    *best_id = j + h;
+                    if h == 3 {
+                        break;
                     }
-                    h += 1;
+                    vden = vdupq_n_f32(*best_den);
+                    vnum = vdupq_n_f32(*best_num);
+                    let m2 = vcgtq_f32(vmulq_f32(vden, rxy2), vmulq_f32(ryy, vnum));
+                    mask = lane_mask(m2) & (u64::MAX << (16 * (h + 1)));
                 }
+                vden = vdupq_n_f32(*best_den);
+                vnum = vdupq_n_f32(*best_num);
             }
             j += 4;
         }
     }
+}
+
+/// 16 bits per lane (0xffff where the lane compare is true).
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn lane_mask(m: std::arch::aarch64::uint32x4_t) -> u64 {
+    use std::arch::aarch64::*;
+    vget_lane_u64::<0>(vreinterpret_u64_u16(vmovn_u32(m)))
 }
 
 /// `op_pvq_search_c` (float build). `x` is destroyed (abs / replaced).

@@ -207,7 +207,51 @@ pub fn maxabs_seq(s: &[f32]) -> f32 {
             return m;
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    if s.len() >= 16 && crate::neon_enabled() {
+        // SAFETY: NEON is baseline on aarch64.
+        if let Some(m) = unsafe { maxabs_neon(s) } {
+            return m;
+        }
+    }
     maxabs_scalar(s)
+}
+
+/// NEON counterpart of `maxabs_avx2`: `None` when a NaN is present.
+#[cfg(target_arch = "aarch64")]
+unsafe fn maxabs_neon(s: &[f32]) -> Option<f32> {
+    use std::arch::aarch64::*;
+    let mut mx0 = vdupq_n_f32(0.0);
+    let mut mx1 = mx0;
+    let mut mn0 = mx0;
+    let mut mn1 = mx0;
+    // all-ones while every value seen so far is ordered (v == v)
+    let mut ok = vdupq_n_u32(u32::MAX);
+    let n8 = s.len() & !7;
+    let mut i = 0;
+    while i < n8 {
+        let a = vld1q_f32(s.as_ptr().add(i));
+        let b = vld1q_f32(s.as_ptr().add(i + 4));
+        ok = vandq_u32(ok, vandq_u32(vceqq_f32(a, a), vceqq_f32(b, b)));
+        mx0 = vmaxq_f32(mx0, a);
+        mx1 = vmaxq_f32(mx1, b);
+        mn0 = vminq_f32(mn0, a);
+        mn1 = vminq_f32(mn1, b);
+        i += 8;
+    }
+    if vminvq_u32(ok) == 0 {
+        return None;
+    }
+    let mut mx = vmaxvq_f32(vmaxq_f32(mx0, mx1));
+    let mut mn = vminvq_f32(vminq_f32(mn0, mn1));
+    for &v in &s[n8..] {
+        if v.is_nan() {
+            return None;
+        }
+        mx = if mx > v { mx } else { v };
+        mn = if mn < v { mn } else { v };
+    }
+    Some(if mx > -mn { mx } else { -mn })
 }
 
 fn maxabs_scalar(s: &[f32]) -> f32 {
