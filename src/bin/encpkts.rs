@@ -93,7 +93,7 @@ fn main() {
         std::process::exit(2);
     }
     if std::env::var("OXOPUS_FAST").is_ok_and(|v| !v.is_empty() && v != "0") && !enc.set_fast(true) {
-        eprintln!("OXOPUS_FAST: this CPU lacks AVX2+FMA");
+        eprintln!("OXOPUS_FAST: fast mode needs AVX2+FMA (x86-64) or NEON (aarch64)");
         std::process::exit(2);
     }
     if fc.is_some() {

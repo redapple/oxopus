@@ -359,7 +359,7 @@ fn transient_unmask<const C: usize>(chs: [&[f32]; C], forward_decay: f32) -> [i3
     // len2 = (N + overlap) / 2 <= 540
     let mut tmp = [[0.0f32; 544]; C];
     assert!(len2 <= 544);
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     if crate::stock_x86::fast() && len2 >= 16 {
         let mut out = [0i32; C];
         for c in 0..C {
@@ -445,6 +445,37 @@ pub(crate) fn sum8(v: &[f32]) -> f32 {
         t += r;
     }
     t
+}
+
+/// aarch64 fast mode: same steps as the x86 `transient_energy_fast_impl`, NEON scans.
+#[cfg(target_arch = "aarch64")]
+fn transient_energy_fast(x: &[f32], forward_decay: f32, tmp: &mut [f32]) -> (f32, f32) {
+    use crate::fast_neon::{lin_rec2, max_pos, pair_energy, rev_scale};
+    crate::fast_neon::with_scratch(|sc| {
+        let (u, rest) = sc.split_at_mut(1088);
+        let (s, rest) = rest.split_at_mut(1088);
+        let (e, rest) = rest.split_at_mut(544);
+        let f = &mut rest[..544];
+        let n = x.len();
+        let len2 = n / 2;
+        u[0] = -x[0];
+        for k in 1..n {
+            u[k] = 0.5f32 * x[k - 1] - x[k];
+        }
+        lin_rec2(1.0, -0.5, &u[..n], &mut s[..n], (0.0, 0.0));
+        u[0] = x[0];
+        for k in 1..n {
+            u[k] = s[k - 1] + x[k];
+        }
+        pair_energy(&u[..2 * len2], &mut e[..len2]);
+        e[..6.min(len2)].fill(0.0);
+        let mean = sum8(&e[..len2]);
+        lin_rec2(1.0f32 - forward_decay, 0.0, &e[..len2], &mut f[..len2], (0.0, 0.0));
+        rev_scale(&f[..len2], &mut e[..len2], forward_decay);
+        lin_rec2(0.875, 0.0, &e[..len2], &mut f[..len2], (0.0, 0.0));
+        rev_scale(&f[..len2], &mut tmp[..len2], 0.125);
+        (mean, max_pos(&tmp[..len2]))
+    })
 }
 
 /// Fast mode: the transient high-pass, pair energies and the forward / backward masking
@@ -1764,13 +1795,14 @@ impl OpusEncoder {
         self.stock_x86
     }
 
-    /// **EXPERIMENTAL** fast mode (x86-64 with AVX2+FMA; returns whether it is on): the
-    /// stock x86 kernels plus FMA on the stride-1 spreading rotation and blocked
-    /// linear-recurrence scans for the IIR chains (transient analysis, analysis
-    /// downsampler). Packets are valid Opus but match no libopus build and have no
+    /// **EXPERIMENTAL** fast mode (x86-64 with AVX2+FMA, or aarch64 with NEON; returns
+    /// whether it is on): on x86 the stock x86 kernels, on aarch64 reassociated NEON FMA
+    /// sums (inner products, pitch cross-correlation), plus on both FMA on the stride-1
+    /// spreading rotation and blocked linear-recurrence scans for the IIR chains
+    /// (transient analysis, analysis downsampler). Packets are valid Opus but match no libopus build and have no
     /// reference to be checked against; the mode may change or be removed.
     pub fn set_fast(&mut self, on: bool) -> bool {
-        self.fast = on && crate::stock_x86::supported();
+        self.fast = on && crate::stock_x86::fast_supported();
         self.fast
     }
 
