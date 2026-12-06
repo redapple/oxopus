@@ -10,6 +10,7 @@ pub(crate) const MAX_SHAPE_LPC_ORDER: usize = 24;
 pub(crate) const LA_SHAPE_MS: usize = 5;
 pub(crate) const LA_SHAPE_MAX: usize = LA_SHAPE_MS * 16;
 pub(crate) const NSQ_LPC_BUF_LENGTH: usize = MAX_LPC_ORDER;
+#[allow(dead_code)] // mirrors the libopus constant
 pub(crate) const TYPE_UNVOICED: i8 = 1;
 
 /// `silk_nsq_state`.
@@ -61,12 +62,14 @@ pub(crate) struct LpState {
 #[derive(Clone)]
 pub(crate) struct EncState {
     pub variable_hp_smth1_q15: i32,
+    #[allow(dead_code)] // kept so the state mirrors libopus's
     pub variable_hp_smth2_q15: i32,
     pub s_lp: LpState,
     pub vad: Vad,
     pub nsq: NsqState,
     pub prev_nlsfq_q15: [i16; MAX_LPC_ORDER],
     pub speech_activity_q8: i32,
+    #[allow(dead_code)] // kept so the state mirrors libopus's
     pub lbrr_prev_last_gain_index: i8,
     pub prev_signal_type: i8,
     pub prev_lag: i32,
@@ -129,7 +132,9 @@ pub(crate) struct EncState {
     pub use_inband_fec: bool,
     pub lbrr_enabled: bool,
     pub lbrr_gain_increases: i32,
+    #[allow(dead_code)] // kept so the state mirrors libopus's
     pub indices_lbrr: [Indices; MAX_FRAMES_PER_PACKET],
+    #[allow(dead_code)] // kept so the state mirrors libopus's
     pub pulses_lbrr: [[i8; MAX_FRAME_LENGTH]; MAX_FRAMES_PER_PACKET],
     // silk_shape_state_FLP
     pub last_gain_index: i8,

@@ -17,15 +17,6 @@ fn stock() -> bool {
     }
 }
 
-#[inline(always)]
-fn max32(a: f32, b: f32) -> f32 {
-    if a > b {
-        a
-    } else {
-        b
-    }
-}
-
 /// `celt_inner_prod` (plain C, or SSE in the encoder's stock x86 mode).
 fn inner_prod(x: &[f32], y: &[f32], n: usize) -> f32 {
     crate::mathops::celt_inner_prod(&x[..n], &y[..n])
@@ -394,7 +385,7 @@ fn find_best_pitch(xcorr: &[f32], y: &[f32], len: usize, max_pitch: usize) -> [u
             syy = s0;
             for i in 0..end {
                 syys[i] = syy;
-                syy = max32(1.0, syy + d[i]);
+                syy = crate::mathops::max32(1.0, syy + d[i]);
             }
         }
         #[cfg(target_arch = "x86_64")]
@@ -407,7 +398,7 @@ fn find_best_pitch(xcorr: &[f32], y: &[f32], len: usize, max_pitch: usize) -> [u
     for i in 0..end {
         st.step(xcorr[i], syy, i);
         syy += y[i + len] * y[i + len] - y[i] * y[i];
-        syy = max32(1.0, syy);
+        syy = crate::mathops::max32(1.0, syy);
     }
     st.best_pitch
 }
@@ -500,7 +491,7 @@ pub fn pitch_search(x_lp: &[f32], y: &[f32], len: usize, max_pitch: usize) -> i3
             continue;
         }
         let sum = inner_prod(x_lp, &y[i..], len >> 1);
-        xcorr[i] = max32(-1.0, sum);
+        xcorr[i] = crate::mathops::max32(-1.0, sum);
     }
     best = find_best_pitch(&xcorr, y, len >> 1, max_pitch >> 1);
     let offset = if best[0] > 0 && best[0] < (max_pitch >> 1) - 1 {
@@ -580,7 +571,7 @@ pub fn remove_doubling(
     let mut yy = xx;
     for i in 1..=maxperiod as isize {
         yy = yy + at(-i) * at(-i) - at(n as isize - i) * at(n as isize - i);
-        yy_lookup[i as usize] = max32(0.0, yy);
+        yy_lookup[i as usize] = crate::mathops::max32(0.0, yy);
     }
     yy = yy_lookup[t0 as usize];
     let mut best_xy = xy;
@@ -647,11 +638,11 @@ pub fn remove_doubling(
         } else {
             0.0
         };
-        let mut thresh = max32(0.3f32, 0.7f32 * g0 - cont);
+        let mut thresh = crate::mathops::max32(0.3f32, 0.7f32 * g0 - cont);
         if t1 < 3 * minperiod {
-            thresh = max32(0.4f32, 0.85f32 * g0 - cont);
+            thresh = crate::mathops::max32(0.4f32, 0.85f32 * g0 - cont);
         } else if t1 < 2 * minperiod {
-            thresh = max32(0.5f32, 0.9f32 * g0 - cont);
+            thresh = crate::mathops::max32(0.5f32, 0.9f32 * g0 - cont);
         }
         if g1 > thresh {
             best_xy = xy;
@@ -660,7 +651,7 @@ pub fn remove_doubling(
             g = g1;
         }
     }
-    best_xy = max32(0.0, best_xy);
+    best_xy = crate::mathops::max32(0.0, best_xy);
     let mut pg = if best_yy <= best_xy { 1.0f32 } else { best_xy / (best_yy + 1.0f32) };
     let xcorr: [f32; 3];
     {
@@ -813,7 +804,7 @@ mod simd_tests {
                 }
             }
             syy += y[i + len] * y[i + len] - y[i] * y[i];
-            syy = max32(1.0, syy);
+            syy = crate::mathops::max32(1.0, syy);
         }
         best_pitch
     }

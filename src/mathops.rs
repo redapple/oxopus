@@ -330,6 +330,16 @@ pub fn floor_i32(x: f32) -> i32 {
     }
 }
 
+/// `MAX32` for floats: `b` wins when `a > b` is false (so NaN in `a` yields `b`), as in libopus.
+#[inline]
+pub fn max32(a: f32, b: f32) -> f32 {
+    if a > b {
+        a
+    } else {
+        b
+    }
+}
+
 #[cfg(test)]
 mod simd_tests {
     use super::*;

@@ -1,5 +1,5 @@
-//! Opus-layer decisions of `opus_encoder.c` (float build, 48 kHz) that steer a
-//! CELT-only stream: stereo width, equivalent rate, voice estimate, automatic
+//! Opus-layer decisions of `opus_encoder.c` (float build, 48 kHz) that steer the
+//! stream: stereo width, equivalent rate, voice estimate, automatic
 //! channel count, mode (CELT vs SILK/hybrid) and bandwidth. Integer parts
 //! mirror the C integer arithmetic exactly; float parts keep the C operation
 //! order.
