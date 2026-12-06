@@ -63,17 +63,23 @@ class MainActivity : Activity() {
 
     private fun run(program: String, vararg args: String, pin: Boolean = true): String {
         val cmd = mutableListOf("${applicationInfo.nativeLibraryDir}/lib$program.so", *args)
-        if (pin && canPin) cmd.addAll(0, listOf("taskset", BIG_CORES))
-        val p = ProcessBuilder(cmd).redirectErrorStream(true).start()
-        val out = p.inputStream.bufferedReader().readText().trim()
-        val code = p.waitFor()
+        fun exec(c: List<String>): Pair<Int, String> {
+            val p = ProcessBuilder(c).redirectErrorStream(true).start()
+            val out = p.inputStream.bufferedReader().readText().trim()
+            return p.waitFor() to out
+        }
+        var (code, out) = if (pin && canPin) exec(listOf("taskset", BIG_CORES) + cmd) else exec(cmd)
+        if (code != 0 && out.contains("taskset")) {
+            // the fast cores can be offline (hot or power saving): run unpinned
+            say("WARNING: could not pin to the fast cores, timings are less reliable")
+            canPin = false
+            val r = exec(cmd); code = r.first; out = r.second
+        }
         if (code != 0) throw RuntimeException("$program exit $code: ${out.takeLast(300)}")
         return out
     }
 
-    private val canPin by lazy {
-        try { ProcessBuilder("taskset", BIG_CORES, "true").start().waitFor() == 0 } catch (e: Exception) { false }
-    }
+    private var canPin = true
 
     private fun bench(rate: Int) {
         val pcm = path("in.f32")
@@ -81,6 +87,8 @@ class MainActivity : Activity() {
         run("ffmpeg_cli", "-y", "-v", "error", "-i", path("in.flac"), "-ac", "2", "-ar", "48000", "-f", "f32le", pcm, pin = false)
         val seconds = File(pcm).length() / (48000.0 * 8)
         say("%.1f s of audio, %d kb/s, CBR, complexity 10, 20 ms".format(seconds, rate / 1000))
+        listOf("ref.pkts", "opus_c.pkts", "opus_neon.pkts", "oxopus.pkts", "ffmpeg.pkts").forEach { File(cacheDir, it).delete() }
+        canPin = try { ProcessBuilder("taskset", BIG_CORES, "true").start().waitFor() == 0 } catch (e: Exception) { false }
         say(if (canPin) "pinned to cores mask $BIG_CORES" else "NOT pinned (taskset refused)")
         addPlayer("original", "in.f32")
 
