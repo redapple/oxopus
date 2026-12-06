@@ -347,6 +347,107 @@ unsafe fn tonality_bins_avx2(
     i
 }
 
+/// NEON counterpart of `tonality_bins_avx2`, 4 bins at a time, same per-lane
+/// operations (no FMLA, IEEE `fdiv`, `fcvtns` = round half to even). A block
+/// with a value that conversion cannot represent is left to the scalar loop.
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+fn tonality_bins_neon(
+    out: &[Cpx; 480],
+    angle_st: &mut [f32; 240],
+    d_angle_st: &mut [f32; 240],
+    d2_angle_st: &mut [f32; 240],
+    tonality: &mut [f32; 240],
+    noisiness: &mut [f32; 240],
+    tonality2: &mut [f32; 240],
+    pi4: f32,
+    half_over_pi: f32,
+) -> usize {
+    use std::arch::aarch64::*;
+    const N: usize = 480;
+    #[inline(always)]
+    unsafe fn rev(v: float32x4_t) -> float32x4_t {
+        let v = vrev64q_f32(v);
+        vextq_f32::<2>(v, v)
+    }
+    #[inline(always)]
+    unsafe fn atan2(y: float32x4_t, x: float32x4_t) -> float32x4_t {
+        const CA: f32 = 0.43157974;
+        const CB: f32 = 0.67848403;
+        const CC: f32 = 0.08595542;
+        let ce = vdupq_n_f32((3.1415926535897931f64 as f32) / 2.0);
+        let nce = vnegq_f32(ce);
+        let zero = vdupq_n_f32(0.0);
+        let x2 = vmulq_f32(x, x);
+        let y2 = vmulq_f32(y, y);
+        let tiny = vcltq_f32(vaddq_f32(x2, y2), vdupq_n_f32(1e-18));
+        let sel_a = vcltq_f32(x2, y2);
+        let ce_y = vbslq_f32(vcltq_f32(y, zero), nce, ce);
+        let xy = vmulq_f32(x, y);
+        let den_a = vmulq_f32(vaddq_f32(y2, vmulq_f32(vdupq_n_f32(CB), x2)), vaddq_f32(y2, vmulq_f32(vdupq_n_f32(CC), x2)));
+        let num_a = vmulq_f32(vmulq_f32(vnegq_f32(x), y), vaddq_f32(y2, vmulq_f32(vdupq_n_f32(CA), x2)));
+        let ra = vaddq_f32(vdivq_f32(num_a, den_a), ce_y);
+        let den_b = vmulq_f32(vaddq_f32(x2, vmulq_f32(vdupq_n_f32(CB), y2)), vaddq_f32(x2, vmulq_f32(vdupq_n_f32(CC), y2)));
+        let num_b = vmulq_f32(xy, vaddq_f32(x2, vmulq_f32(vdupq_n_f32(CA), y2)));
+        let ce_xy = vbslq_f32(vcltq_f32(xy, zero), nce, ce);
+        let rb = vsubq_f32(vaddq_f32(vdivq_f32(num_b, den_b), ce_y), ce_xy);
+        vbslq_f32(tiny, zero, vbslq_f32(sel_a, ra, rb))
+    }
+    // SAFETY: NEON is baseline; bins i..i+4 and N-i-3..=N-i stay inside `out`
+    // (i >= 1, i + 4 <= 240), and every state array has 240 entries.
+    unsafe {
+        let hop = vdupq_n_f32(half_over_pi);
+        let k = vdupq_n_f32(40.0f32 * 16.0f32 * pi4);
+        let one = vdupq_n_f32(1.0);
+        let c015 = vdupq_n_f32(0.015);
+        let quarter = vdupq_n_f32(0.25);
+        let two = vdupq_n_f32(2.0);
+        let lim = vdupq_n_f32(2147483648.0);
+        let base = out.as_ptr() as *const f32;
+        let mut i = 1usize;
+        while i + 4 <= 240 {
+            let float32x4x2_t(ar, ai) = vld2q_f32(base.add(2 * i));
+            let float32x4x2_t(br, bi) = vld2q_f32(base.add(2 * (N - i - 3)));
+            let (br, bi) = (rev(br), rev(bi));
+            let x1r = vaddq_f32(ar, br);
+            let x1i = vsubq_f32(ai, bi);
+            let x2r = vaddq_f32(ai, bi);
+            let x2i = vsubq_f32(br, ar);
+            let angle = vmulq_f32(hop, atan2(x1i, x1r));
+            let d_angle = vsubq_f32(angle, vld1q_f32(angle_st.as_ptr().add(i)));
+            let d2_angle = vsubq_f32(d_angle, vld1q_f32(d_angle_st.as_ptr().add(i)));
+            let angle2 = vmulq_f32(hop, atan2(x2i, x2r));
+            let d_angle2 = vsubq_f32(angle2, angle);
+            let d2_angle2 = vsubq_f32(d_angle2, d_angle);
+            // |v| < 2^31 is false for NaN and for values that do not fit an i32
+            let ok = vandq_u32(vcaltq_f32(d2_angle, lim), vcaltq_f32(d2_angle2, lim));
+            if vminvq_u32(ok) == 0 {
+                return i;
+            }
+            let mut mod1 = vsubq_f32(d2_angle, vcvtq_f32_s32(vcvtnq_s32_f32(d2_angle)));
+            let nz1 = vabsq_f32(mod1);
+            mod1 = vmulq_f32(mod1, mod1);
+            mod1 = vmulq_f32(mod1, mod1);
+            let mut mod2 = vsubq_f32(d2_angle2, vcvtq_f32_s32(vcvtnq_s32_f32(d2_angle2)));
+            let nz = vaddq_f32(nz1, vabsq_f32(mod2));
+            mod2 = vmulq_f32(mod2, mod2);
+            mod2 = vmulq_f32(mod2, mod2);
+            let d2_old = vld1q_f32(d2_angle_st.as_ptr().add(i));
+            let avg_mod = vmulq_f32(quarter, vaddq_f32(vaddq_f32(d2_old, mod1), vmulq_f32(two, mod2)));
+            let t1 = vsubq_f32(vdivq_f32(one, vaddq_f32(one, vmulq_f32(k, avg_mod))), c015);
+            let t2 = vsubq_f32(vdivq_f32(one, vaddq_f32(one, vmulq_f32(k, mod2))), c015);
+            vst1q_f32(noisiness.as_mut_ptr().add(i), nz);
+            vst1q_f32(tonality.as_mut_ptr().add(i), t1);
+            vst1q_f32(tonality2.as_mut_ptr().add(i), t2);
+            vst1q_f32(angle_st.as_mut_ptr().add(i), angle2);
+            vst1q_f32(d_angle_st.as_mut_ptr().add(i), d_angle2);
+            vst1q_f32(d2_angle_st.as_mut_ptr().add(i), mod2);
+            i += 4;
+        }
+        i
+    }
+}
+
 /// `float2int` = `lrintf` (round half to even).
 #[inline(always)]
 fn float2int(x: f32) -> i32 {
@@ -620,6 +721,10 @@ impl TonalityAnalysis {
             first = unsafe {
                 tonality_bins_avx2(&out, &mut self.angle, &mut self.d_angle, &mut self.d2_angle, &mut tonality, &mut noisiness, &mut tonality2, pi4, half_over_pi)
             };
+        }
+        #[cfg(target_arch = "aarch64")]
+        if crate::neon_enabled() {
+            first = tonality_bins_neon(&out, &mut self.angle, &mut self.d_angle, &mut self.d2_angle, &mut tonality, &mut noisiness, &mut tonality2, pi4, half_over_pi);
         }
         tonality_bins(&out, &mut self.angle, &mut self.d_angle, &mut self.d2_angle, &mut tonality, &mut noisiness, &mut tonality2, pi4, half_over_pi, first);
         for i in 2..N2 - 1 {
@@ -1058,7 +1163,9 @@ mod simd_tests {
             tonality_bins(&out, &mut st_a.0, &mut st_a.1, &mut st_a.2, &mut t_a, &mut n_a, &mut t2_a, pi4, hop, 1);
             #[cfg(target_arch = "x86_64")]
             let first = unsafe { tonality_bins_avx2(&out, &mut st_b.0, &mut st_b.1, &mut st_b.2, &mut t_b, &mut n_b, &mut t2_b, pi4, hop) };
-            #[cfg(not(target_arch = "x86_64"))]
+            #[cfg(target_arch = "aarch64")]
+            let first = tonality_bins_neon(&out, &mut st_b.0, &mut st_b.1, &mut st_b.2, &mut t_b, &mut n_b, &mut t2_b, pi4, hop);
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
             let first = 1;
             tonality_bins(&out, &mut st_b.0, &mut st_b.1, &mut st_b.2, &mut t_b, &mut n_b, &mut t2_b, pi4, hop, first);
             let bits = |v: &[f32; 240]| v.map(f32::to_bits);

@@ -181,11 +181,18 @@ fn celt_fir5(x: &mut [f32], num: &[f32; 5], n: usize) {
     // independent. The AVX2 path computes 8 outputs per step from a copy of the
     // input, with the scalar sum order per lane.
     #[cfg(target_arch = "x86_64")]
-    if (16..=1024).contains(&n) && crate::fft_avx2::available() {
+    let simd = crate::fft_avx2::available();
+    #[cfg(target_arch = "aarch64")]
+    let simd = crate::neon_enabled();
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    if (16..=1024).contains(&n) && simd {
         let mut src = [0.0f32; 1029];
         src[5..5 + n].copy_from_slice(&x[..n]);
+        #[cfg(target_arch = "x86_64")]
         // SAFETY: AVX2 detected; src has 5 leading zeros (the zero memories) and n + 5 <= 1029.
         let done = unsafe { fir5_avx2(&src, x, num, n) };
+        #[cfg(target_arch = "aarch64")]
+        let done = fir5_neon(&src, x, num, n);
         let (mut mem0, mut mem1, mut mem2, mut mem3, mut mem4) = (src[done + 4], src[done + 3], src[done + 2], src[done + 1], src[done]);
         for i in done..n {
             let xi = src[i + 5];
@@ -285,13 +292,19 @@ pub fn pitch_downsample(x: &[&[f32]], x_lp: &mut [f32], len: usize) {
     let x0 = x[0];
     #[cfg(target_arch = "x86_64")]
     let simd = crate::fft_avx2::available();
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    let simd = crate::neon_enabled();
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let simd = false;
     let mut first = 1;
     #[cfg(target_arch = "x86_64")]
     if simd {
         // SAFETY: AVX2 detected; reads stay at or below index 2 * i + 16 < x0.len().
         first = unsafe { downsample2_avx2(x0, x_lp, len, false) };
+    }
+    #[cfg(target_arch = "aarch64")]
+    if simd {
+        first = downsample2_neon(x0, x_lp, len, false);
     }
     for i in first..len {
         x_lp[i] = 0.25f32 * x0[factor * i - offset] + 0.25f32 * x0[factor * i + offset] + 0.5f32 * x0[factor * i];
@@ -304,6 +317,10 @@ pub fn pitch_downsample(x: &[&[f32]], x_lp: &mut [f32], len: usize) {
         if simd {
             // SAFETY: as above.
             first = unsafe { downsample2_avx2(x1, x_lp, len, true) };
+        }
+        #[cfg(target_arch = "aarch64")]
+        if simd {
+            first = downsample2_neon(x1, x_lp, len, true);
         }
         for i in first..len {
             x_lp[i] += 0.25f32 * x1[factor * i - offset] + 0.25f32 * x1[factor * i + offset] + 0.5f32 * x1[factor * i];
@@ -339,7 +356,11 @@ fn find_best_pitch(xcorr: &[f32], y: &[f32], len: usize, max_pitch: usize) -> [u
     // has nonzero xcorr only around twice the coarse picks.
     let end = xcorr[..max_pitch].iter().rposition(|&v| v > 0.0).map_or(0, |p| p + 1);
     #[cfg(target_arch = "x86_64")]
-    if (16..=SYY_MAX).contains(&end) && crate::fft_avx2::available() {
+    let simd = crate::fft_avx2::available();
+    #[cfg(target_arch = "aarch64")]
+    let simd = crate::neon_enabled();
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    if (16..=SYY_MAX).contains(&end) && simd {
         let mut syys = [0.0f32; SYY_MAX];
         // The clamp to 1.0 almost never fires (syy is an energy plus 1), so run the
         // recurrence as plain adds (half the latency of add + max) and redo it with the
@@ -362,8 +383,11 @@ fn find_best_pitch(xcorr: &[f32], y: &[f32], len: usize, max_pitch: usize) -> [u
                 syy = max32(1.0, syy + d[i]);
             }
         }
+        #[cfg(target_arch = "x86_64")]
         // SAFETY: AVX2 detected; `end <= max_pitch <= xcorr.len()` and `end <= SYY_MAX`.
         return unsafe { best_pitch_scan_avx2(&xcorr[..end], &syys[..end]) };
+        #[cfg(target_arch = "aarch64")]
+        return best_pitch_scan_neon(&xcorr[..end], &syys[..end]);
     }
     let mut st = BestPitch::new();
     for i in 0..end {
@@ -656,6 +680,88 @@ pub fn remove_doubling(
         *t0_ = minperiod0;
     }
     pg
+}
+
+/// NEON `celt_fir5` blocks: 4 outputs per step, scalar sum order per lane.
+#[cfg(target_arch = "aarch64")]
+fn fir5_neon(src: &[f32; 1029], x: &mut [f32], num: &[f32; 5], n: usize) -> usize {
+    use std::arch::aarch64::*;
+    assert!(n + 5 <= src.len() && n <= x.len());
+    // SAFETY: NEON is baseline; reads src[i..i + 9] with i + 4 <= n, writes x[i..i + 4].
+    unsafe {
+        let k: [float32x4_t; 5] = std::array::from_fn(|j| vdupq_n_f32(num[j]));
+        let p = src.as_ptr();
+        let mut i = 0;
+        while i + 4 <= n {
+            let mut sum = vld1q_f32(p.add(i + 5));
+            for (j, kj) in k.iter().enumerate() {
+                sum = vaddq_f32(sum, vmulq_f32(*kj, vld1q_f32(p.add(i + 4 - j))));
+            }
+            vst1q_f32(x.as_mut_ptr().add(i), sum);
+            i += 4;
+        }
+        i
+    }
+}
+
+/// NEON `pitch_downsample` inner loop (factor 2), from `i = 1`; returns the first index left.
+#[cfg(target_arch = "aarch64")]
+fn downsample2_neon(x: &[f32], x_lp: &mut [f32], len: usize, accumulate: bool) -> usize {
+    use std::arch::aarch64::*;
+    assert!(len <= x_lp.len());
+    // SAFETY: NEON is baseline; reads x[2i - 1 ..= 2i + 8] (checked), writes x_lp[i..i + 4].
+    unsafe {
+        let q = vdupq_n_f32(0.25);
+        let h = vdupq_n_f32(0.5);
+        let mut i = 1;
+        while i + 4 <= len && 2 * i + 9 <= x.len() {
+            let p = x.as_ptr().add(2 * i - 1);
+            let float32x4x2_t(prev, mid) = vld2q_f32(p); // x[2(i+l) - 1], x[2(i+l)]
+            let float32x4x2_t(nxt, _) = vld2q_f32(p.add(2)); // x[2(i+l) + 1]
+            let v = vaddq_f32(vaddq_f32(vmulq_f32(q, prev), vmulq_f32(q, nxt)), vmulq_f32(h, mid));
+            let o = x_lp.as_mut_ptr().add(i);
+            vst1q_f32(o, if accumulate { vaddq_f32(vld1q_f32(o), v) } else { v });
+            i += 4;
+        }
+        i
+    }
+}
+
+/// NEON counterpart of `best_pitch_scan_avx2`: 4 lags per test, the exact
+/// scalar step from the first lane that could change the best two onwards.
+#[cfg(target_arch = "aarch64")]
+fn best_pitch_scan_neon(xcorr: &[f32], syys: &[f32]) -> [usize; 2] {
+    use std::arch::aarch64::*;
+    let n = xcorr.len().min(syys.len());
+    let mut st = BestPitch::new();
+    let mut i = 0;
+    // SAFETY: NEON is baseline; i + 4 <= n bounds both loads.
+    unsafe {
+        let zero = vdupq_n_f32(0.0);
+        let scale = vdupq_n_f32(1e-12f32);
+        while i + 4 <= n {
+            let x = vld1q_f32(xcorr.as_ptr().add(i));
+            let s = vld1q_f32(syys.as_ptr().add(i));
+            let xc = vmulq_f32(x, scale);
+            let num = vmulq_f32(xc, xc);
+            let lhs = vmulq_f32(num, vdupq_n_f32(st.best_den[1]));
+            let rhs = vmulq_f32(vdupq_n_f32(st.best_num[1]), s);
+            let hit = vandq_u32(vcgtq_f32(x, zero), vcgtq_f32(lhs, rhs));
+            if vmaxvq_u32(hit) != 0 {
+                let mut m = [0u32; 4];
+                vst1q_u32(m.as_mut_ptr(), hit);
+                let first = m.iter().position(|&v| v != 0).unwrap();
+                for j in i + first..i + 4 {
+                    st.step(xcorr[j], syys[j], j);
+                }
+            }
+            i += 4;
+        }
+    }
+    for j in i..n {
+        st.step(xcorr[j], syys[j], j);
+    }
+    st.best_pitch
 }
 
 #[cfg(test)]
