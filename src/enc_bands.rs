@@ -16,11 +16,6 @@ use crate::rate::{get_pulses, max_cache_bits};
 use crate::tables::*;
 use crate::vq::{exp_rotation, pvq_u, pvq_v};
 
-#[inline]
-fn eb(i: usize) -> i32 {
-    EBANDS[i] as i32
-}
-
 fn celt_atan_norm(x: f32) -> f32 {
     const TWO_OVER_PI: f32 = 0.636619772367581f32;
     const A03: f32 = -3.3331659436225891113281250000e-01f32;

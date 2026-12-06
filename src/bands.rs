@@ -12,11 +12,6 @@ use crate::tables::*;
 use crate::vq::{alg_unquant, renormalise_vector};
 use std::ptr;
 
-#[inline]
-fn eb(i: usize) -> i32 {
-    EBANDS[i] as i32
-}
-
 struct Ctx<'a, 'b> {
     dec: &'a mut RangeDecoder<'b>,
     i: usize,

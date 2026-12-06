@@ -8,6 +8,12 @@ pub const EBANDS: [i16; 22] = [
     0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24, 28, 34, 40, 48, 60, 78, 100,
 ];
 
+/// Band edge `i` of the 5 ms layout, as `i32`.
+#[inline]
+pub fn eb(i: usize) -> i32 {
+    EBANDS[i] as i32
+}
+
 /// Coarse-energy Laplace model: `[LM][intra][2*band]` = (p0 << 7, decay << 6).
 pub const E_PROB_MODEL: [[[u8; 42]; 2]; 4] = [
     [

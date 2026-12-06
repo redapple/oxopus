@@ -7,9 +7,6 @@
 //! - `resample`: the encoder direction of `silk_resampler` (48 kHz down to
 //!   the internal rate: `resampler_private_down_FIR.c`, `_AR2.c`).
 
-// Parts are not called outside the tests until S2 wires the encoder up.
-#![allow(dead_code)]
-
 pub(crate) mod control;
 pub(crate) mod enc_api;
 pub(crate) mod entropy;

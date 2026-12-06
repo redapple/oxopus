@@ -1,12 +1,13 @@
 //! CELT-only Opus encoder, byte-identical with plain-C float libopus
 //! (`OPUS_APPLICATION_RESTRICTED_LOWDELAY`, see docs/ENCODER_PLAN.md).
 //!
-//! Work in progress: milestone 1 (mono, complexity 0, CBR, 20 ms).
+//! Mono and stereo, all complexities, CBR/VBR/CVBR, 2.5-20 ms frames; the SILK and hybrid
+//! encoder lives in `silk_enc`; the mode and bandwidth decisions live in `opus_layer`.
 
 use crate::analysis::{AnalysisInfo, TonalityAnalysis};
 use crate::bands::haar1_slice;
 use crate::energy::{coarse_params, coarse_update, finalise_offset, fine_offset};
-use crate::mathops::{celt_sqrt, floor_i32};
+use crate::mathops::{celt_sqrt, floor_i32, max32};
 use crate::mdct::mdct_forward;
 use crate::modes::{PREEMPH, WINDOW};
 use crate::tables::{COMBFILTER_MAXPERIOD, COMBFILTER_MINPERIOD, EBANDS, EMEANS, NB_EBANDS, OVERLAP};
@@ -405,7 +406,7 @@ fn transient_unmask<const C: usize>(chs: [&[f32]; C], forward_decay: f32) -> [i3
         for c in 0..C {
             memb[c] = tmp[c][i] + 0.875f32 * memb[c];
             tmp[c][i] = 0.125f32 * memb[c];
-            max_e[c] = maxg(max_e[c], 0.125f32 * memb[c]);
+            max_e[c] = max32(max_e[c], 0.125f32 * memb[c]);
         }
     }
     let mut out = [0i32; C];
@@ -572,7 +573,7 @@ pub fn transient_analysis(
         is_transient = false;
         weak = true;
     }
-    let tf_max = maxg(0.0, ((27 * mask_metric) as f64).sqrt() as f32 - 42.0f32);
+    let tf_max = max32(0.0, ((27 * mask_metric) as f64).sqrt() as f32 - 42.0f32);
     let tfm = if 163.0f32 < tf_max { 163.0f32 } else { tf_max };
     let v = ((0.0069f64 as f32 * tfm) as f64 - 0.139f64).max(0.0);
     (is_transient, v.sqrt() as f32, tf_chan, weak)
@@ -770,7 +771,7 @@ impl Frontend {
         if st.gain > 0.55f32 {
             pf_threshold -= 0.1f32;
         }
-        pf_threshold = maxg(pf_threshold, 0.2f32);
+        pf_threshold = max32(pf_threshold, 0.2f32);
         let (mut pf_on, mut qg);
         if gain1 < pf_threshold {
             gain1 = 0.0;
@@ -923,14 +924,6 @@ fn median_of_3(x: &[f32]) -> f32 {
 }
 
 #[inline]
-fn maxg(a: f32, b: f32) -> f32 {
-    if a > b {
-        a
-    } else {
-        b
-    }
-}
-#[inline]
 fn ming(a: f32, b: f32) -> f32 {
     if a < b {
         a
@@ -985,7 +978,7 @@ pub fn dynalloc_analysis(
     }
     for c in 0..ch {
         for i in 0..end {
-            d.max_depth = maxg(d.max_depth, band_log_e[c * NB + i] - noise_floor[i]);
+            d.max_depth = max32(d.max_depth, band_log_e[c * NB + i] - noise_floor[i]);
         }
     }
     {
@@ -996,18 +989,18 @@ pub fn dynalloc_analysis(
         }
         if ch == 2 {
             for i in 0..end {
-                mask[i] = maxg(mask[i], band_log_e[NB + i] - noise_floor[i]);
+                mask[i] = max32(mask[i], band_log_e[NB + i] - noise_floor[i]);
             }
         }
         sig[..end].copy_from_slice(&mask[..end]);
         for i in 1..end {
-            mask[i] = maxg(mask[i], mask[i - 1] - 2.0f32);
+            mask[i] = max32(mask[i], mask[i - 1] - 2.0f32);
         }
         for i in (0..end - 1).rev() {
-            mask[i] = maxg(mask[i], mask[i + 1] - 3.0f32);
+            mask[i] = max32(mask[i], mask[i + 1] - 3.0f32);
         }
         for i in 0..end {
-            let smr = sig[i] - maxg(maxg(0.0, d.max_depth - 12.0f32), mask[i]);
+            let smr = sig[i] - max32(max32(0.0, d.max_depth - 12.0f32), mask[i]);
             let shift = ((-((0.5f32 + smr) as f64).floor() as i32).max(0)).min(5);
             d.spread_weight[i] = 32 >> shift;
         }
@@ -1020,7 +1013,7 @@ pub fn dynalloc_analysis(
             b3v[..end].copy_from_slice(&band_log_e2[c * NB..c * NB + end]);
             if lm == 0 {
                 for i in 0..8 {
-                    b3v[i] = maxg(band_log_e2[c * NB + i], old_band_e[c * NB + i]);
+                    b3v[i] = max32(band_log_e2[c * NB + i], old_band_e[c * NB + i]);
                 }
             }
             let b3 = &b3v[..];
@@ -1037,29 +1030,29 @@ pub fn dynalloc_analysis(
             }
             let offset = 1.0f32;
             for i in 2..end - 2 {
-                f[i] = maxg(f[i], median_of_5(&b3[i - 2..]) - offset);
+                f[i] = max32(f[i], median_of_5(&b3[i - 2..]) - offset);
             }
             let tmp = median_of_3(&b3[0..]) - offset;
-            f[0] = maxg(f[0], tmp);
-            f[1] = maxg(f[1], tmp);
+            f[0] = max32(f[0], tmp);
+            f[1] = max32(f[1], tmp);
             let tmp = median_of_3(&b3[end - 3..]) - offset;
-            f[end - 2] = maxg(f[end - 2], tmp);
-            f[end - 1] = maxg(f[end - 1], tmp);
+            f[end - 2] = max32(f[end - 2], tmp);
+            f[end - 1] = max32(f[end - 1], tmp);
             for i in 0..end {
-                f[i] = maxg(f[i], noise_floor[i]);
+                f[i] = max32(f[i], noise_floor[i]);
             }
         }
         if ch == 2 {
             for i in start..end {
                 // Consider 24 dB "cross-talk".
-                follower[NB + i] = maxg(follower[NB + i], follower[i] - 4.0f32);
-                follower[i] = maxg(follower[i], follower[NB + i] - 4.0f32);
+                follower[NB + i] = max32(follower[NB + i], follower[i] - 4.0f32);
+                follower[i] = max32(follower[i], follower[NB + i] - 4.0f32);
                 follower[i] = 0.5f32
-                    * (maxg(0.0, band_log_e[i] - follower[i]) + maxg(0.0, band_log_e[NB + i] - follower[NB + i]));
+                    * (max32(0.0, band_log_e[i] - follower[i]) + max32(0.0, band_log_e[NB + i] - follower[NB + i]));
             }
         } else {
             for i in start..end {
-                follower[i] = maxg(0.0, band_log_e[i] - follower[i]);
+                follower[i] = max32(0.0, band_log_e[i] - follower[i]);
             }
         }
         let f = &mut follower[..NB];
@@ -1186,10 +1179,10 @@ fn quant_coarse_energy_impl(
         for ch in 0..c {
             let k = i + ch * NB_EBANDS;
             let x = e_bands[k];
-            let old_e = maxg(-9.0f32, old[k]);
+            let old_e = max32(-9.0f32, old[k]);
             let f = x - coef * old_e - prev[ch];
             let mut qi = floor_i32(0.5f32 + f);
-            let decay_bound = maxg(-28.0f32, old[k]) - max_decay;
+            let decay_bound = max32(-28.0f32, old[k]) - max_decay;
             if qi < 0 && x < decay_bound {
                 qi += (decay_bound - x) as i32;
                 if qi > 0 {
@@ -3069,14 +3062,14 @@ impl OpusEncoder {
             let mut frame_avg = 0.0f32;
             let offset = if is_transient { 0.5f32 * LM as f32 } else { 0.0 };
             for i in start..end {
-                follow = maxg(follow - 1.0f32, band_log_e[i] - offset);
+                follow = max32(follow - 1.0f32, band_log_e[i] - offset);
                 if ch == 2 {
-                    follow = maxg(follow, band_log_e[i + NB_EBANDS] - offset);
+                    follow = max32(follow, band_log_e[i + NB_EBANDS] - offset);
                 }
                 frame_avg += follow;
             }
             frame_avg /= (end - start) as f32;
-            let tv = ming(3.0f32, maxg(-1.5f32, frame_avg - self.spec_avg));
+            let tv = ming(3.0f32, max32(-1.5f32, frame_avg - self.spec_avg));
             self.spec_avg += 0.02f32 * tv;
             tv
         };
@@ -3553,7 +3546,7 @@ impl OpusEncoder {
         for c in 0..ch {
             for i in start..end {
                 let e = error[i + c * NB_EBANDS];
-                self.energy_error[i + c * NB_EBANDS] = maxg(-0.5f32, ming(0.5f32, e));
+                self.energy_error[i + c * NB_EBANDS] = max32(-0.5f32, ming(0.5f32, e));
             }
         }
         if silence {
@@ -3727,8 +3720,8 @@ fn alloc_trim_analysis(
         }
         min_xc = ming(1.0f32, min_xc.abs());
         let log_xc = celt_log2(1.001f32 - sum * sum);
-        let log_xc2 = maxg(0.5f32 * log_xc, celt_log2(1.001f32 - min_xc * min_xc));
-        trim += maxg(-4.0f32, 0.75f32 * log_xc);
+        let log_xc2 = max32(0.5f32 * log_xc, celt_log2(1.001f32 - min_xc * min_xc));
+        trim += max32(-4.0f32, 0.75f32 * log_xc);
         *stereo_saving = ming(*stereo_saving + 0.25f32, -(0.5f32 * log_xc2));
     }
     let mut diff = 0.0f32;
@@ -3746,7 +3739,7 @@ fn alloc_trim_analysis(
     trim -= 2.0f32 * tf_estimate;
     if let Some(sl) = tonality_slope {
         let v = 2.0f32 * (sl + 0.05f32);
-        trim -= maxg(-2.0f32, ming(2.0f32, v));
+        trim -= max32(-2.0f32, ming(2.0f32, v));
     }
     let idx = floor_i32(0.5f32 + trim);
     idx.clamp(0, 10)
@@ -4034,7 +4027,7 @@ fn compute_vbr(
     target += ((tf_estimate - 0.044f32) * target as f32) as i32;
     if let Some((_, tonality)) = analysis {
         // Tonality boost (compensating for the average).
-        let tonal = maxg(0.0f32, tonality - 0.15f32) - 0.12f32;
+        let tonal = max32(0.0f32, tonality - 0.15f32) - 0.12f32;
         let mut tonal_target = target + ((((coded_bins << 3) as f32) * 1.2f32) * tonal) as i32;
         if pitch_change {
             tonal_target += (((coded_bins << 3) as f32) * 0.8f32) as i32;
@@ -4065,23 +4058,23 @@ fn patch_transient_decision(new_e: &[f32], old_e: &[f32], start: usize, end: usi
     if c == 1 {
         spread_old[start] = old_e[start];
         for i in start + 1..end {
-            spread_old[i] = maxg(spread_old[i - 1] - 1.0f32, old_e[i]);
+            spread_old[i] = max32(spread_old[i - 1] - 1.0f32, old_e[i]);
         }
     } else {
-        spread_old[start] = maxg(old_e[start], old_e[start + NB_EBANDS]);
+        spread_old[start] = max32(old_e[start], old_e[start + NB_EBANDS]);
         for i in start + 1..end {
-            spread_old[i] = maxg(spread_old[i - 1] - 1.0f32, maxg(old_e[i], old_e[i + NB_EBANDS]));
+            spread_old[i] = max32(spread_old[i - 1] - 1.0f32, max32(old_e[i], old_e[i + NB_EBANDS]));
         }
     }
     for i in (start..end - 1).rev() {
-        spread_old[i] = maxg(spread_old[i], spread_old[i + 1] - 1.0f32);
+        spread_old[i] = max32(spread_old[i], spread_old[i + 1] - 1.0f32);
     }
     let mut mean_diff = 0.0f32;
     for ch in 0..c {
         for i in start.max(2)..end - 1 {
-            let x1 = maxg(0.0, new_e[i + ch * NB_EBANDS]);
-            let x2 = maxg(0.0, spread_old[i]);
-            mean_diff += maxg(0.0, x1 - x2);
+            let x1 = max32(0.0, new_e[i + ch * NB_EBANDS]);
+            let x2 = max32(0.0, spread_old[i]);
+            mean_diff += max32(0.0, x1 - x2);
         }
     }
     mean_diff /= (c * (end - 1 - start.max(2))) as f32;
@@ -4165,6 +4158,7 @@ mod tone_tests {
 
 #[cfg(test)]
 mod tone_tests_avx2 {
+    #[cfg(target_arch = "x86_64")]
     use super::*;
 
     /// The shared-lane AVX2 sums equal `tone_lpc`'s per-delay scalar sums bit for bit,
