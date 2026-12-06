@@ -32,6 +32,8 @@ pub mod fuzzing;
 pub mod encoder;
 #[cfg(target_arch = "x86_64")]
 pub mod fft_avx2;
+#[cfg(target_arch = "aarch64")]
+mod fft_neon;
 pub mod mathops;
 pub mod mdct;
 pub mod modes;
