@@ -167,6 +167,10 @@ fn exp_rotation1(x: &mut [f32], len: usize, stride: usize, c: f32, s: f32) {
             }
         };
     }
+    #[cfg(target_arch = "aarch64")]
+    if stride >= 4 && crate::neon_enabled() {
+        start = neon_rot_forward(x, len, stride, c, s);
+    }
     for i in start..len - stride {
         let x1 = x[i];
         let x2 = x[i + stride];
@@ -187,6 +191,10 @@ fn exp_rotation1(x: &mut [f32], len: usize, stride: usize, c: f32, s: f32) {
                 crate::fft_avx2::rot_backward4(x, top as usize, stride, c, s)
             }
         };
+    }
+    #[cfg(target_arch = "aarch64")]
+    if stride >= 4 && crate::neon_enabled() && top >= 0 {
+        top = neon_rot_backward(x, top as usize, stride, c, s);
     }
     if top < 0 {
         return;
@@ -338,5 +346,93 @@ pub fn renormalise_vector(x: &mut [f32], gain: f32) {
     let g = celt_rsqrt(e) * gain;
     for v in x.iter_mut() {
         *v *= g;
+    }
+}
+
+/// NEON forward pass of `exp_rotation1` for `stride >= 4`: 4 steps at a time
+/// (steps within one block never depend on each other), same float ops per
+/// element as the scalar loop (no FMLA). Returns the number of steps done.
+#[cfg(target_arch = "aarch64")]
+fn neon_rot_forward(x: &mut [f32], len: usize, stride: usize, c: f32, s: f32) -> usize {
+    use std::arch::aarch64::*;
+    assert!(stride >= 4 && len <= x.len());
+    // SAFETY: NEON is baseline; i + stride + 4 <= len.
+    unsafe {
+        let p = x.as_mut_ptr();
+        let (vc, vs, vms) = (vdupq_n_f32(c), vdupq_n_f32(s), vdupq_n_f32(-s));
+        let mut i = 0;
+        while i + 4 <= len - stride {
+            let a = vld1q_f32(p.add(i));
+            let b = vld1q_f32(p.add(i + stride));
+            vst1q_f32(p.add(i + stride), vaddq_f32(vmulq_f32(vc, b), vmulq_f32(vs, a)));
+            vst1q_f32(p.add(i), vaddq_f32(vmulq_f32(vc, a), vmulq_f32(vms, b)));
+            i += 4;
+        }
+        i
+    }
+}
+
+/// Backward pass counterpart; returns the next step still to do (or -1..-4).
+#[cfg(target_arch = "aarch64")]
+fn neon_rot_backward(x: &mut [f32], top: usize, stride: usize, c: f32, s: f32) -> isize {
+    use std::arch::aarch64::*;
+    assert!(stride >= 4 && top + stride < x.len());
+    // SAFETY: lo + stride + 4 <= top + stride + 1 <= x.len().
+    unsafe {
+        let p = x.as_mut_ptr();
+        let (vc, vs, vms) = (vdupq_n_f32(c), vdupq_n_f32(s), vdupq_n_f32(-s));
+        let mut hi = top as isize;
+        while hi - 3 >= 0 {
+            let lo = (hi - 3) as usize;
+            let a = vld1q_f32(p.add(lo));
+            let b = vld1q_f32(p.add(lo + stride));
+            vst1q_f32(p.add(lo + stride), vaddq_f32(vmulq_f32(vc, b), vmulq_f32(vs, a)));
+            vst1q_f32(p.add(lo), vaddq_f32(vmulq_f32(vc, a), vmulq_f32(vms, b)));
+            hi -= 4;
+        }
+        hi
+    }
+}
+
+#[cfg(all(test, target_arch = "aarch64"))]
+mod neon_tests {
+    use super::*;
+
+    fn scalar(x: &mut [f32], len: usize, stride: usize, c: f32, s: f32) {
+        let ms = -s;
+        for i in 0..len - stride {
+            let (x1, x2) = (x[i], x[i + stride]);
+            x[i + stride] = c * x2 + s * x1;
+            x[i] = c * x1 + ms * x2;
+        }
+        if len < 2 * stride + 1 {
+            return;
+        }
+        for i in (0..=len - 2 * stride - 1).rev() {
+            let (x1, x2) = (x[i], x[i + stride]);
+            x[i + stride] = c * x2 + s * x1;
+            x[i] = c * x1 + ms * x2;
+        }
+    }
+
+    #[test]
+    fn rotation_neon_matches_scalar() {
+        let mut seed = 7u32;
+        for len in 5..=176 {
+            for stride in 4..len {
+                let x0: Vec<f32> = (0..len)
+                    .map(|_| {
+                        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                        (seed >> 8) as f32 / (1 << 24) as f32 - 0.5
+                    })
+                    .collect();
+                let (c, s) = (0.83f32, 0.557f32);
+                let mut a = x0.clone();
+                let mut b = x0.clone();
+                exp_rotation1(&mut a, len, stride, c, s);
+                scalar(&mut b, len, stride, c, s);
+                assert_eq!(a.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), b.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "len {len} stride {stride}");
+            }
+        }
     }
 }
