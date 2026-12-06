@@ -246,7 +246,7 @@ pub fn exp_rotation(
     spread: usize,
     fast: bool,
 ) {
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let _ = fast;
     const SPREAD_FACTOR: [i32; 3] = [15, 10, 5];
     if 2 * k >= len || spread == 0 {
@@ -279,6 +279,15 @@ pub fn exp_rotation(
                 };
                 continue;
             }
+            #[cfg(target_arch = "aarch64")]
+            if fast && l >= 2 {
+                if l >= ROT_SCAN_MIN {
+                    crate::fast_neon::rot1_scan(xs, c, s)
+                } else {
+                    crate::fast_neon::rot1_fma(xs, l, c, s)
+                }
+                continue;
+            }
             exp_rotation1(xs, l, 1, c, s);
         } else {
             #[cfg(target_arch = "x86_64")]
@@ -293,7 +302,17 @@ pub fn exp_rotation(
             } else {
                 exp_rotation1(xs, l, 1, c, -s);
             }
-            #[cfg(not(target_arch = "x86_64"))]
+            #[cfg(target_arch = "aarch64")]
+            if fast && l >= 2 {
+                if l >= ROT_SCAN_MIN {
+                    crate::fast_neon::rot1_scan(xs, c, -s)
+                } else {
+                    crate::fast_neon::rot1_fma(xs, l, c, -s)
+                }
+            } else {
+                exp_rotation1(xs, l, 1, c, -s);
+            }
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
             exp_rotation1(xs, l, 1, c, -s);
             if stride2 != 0 {
                 exp_rotation1(xs, l, stride2, s, -c);

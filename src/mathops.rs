@@ -94,6 +94,10 @@ pub fn celt_inner_prod(x: &[f32], y: &[f32]) -> f32 {
     if crate::stock_x86::active() {
         return crate::stock_x86::inner_prod(x, y);
     }
+    #[cfg(target_arch = "aarch64")]
+    if crate::stock_x86::fast() {
+        return crate::fast_neon::inner_prod(x, y);
+    }
     inner_prod(x, y)
 }
 
@@ -103,6 +107,10 @@ pub fn dual_inner_prod(x: &[f32], y01: &[f32], y02: &[f32]) -> (f32, f32) {
     #[cfg(target_arch = "x86_64")]
     if crate::stock_x86::active() {
         return crate::stock_x86::dual_inner_prod(x, y01, y02);
+    }
+    #[cfg(target_arch = "aarch64")]
+    if crate::stock_x86::fast() {
+        return crate::fast_neon::dual_inner_prod(x, y01, y02);
     }
     let (mut a, mut b) = (0.0f32, 0.0f32);
     for i in 0..x.len() {

@@ -76,6 +76,19 @@ pub fn supported() -> bool {
     }
 }
 
+/// Whether the experimental encoder fast mode can run here: AVX2+FMA on x86-64,
+/// NEON (baseline, unless `OXOPUS_NO_SIMD` is set) on aarch64.
+pub fn fast_supported() -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        crate::neon_enabled()
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        supported()
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 pub use imp::*;
 
