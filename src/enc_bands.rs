@@ -244,7 +244,7 @@ fn op_pvq_search_impl(x: &mut [f32], iy: &mut [i32], k: i32, pvq_y: &mut [f32; P
     #[cfg(target_arch = "x86_64")]
     let use_simd = allow_simd && n >= 4 && pulses_left > 0 && crate::fft_avx2::available();
     #[cfg(target_arch = "aarch64")]
-    let use_simd = allow_simd && n >= 4 && pulses_left > 0 && std::env::var_os("OXOPUS_NO_SIMD").is_none();
+    let use_simd = allow_simd && n >= 4 && pulses_left > 0 && crate::neon_enabled();
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let use_simd = { let _ = allow_simd; false };
     if use_simd {
