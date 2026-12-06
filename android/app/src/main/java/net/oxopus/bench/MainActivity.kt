@@ -190,6 +190,7 @@ class MainActivity : Activity() {
 
     companion object {
         const val REPS = 5
+        const val PAUSE_MS = 3000L
         const val BIG_CORES = "c0" // cpu6-7: the S10e's two fastest cores
     }
 }
