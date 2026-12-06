@@ -95,25 +95,46 @@ class MainActivity : Activity() {
         val r = rate.toString()
         // the decoders' input must exist before the encode section runs
         run("enc_opus_neon", pcm, "2", r, "10", "rld", "cbr", "1", path("ref.pkts"), pin = false)
-        say("\nDECODE (same libopus packets, best of $REPS)")
-        for (name in listOf("opus_c", "opus_neon", "oxopus", "ffmpeg")) {
-            try {
-                val res = run("dec_$name", path("ref.pkts"), "$REPS")
-                say("%-10s %s".format(name, res.replace(Regex("^(c|rust|ffmpeg)\\s+"), "")))
-            } catch (e: Exception) { say("$name: ${e.message}") }
-        }
+        val names = listOf("opus_c", "opus_neon", "oxopus")
+        val all = listOf("opus_c", "opus_neon", "oxopus", "ffmpeg")
+        val msRe = Regex("([0-9.]+) ms")
+        fun ms(res: String) = msRe.find(res)!!.groupValues[1].toDouble()
 
-        say("\nENCODE (best of $REPS)")
-        for (name in listOf("opus_c", "opus_neon", "oxopus")) {
-            try {
-                val out = path("$name.pkts")
-                say("$name running...")
-                val res = run("enc_$name", pcm, "2", r, "10", "rld", "cbr", "$REPS", out)
-                say("%-10s %s".format(name, res))
-                run("refdec", out, path("$name.f32"), pin = false)
-                addPlayer("$name encode", "$name.f32")
-            } catch (e: Exception) { say("$name: ${e.message}") }
+        // Interleaved: one pass of every codec per round, so heat and order affect all alike.
+        say("\nENCODE (best of $REPS rounds, interleaved)")
+        val encBest = HashMap<String, Double>()
+        val encSize = HashMap<String, String>()
+        for (round in 1..REPS) {
+            say("round $round/$REPS ...")
+            for (name in names) {
+                try {
+                    val res = run("enc_$name", pcm, "2", r, "10", "rld", "cbr", "1", path("$name.pkts"))
+                    encBest[name] = minOf(encBest[name] ?: 1e18, ms(res))
+                    encSize[name] = res.substringAfterLast("x ")
+                } catch (e: Exception) { say("$name: ${e.message}") }
+            }
+            Thread.sleep(PAUSE_MS)
         }
+        for (name in names) encBest[name]?.let {
+            say("%-10s %8.1f ms %5.0fx  %s".format(name, it, seconds * 1000 / it, encSize[name]))
+            try {
+                run("refdec", path("$name.pkts"), path("$name.f32"), pin = false)
+                addPlayer("$name encode", "$name.f32")
+            } catch (e: Exception) { say("$name decode-for-playback: ${e.message}") }
+        }
+        run("enc_opus_neon", pcm, "2", r, "10", "rld", "cbr", "1", path("ref.pkts"), pin = false)
+
+        say("\nDECODE (same libopus packets, best of $REPS rounds, interleaved)")
+        val decBest = HashMap<String, Double>()
+        for (round in 1..REPS) {
+            for (name in all) {
+                try {
+                    decBest[name] = minOf(decBest[name] ?: 1e18, ms(run("dec_$name", path("ref.pkts"), "1")))
+                } catch (e: Exception) { say("$name: ${e.message}") }
+            }
+            Thread.sleep(PAUSE_MS)
+        }
+        for (name in all) decBest[name]?.let { say("%-10s %8.1f ms %5.0fx".format(name, it, seconds * 1000 / it)) }
         val ref = File(path("opus_c.pkts"))
         val ox = File(path("oxopus.pkts"))
         if (ref.exists() && ox.exists()) {
