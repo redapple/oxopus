@@ -5,7 +5,7 @@ is a self-contained piece of work for one or more Claude Code sessions. Work
 through the phases in order unless a phase says it can run in parallel, and
 tick the boxes as items land.
 
-Background: `README.md` (status, speed tables), `docs/ENCODER_PLAN.md`
+Background: `README.md` (overview), `docs/BENCHMARKS.md` (speed tables), `docs/TESTING.md` (references, corpus, CI), `docs/ENCODER_PLAN.md`
 (encoder milestones, what was tried), `docs/HYBRID_PLAN.md` (decoder SILK and
 hybrid work), `CLAUDE.md` (commands, invariants).
 
@@ -688,13 +688,13 @@ Today every module is `pub` (about 220 public items in 35 modules), including in
 
 The README is a 34 KB development log. Users need a front page; the log stays, in `docs/`.
 
-- [ ] New `README.md` (target: two screens): what it is, status table (what is supported / not: PLC, DTX, multistream,
+- [x] (2026-12-06, a bit longer than two screens and with NEON, RFC 8251 and the phone numbers) New `README.md` (target: two screens): what it is, status table (what is supported / not: PLC, DTX, multistream,
       decoder output format), install, 10-line decoder and encoder examples, the two CLI tools, the one-paragraph
       meaning of "bit-exact" (vs plain-C libopus; stock-x86 and fast modes explained in two lines), platforms
-      (x86-64 AVX2 fast paths; aarch64/others run the scalar path, no NEON yet; CI covers Linux x86-64/arm64,
+      (x86-64 AVX2 fast paths; aarch64 NEON kernels since 2026-12-06; CI covers Linux x86-64/arm64,
       macOS, Windows; exactness needs the platform libm to match glibc for `exp/log/cos`), headline speed numbers
       with one table and a link, license, contributing.
-- [ ] Move the current README body to `docs/BENCHMARKS.md` (speed tables, comparisons, per-machine notes, what was
+- [x] (2026-12-06: `docs/BENCHMARKS.md`, `docs/HISTORY.md` for milestones and what was tried, `docs/TESTING.md` for references, corpus, sweeps and CI; no `DESIGN.md`; the headline tables are not re-run yet) Move the current README body to `docs/BENCHMARKS.md` (speed tables, comparisons, per-machine notes, what was
       tried) and `docs/DESIGN.md` (layout, checking against libopus, references and corpus). Keep numbers dated and
       reproducible: each table names the command and the corpus. Re-run the headline tables once on the final
       0.1.0 commit (music set of 4,291 s at 64/80/128/160/192 kb/s, exact and stock modes, decoder vs FFmpeg).
