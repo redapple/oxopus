@@ -252,6 +252,8 @@ fn fft_impl(st: &FftState, fout: &mut [Cpx]) {
     let simd = crate::fft_avx2::available();
     #[cfg(not(target_arch = "x86_64"))]
     let simd = false;
+    #[cfg(target_arch = "aarch64")]
+    let neon = std::env::var_os("OXOPUS_NO_SIMD").is_none();
     for i in (0..l).rev() {
         let m2 = if i != 0 {
             st.factors[2 * i - 1] as usize
@@ -278,6 +280,18 @@ fn fft_impl(st: &FftState, fout: &mut [Cpx]) {
                 }
             }
         } else {
+            #[cfg(target_arch = "aarch64")]
+            if neon && m != 1 && st.factors[2 * i] != 2 {
+                use crate::fft_neon as v;
+                match st.factors[2 * i] {
+                    4 => v::bfly4(fout, fs, m, fstride[i], m2),
+                    3 => v::bfly3(fout, fs, m, fstride[i], m2),
+                    5 => v::bfly5(fout, fs, m, fstride[i], m2),
+                    _ => unreachable!(),
+                }
+                m = m2;
+                continue;
+            }
             match st.factors[2 * i] {
                 2 => bfly2(fout, fstride[i]),
                 4 => bfly4(fout, fs, m, fstride[i], m2),
