@@ -13,7 +13,9 @@ mkdir -p "$W" "$OUT"
 
 [ -d "$W/opus" ] || git clone -q --depth 1 -b v1.6.1 https://github.com/xiph/opus.git "$W/opus"
 for v in neon c; do
-  extra=(); [ $v = c ] && extra=(-DOPUS_DISABLE_INTRINSICS=ON)
+  extra=(); # the exactness reference: no intrinsics, and no fused multiply-adds, which
+  # clang forms by default on arm64 and oxopus never does
+  [ $v = c ] && extra=(-DOPUS_DISABLE_INTRINSICS=ON -DCMAKE_C_FLAGS=-ffp-contract=off)
   cmake -S "$W/opus" -B "$W/opus-$v" -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
     -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-$API -DOPUS_FLOAT_APPROX=OFF \

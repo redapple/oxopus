@@ -85,10 +85,12 @@ class MainActivity : Activity() {
         addPlayer("original", "in.f32")
 
         val r = rate.toString()
+        // the decoders' input must exist before the encode section runs
+        run("enc_opus_neon", pcm, "2", r, "10", "rld", "cbr", "1", path("ref.pkts"), pin = false)
         say("\nDECODE (same libopus packets, best of $REPS)")
         for (name in listOf("opus_c", "opus_neon", "oxopus", "ffmpeg")) {
             try {
-                val res = run("dec_$name", path("opus_neon.pkts"), "$REPS")
+                val res = run("dec_$name", path("ref.pkts"), "$REPS")
                 say("%-10s %s".format(name, res.replace(Regex("^(c|rust|ffmpeg)\\s+"), "")))
             } catch (e: Exception) { say("$name: ${e.message}") }
         }
@@ -114,7 +116,7 @@ class MainActivity : Activity() {
         say("\nFFMPEG ENCODE (experimental encoder, 1 run, may be slow)")
         try {
             val out = path("ffmpeg.pkts")
-            say("%-10s %s".format("ffmpeg", run("enc_ffmpeg", pcm, "2", r, "1", out)))
+            say("%-10s %s".format("ffmpeg", run("enc_ffmpeg", pcm, "2", r, "1", out).lines().last()))
             run("refdec", out, path("ffmpeg.f32"), pin = false)
             addPlayer("ffmpeg encode", "ffmpeg.f32")
         } catch (e: Exception) { say("ffmpeg: ${e.message}") }
