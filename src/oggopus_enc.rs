@@ -41,8 +41,15 @@ pub struct MsStream {
 }
 
 impl MsStream {
-    pub fn new(ch: usize, bitrate: i32, rate_mode: RateMode, complexity: i32, lsb_depth: i32) -> Result<Self, EncodeError> {
-        let mut enc = OpusEncoder::new(EncoderConfig { channels: ch, bitrate: Bitrate::Auto, complexity, rate_mode, lsb_depth })?;
+    pub fn new(
+        ch: usize,
+        bitrate: i32,
+        rate_mode: RateMode,
+        complexity: i32,
+        lsb_depth: i32,
+    ) -> Result<Self, EncodeError> {
+        let mut enc =
+            OpusEncoder::new(EncoderConfig { channels: ch, bitrate: Bitrate::Auto, complexity, rate_mode, lsb_depth })?;
         enc.set_application(Application::Audio);
         // OPUS_SET_BITRATE on the multistream encoder.
         let bitrate = bitrate.clamp(500 * ch as i32, 750_000 * ch as i32);
@@ -63,7 +70,8 @@ impl MsStream {
         let b = self.bitrate;
         let stream_offset = ((b - channel_offset * nb_normal) / nb_normal / 2).clamp(0, 20000);
         let total = (nb_uncoupled << 8) + 512 * nb_coupled;
-        let channel_rate = (256 * (b - stream_offset * (nb_coupled + nb_uncoupled) - channel_offset * nb_normal) as i64 / total as i64) as i32;
+        let channel_rate = (256 * (b - stream_offset * (nb_coupled + nb_uncoupled) - channel_offset * nb_normal) as i64
+            / total as i64) as i32;
         let r = if nb_coupled == 1 {
             2 * channel_offset + 0.max(stream_offset + ((channel_rate * 512) >> 8))
         } else {
@@ -127,13 +135,24 @@ pub struct OggPacker {
 
 impl OggPacker {
     pub fn new(serial: u32, muxing_delay: u64) -> Self {
-        OggPacker { serial, data: Vec::new(), lacing: Vec::new(), muxing_delay, is_eos: false, curr_granule: 0, last_granule: 0, pageno: 0 }
+        OggPacker {
+            serial,
+            data: Vec::new(),
+            lacing: Vec::new(),
+            muxing_delay,
+            is_eos: false,
+            curr_granule: 0,
+            last_granule: 0,
+            pageno: 0,
+        }
     }
 
     /// `oggp_commit_packet` followed by `output_pages`.
     pub fn commit<W: Write>(&mut self, out: &mut W, packet: &[u8], granulepos: u64, eos: bool) -> io::Result<()> {
         let nb_255s = packet.len() / 255;
-        if self.lacing.len() + nb_255s + 1 > 255 || (self.muxing_delay != 0 && granulepos.wrapping_sub(self.last_granule) > self.muxing_delay) {
+        if self.lacing.len() + nb_255s + 1 > 255
+            || (self.muxing_delay != 0 && granulepos.wrapping_sub(self.last_granule) > self.muxing_delay)
+        {
             self.flush(out)?;
         }
         self.data.extend_from_slice(packet);
@@ -490,7 +509,12 @@ impl<W: Write> OggOpusWriter<W> {
             let lb = &mut self.lpc_buffer;
             extend_signal(lb, LPC_INPUT, LPC_INPUT, LPC_PADDING, ch);
             loop {
-                let (_, outn) = re.process_interleaved(&lb[LPC_INPUT * ch..], LPC_PADDING, &mut self.buffer[ch * self.buffer_end..], pad);
+                let (_, outn) = re.process_interleaved(
+                    &lb[LPC_INPUT * ch..],
+                    LPC_PADDING,
+                    &mut self.buffer[ch * self.buffer_end..],
+                    pad,
+                );
                 self.buffer_end += outn;
                 pad -= outn;
                 for v in &mut lb[LPC_INPUT * ch..] {

@@ -19,7 +19,11 @@ fn stock() -> bool {
 
 #[inline(always)]
 fn max32(a: f32, b: f32) -> f32 {
-    if a > b { a } else { b }
+    if a > b {
+        a
+    } else {
+        b
+    }
 }
 
 /// `celt_inner_prod` (plain C, or SSE in the encoder's stock x86 mode).
@@ -202,7 +206,8 @@ fn celt_fir5(x: &mut [f32], num: &[f32; 5], n: usize) {
         let done = unsafe { fir5_avx2(&src, x, num, n) };
         #[cfg(target_arch = "aarch64")]
         let done = fir5_neon(&src, x, num, n);
-        let (mut mem0, mut mem1, mut mem2, mut mem3, mut mem4) = (src[done + 4], src[done + 3], src[done + 2], src[done + 1], src[done]);
+        let (mut mem0, mut mem1, mut mem2, mut mem3, mut mem4) =
+            (src[done + 4], src[done + 3], src[done + 2], src[done + 1], src[done]);
         for i in done..n {
             let xi = src[i + 5];
             let mut sum = xi;
@@ -460,9 +465,7 @@ unsafe fn best_pitch_scan_avx2(xcorr: &[f32], syys: &[f32]) -> [usize; 2] {
     let mut i = 0;
     while i + 8 <= n {
         // SAFETY: i + 8 <= n bounds both loads.
-        let (x, s) = unsafe {
-            (_mm256_loadu_ps(xcorr.as_ptr().add(i)), _mm256_loadu_ps(syys.as_ptr().add(i)))
-        };
+        let (x, s) = unsafe { (_mm256_loadu_ps(xcorr.as_ptr().add(i)), _mm256_loadu_ps(syys.as_ptr().add(i))) };
         let xc = _mm256_mul_ps(x, scale);
         let num = _mm256_mul_ps(xc, xc);
         let lhs = _mm256_mul_ps(num, _mm256_set1_ps(st.best_den[1]));
@@ -595,7 +598,11 @@ pub fn remove_doubling(
             break;
         }
         let t1b = if k == 2 {
-            if t1 + t0 > maxperiod { t0 } else { t0 + t1 }
+            if t1 + t0 > maxperiod {
+                t0
+            } else {
+                t0 + t1
+            }
         } else {
             (2 * SECOND_CHECK[k as usize] * t0 + k) / (2 * k)
         };
@@ -618,7 +625,8 @@ pub fn remove_doubling(
             let mut d = [0.0f32; 8];
             for c in 0..4 {
                 let (a, b) = (l8[2 * c], l8[2 * c + 1]);
-                (d[2 * c], d[2 * c + 1]) = crate::mathops::dual_inner_prod(xs, &x[base - a..base - a + nn], &x[base - b..base - b + nn]);
+                (d[2 * c], d[2 * c + 1]) =
+                    crate::mathops::dual_inner_prod(xs, &x[base - a..base - a + nn], &x[base - b..base - b + nn]);
             }
             d
         } else {
@@ -813,17 +821,26 @@ mod simd_tests {
     #[test]
     fn find_best_pitch_matches_scalar() {
         let mut seed = 7u32;
-        for &(len, max_pitch) in &[(1usize, 1usize), (16, 7), (64, 15), (128, 245), (240, 245), (480, 490), (100, 1000)] {
+        for &(len, max_pitch) in &[(1usize, 1usize), (16, 7), (64, 15), (128, 245), (240, 245), (480, 490), (100, 1000)]
+        {
             for trial in 0..300 {
                 let amp = [1.0f32, 1e3, 1e6, 1e-3][trial % 4];
                 let y: Vec<f32> = (0..len + max_pitch).map(|_| lcg(&mut seed) * amp).collect();
                 let mut xc: Vec<f32> = (0..max_pitch).map(|_| lcg(&mut seed) * amp * amp * len as f32).collect();
                 match trial % 5 {
                     // sparse, as in the second pitch_search call
-                    1 => xc.iter_mut().enumerate().for_each(|(i, v)| if i % 37 > 4 { *v = 0.0 }),
+                    1 => xc.iter_mut().enumerate().for_each(|(i, v)| {
+                        if i % 37 > 4 {
+                            *v = 0.0
+                        }
+                    }),
                     // ties and repeats
                     2 => xc.iter_mut().for_each(|v| *v = (*v * 4.0).round() / 4.0),
-                    3 => xc.iter_mut().for_each(|v| if *v < 0.0 { *v = -1.0 }),
+                    3 => xc.iter_mut().for_each(|v| {
+                        if *v < 0.0 {
+                            *v = -1.0
+                        }
+                    }),
                     // energy falls off a cliff: syy hits the 1.0 clamp
                     4 => {
                         let mut y2 = y.clone();
@@ -878,7 +895,11 @@ mod simd_tests {
                 let (mut a, mut b) = (x0.clone(), x0.clone());
                 celt_fir5(&mut a, &num, n);
                 fir5_ref(&mut b, &num, n);
-                assert_eq!(a.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), b.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "n {n}");
+                assert_eq!(
+                    a.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    b.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "n {n}"
+                );
             }
         }
     }
@@ -889,7 +910,8 @@ mod simd_tests {
         let mut seed = 17u32;
         for len in [8usize, 9, 100, 992] {
             for c in [1usize, 2] {
-                let chans: Vec<Vec<f32>> = (0..c).map(|_| (0..2 * len).map(|_| lcg(&mut seed) * 3e4).collect()).collect();
+                let chans: Vec<Vec<f32>> =
+                    (0..c).map(|_| (0..2 * len).map(|_| lcg(&mut seed) * 3e4).collect()).collect();
                 let refs: Vec<&[f32]> = chans.iter().map(|v| &v[..]).collect();
                 let mut got = vec![0.0f32; len];
                 pitch_downsample(&refs, &mut got, len);
@@ -898,10 +920,18 @@ mod simd_tests {
                 for (ci, x) in refs.iter().enumerate() {
                     for i in 1..len {
                         let v = 0.25f32 * x[2 * i - 1] + 0.25f32 * x[2 * i + 1] + 0.5f32 * x[2 * i];
-                        if ci == 0 { want[i] = v } else { want[i] += v }
+                        if ci == 0 {
+                            want[i] = v
+                        } else {
+                            want[i] += v
+                        }
                     }
                     let v0 = 0.25f32 * x[1] + 0.5f32 * x[0];
-                    if ci == 0 { want[0] = v0 } else { want[0] += v0 }
+                    if ci == 0 {
+                        want[0] = v0
+                    } else {
+                        want[0] += v0
+                    }
                 }
                 let mut ac = [0.0f32; 5];
                 celt_autocorr4(&want, &mut ac, len);
@@ -916,9 +946,19 @@ mod simd_tests {
                     tmp *= 0.9f32;
                     *l *= tmp;
                 }
-                let lpc2 = [lpc[0] + 0.8f32, lpc[1] + 0.8f32 * lpc[0], lpc[2] + 0.8f32 * lpc[1], lpc[3] + 0.8f32 * lpc[2], 0.8f32 * lpc[3]];
+                let lpc2 = [
+                    lpc[0] + 0.8f32,
+                    lpc[1] + 0.8f32 * lpc[0],
+                    lpc[2] + 0.8f32 * lpc[1],
+                    lpc[3] + 0.8f32 * lpc[2],
+                    0.8f32 * lpc[3],
+                ];
                 fir5_ref(&mut want, &lpc2, len);
-                assert_eq!(got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "len {len} c {c}");
+                assert_eq!(
+                    got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "len {len} c {c}"
+                );
             }
         }
     }

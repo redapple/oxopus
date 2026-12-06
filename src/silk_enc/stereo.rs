@@ -4,7 +4,9 @@
 
 use crate::range_enc::RangeEncoder;
 use crate::silk::{clz32, div32_varq, rshift_round, sat16, smulbb, smulwb};
-use crate::silk_tables::{STEREO_ONLY_CODE_MID_ICDF, STEREO_PRED_JOINT_ICDF, STEREO_PRED_QUANT_Q13, UNIFORM3_ICDF, UNIFORM5_ICDF};
+use crate::silk_tables::{
+    STEREO_ONLY_CODE_MID_ICDF, STEREO_PRED_JOINT_ICDF, STEREO_PRED_QUANT_Q13, UNIFORM3_ICDF, UNIFORM5_ICDF,
+};
 
 use super::sigproc::{smlabb, sqrt_approx};
 use super::state::MAX_FRAMES_PER_PACKET;
@@ -80,10 +82,18 @@ pub(crate) fn find_predictor(x: &[i16], y: &[i16], mid_res_amp_q0: &mut [i32], s
     let pred2_q10 = smulwb(pred_q13, pred_q13);
     let smooth = smooth_coef_q16.max(pred2_q10.abs());
     scale >>= 1;
-    mid_res_amp_q0[0] = crate::silk::smlawb(mid_res_amp_q0[0], lshift(sqrt_approx(nrgx), scale as u32).wrapping_sub(mid_res_amp_q0[0]), smooth);
+    mid_res_amp_q0[0] = crate::silk::smlawb(
+        mid_res_amp_q0[0],
+        lshift(sqrt_approx(nrgx), scale as u32).wrapping_sub(mid_res_amp_q0[0]),
+        smooth,
+    );
     nrgy = nrgy.wrapping_sub(lshift(smulwb(corr, pred_q13), 4));
     nrgy = nrgy.wrapping_add(lshift(smulwb(nrgx, pred2_q10), 6));
-    mid_res_amp_q0[1] = crate::silk::smlawb(mid_res_amp_q0[1], lshift(sqrt_approx(nrgy), scale as u32).wrapping_sub(mid_res_amp_q0[1]), smooth);
+    mid_res_amp_q0[1] = crate::silk::smlawb(
+        mid_res_amp_q0[1],
+        lshift(sqrt_approx(nrgy), scale as u32).wrapping_sub(mid_res_amp_q0[1]),
+        smooth,
+    );
     let ratio = div32_varq(mid_res_amp_q0[1], mid_res_amp_q0[0].max(1), 14).clamp(0, 32767);
     (pred_q13, ratio)
 }
@@ -136,7 +146,17 @@ pub(crate) fn encode_mid_only(enc: &mut RangeEncoder, flag: i8) {
 /// `mid_side_rates_bps`; `mid_only_flag` and the indices go to `state`'s slot
 /// `frame_idx`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn lr_to_ms(state: &mut StereoEncState, x1: &mut [i16], x2: &mut [i16], frame_idx: usize, total_rate_bps: i32, prev_speech_act_q8: i32, to_mono: bool, fs_khz: i32, frame_length: usize) -> [i32; 2] {
+pub(crate) fn lr_to_ms(
+    state: &mut StereoEncState,
+    x1: &mut [i16],
+    x2: &mut [i16],
+    frame_idx: usize,
+    total_rate_bps: i32,
+    prev_speech_act_q8: i32,
+    to_mono: bool,
+    fs_khz: i32,
+    frame_length: usize,
+) -> [i32; 2] {
     let fl = frame_length;
     let mut side = [0i16; crate::silk::MAX_FRAME_LENGTH + 2];
     for n in 0..fl + 2 {
@@ -165,8 +185,10 @@ pub(crate) fn lr_to_ms(state: &mut StereoEncState, x1: &mut [i16], x2: &mut [i16
     let is_10ms = fl as i32 == 10 * fs_khz;
     let mut smooth_coef_q16 = if is_10ms { 328 } else { 655 };
     smooth_coef_q16 = smulwb(smulbb(prev_speech_act_q8, prev_speech_act_q8), smooth_coef_q16);
-    let (p0, lp_ratio_q14) = find_predictor(&lp_mid[..fl], &lp_side[..fl], &mut state.mid_side_amp_q0[0..2], smooth_coef_q16);
-    let (p1, hp_ratio_q14) = find_predictor(&hp_mid[..fl], &hp_side[..fl], &mut state.mid_side_amp_q0[2..4], smooth_coef_q16);
+    let (p0, lp_ratio_q14) =
+        find_predictor(&lp_mid[..fl], &lp_side[..fl], &mut state.mid_side_amp_q0[0..2], smooth_coef_q16);
+    let (p1, hp_ratio_q14) =
+        find_predictor(&hp_mid[..fl], &hp_side[..fl], &mut state.mid_side_amp_q0[2..4], smooth_coef_q16);
     let mut pred_q13 = [p0, p1];
     let mut frac_q16 = smlabb(hp_ratio_q14, lp_ratio_q14, 3);
     frac_q16 = frac_q16.min(1 << 16);
@@ -181,13 +203,16 @@ pub(crate) fn lr_to_ms(state: &mut StereoEncState, x1: &mut [i16], x2: &mut [i16
     let mut width_q14 = if rates[0] < min_mid_rate_bps {
         rates[0] = min_mid_rate_bps;
         rates[1] = total - rates[0];
-        let w = div32_varq((rates[1] << 1) - min_mid_rate_bps, smulwb((1 << 16) + frac_3_q16, min_mid_rate_bps), 14 + 2);
+        let w =
+            div32_varq((rates[1] << 1) - min_mid_rate_bps, smulwb((1 << 16) + frac_3_q16, min_mid_rate_bps), 14 + 2);
         w.clamp(0, 1 << 14)
     } else {
         rates[1] = total - rates[0];
         1 << 14
     };
-    state.smth_width_q14 = crate::silk::smlawb(state.smth_width_q14 as i32, width_q14 - state.smth_width_q14 as i32, smooth_coef_q16) as i16;
+    state.smth_width_q14 =
+        crate::silk::smlawb(state.smth_width_q14 as i32, width_q14 - state.smth_width_q14 as i32, smooth_coef_q16)
+            as i16;
     let mut mid_only = 0i8;
     let smth = state.smth_width_q14 as i32;
     let ix = &mut state.pred_ix[frame_idx];
@@ -219,7 +244,8 @@ pub(crate) fn lr_to_ms(state: &mut StereoEncState, x1: &mut [i16], x2: &mut [i16
         width_q14 = smth;
     }
     if mid_only == 1 {
-        state.silent_side_len = state.silent_side_len.wrapping_add((fl as i32 - STEREO_INTERP_LEN_MS as i32 * fs_khz) as i16);
+        state.silent_side_len =
+            state.silent_side_len.wrapping_add((fl as i32 - STEREO_INTERP_LEN_MS as i32 * fs_khz) as i16);
         if (state.silent_side_len as i32) < LA_SHAPE_MS * fs_khz {
             mid_only = 0;
         } else {

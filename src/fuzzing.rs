@@ -117,8 +117,11 @@ pub fn encode(data: &[u8]) {
         1 => Bitrate::Max,
         _ => Bitrate::Bits(b.u16() as i32 * 12 + 1),
     };
-    let bw = [Bandwidth::Auto, Bandwidth::Narrowband, Bandwidth::Wideband, Bandwidth::SuperWideband, Bandwidth::Fullband][(c2 >> 2) as usize % 5];
-    let Ok(mut enc) = OpusEncoder::new(EncoderConfig { channels: ch, bitrate, complexity, rate_mode, lsb_depth }) else {
+    let bw =
+        [Bandwidth::Auto, Bandwidth::Narrowband, Bandwidth::Wideband, Bandwidth::SuperWideband, Bandwidth::Fullband]
+            [(c2 >> 2) as usize % 5];
+    let Ok(mut enc) = OpusEncoder::new(EncoderConfig { channels: ch, bitrate, complexity, rate_mode, lsb_depth })
+    else {
         return;
     };
     // kernel mode from a hash of the header bytes (exact, stock x86, fast; no-ops without AVX2+FMA)
@@ -172,7 +175,12 @@ pub fn encode(data: &[u8]) {
                         // the encoder's to 0 and are a lost frame to the decoder.
                         let coded = packet::split(p).is_ok_and(|(_, fr)| fr.iter().all(|f| f.len() > 1));
                         if coded && (p[0] >> 3 >= 16 || forced.is_some() || auto) {
-                            assert_eq!(dec.final_range(), enc.final_range(), "final range, {n}-byte packet {frames}, toc {:#04x}", p[0]);
+                            assert_eq!(
+                                dec.final_range(),
+                                enc.final_range(),
+                                "final range, {n}-byte packet {frames}, toc {:#04x}",
+                                p[0]
+                            );
                         }
                     }
                     // A mono/stereo or bandwidth change is fine. A mode switch whose redundancy
@@ -261,4 +269,5 @@ pub fn oggopus(data: &[u8]) {
 pub type Target = fn(&[u8]);
 
 /// Target names, for the `fuzzlite` driver.
-pub const TARGETS: [(&str, Target); 4] = [("decode_packet", decode_packet), ("ogg_parse", ogg_parse), ("encode", encode), ("oggopus", oggopus)];
+pub const TARGETS: [(&str, Target); 4] =
+    [("decode_packet", decode_packet), ("ogg_parse", ogg_parse), ("encode", encode), ("oggopus", oggopus)];

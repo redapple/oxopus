@@ -43,12 +43,7 @@ pub struct Plans {
 
 impl Plans {
     fn get(&self, key: (usize, usize, usize)) -> &[Tw] {
-        &self
-            .stages
-            .iter()
-            .find(|(k, _)| *k == key)
-            .expect("fft plan")
-            .1
+        &self.stages.iter().find(|(k, _)| *k == key).expect("fft plan").1
     }
 }
 
@@ -79,9 +74,7 @@ pub fn plans() -> &'static Plans {
 
 pub fn available() -> bool {
     static A: OnceLock<bool> = OnceLock::new();
-    *A.get_or_init(|| {
-        std::arch::is_x86_feature_detected!("avx2") && std::env::var_os("OXOPUS_NO_SIMD").is_none()
-    })
+    *A.get_or_init(|| std::arch::is_x86_feature_detected!("avx2") && std::env::var_os("OXOPUS_NO_SIMD").is_none())
 }
 
 #[inline(always)]
@@ -100,10 +93,7 @@ unsafe fn swap(v: __m256) -> __m256 {
 /// Negates the imaginary lanes.
 #[inline(always)]
 unsafe fn negodd(v: __m256) -> __m256 {
-    _mm256_xor_ps(
-        v,
-        _mm256_setr_ps(0.0, -0.0, 0.0, -0.0, 0.0, -0.0, 0.0, -0.0),
-    )
+    _mm256_xor_ps(v, _mm256_setr_ps(0.0, -0.0, 0.0, -0.0, 0.0, -0.0, 0.0, -0.0))
 }
 /// a * b for 4 complexes, b given as duplicated re/im (same ops as C_MUL).
 #[inline(always)]
@@ -112,10 +102,7 @@ unsafe fn cmul(a: __m256, br: __m256, bi: __m256) -> __m256 {
 }
 #[inline(always)]
 unsafe fn twl(t: &Tw, j: usize) -> (__m256, __m256) {
-    (
-        _mm256_loadu_ps(t.re.as_ptr().add(2 * j)),
-        _mm256_loadu_ps(t.im.as_ptr().add(2 * j)),
-    )
+    (_mm256_loadu_ps(t.re.as_ptr().add(2 * j)), _mm256_loadu_ps(t.im.as_ptr().add(2 * j)))
 }
 
 /// Per 128-bit lane: [a0 a1 b0 b1].
@@ -263,18 +250,12 @@ pub unsafe fn bfly5(f: &mut [Cpx], fstride: usize, m: usize, n: usize, mm: usize
             let s8 = _mm256_add_ps(s2, s3);
             let s9 = _mm256_sub_ps(s2, s3);
             st(o, _mm256_add_ps(s0, _mm256_add_ps(s7, s8)));
-            let s5 = _mm256_add_ps(
-                s0,
-                _mm256_add_ps(_mm256_mul_ps(s7, yar), _mm256_mul_ps(s8, ybr)),
-            );
+            let s5 = _mm256_add_ps(s0, _mm256_add_ps(_mm256_mul_ps(s7, yar), _mm256_mul_ps(s8, ybr)));
             let t = _mm256_add_ps(_mm256_mul_ps(s10, yai), _mm256_mul_ps(s9, ybi));
             let s6 = negodd(swap(t));
             st(o.add(m), _mm256_sub_ps(s5, s6));
             st(o.add(4 * m), _mm256_add_ps(s5, s6));
-            let s11 = _mm256_add_ps(
-                s0,
-                _mm256_add_ps(_mm256_mul_ps(s7, ybr), _mm256_mul_ps(s8, yar)),
-            );
+            let s11 = _mm256_add_ps(s0, _mm256_add_ps(_mm256_mul_ps(s7, ybr), _mm256_mul_ps(s8, yar)));
             let uu = _mm256_sub_ps(_mm256_mul_ps(s9, yai), _mm256_mul_ps(s10, ybi));
             let s12 = negodd(swap(uu));
             st(o.add(2 * m), _mm256_add_ps(s11, s12));
@@ -386,7 +367,14 @@ pub unsafe fn mdct_post_rotate(yp: &mut [f32], trig: &[f32], n2: usize, n4: usiz
 /// `* scale`) with bit-reversed stores into `f2` (interleaved re/im). Returns
 /// the number of complex values done (multiple of 8).
 #[target_feature(enable = "avx2")]
-pub unsafe fn mdct_fwd_pre_rotate(f: &[f32], trig: &[f32], bitrev: &[i16], f2: *mut f32, n4: usize, scale: f32) -> usize {
+pub unsafe fn mdct_fwd_pre_rotate(
+    f: &[f32],
+    trig: &[f32],
+    bitrev: &[i16],
+    f2: *mut f32,
+    n4: usize,
+    scale: f32,
+) -> usize {
     assert!(f.len() >= 2 * n4 && trig.len() >= 2 * n4 && bitrev.len() >= n4);
     let sc = _mm256_set1_ps(scale);
     let mut i = 0;
@@ -477,14 +465,8 @@ pub unsafe fn rot_forward(x: &mut [f32], len: usize, stride: usize, c: f32, s: f
     while i + 8 <= len - stride {
         let a = _mm256_loadu_ps(p.add(i));
         let b = _mm256_loadu_ps(p.add(i + stride));
-        _mm256_storeu_ps(
-            p.add(i + stride),
-            _mm256_add_ps(_mm256_mul_ps(vc, b), _mm256_mul_ps(vs, a)),
-        );
-        _mm256_storeu_ps(
-            p.add(i),
-            _mm256_add_ps(_mm256_mul_ps(vc, a), _mm256_mul_ps(vms, b)),
-        );
+        _mm256_storeu_ps(p.add(i + stride), _mm256_add_ps(_mm256_mul_ps(vc, b), _mm256_mul_ps(vs, a)));
+        _mm256_storeu_ps(p.add(i), _mm256_add_ps(_mm256_mul_ps(vc, a), _mm256_mul_ps(vms, b)));
         i += 8;
     }
     i
@@ -501,14 +483,8 @@ pub unsafe fn rot_backward(x: &mut [f32], top: usize, stride: usize, c: f32, s: 
         let lo = (hi - 7) as usize;
         let a = _mm256_loadu_ps(p.add(lo));
         let b = _mm256_loadu_ps(p.add(lo + stride));
-        _mm256_storeu_ps(
-            p.add(lo + stride),
-            _mm256_add_ps(_mm256_mul_ps(vc, b), _mm256_mul_ps(vs, a)),
-        );
-        _mm256_storeu_ps(
-            p.add(lo),
-            _mm256_add_ps(_mm256_mul_ps(vc, a), _mm256_mul_ps(vms, b)),
-        );
+        _mm256_storeu_ps(p.add(lo + stride), _mm256_add_ps(_mm256_mul_ps(vc, b), _mm256_mul_ps(vs, a)));
+        _mm256_storeu_ps(p.add(lo), _mm256_add_ps(_mm256_mul_ps(vc, a), _mm256_mul_ps(vms, b)));
         hi -= 8;
     }
     hi
@@ -517,21 +493,9 @@ pub unsafe fn rot_backward(x: &mut [f32], top: usize, stride: usize, c: f32, s: 
 /// `comb_filter_const` over `buf[o..o + n]` in place (period t >= 15, so the
 /// 8 outputs of a block only read samples that are already final).
 #[target_feature(enable = "avx2")]
-pub unsafe fn comb_const(
-    buf: &mut [f32],
-    o: usize,
-    n: usize,
-    t: usize,
-    g10: f32,
-    g11: f32,
-    g12: f32,
-) -> usize {
+pub unsafe fn comb_const(buf: &mut [f32], o: usize, n: usize, t: usize, g10: f32, g11: f32, g12: f32) -> usize {
     let p = buf.as_mut_ptr();
-    let (a0, a1, a2) = (
-        _mm256_set1_ps(g10),
-        _mm256_set1_ps(g11),
-        _mm256_set1_ps(g12),
-    );
+    let (a0, a1, a2) = (_mm256_set1_ps(g10), _mm256_set1_ps(g11), _mm256_set1_ps(g12));
     let mut k = 0;
     while k + 8 <= n {
         let q = p.add(o + k - t);
@@ -573,10 +537,7 @@ pub unsafe fn comb_overlap(
         let q0 = b.sub(t0);
         let q1 = b.sub(t1);
         let mut y = _mm256_loadu_ps(b);
-        y = _mm256_add_ps(
-            y,
-            _mm256_mul_ps(_mm256_mul_ps(nf, g00), _mm256_loadu_ps(q0)),
-        );
+        y = _mm256_add_ps(y, _mm256_mul_ps(_mm256_mul_ps(nf, g00), _mm256_loadu_ps(q0)));
         y = _mm256_add_ps(
             y,
             _mm256_mul_ps(
@@ -594,17 +555,11 @@ pub unsafe fn comb_overlap(
         y = _mm256_add_ps(y, _mm256_mul_ps(_mm256_mul_ps(f, g10), _mm256_loadu_ps(q1)));
         y = _mm256_add_ps(
             y,
-            _mm256_mul_ps(
-                _mm256_mul_ps(f, g11),
-                _mm256_add_ps(_mm256_loadu_ps(q1.add(1)), _mm256_loadu_ps(q1.sub(1))),
-            ),
+            _mm256_mul_ps(_mm256_mul_ps(f, g11), _mm256_add_ps(_mm256_loadu_ps(q1.add(1)), _mm256_loadu_ps(q1.sub(1)))),
         );
         y = _mm256_add_ps(
             y,
-            _mm256_mul_ps(
-                _mm256_mul_ps(f, g12),
-                _mm256_add_ps(_mm256_loadu_ps(q1.add(2)), _mm256_loadu_ps(q1.sub(2))),
-            ),
+            _mm256_mul_ps(_mm256_mul_ps(f, g12), _mm256_add_ps(_mm256_loadu_ps(q1.add(2)), _mm256_loadu_ps(q1.sub(2)))),
         );
         _mm256_storeu_ps(b, y);
         i += 8;
@@ -621,10 +576,7 @@ pub unsafe fn rot_forward4(x: &mut [f32], len: usize, stride: usize, c: f32, s: 
     while i + 4 <= len - stride {
         let a = _mm_loadu_ps(p.add(i));
         let b = _mm_loadu_ps(p.add(i + stride));
-        _mm_storeu_ps(
-            p.add(i + stride),
-            _mm_add_ps(_mm_mul_ps(vc, b), _mm_mul_ps(vs, a)),
-        );
+        _mm_storeu_ps(p.add(i + stride), _mm_add_ps(_mm_mul_ps(vc, b), _mm_mul_ps(vs, a)));
         _mm_storeu_ps(p.add(i), _mm_add_ps(_mm_mul_ps(vc, a), _mm_mul_ps(vms, b)));
         i += 4;
     }
@@ -640,10 +592,7 @@ pub unsafe fn rot_backward4(x: &mut [f32], top: usize, stride: usize, c: f32, s:
         let lo = (hi - 3) as usize;
         let a = _mm_loadu_ps(p.add(lo));
         let b = _mm_loadu_ps(p.add(lo + stride));
-        _mm_storeu_ps(
-            p.add(lo + stride),
-            _mm_add_ps(_mm_mul_ps(vc, b), _mm_mul_ps(vs, a)),
-        );
+        _mm_storeu_ps(p.add(lo + stride), _mm_add_ps(_mm_mul_ps(vc, b), _mm_mul_ps(vs, a)));
         _mm_storeu_ps(p.add(lo), _mm_add_ps(_mm_mul_ps(vc, a), _mm_mul_ps(vms, b)));
         hi -= 4;
     }
@@ -688,13 +637,7 @@ pub unsafe fn rot1_fma(x: &mut [f32], len: usize, c: f32, s: f32) {
 
 /// Stereo de-emphasis with t_j = fma(coef, t_{j-1}, x_j + tiny).
 #[target_feature(enable = "avx2,fma")]
-pub unsafe fn deemph_fma(
-    x0: &[f32],
-    x1: &[f32],
-    pcm: &mut [f32],
-    coef: f32,
-    mem: [f32; 2],
-) -> [f32; 2] {
+pub unsafe fn deemph_fma(x0: &[f32], x1: &[f32], pcm: &mut [f32], coef: f32, mem: [f32; 2]) -> [f32; 2] {
     let n = x0.len();
     // mem holds coef * t_prev; recover t_prev for the fused form.
     let (mut t0, mut t1) = (mem[0] / coef, mem[1] / coef);
@@ -746,7 +689,13 @@ pub unsafe fn lin_rec2(a1: f32, a2: f32, u: &[f32], s: &mut [f32], carry: (f32, 
     let (mut h, mut g1, mut g2) = ([0.0f64; 8], [0.0f64; 8], [0.0f64; 8]);
     for k in 0..8 {
         let p = |v: &[f64; 8], i: isize, m1: f64, m2: f64| -> f64 {
-            if i >= 0 { v[i as usize] } else if i == -1 { m1 } else { m2 }
+            if i >= 0 {
+                v[i as usize]
+            } else if i == -1 {
+                m1
+            } else {
+                m2
+            }
         };
         let ki = k as isize;
         h[k] = if k == 0 { 1.0 } else { a1d * p(&h, ki - 1, 0.0, 0.0) + a2d * p(&h, ki - 2, 0.0, 0.0) };
@@ -754,8 +703,26 @@ pub unsafe fn lin_rec2(a1: f32, a2: f32, u: &[f32], s: &mut [f32], carry: (f32, 
         g2[k] = a1d * p(&g2, ki - 1, 0.0, 1.0) + a2d * p(&g2, ki - 2, 0.0, 1.0);
         hpad[7 + k] = h[k] as f32;
     }
-    let g1v = _mm256_setr_ps(g1[0] as f32, g1[1] as f32, g1[2] as f32, g1[3] as f32, g1[4] as f32, g1[5] as f32, g1[6] as f32, g1[7] as f32);
-    let g2v = _mm256_setr_ps(g2[0] as f32, g2[1] as f32, g2[2] as f32, g2[3] as f32, g2[4] as f32, g2[5] as f32, g2[6] as f32, g2[7] as f32);
+    let g1v = _mm256_setr_ps(
+        g1[0] as f32,
+        g1[1] as f32,
+        g1[2] as f32,
+        g1[3] as f32,
+        g1[4] as f32,
+        g1[5] as f32,
+        g1[6] as f32,
+        g1[7] as f32,
+    );
+    let g2v = _mm256_setr_ps(
+        g2[0] as f32,
+        g2[1] as f32,
+        g2[2] as f32,
+        g2[3] as f32,
+        g2[4] as f32,
+        g2[5] as f32,
+        g2[6] as f32,
+        g2[7] as f32,
+    );
     let cols: [__m256; 8] = std::array::from_fn(|j| _mm256_loadu_ps(hpad.as_ptr().add(7 - j)));
     let (mut c1, mut c2) = (_mm256_set1_ps(carry.0), _mm256_set1_ps(carry.1));
     let (i7, i6) = (_mm256_set1_epi32(7), _mm256_set1_epi32(6));
@@ -844,35 +811,35 @@ pub unsafe fn rot1_scan(x: &mut [f32], c: f32, s: f32) {
     let len = x.len();
     debug_assert!((2..=1024).contains(&len));
     with_scratch(|sc| {
-    let (u, t) = sc.split_at_mut(1024);
-    // forward
-    for j in 0..len - 1 {
-        u[j] = c * x[j + 1];
-    }
-    unsafe { lin_rec2(s, 0.0, &u[..len - 1], &mut t[..len - 1], (x[0], 0.0)) };
-    let mut prev = x[0];
-    for i in 0..len - 1 {
-        let nx = c * prev - s * x[i + 1];
-        prev = t[i];
-        x[i] = nx;
-    }
-    x[len - 1] = t[len - 2];
-    if len < 3 {
-        return;
-    }
-    // backward, j-th step handles i = len - 3 - j
-    let m = len - 2;
-    for j in 0..m {
-        u[j] = c * x[len - 3 - j];
-    }
-    let x2_0 = x[len - 2];
-    unsafe { lin_rec2(-s, 0.0, &u[..m], &mut t[..m], (x2_0, 0.0)) };
-    for j in 0..m {
-        let i = len - 3 - j;
-        let before = if j == 0 { x2_0 } else { t[j - 1] };
-        x[i + 1] = c * before + s * x[i];
-    }
-    x[0] = t[m - 1];
+        let (u, t) = sc.split_at_mut(1024);
+        // forward
+        for j in 0..len - 1 {
+            u[j] = c * x[j + 1];
+        }
+        unsafe { lin_rec2(s, 0.0, &u[..len - 1], &mut t[..len - 1], (x[0], 0.0)) };
+        let mut prev = x[0];
+        for i in 0..len - 1 {
+            let nx = c * prev - s * x[i + 1];
+            prev = t[i];
+            x[i] = nx;
+        }
+        x[len - 1] = t[len - 2];
+        if len < 3 {
+            return;
+        }
+        // backward, j-th step handles i = len - 3 - j
+        let m = len - 2;
+        for j in 0..m {
+            u[j] = c * x[len - 3 - j];
+        }
+        let x2_0 = x[len - 2];
+        unsafe { lin_rec2(-s, 0.0, &u[..m], &mut t[..m], (x2_0, 0.0)) };
+        for j in 0..m {
+            let i = len - 3 - j;
+            let before = if j == 0 { x2_0 } else { t[j - 1] };
+            x[i + 1] = c * before + s * x[i];
+        }
+        x[0] = t[m - 1];
     })
 }
 

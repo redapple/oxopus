@@ -18,7 +18,13 @@ fn main() {
             _ => RateMode::Cbr,
         };
         let complexity = std::env::var("CX").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
-        let cfg = EncoderConfig { channels: ch, bitrate: Bitrate::Bits(64000 * ch as i32), complexity, rate_mode, lsb_depth: 24 };
+        let cfg = EncoderConfig {
+            channels: ch,
+            bitrate: Bitrate::Bits(64000 * ch as i32),
+            complexity,
+            rate_mode,
+            lsb_depth: 24,
+        };
         let mut enc = OpusEncoder::new(cfg).unwrap();
         let mut buf = [0u8; 4000];
         let t = Instant::now();

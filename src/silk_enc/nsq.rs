@@ -4,7 +4,10 @@
 use super::flp::float2int;
 use super::sigproc::smlabb;
 use super::state::{EncCtrl, EncState, NsqState, MAX_SHAPE_LPC_ORDER, NSQ_LPC_BUF_LENGTH};
-use crate::silk::{div32_varq, inverse32_varq, lpc_analysis_filter, rshift_round, sat16, smlawb, smulbb, smulwb, smulww, MAX_FRAME_LENGTH, MAX_LPC_ORDER, MAX_NB_SUBFR, MAX_SUB_FRAME_LENGTH};
+use crate::silk::{
+    div32_varq, inverse32_varq, lpc_analysis_filter, rshift_round, sat16, smlawb, smulbb, smulwb, smulww,
+    MAX_FRAME_LENGTH, MAX_LPC_ORDER, MAX_NB_SUBFR, MAX_SUB_FRAME_LENGTH,
+};
 use crate::silk_tables::{LTPSCALES_TABLE_Q14, QUANTIZATION_OFFSETS_Q10};
 
 const LTP_ORDER: usize = 5;
@@ -76,7 +79,11 @@ impl NsqParams {
         for i in 0..nb {
             p.gains_q16[i] = float2int(c.gains[i] * 65536.0f32);
         }
-        p.ltp_scale_q14 = if st.indices.signal_type == 2 { LTPSCALES_TABLE_Q14[st.indices.ltp_scale_index as usize] as i32 } else { 0 };
+        p.ltp_scale_q14 = if st.indices.signal_type == 2 {
+            LTPSCALES_TABLE_Q14[st.indices.ltp_scale_index as usize] as i32
+        } else {
+            0
+        };
         p
     }
 }
@@ -91,7 +98,8 @@ pub(crate) fn nsq_wrapper(st: &mut EncState, c: &EncCtrl, x: &[f32]) {
     }
     let mut nsq = std::mem::replace(&mut st.nsq, NsqState::new());
     let mut pulses = [0i8; MAX_FRAME_LENGTH];
-    if (st.n_states_delayed_decision == 3 || st.n_states_delayed_decision == 4) && (lanes_available() || stock_active()) {
+    if (st.n_states_delayed_decision == 3 || st.n_states_delayed_decision == 4) && (lanes_available() || stock_active())
+    {
         nsq_del_dec_lanes(st, &mut nsq, &x16, &mut pulses, &p);
     } else if st.n_states_delayed_decision > 1 || st.warping_q16 > 0 {
         nsq_del_dec(st, &mut nsq, &x16, &mut pulses, &p);
@@ -195,7 +203,8 @@ fn nsq_plain(st: &EncState, nsq: &mut NsqState, x16: &[i16], pulses: &mut [i8], 
     let signal_type = st.indices.signal_type as i32;
     nsq.rand_seed = st.indices.seed as i32;
     let mut lag = nsq.lag_prev;
-    let offset_q10 = QUANTIZATION_OFFSETS_Q10[(signal_type >> 1) as usize * 2 + st.indices.quant_offset_type as usize] as i32;
+    let offset_q10 =
+        QUANTIZATION_OFFSETS_Q10[(signal_type >> 1) as usize * 2 + st.indices.quant_offset_type as usize] as i32;
     let lsf_interp = st.indices.nlsf_interp_coef_q2 != 4;
     let mut s_ltp_q15 = [0i32; 2 * MAX_FRAME_LENGTH];
     let mut s_ltp = [0i16; 2 * MAX_FRAME_LENGTH];
@@ -218,8 +227,39 @@ fn nsq_plain(st: &EncState, nsq: &mut NsqState, x16: &[i16], pulses: &mut [i8], 
                 nsq.s_ltp_buf_idx = st.ltp_mem_length as i32;
             }
         }
-        scale_states(st, nsq, &x16[k * sub..], &mut x_sc_q10, &s_ltp, &mut s_ltp_q15, k, p, signal_type, DdStates::None);
-        quantizer(nsq, signal_type, &x_sc_q10, &mut pulses[k * sub..], st.ltp_mem_length + k * sub, &mut s_ltp_q15, a_q12, b_q14, ar, lag, hp, p.tilt_q14[k], p.lf_shp_q14[k], p.gains_q16[k], p.lambda_q10, offset_q10, sub, st.shaping_lpc_order, st.predict_lpc_order);
+        scale_states(
+            st,
+            nsq,
+            &x16[k * sub..],
+            &mut x_sc_q10,
+            &s_ltp,
+            &mut s_ltp_q15,
+            k,
+            p,
+            signal_type,
+            DdStates::None,
+        );
+        quantizer(
+            nsq,
+            signal_type,
+            &x_sc_q10,
+            &mut pulses[k * sub..],
+            st.ltp_mem_length + k * sub,
+            &mut s_ltp_q15,
+            a_q12,
+            b_q14,
+            ar,
+            lag,
+            hp,
+            p.tilt_q14[k],
+            p.lf_shp_q14[k],
+            p.gains_q16[k],
+            p.lambda_q10,
+            offset_q10,
+            sub,
+            st.shaping_lpc_order,
+            st.predict_lpc_order,
+        );
     }
     nsq.lag_prev = p.pitch_l[st.nb_subfr - 1];
     let (fl, lm) = (st.frame_length, st.ltp_mem_length);
@@ -228,7 +268,27 @@ fn nsq_plain(st: &EncState, nsq: &mut NsqState, x16: &[i16], pulses: &mut [i8], 
 }
 
 #[allow(clippy::too_many_arguments)]
-fn quantizer(nsq: &mut NsqState, signal_type: i32, x_sc_q10: &[i32], pulses: &mut [i8], xq_off: usize, s_ltp_q15: &mut [i32], a_q12: &[i16], b_q14: &[i16], ar_shp_q13: &[i16], lag: i32, harm_packed_q14: i32, tilt_q14: i32, lf_shp_q14: i32, gain_q16: i32, lambda_q10: i32, offset_q10: i32, length: usize, shaping_order: usize, predict_order: usize) {
+fn quantizer(
+    nsq: &mut NsqState,
+    signal_type: i32,
+    x_sc_q10: &[i32],
+    pulses: &mut [i8],
+    xq_off: usize,
+    s_ltp_q15: &mut [i32],
+    a_q12: &[i16],
+    b_q14: &[i16],
+    ar_shp_q13: &[i16],
+    lag: i32,
+    harm_packed_q14: i32,
+    tilt_q14: i32,
+    lf_shp_q14: i32,
+    gain_q16: i32,
+    lambda_q10: i32,
+    offset_q10: i32,
+    length: usize,
+    shaping_order: usize,
+    predict_order: usize,
+) {
     let mut shp_lag = nsq.s_ltp_shp_buf_idx as isize - lag as isize + 1;
     let mut pred_lag = nsq.s_ltp_buf_idx as isize - lag as isize + 2;
     let gain_q10 = gain_q16 >> 6;
@@ -308,11 +368,26 @@ enum DdStates<'a> {
     Lanes(&'a mut DdLanes, usize),
 }
 
-fn scale_states(st: &EncState, nsq: &mut NsqState, x16: &[i16], x_sc_q10: &mut [i32], s_ltp: &[i16], s_ltp_q15: &mut [i32], subfr: usize, p: &NsqParams, signal_type: i32, dd: DdStates) {
+fn scale_states(
+    st: &EncState,
+    nsq: &mut NsqState,
+    x16: &[i16],
+    x_sc_q10: &mut [i32],
+    s_ltp: &[i16],
+    s_ltp_q15: &mut [i32],
+    subfr: usize,
+    p: &NsqParams,
+    signal_type: i32,
+    dd: DdStates,
+) {
     let lag = p.pitch_l[subfr];
     let g = p.gains_q16[subfr];
     let mut inv_gain_q31 = inverse32_varq(g.max(1), 47);
-    let inv_gain_q26 = if matches!(dd, DdStates::Lanes(..)) && stock_active() { sar_round_32(inv_gain_q31, 5) } else { rshift_round(inv_gain_q31, 5) };
+    let inv_gain_q26 = if matches!(dd, DdStates::Lanes(..)) && stock_active() {
+        sar_round_32(inv_gain_q31, 5)
+    } else {
+        rshift_round(inv_gain_q31, 5)
+    };
     for i in 0..st.subfr_length {
         x_sc_q10[i] = smulww(x16[i] as i32, inv_gain_q26);
     }
@@ -463,7 +538,8 @@ fn nsq_del_dec(st: &mut EncState, nsq: &mut NsqState, x16: &[i16], pulses: &mut 
         d.s_lpc_q14[..NSQ_LPC_BUF_LENGTH].copy_from_slice(&nsq.s_lpc_q14[..NSQ_LPC_BUF_LENGTH]);
         d.s_ar2_q14 = nsq.s_ar2_q14;
     }
-    let offset_q10 = QUANTIZATION_OFFSETS_Q10[(signal_type >> 1) as usize * 2 + st.indices.quant_offset_type as usize] as i32;
+    let offset_q10 =
+        QUANTIZATION_OFFSETS_Q10[(signal_type >> 1) as usize * 2 + st.indices.quant_offset_type as usize] as i32;
     let mut smpl_buf_idx = 0usize;
     let sub = st.subfr_length;
     let mut decision_delay = DECISION_DELAY.min(sub) as i32;
@@ -514,7 +590,8 @@ fn nsq_del_dec(st: &mut EncState, nsq: &mut NsqState, x16: &[i16], pulses: &mut 
                     for i in 0..delay {
                         last = (last + DECISION_DELAY - 1) % DECISION_DELAY;
                         pulses[base + i - delay] = rshift_round(w.q_q10[last], 10) as i8;
-                        nsq.xq[lm + base + i - delay] = sat16(rshift_round(smulww(w.xq_q14[last], p.gains_q16[1]), 14)) as i16;
+                        nsq.xq[lm + base + i - delay] =
+                            sat16(rshift_round(smulww(w.xq_q14[last], p.gains_q16[1]), 14)) as i16;
                         let si = nsq.s_ltp_shp_buf_idx as usize;
                         nsq.s_ltp_shp_q14[si - delay + i] = w.shape_q14[last];
                     }
@@ -525,8 +602,46 @@ fn nsq_del_dec(st: &mut EncState, nsq: &mut NsqState, x16: &[i16], pulses: &mut 
                 nsq.rewhite_flag = 1;
             }
         }
-        scale_states(st, nsq, &x16[k * sub..], &mut x_sc_q10, &s_ltp, &mut s_ltp_q15, k, p, signal_type, DdStates::Aos(&mut dd[..n_states], delay));
-        quantizer_del_dec(nsq, &mut dd[..n_states], signal_type, &x_sc_q10, pulses, k * sub, lm + k * sub, &mut s_ltp_q15, &mut delayed_gain_q10, a_q12, b_q14, ar, lag, hp, p.tilt_q14[k], p.lf_shp_q14[k], p.gains_q16[k], p.lambda_q10, offset_q10, sub, subfr, st.shaping_lpc_order, st.predict_lpc_order, st.warping_q16, &mut smpl_buf_idx, delay);
+        scale_states(
+            st,
+            nsq,
+            &x16[k * sub..],
+            &mut x_sc_q10,
+            &s_ltp,
+            &mut s_ltp_q15,
+            k,
+            p,
+            signal_type,
+            DdStates::Aos(&mut dd[..n_states], delay),
+        );
+        quantizer_del_dec(
+            nsq,
+            &mut dd[..n_states],
+            signal_type,
+            &x_sc_q10,
+            pulses,
+            k * sub,
+            lm + k * sub,
+            &mut s_ltp_q15,
+            &mut delayed_gain_q10,
+            a_q12,
+            b_q14,
+            ar,
+            lag,
+            hp,
+            p.tilt_q14[k],
+            p.lf_shp_q14[k],
+            p.gains_q16[k],
+            p.lambda_q10,
+            offset_q10,
+            sub,
+            subfr,
+            st.shaping_lpc_order,
+            st.predict_lpc_order,
+            st.warping_q16,
+            &mut smpl_buf_idx,
+            delay,
+        );
         subfr += 1;
     }
     let mut rd_min = dd[0].rd_q10;
@@ -560,7 +675,34 @@ fn nsq_del_dec(st: &mut EncState, nsq: &mut NsqState, x16: &[i16], pulses: &mut 
 }
 
 #[allow(clippy::too_many_arguments)]
-fn quantizer_del_dec(nsq: &mut NsqState, dd: &mut [DelDec], signal_type: i32, x_q10: &[i32], pulses: &mut [i8], p_off: usize, xq_off: usize, s_ltp_q15: &mut [i32], delayed_gain_q10: &mut [i32; DECISION_DELAY], a_q12: &[i16], b_q14: &[i16], ar_shp_q13: &[i16], lag: i32, harm_packed_q14: i32, tilt_q14: i32, lf_shp_q14: i32, gain_q16: i32, lambda_q10: i32, offset_q10: i32, length: usize, subfr: usize, shaping_order: usize, predict_order: usize, warping_q16: i32, smpl_buf_idx: &mut usize, delay: usize) {
+fn quantizer_del_dec(
+    nsq: &mut NsqState,
+    dd: &mut [DelDec],
+    signal_type: i32,
+    x_q10: &[i32],
+    pulses: &mut [i8],
+    p_off: usize,
+    xq_off: usize,
+    s_ltp_q15: &mut [i32],
+    delayed_gain_q10: &mut [i32; DECISION_DELAY],
+    a_q12: &[i16],
+    b_q14: &[i16],
+    ar_shp_q13: &[i16],
+    lag: i32,
+    harm_packed_q14: i32,
+    tilt_q14: i32,
+    lf_shp_q14: i32,
+    gain_q16: i32,
+    lambda_q10: i32,
+    offset_q10: i32,
+    length: usize,
+    subfr: usize,
+    shaping_order: usize,
+    predict_order: usize,
+    warping_q16: i32,
+    smpl_buf_idx: &mut usize,
+    delay: usize,
+) {
     let n_states = dd.len();
     let mut ss = [[Sample::default(); 2]; MAX_DEL_DEC_STATES];
     let mut shp_lag = nsq.s_ltp_shp_buf_idx as isize - lag as isize + 1;
@@ -751,7 +893,11 @@ fn sar_round_32(a: i32, bits: u32) -> i32 {
 
 #[inline(always)]
 fn round_q10(q: i32, stock: bool) -> i32 {
-    if stock { sar_round_32(q, 10) } else { rshift_round(q, 10) }
+    if stock {
+        sar_round_32(q, 10)
+    } else {
+        rshift_round(q, 10)
+    }
 }
 
 /// The output sample `sat16(round(xq * gain >> (16 + bits)))`: plain C rounds the
@@ -892,7 +1038,8 @@ fn nsq_del_dec_lanes(st: &mut EncState, nsq: &mut NsqState, x16: &[i16], pulses:
             dd.s_ar2[j][k] = nsq.s_ar2_q14[j];
         }
     }
-    let offset_q10 = QUANTIZATION_OFFSETS_Q10[(signal_type >> 1) as usize * 2 + st.indices.quant_offset_type as usize] as i32;
+    let offset_q10 =
+        QUANTIZATION_OFFSETS_Q10[(signal_type >> 1) as usize * 2 + st.indices.quant_offset_type as usize] as i32;
     let mut smpl_buf_idx = 0usize;
     let sub = st.subfr_length;
     let mut decision_delay = DECISION_DELAY.min(sub) as i32;
@@ -950,7 +1097,18 @@ fn nsq_del_dec_lanes(st: &mut EncState, nsq: &mut NsqState, x16: &[i16], pulses:
                 nsq.rewhite_flag = 1;
             }
         }
-        scale_states(st, nsq, &x16[k * sub..], &mut x_sc_q10, &s_ltp, &mut s_ltp_q15, k, p, signal_type, DdStates::Lanes(&mut dd, delay));
+        scale_states(
+            st,
+            nsq,
+            &x16[k * sub..],
+            &mut x_sc_q10,
+            &s_ltp,
+            &mut s_ltp_q15,
+            k,
+            p,
+            signal_type,
+            DdStates::Lanes(&mut dd, delay),
+        );
         let q = QuantArgs {
             signal_type,
             p_off: k * sub,
@@ -974,10 +1132,34 @@ fn nsq_del_dec_lanes(st: &mut EncState, nsq: &mut NsqState, x16: &[i16], pulses:
         #[cfg(target_arch = "x86_64")]
         // SAFETY: only reached when AVX2 was detected (`lanes_available`).
         unsafe {
-            quantizer_lanes_avx2(nsq, &mut dd, &x_sc_q10, pulses, &mut s_ltp_q15, &mut delayed_gain_q10, a_q12, b_q14, ar, &q, &mut smpl_buf_idx)
+            quantizer_lanes_avx2(
+                nsq,
+                &mut dd,
+                &x_sc_q10,
+                pulses,
+                &mut s_ltp_q15,
+                &mut delayed_gain_q10,
+                a_q12,
+                b_q14,
+                ar,
+                &q,
+                &mut smpl_buf_idx,
+            )
         };
         #[cfg(not(target_arch = "x86_64"))]
-        quantizer_lanes(nsq, &mut dd, &x_sc_q10, pulses, &mut s_ltp_q15, &mut delayed_gain_q10, a_q12, b_q14, ar, &q, &mut smpl_buf_idx);
+        quantizer_lanes(
+            nsq,
+            &mut dd,
+            &x_sc_q10,
+            pulses,
+            &mut s_ltp_q15,
+            &mut delayed_gain_q10,
+            a_q12,
+            b_q14,
+            ar,
+            &q,
+            &mut smpl_buf_idx,
+        );
         subfr += 1;
     }
     let winner = lane_argmin(&dd.rd, n_states);
@@ -1032,14 +1214,38 @@ struct QuantArgs {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[allow(clippy::too_many_arguments)]
-unsafe fn quantizer_lanes_avx2(nsq: &mut NsqState, dd: &mut DdLanes, x_q10: &[i32], pulses: &mut [i8], s_ltp_q15: &mut [i32], delayed_gain_q10: &mut [i32; DECISION_DELAY], a_q12: &[i16], b_q14: &[i16], ar_shp_q13: &[i16], q: &QuantArgs, smpl_buf_idx: &mut usize) {
+unsafe fn quantizer_lanes_avx2(
+    nsq: &mut NsqState,
+    dd: &mut DdLanes,
+    x_q10: &[i32],
+    pulses: &mut [i8],
+    s_ltp_q15: &mut [i32],
+    delayed_gain_q10: &mut [i32; DECISION_DELAY],
+    a_q12: &[i16],
+    b_q14: &[i16],
+    ar_shp_q13: &[i16],
+    q: &QuantArgs,
+    smpl_buf_idx: &mut usize,
+) {
     quantizer_lanes(nsq, dd, x_q10, pulses, s_ltp_q15, delayed_gain_q10, a_q12, b_q14, ar_shp_q13, q, smpl_buf_idx)
 }
 
 /// `quantizer_del_dec` with the states in lanes; see `DdLanes`.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn quantizer_lanes(nsq: &mut NsqState, dd: &mut DdLanes, x_q10: &[i32], pulses: &mut [i8], s_ltp_q15: &mut [i32], delayed_gain_q10: &mut [i32; DECISION_DELAY], a_q12: &[i16], b_q14: &[i16], ar_shp_q13: &[i16], q: &QuantArgs, smpl_buf_idx: &mut usize) {
+fn quantizer_lanes(
+    nsq: &mut NsqState,
+    dd: &mut DdLanes,
+    x_q10: &[i32],
+    pulses: &mut [i8],
+    s_ltp_q15: &mut [i32],
+    delayed_gain_q10: &mut [i32; DECISION_DELAY],
+    a_q12: &[i16],
+    b_q14: &[i16],
+    ar_shp_q13: &[i16],
+    q: &QuantArgs,
+    smpl_buf_idx: &mut usize,
+) {
     let n_states = q.n_states;
     let (shaping_order, predict_order, delay) = (q.shaping_order, q.predict_order, q.delay);
     let mut shp_lag = nsq.s_ltp_shp_buf_idx as isize - q.lag as isize + 1;
@@ -1096,7 +1302,8 @@ fn quantizer_lanes(nsq: &mut NsqState, dd: &mut DdLanes, x_q10: &[i32], pulses: 
             n_lf[l] = n_lf[l].wrapping_shl(2);
             let t1 = n_ar[l].saturating_add(n_lf[l]);
             let t2 = n_ltp_q14.wrapping_add(lpc_pred[l]);
-            let t = if q.stock { sar_round_32(t2.saturating_sub(t1), 4) } else { rshift_round(t2.saturating_sub(t1), 4) };
+            let t =
+                if q.stock { sar_round_32(t2.saturating_sub(t1), 4) } else { rshift_round(t2.saturating_sub(t1), 4) };
             let mut r = xq10.wrapping_sub(t);
             if seed[l] < 0 {
                 r = r.wrapping_neg();
@@ -1248,7 +1455,13 @@ mod x4 {
     /// updates `s_ar2` and returns `(n_AR before the << 1, last tmp1)`, with the
     /// last tap already accumulated.
     #[inline(always)]
-    pub(super) fn warped_ar(s_ar2: &mut [[i32; 4]], diff: [i32; 4], ar: &[i16], order: usize, w: i32) -> ([i32; 4], [i32; 4]) {
+    pub(super) fn warped_ar(
+        s_ar2: &mut [[i32; 4]],
+        diff: [i32; 4],
+        ar: &[i16],
+        order: usize,
+        w: i32,
+    ) -> ([i32; 4], [i32; 4]) {
         #[cfg(target_arch = "x86_64")]
         if super::lanes_available() {
             // SAFETY: AVX2 detected; order <= s_ar2.len() - 1 (even, <= 24) and ar.len() >= order.
@@ -1293,7 +1506,13 @@ mod x4 {
     /// back to `s_ar2` pack the low dwords.
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
-    unsafe fn warped_ar_avx2(s_ar2: &mut [[i32; 4]], diff: [i32; 4], ar: &[i16], order: usize, w: i32) -> ([i32; 4], [i32; 4]) {
+    unsafe fn warped_ar_avx2(
+        s_ar2: &mut [[i32; 4]],
+        diff: [i32; 4],
+        ar: &[i16],
+        order: usize,
+        w: i32,
+    ) -> ([i32; 4], [i32; 4]) {
         let p = s_ar2.as_mut_ptr();
         // row -> 64-bit lanes (value in the low dword)
         let ld = |r: *const [i32; 4]| _mm256_cvtepi32_epi64(_mm_loadu_si128(r as *const __m128i));
@@ -1309,7 +1528,9 @@ mod x4 {
         st(0, tmp2);
         // n_AR in the high dwords of the products, summed as 32-bit lanes
         let mut acc = _mm256_set1_epi64x(((order >> 1) as i64) << 32);
-        let mac = |acc: __m256i, x: __m256i, c: i16| _mm256_add_epi32(acc, _mm256_mul_epi32(x, _mm256_set1_epi32((c as i32) << 16)));
+        let mac = |acc: __m256i, x: __m256i, c: i16| {
+            _mm256_add_epi32(acc, _mm256_mul_epi32(x, _mm256_set1_epi32((c as i32) << 16)))
+        };
         acc = mac(acc, tmp2, ar[0]);
         let mut j = 2;
         while j < order {
@@ -1366,7 +1587,8 @@ mod lane_tests {
             assert_eq!(x4::short_prediction(&rows, &coef, order), want, "short_prediction trial {trial}");
 
             let sorder = [12usize, 14, 16, 20, 24][trial % 5];
-            let s_ar2: Vec<[i32; 4]> = (0..MAX_SHAPE_LPC_ORDER).map(|_| std::array::from_fn(|_| rng(&mut seed))).collect();
+            let s_ar2: Vec<[i32; 4]> =
+                (0..MAX_SHAPE_LPC_ORDER).map(|_| std::array::from_fn(|_| rng(&mut seed))).collect();
             let diff: [i32; 4] = std::array::from_fn(|_| rng(&mut seed));
             let ar: Vec<i16> = (0..MAX_SHAPE_LPC_ORDER).map(|_| rng(&mut seed) as i16).collect();
             let w = rng(&mut seed);

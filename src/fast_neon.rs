@@ -145,7 +145,13 @@ pub fn lin_rec2(a1: f32, a2: f32, u: &[f32], s: &mut [f32], carry: (f32, f32)) -
     let (mut h, mut g1, mut g2) = ([0.0f64; 8], [0.0f64; 8], [0.0f64; 8]);
     for k in 0..8 {
         let p = |v: &[f64; 8], i: isize, m1: f64, m2: f64| -> f64 {
-            if i >= 0 { v[i as usize] } else if i == -1 { m1 } else { m2 }
+            if i >= 0 {
+                v[i as usize]
+            } else if i == -1 {
+                m1
+            } else {
+                m2
+            }
         };
         let ki = k as isize;
         h[k] = if k == 0 { 1.0 } else { a1d * p(&h, ki - 1, 0.0, 0.0) + a2d * p(&h, ki - 2, 0.0, 0.0) };

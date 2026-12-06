@@ -62,14 +62,7 @@ fn unquant_coarse_energy(
     }
 }
 
-fn tf_decode(
-    dec: &mut RangeDecoder,
-    start: usize,
-    end: usize,
-    transient: bool,
-    lm: usize,
-    tf_res: &mut [i32],
-) {
+fn tf_decode(dec: &mut RangeDecoder, start: usize, end: usize, transient: bool, lm: usize, tf_res: &mut [i32]) {
     let mut budget = dec.storage() * 8;
     let mut tell = dec.tell() as u32;
     let mut logp = if transient { 2 } else { 4 };
@@ -88,9 +81,7 @@ fn tf_decode(
     }
     let t = 4 * transient as usize;
     let mut tf_select = 0;
-    if tf_select_rsv
-        && TF_SELECT_TABLE[lm][t + tf_changed as usize]
-            != TF_SELECT_TABLE[lm][t + 2 + tf_changed as usize]
+    if tf_select_rsv && TF_SELECT_TABLE[lm][t + tf_changed as usize] != TF_SELECT_TABLE[lm][t + 2 + tf_changed as usize]
     {
         tf_select = dec.bit_logp(1) as usize;
     }
@@ -150,27 +141,13 @@ pub fn decode_prefix(
         f.transient = dec.bit_logp(3);
         tell = dec.tell();
     }
-    f.intra = if tell + 3 <= total_bits {
-        dec.bit_logp(3)
-    } else {
-        false
-    };
+    f.intra = if tell + 3 <= total_bits { dec.bit_logp(3) } else { false };
     if channels == 1 {
         for i in 0..NB_EBANDS {
             old_e[i] = old_e[i].max(old_e[NB_EBANDS + i]);
         }
     }
-    unquant_coarse_energy(
-        dec,
-        start,
-        end,
-        old_e,
-        f.intra,
-        channels,
-        lm,
-        &mut f.coarse_q,
-        &mut f.n_coarse,
-    );
+    unquant_coarse_energy(dec, start, end, old_e, f.intra, channels, lm, &mut f.coarse_q, &mut f.n_coarse);
     tf_decode(dec, start, end, f.transient, lm, &mut f.tf_res);
     f.spread = 2;
     if dec.tell() + 4 <= total_bits {

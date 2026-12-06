@@ -49,7 +49,24 @@ pub fn run(name: &str, args: &[String], input: &[u8]) -> Result<Vec<u8>, String>
                 // C passes x1 + 2 and works on x1[-2..]: here b1 is that whole range
                 let r = super::stereo::lr_to_ms(&mut s, &mut b1, &mut b2, 0, rate, act, tomono && fr % 7 == 3, fs, fl);
                 let ix = s.pred_ix[0];
-                let o: [i32; 16] = [r[0], r[1], s.mid_only_flags[0] as i32, ix[0][0] as i32, ix[0][1] as i32, ix[0][2] as i32, ix[1][0] as i32, ix[1][1] as i32, ix[1][2] as i32, s.pred_prev_q13[0] as i32, s.pred_prev_q13[1] as i32, s.width_prev_q14 as i32, s.smth_width_q14 as i32, s.silent_side_len as i32, s.mid_side_amp_q0[0], s.mid_side_amp_q0[1]];
+                let o: [i32; 16] = [
+                    r[0],
+                    r[1],
+                    s.mid_only_flags[0] as i32,
+                    ix[0][0] as i32,
+                    ix[0][1] as i32,
+                    ix[0][2] as i32,
+                    ix[1][0] as i32,
+                    ix[1][1] as i32,
+                    ix[1][2] as i32,
+                    s.pred_prev_q13[0] as i32,
+                    s.pred_prev_q13[1] as i32,
+                    s.width_prev_q14 as i32,
+                    s.smth_width_q14 as i32,
+                    s.silent_side_len as i32,
+                    s.mid_side_amp_q0[0],
+                    s.mid_side_amp_q0[1],
+                ];
                 out.extend(o.iter().flat_map(|v| v.to_le_bytes()));
                 out.extend(s.mid_side_amp_q0[2].to_le_bytes());
                 out.extend(s.mid_side_amp_q0[3].to_le_bytes());
@@ -84,7 +101,16 @@ pub fn run(name: &str, args: &[String], input: &[u8]) -> Result<Vec<u8>, String>
             let mut p = 0;
             while p + flen <= f.len() {
                 let o = super::pitch::pitch_analysis_core(&f[p..p + flen], &mut ltp, prev, a[3], a[4], fs, cx, nb);
-                let w = [o.voiced as i32, o.pitch[0], o.pitch[1], o.pitch[2], o.pitch[3], o.lag_index as i32, o.contour_index as i32, ltp.to_bits() as i32];
+                let w = [
+                    o.voiced as i32,
+                    o.pitch[0],
+                    o.pitch[1],
+                    o.pitch[2],
+                    o.pitch[3],
+                    o.lag_index as i32,
+                    o.contour_index as i32,
+                    ltp.to_bits() as i32,
+                ];
                 out.extend(w.iter().flat_map(|v| v.to_le_bytes()));
                 prev = if o.voiced { o.pitch[nb - 1] } else { 0 };
                 p += hop;
@@ -202,7 +228,13 @@ pub fn run(name: &str, args: &[String], input: &[u8]) -> Result<Vec<u8>, String>
                 }
                 c.coding_quality = (fr % 10) as f32 / 10.0f32;
                 st.speech_activity_q8 = (fr * 37) & 255;
-                st.indices.signal_type = if fr % 4 != 0 { 2 } else if fr & 4 != 0 { 1 } else { 0 };
+                st.indices.signal_type = if fr % 4 != 0 {
+                    2
+                } else if fr & 4 != 0 {
+                    1
+                } else {
+                    0
+                };
                 st.snr_db_q7 = 1500 + (fr * 211) % 3000;
                 let cond = if fr % 3 == 0 { 0 } else { 2 };
                 super::pred::find_pred_coefs(&mut st, &mut c, &g, p, &f, p, cond);
@@ -319,10 +351,13 @@ pub fn run(name: &str, args: &[String], input: &[u8]) -> Result<Vec<u8>, String>
                     for &v in &n.xq[..st.ltp_mem_length] {
                         o.extend(v.to_le_bytes());
                     }
-                    for &v in n.s_ltp_shp_q14[..st.ltp_mem_length].iter().chain(&n.s_lpc_q14[..16]).chain(&n.s_ar2_q14) {
+                    for &v in n.s_ltp_shp_q14[..st.ltp_mem_length].iter().chain(&n.s_lpc_q14[..16]).chain(&n.s_ar2_q14)
+                    {
                         pi(o, v);
                     }
-                    for v in [n.s_lf_ar_shp_q14, n.s_diff_shp_q14, n.lag_prev, n.prev_gain_q16, n.rand_seed, n.rewhite_flag] {
+                    for v in
+                        [n.s_lf_ar_shp_q14, n.s_diff_shp_q14, n.lag_prev, n.prev_gain_q16, n.rand_seed, n.rewhite_flag]
+                    {
                         pi(o, v);
                     }
                 }

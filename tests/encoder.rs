@@ -1,3 +1,4 @@
+#![allow(unknown_lints)] // chunks_exact_to_as_chunks exists only in newer clippy
 #![allow(clippy::chunks_exact_to_as_chunks)] // keep MSRV low
 //! Encoder regression: packets must be byte-identical with plain-C float
 //! libopus (`tools/enc_ref.c`, RESTRICTED_LOWDELAY, CBR). Expected `.pkts`
@@ -18,18 +19,20 @@ fn read_pkts(path: &str) -> Vec<Vec<u8>> {
 }
 
 fn read_f32(path: &str) -> Vec<f32> {
-    std::fs::read(path)
-        .unwrap()
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect()
+    std::fs::read(path).unwrap().chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect()
 }
 
 #[test]
 fn mono_c0_cbr_20ms_64k() {
     let pcm = read_f32("tests/data/enc_mono_40f.f32");
     let want = read_pkts("tests/data/enc_mono_c0_64k.pkts");
-    let cfg = EncoderConfig { channels: 1, bitrate: Bitrate::Bits(64000), complexity: 0, rate_mode: RateMode::Cbr, lsb_depth: 24 };
+    let cfg = EncoderConfig {
+        channels: 1,
+        bitrate: Bitrate::Bits(64000),
+        complexity: 0,
+        rate_mode: RateMode::Cbr,
+        lsb_depth: 24,
+    };
     let mut enc = OpusEncoder::new(cfg).unwrap();
     let mut buf = [0u8; 4000];
     for (k, w) in want.iter().enumerate() {
@@ -172,7 +175,17 @@ fn nan_inf_and_huge_input() {
 /// Output buffer size, bitrate, LSB depth: the API edge cases of `encode_float`
 /// against libopus (`tools/enc_ref.c ... max=N lsb=N`).
 #[allow(clippy::too_many_arguments)]
-fn check_api(input: &str, want: &str, ch: usize, frame: usize, bitrate: Bitrate, complexity: i32, mode: RateMode, max: usize, lsb: i32) {
+fn check_api(
+    input: &str,
+    want: &str,
+    ch: usize,
+    frame: usize,
+    bitrate: Bitrate,
+    complexity: i32,
+    mode: RateMode,
+    max: usize,
+    lsb: i32,
+) {
     let pcm = read_f32(input);
     let want = read_pkts(want);
     let cfg = EncoderConfig { channels: ch, bitrate, complexity, rate_mode: mode, lsb_depth: lsb };
@@ -208,7 +221,17 @@ fn bitrate_auto_clamp_and_lsb_depth() {
     let (m, s) = ("tests/data/enc_syn_1s.f32", "tests/data/enc_syn_st_1s.f32");
     check_api(s, "tests/data/enc_api_st_auto_c9.pkts", 2, 960, Bitrate::Auto, 9, RateMode::Cvbr, 4000, 24);
     // 600 kb/s is within the 750 kb/s per channel cap of libopus 1.6
-    check_api(s, "tests/data/enc_api_st_br600000_cvbr.pkts", 2, 480, Bitrate::Bits(600000), 7, RateMode::Cvbr, 4000, 24);
+    check_api(
+        s,
+        "tests/data/enc_api_st_br600000_cvbr.pkts",
+        2,
+        480,
+        Bitrate::Bits(600000),
+        7,
+        RateMode::Cvbr,
+        4000,
+        24,
+    );
     check_api(m, "tests/data/enc_api_lsb12_c10.pkts", 1, 960, Bitrate::Bits(48000), 10, RateMode::Cvbr, 4000, 12);
 }
 
@@ -220,8 +243,14 @@ fn config_errors_do_not_panic() {
     assert_eq!(OpusEncoder::new(EncoderConfig { channels: 3, ..ok }).err(), Some(EncodeError::InvalidChannels));
     assert_eq!(OpusEncoder::new(EncoderConfig { complexity: 11, ..ok }).err(), Some(EncodeError::InvalidComplexity));
     assert_eq!(OpusEncoder::new(EncoderConfig { complexity: -1, ..ok }).err(), Some(EncodeError::InvalidComplexity));
-    assert_eq!(OpusEncoder::new(EncoderConfig { bitrate: Bitrate::Bits(0), ..ok }).err(), Some(EncodeError::InvalidBitrate));
-    assert_eq!(OpusEncoder::new(EncoderConfig { bitrate: Bitrate::Bits(-5), ..ok }).err(), Some(EncodeError::InvalidBitrate));
+    assert_eq!(
+        OpusEncoder::new(EncoderConfig { bitrate: Bitrate::Bits(0), ..ok }).err(),
+        Some(EncodeError::InvalidBitrate)
+    );
+    assert_eq!(
+        OpusEncoder::new(EncoderConfig { bitrate: Bitrate::Bits(-5), ..ok }).err(),
+        Some(EncodeError::InvalidBitrate)
+    );
     assert_eq!(OpusEncoder::new(EncoderConfig { lsb_depth: 7, ..ok }).err(), Some(EncodeError::InvalidLsbDepth));
     assert_eq!(OpusEncoder::new(EncoderConfig { lsb_depth: 25, ..ok }).err(), Some(EncodeError::InvalidLsbDepth));
 
@@ -241,7 +270,13 @@ fn config_errors_do_not_panic() {
 #[test]
 fn reset_restores_a_fresh_encoder_and_final_range_matches_the_decoder() {
     let pcm = read_f32("tests/data/enc_syn_st_1s.f32");
-    let cfg = EncoderConfig { channels: 2, bitrate: Bitrate::Bits(96000), complexity: 10, rate_mode: RateMode::Cvbr, lsb_depth: 24 };
+    let cfg = EncoderConfig {
+        channels: 2,
+        bitrate: Bitrate::Bits(96000),
+        complexity: 10,
+        rate_mode: RateMode::Cvbr,
+        lsb_depth: 24,
+    };
     let mut enc = OpusEncoder::new(cfg).unwrap();
     let mut buf = [0u8; 4000];
     let frames = 20;
@@ -264,18 +299,54 @@ fn reset_restores_a_fresh_encoder_and_final_range_matches_the_decoder() {
 /// Forced SILK-only (`enc_ref app=audio force=silk bw=...`): whole packets. `fcsw` flips the
 /// forced channel count (2 <-> 1) every that many frames, like `enc_ref fcsw=`.
 #[allow(clippy::too_many_arguments)]
-fn check_silk_ch(input: &str, channels: usize, want: &str, bw: Bandwidth, frame: usize, bitrate: i32, complexity: i32, vbr: Option<bool>, fc: Option<usize>, fcsw: usize) {
+fn check_silk_ch(
+    input: &str,
+    channels: usize,
+    want: &str,
+    bw: Bandwidth,
+    frame: usize,
+    bitrate: i32,
+    complexity: i32,
+    vbr: Option<bool>,
+    fc: Option<usize>,
+    fcsw: usize,
+) {
     check_forced(ForceMode::Silk, input, channels, want, bw, frame, bitrate, complexity, vbr, fc, fcsw);
 }
 
 #[allow(clippy::too_many_arguments)]
-fn check_forced(mode: ForceMode, input: &str, channels: usize, want: &str, bw: Bandwidth, frame: usize, bitrate: i32, complexity: i32, vbr: Option<bool>, fc: Option<usize>, fcsw: usize) {
+fn check_forced(
+    mode: ForceMode,
+    input: &str,
+    channels: usize,
+    want: &str,
+    bw: Bandwidth,
+    frame: usize,
+    bitrate: i32,
+    complexity: i32,
+    vbr: Option<bool>,
+    fc: Option<usize>,
+    fcsw: usize,
+) {
     check_switching(mode, input, channels, want, bw, frame, bitrate, complexity, vbr, fc, fcsw, 0);
 }
 
 /// `fmsw`: the forced mode alternates between `mode` and CELT every `fmsw` frames.
 #[allow(clippy::too_many_arguments)]
-fn check_switching(mode: ForceMode, input: &str, channels: usize, want: &str, bw: Bandwidth, frame: usize, bitrate: i32, complexity: i32, vbr: Option<bool>, fc: Option<usize>, fcsw: usize, fmsw: usize) {
+fn check_switching(
+    mode: ForceMode,
+    input: &str,
+    channels: usize,
+    want: &str,
+    bw: Bandwidth,
+    frame: usize,
+    bitrate: i32,
+    complexity: i32,
+    vbr: Option<bool>,
+    fc: Option<usize>,
+    fcsw: usize,
+    fmsw: usize,
+) {
     let pcm = read_f32(input);
     let want = read_pkts(want);
     let rate_mode = match vbr {
@@ -328,12 +399,78 @@ fn silk_only_mono() {
 #[test]
 fn silk_only_stereo() {
     let i = "tests/data/enc_stereo_60f.f32";
-    check_silk_ch(i, 2, "tests/data/enc_silk_st_wb_20ms_c10_vbr_24000.pkts", Bandwidth::Wideband, 960, 24000, 10, Some(false), Some(2), 0);
-    check_silk_ch(i, 2, "tests/data/enc_silk_st_nb_10ms_c3_cbr_16000.pkts", Bandwidth::Narrowband, 480, 16000, 3, None, Some(2), 0);
-    check_silk_ch(i, 2, "tests/data/enc_silk_st_wb_20ms_c5_cvbr_12000.pkts", Bandwidth::Wideband, 960, 12000, 5, Some(true), Some(2), 0);
-    check_silk_ch(i, 2, "tests/data/enc_silk_st_wb_20ms_c7_vbr_24000_fcsw7.pkts", Bandwidth::Wideband, 960, 24000, 7, Some(false), Some(2), 7);
-    check_silk_ch(i, 2, "tests/data/enc_silk_st_mb_60ms_c10_vbr_32000.pkts", Bandwidth::Mediumband, 2880, 32000, 10, Some(false), Some(2), 0);
-    check_silk_ch(i, 2, "tests/data/enc_silk_st_wb_40ms_c2_cbr_20000_fc1.pkts", Bandwidth::Wideband, 1920, 20000, 2, None, Some(1), 0);
+    check_silk_ch(
+        i,
+        2,
+        "tests/data/enc_silk_st_wb_20ms_c10_vbr_24000.pkts",
+        Bandwidth::Wideband,
+        960,
+        24000,
+        10,
+        Some(false),
+        Some(2),
+        0,
+    );
+    check_silk_ch(
+        i,
+        2,
+        "tests/data/enc_silk_st_nb_10ms_c3_cbr_16000.pkts",
+        Bandwidth::Narrowband,
+        480,
+        16000,
+        3,
+        None,
+        Some(2),
+        0,
+    );
+    check_silk_ch(
+        i,
+        2,
+        "tests/data/enc_silk_st_wb_20ms_c5_cvbr_12000.pkts",
+        Bandwidth::Wideband,
+        960,
+        12000,
+        5,
+        Some(true),
+        Some(2),
+        0,
+    );
+    check_silk_ch(
+        i,
+        2,
+        "tests/data/enc_silk_st_wb_20ms_c7_vbr_24000_fcsw7.pkts",
+        Bandwidth::Wideband,
+        960,
+        24000,
+        7,
+        Some(false),
+        Some(2),
+        7,
+    );
+    check_silk_ch(
+        i,
+        2,
+        "tests/data/enc_silk_st_mb_60ms_c10_vbr_32000.pkts",
+        Bandwidth::Mediumband,
+        2880,
+        32000,
+        10,
+        Some(false),
+        Some(2),
+        0,
+    );
+    check_silk_ch(
+        i,
+        2,
+        "tests/data/enc_silk_st_wb_40ms_c2_cbr_20000_fc1.pkts",
+        Bandwidth::Wideband,
+        1920,
+        20000,
+        2,
+        None,
+        Some(1),
+        0,
+    );
 }
 
 /// Forced hybrid (SILK 0-8 kHz, CELT from band 17 on the same range coder): the SILK/CELT rate
@@ -353,7 +490,9 @@ fn hybrid_mono() {
 #[test]
 fn hybrid_stereo() {
     let i = "tests/data/enc_stereo_60f.f32";
-    let h = |want, bw, frame, br, cx, vbr, fcsw| check_forced(ForceMode::Hybrid, i, 2, want, bw, frame, br, cx, vbr, Some(2), fcsw);
+    let h = |want, bw, frame, br, cx, vbr, fcsw| {
+        check_forced(ForceMode::Hybrid, i, 2, want, bw, frame, br, cx, vbr, Some(2), fcsw)
+    };
     h("tests/data/enc_hyb_st_fb_20ms_c10_vbr_64000.pkts", Bandwidth::Fullband, 960, 64000, 10, Some(false), 0);
     h("tests/data/enc_hyb_st_swb_10ms_c5_cvbr_32000.pkts", Bandwidth::SuperWideband, 480, 32000, 5, Some(true), 0);
     h("tests/data/enc_hyb_st_swb_20ms_c7_cbr_40000_fcsw7.pkts", Bandwidth::SuperWideband, 960, 40000, 7, None, 7);
@@ -364,7 +503,17 @@ fn hybrid_stereo() {
 /// `brsw` frames so that the decisions cross their thresholds (mode switches in both directions,
 /// bandwidth changes, mono <-> stereo).
 #[allow(clippy::too_many_arguments)]
-fn check_auto(input: &str, channels: usize, want: &str, frame: usize, bitrate: i32, complexity: i32, vbr: Option<bool>, brsw: usize, br2: i32) {
+fn check_auto(
+    input: &str,
+    channels: usize,
+    want: &str,
+    frame: usize,
+    bitrate: i32,
+    complexity: i32,
+    vbr: Option<bool>,
+    brsw: usize,
+    br2: i32,
+) {
     let pcm = read_f32(input);
     let want = read_pkts(want);
     let rate_mode = match vbr {
@@ -391,14 +540,64 @@ fn check_auto(input: &str, channels: usize, want: &str, frame: usize, bitrate: i
 fn automatic_mode_and_bandwidth() {
     let m = "tests/data/enc_mono_40f.f32";
     let st = "tests/data/enc_stereo_60f.f32";
-    check_auto(m, 1, "tests/data/enc_auto_mono_20ms_c10_vbr_24000_brsw4_96000.pkts", 960, 24000, 10, Some(false), 4, 96000);
-    check_auto(m, 1, "tests/data/enc_auto_mono_10ms_c5_cvbr_20000_brsw6_128000.pkts", 480, 20000, 5, Some(true), 6, 128000);
-    check_auto(st, 2, "tests/data/enc_auto_st_20ms_c10_vbr_40000_brsw5_128000.pkts", 960, 40000, 10, Some(false), 5, 128000);
+    check_auto(
+        m,
+        1,
+        "tests/data/enc_auto_mono_20ms_c10_vbr_24000_brsw4_96000.pkts",
+        960,
+        24000,
+        10,
+        Some(false),
+        4,
+        96000,
+    );
+    check_auto(
+        m,
+        1,
+        "tests/data/enc_auto_mono_10ms_c5_cvbr_20000_brsw6_128000.pkts",
+        480,
+        20000,
+        5,
+        Some(true),
+        6,
+        128000,
+    );
+    check_auto(
+        st,
+        2,
+        "tests/data/enc_auto_st_20ms_c10_vbr_40000_brsw5_128000.pkts",
+        960,
+        40000,
+        10,
+        Some(false),
+        5,
+        128000,
+    );
     check_auto(st, 2, "tests/data/enc_auto_st_20ms_c7_cbr_32000.pkts", 960, 32000, 7, None, 0, 0);
     // SILK internal-rate switches (NB <-> MB, WB <-> NB): low-pass fade, buffer resampling,
     // redundancy frame at the switch, prefill 2
-    check_auto(st, 2, "tests/data/enc_auto_st_20ms_c7_cvbr_8000_brsw10_48000.pkts", 960, 8000, 7, Some(true), 10, 48000);
-    check_auto(st, 2, "tests/data/enc_auto_st_20ms_c10_vbr_10000_brsw6_40000.pkts", 960, 10000, 10, Some(false), 6, 40000);
+    check_auto(
+        st,
+        2,
+        "tests/data/enc_auto_st_20ms_c7_cvbr_8000_brsw10_48000.pkts",
+        960,
+        8000,
+        7,
+        Some(true),
+        10,
+        48000,
+    );
+    check_auto(
+        st,
+        2,
+        "tests/data/enc_auto_st_20ms_c10_vbr_10000_brsw6_40000.pkts",
+        960,
+        10000,
+        10,
+        Some(false),
+        6,
+        40000,
+    );
     check_auto(m, 1, "tests/data/enc_auto_mono_10ms_c5_cvbr_6000_brsw8_32000.pkts", 480, 6000, 5, Some(true), 8, 32000);
 }
 
@@ -408,11 +607,76 @@ fn automatic_mode_and_bandwidth() {
 fn mode_switches_celt_silk_hybrid() {
     let m = "tests/data/enc_mono_40f.f32";
     let st = "tests/data/enc_stereo_60f.f32";
-    check_switching(ForceMode::Hybrid, m, 1, "tests/data/enc_trans_hyb_fb_20ms_c10_vbr_32000_fmsw4.pkts", Bandwidth::Fullband, 960, 32000, 10, Some(false), None, 0, 4);
-    check_switching(ForceMode::Silk, m, 1, "tests/data/enc_trans_silk_wb_20ms_c5_cbr_24000_fmsw3.pkts", Bandwidth::Wideband, 960, 24000, 5, None, None, 0, 3);
-    check_switching(ForceMode::Hybrid, m, 1, "tests/data/enc_trans_hyb_swb_10ms_c3_cvbr_24000_fmsw1.pkts", Bandwidth::SuperWideband, 480, 24000, 3, Some(true), None, 0, 1);
-    check_switching(ForceMode::Hybrid, st, 2, "tests/data/enc_trans_st_hyb_fb_20ms_c10_vbr_64000_fmsw5.pkts", Bandwidth::Fullband, 960, 64000, 10, Some(false), Some(2), 0, 5);
-    check_switching(ForceMode::Silk, st, 2, "tests/data/enc_trans_st_silk_wb_10ms_c7_cbr_40000_fmsw2.pkts", Bandwidth::Wideband, 480, 40000, 7, None, Some(2), 0, 2);
+    check_switching(
+        ForceMode::Hybrid,
+        m,
+        1,
+        "tests/data/enc_trans_hyb_fb_20ms_c10_vbr_32000_fmsw4.pkts",
+        Bandwidth::Fullband,
+        960,
+        32000,
+        10,
+        Some(false),
+        None,
+        0,
+        4,
+    );
+    check_switching(
+        ForceMode::Silk,
+        m,
+        1,
+        "tests/data/enc_trans_silk_wb_20ms_c5_cbr_24000_fmsw3.pkts",
+        Bandwidth::Wideband,
+        960,
+        24000,
+        5,
+        None,
+        None,
+        0,
+        3,
+    );
+    check_switching(
+        ForceMode::Hybrid,
+        m,
+        1,
+        "tests/data/enc_trans_hyb_swb_10ms_c3_cvbr_24000_fmsw1.pkts",
+        Bandwidth::SuperWideband,
+        480,
+        24000,
+        3,
+        Some(true),
+        None,
+        0,
+        1,
+    );
+    check_switching(
+        ForceMode::Hybrid,
+        st,
+        2,
+        "tests/data/enc_trans_st_hyb_fb_20ms_c10_vbr_64000_fmsw5.pkts",
+        Bandwidth::Fullband,
+        960,
+        64000,
+        10,
+        Some(false),
+        Some(2),
+        0,
+        5,
+    );
+    check_switching(
+        ForceMode::Silk,
+        st,
+        2,
+        "tests/data/enc_trans_st_silk_wb_10ms_c7_cbr_40000_fmsw2.pkts",
+        Bandwidth::Wideband,
+        480,
+        40000,
+        7,
+        None,
+        Some(2),
+        0,
+        2,
+    );
 }
 
 /// Experimental fast mode: not bit-exact, so check that the packets decode and that the
@@ -424,8 +688,18 @@ fn fast_mode_close_to_exact() {
     let bad = read_f32("tests/data/enc_bad_inputs.f32");
     let mut decoded = Vec::new();
     for fast in [false, true] {
-        for (cx, br, app) in [(10, 128000, Application::Audio), (5, 64000, Application::Audio), (10, 32000, Application::RestrictedLowDelay)] {
-            let cfg = EncoderConfig { channels: 2, bitrate: Bitrate::Bits(br), complexity: cx, rate_mode: RateMode::Vbr, lsb_depth: 24 };
+        for (cx, br, app) in [
+            (10, 128000, Application::Audio),
+            (5, 64000, Application::Audio),
+            (10, 32000, Application::RestrictedLowDelay),
+        ] {
+            let cfg = EncoderConfig {
+                channels: 2,
+                bitrate: Bitrate::Bits(br),
+                complexity: cx,
+                rate_mode: RateMode::Vbr,
+                lsb_depth: 24,
+            };
             let mut enc = OpusEncoder::new(cfg).unwrap();
             enc.set_application(app);
             if fast && !enc.set_fast(true) {

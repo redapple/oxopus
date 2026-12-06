@@ -10,7 +10,14 @@ const FIND_LPC_COND_FAC: f32 = 1e-5;
 
 /// `silk_burg_modified_FLP`: LPC coefficients `a` (order `d`) of `nb_subfr`
 /// segments of `subfr_length`; returns the residual energy.
-pub(crate) fn burg_modified(a: &mut [f32], x: &[f32], min_inv_gain: f32, subfr_length: usize, nb_subfr: usize, d: usize) -> f32 {
+pub(crate) fn burg_modified(
+    a: &mut [f32],
+    x: &[f32],
+    min_inv_gain: f32,
+    subfr_length: usize,
+    nb_subfr: usize,
+    d: usize,
+) -> f32 {
     let mut c0 = flp::energy(x, nb_subfr * subfr_length);
     let mut c_first = [0f64; 24];
     for s in 0..nb_subfr {
@@ -289,7 +296,14 @@ pub(crate) fn find_lpc(st: &mut EncState, nlsf_q15: &mut [i16], x: &[f32], min_i
     let mut res_nrg = burg_modified(&mut a, x, min_inv_gain, subfr_length, st.nb_subfr, order);
     if st.use_interpolated_nlsfs && !st.first_frame_after_reset && st.nb_subfr == MAX_NB_SUBFR {
         let mut a_tmp = [0f32; MAX_LPC_ORDER];
-        res_nrg -= burg_modified(&mut a_tmp, &x[(MAX_NB_SUBFR / 2) * subfr_length..], min_inv_gain, subfr_length, MAX_NB_SUBFR / 2, order);
+        res_nrg -= burg_modified(
+            &mut a_tmp,
+            &x[(MAX_NB_SUBFR / 2) * subfr_length..],
+            min_inv_gain,
+            subfr_length,
+            MAX_NB_SUBFR / 2,
+            order,
+        );
         a2nlsf_flp(nlsf_q15, &a_tmp, order);
         let mut res_nrg_2nd = f32::MAX;
         let mut nlsf0 = [0i16; MAX_LPC_ORDER];
@@ -298,7 +312,9 @@ pub(crate) fn find_lpc(st: &mut EncState, nlsf_q15: &mut [i16], x: &[f32], min_i
             interpolate(&mut nlsf0, &st.prev_nlsfq_q15, nlsf_q15, k, order);
             nlsf2a_flp(&mut a_tmp, &nlsf0, order);
             flp::lpc_analysis_filter(&mut lpc_res, &a_tmp, x, 2 * subfr_length, order);
-            let res_nrg_interp = (flp::energy(&lpc_res[order..], subfr_length - order) + flp::energy(&lpc_res[order + subfr_length..], subfr_length - order)) as f32;
+            let res_nrg_interp = (flp::energy(&lpc_res[order..], subfr_length - order)
+                + flp::energy(&lpc_res[order + subfr_length..], subfr_length - order))
+                as f32;
             if res_nrg_interp < res_nrg {
                 res_nrg = res_nrg_interp;
                 st.indices.nlsf_interp_coef_q2 = k as i8;
@@ -315,7 +331,15 @@ pub(crate) fn find_lpc(st: &mut EncState, nlsf_q15: &mut [i16], x: &[f32], min_i
 
 /// `silk_residual_energy_FLP`: per-subframe energy of the LPC residual of the
 /// gain-normalised `x` (blocks of `subfr_length + order`), times gain².
-pub(crate) fn residual_energy(nrgs: &mut [f32], x: &[f32], a: &[[f32; MAX_LPC_ORDER]; 2], gains: &[f32], subfr_length: usize, nb_subfr: usize, order: usize) {
+pub(crate) fn residual_energy(
+    nrgs: &mut [f32],
+    x: &[f32],
+    a: &[[f32; MAX_LPC_ORDER]; 2],
+    gains: &[f32],
+    subfr_length: usize,
+    nb_subfr: usize,
+    order: usize,
+) {
     let mut res = [0f32; (320 + MAX_NB_SUBFR * MAX_LPC_ORDER) / 2];
     let shift = order + subfr_length;
     for half in 0..nb_subfr / 2 {
@@ -330,7 +354,15 @@ pub(crate) fn residual_energy(nrgs: &mut [f32], x: &[f32], a: &[[f32; MAX_LPC_OR
 /// `silk_find_pred_coefs_FLP`: LTP (voiced) and LPC analysis/quantisation.
 /// `res_pitch[rp_off..]` and `x[x_off..]` start at the current frame, with
 /// history before them.
-pub(crate) fn find_pred_coefs(st: &mut EncState, ctrl: &mut EncCtrl, res_pitch: &[f32], rp_off: usize, x: &[f32], x_off: usize, cond_coding: i32) {
+pub(crate) fn find_pred_coefs(
+    st: &mut EncState,
+    ctrl: &mut EncCtrl,
+    res_pitch: &[f32],
+    rp_off: usize,
+    x: &[f32],
+    x_off: usize,
+    cond_coding: i32,
+) {
     use super::ltp::{self, LTP_ORDER};
     let nb = st.nb_subfr;
     let sub = st.subfr_length;
@@ -344,9 +376,28 @@ pub(crate) fn find_pred_coefs(st: &mut EncState, ctrl: &mut EncCtrl, res_pitch: 
         let mut xx = [0f32; MAX_NB_SUBFR * LTP_ORDER * LTP_ORDER];
         let mut x_x = [0f32; MAX_NB_SUBFR * LTP_ORDER];
         ltp::find_ltp(&mut xx, &mut x_x, res_pitch, rp_off, &ctrl.pitch_l, sub, nb);
-        ctrl.ltp_red_cod_gain = ltp::quant_ltp_gains(&mut ctrl.ltp_coef, &mut st.indices.ltp_index, &mut st.indices.per_index, &mut st.sum_log_gain_q7, &xx, &x_x, sub, nb);
+        ctrl.ltp_red_cod_gain = ltp::quant_ltp_gains(
+            &mut ctrl.ltp_coef,
+            &mut st.indices.ltp_index,
+            &mut st.indices.per_index,
+            &mut st.sum_log_gain_q7,
+            &xx,
+            &x_x,
+            sub,
+            nb,
+        );
         ltp::ltp_scale_ctrl(st, ctrl, cond_coding);
-        ltp::ltp_analysis_filter(&mut lpc_in_pre, x, x_off - order, &ctrl.ltp_coef, &ctrl.pitch_l, &inv_gains, sub, nb, order);
+        ltp::ltp_analysis_filter(
+            &mut lpc_in_pre,
+            x,
+            x_off - order,
+            &ctrl.ltp_coef,
+            &ctrl.pitch_l,
+            &inv_gains,
+            sub,
+            nb,
+            order,
+        );
     } else {
         let mut xp = x_off - order;
         let mut op = 0;

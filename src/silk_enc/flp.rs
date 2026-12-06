@@ -12,7 +12,10 @@ pub(crate) fn inner_product(a: &[f32], b: &[f32], n: usize) -> f64 {
     let mut r = 0.0f64;
     let mut i = 0;
     while i + 3 < n {
-        r += a[i] as f64 * b[i] as f64 + a[i + 1] as f64 * b[i + 1] as f64 + a[i + 2] as f64 * b[i + 2] as f64 + a[i + 3] as f64 * b[i + 3] as f64;
+        r += a[i] as f64 * b[i] as f64
+            + a[i + 1] as f64 * b[i + 1] as f64
+            + a[i + 2] as f64 * b[i + 2] as f64
+            + a[i + 3] as f64 * b[i + 3] as f64;
         i += 4;
     }
     while i < n {
@@ -28,7 +31,10 @@ pub(crate) fn energy(a: &[f32], n: usize) -> f64 {
     let mut r = 0.0f64;
     let mut i = 0;
     while i + 3 < n {
-        r += a[i] as f64 * a[i] as f64 + a[i + 1] as f64 * a[i + 1] as f64 + a[i + 2] as f64 * a[i + 2] as f64 + a[i + 3] as f64 * a[i + 3] as f64;
+        r += a[i] as f64 * a[i] as f64
+            + a[i + 1] as f64 * a[i + 1] as f64
+            + a[i + 2] as f64 * a[i + 2] as f64
+            + a[i + 3] as f64 * a[i + 3] as f64;
         i += 4;
     }
     while i < n {

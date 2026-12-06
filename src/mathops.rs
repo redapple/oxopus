@@ -188,7 +188,11 @@ pub fn lrint(x: f32) -> i32 {
     #[cfg(not(target_arch = "x86_64"))]
     {
         let r = x.round_ties_even();
-        if (-2147483648.0..2147483648.0).contains(&r) { r as i32 } else { i32::MIN }
+        if (-2147483648.0..2147483648.0).contains(&r) {
+            r as i32
+        } else {
+            i32::MIN
+        }
     }
 }
 
@@ -268,7 +272,11 @@ fn maxabs_scalar(s: &[f32]) -> f32 {
         mx = if mx > v { mx } else { v };
         mn = if mn < v { mn } else { v };
     }
-    if mx > -mn { mx } else { -mn }
+    if mx > -mn {
+        mx
+    } else {
+        -mn
+    }
 }
 
 /// `None` when a NaN is present (the scalar loop then decides).
@@ -333,9 +341,28 @@ mod simd_tests {
 
     #[test]
     fn lrint_matches_round_ties_even() {
-        let specials = [0.5f32, 1.5, 2.5, -0.5, -1.5, -2.5, 0.49999997, 1e10, -1e10, 2147483520.0, -2147483648.0, 2147483648.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.0, 8388609.0];
+        let specials = [
+            0.5f32,
+            1.5,
+            2.5,
+            -0.5,
+            -1.5,
+            -2.5,
+            0.49999997,
+            1e10,
+            -1e10,
+            2147483520.0,
+            -2147483648.0,
+            2147483648.0,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            -0.0,
+            8388609.0,
+        ];
         let mut seed = 1u32;
-        let vals = specials.iter().copied().chain((0..100_000).map(|i| lcg(&mut seed) * [4.0f32, 1e3, 1e7, 1e9][i % 4]));
+        let vals =
+            specials.iter().copied().chain((0..100_000).map(|i| lcg(&mut seed) * [4.0f32, 1e3, 1e7, 1e9][i % 4]));
         for x in vals {
             let r = x.round_ties_even();
             let want = if (-2147483648.0..2147483648.0).contains(&r) { r as i32 } else { i32::MIN };

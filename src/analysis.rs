@@ -20,11 +20,19 @@ const LEAKAGE_SLOPE: f32 = 2.0;
 
 #[inline(always)]
 fn max32(a: f32, b: f32) -> f32 {
-    if a > b { a } else { b }
+    if a > b {
+        a
+    } else {
+        b
+    }
 }
 #[inline(always)]
 fn min32(a: f32, b: f32) -> f32 {
-    if a < b { a } else { b }
+    if a < b {
+        a
+    } else {
+        b
+    }
 }
 
 #[derive(Clone, Copy, Default, Debug)]
@@ -128,7 +136,8 @@ fn compute_gru(state: &mut [f32], input: &[f32]) {
     let (m, n) = (32usize, 24usize);
     let stride = 3 * n;
     let (bias, w, rw) = (&LAYER1_BIAS[..], &LAYER1_WEIGHTS[..], &LAYER1_RECUR_WEIGHTS[..]);
-    let (mut z, mut r, mut h, mut tmp) = ([0f32; MAX_NEURONS], [0f32; MAX_NEURONS], [0f32; MAX_NEURONS], [0f32; MAX_NEURONS]);
+    let (mut z, mut r, mut h, mut tmp) =
+        ([0f32; MAX_NEURONS], [0f32; MAX_NEURONS], [0f32; MAX_NEURONS], [0f32; MAX_NEURONS]);
     for i in 0..n {
         z[i] = bias[i] as f32;
     }
@@ -384,10 +393,12 @@ fn tonality_bins_neon(
         let sel_a = vcltq_f32(x2, y2);
         let ce_y = vbslq_f32(vcltq_f32(y, zero), nce, ce);
         let xy = vmulq_f32(x, y);
-        let den_a = vmulq_f32(vaddq_f32(y2, vmulq_f32(vdupq_n_f32(CB), x2)), vaddq_f32(y2, vmulq_f32(vdupq_n_f32(CC), x2)));
+        let den_a =
+            vmulq_f32(vaddq_f32(y2, vmulq_f32(vdupq_n_f32(CB), x2)), vaddq_f32(y2, vmulq_f32(vdupq_n_f32(CC), x2)));
         let num_a = vmulq_f32(vmulq_f32(vnegq_f32(x), y), vaddq_f32(y2, vmulq_f32(vdupq_n_f32(CA), x2)));
         let ra = vaddq_f32(vdivq_f32(num_a, den_a), ce_y);
-        let den_b = vmulq_f32(vaddq_f32(x2, vmulq_f32(vdupq_n_f32(CB), y2)), vaddq_f32(x2, vmulq_f32(vdupq_n_f32(CC), y2)));
+        let den_b =
+            vmulq_f32(vaddq_f32(x2, vmulq_f32(vdupq_n_f32(CB), y2)), vaddq_f32(x2, vmulq_f32(vdupq_n_f32(CC), y2)));
         let num_b = vmulq_f32(xy, vaddq_f32(x2, vmulq_f32(vdupq_n_f32(CA), y2)));
         let ce_xy = vbslq_f32(vcltq_f32(xy, zero), nce, ce);
         let rb = vsubq_f32(vaddq_f32(vdivq_f32(num_b, den_b), ce_y), ce_xy);
@@ -678,7 +689,14 @@ impl TonalityAnalysis {
     /// (48 kHz, interleaved `pcm`, `c` channels, one frame per packet).
     /// `analysis_frame_size` samples per channel of `pcm` are available (the frame
     /// plus look-ahead); `frame_size` of them are coded now.
-    pub fn run(&mut self, pcm: &[f32], analysis_frame_size: usize, frame_size: usize, c: usize, lsb_depth: i32) -> AnalysisInfo {
+    pub fn run(
+        &mut self,
+        pcm: &[f32],
+        analysis_frame_size: usize,
+        frame_size: usize,
+        c: usize,
+        lsb_depth: i32,
+    ) -> AnalysisInfo {
         let mut analysis_frame_size = (analysis_frame_size - (analysis_frame_size & 1)) as i32;
         analysis_frame_size = analysis_frame_size.min(((DETECT_SIZE - 5) * 48000 / 50) as i32);
         let mut pcm_len = analysis_frame_size - self.analysis_offset;
@@ -737,7 +755,8 @@ impl TonalityAnalysis {
         self.inmem.copy_within(ANALYSIS_BUF_SIZE - 240..ANALYSIS_BUF_SIZE, 0);
         let remaining = len - (ANALYSIS_BUF_SIZE - self.mem_fill);
         let off2 = offset + ANALYSIS_BUF_SIZE - self.mem_fill;
-        self.hp_ener_accum = downmix_and_resample(x, &mut self.inmem[240..], &mut self.downmix_state, remaining, off2, c);
+        self.hp_ener_accum =
+            downmix_and_resample(x, &mut self.inmem[240..], &mut self.downmix_state, remaining, off2, c);
         self.mem_fill = 240 + remaining;
         if is_silence {
             let prev_pos = if self.write_pos < 2 { self.write_pos + DETECT_SIZE - 2 } else { self.write_pos - 2 };
@@ -757,14 +776,45 @@ impl TonalityAnalysis {
         if crate::fft_avx2::available() {
             // SAFETY: AVX2 detected.
             first = unsafe {
-                tonality_bins_avx2(&out, &mut self.angle, &mut self.d_angle, &mut self.d2_angle, &mut tonality, &mut noisiness, &mut tonality2, pi4, half_over_pi)
+                tonality_bins_avx2(
+                    &out,
+                    &mut self.angle,
+                    &mut self.d_angle,
+                    &mut self.d2_angle,
+                    &mut tonality,
+                    &mut noisiness,
+                    &mut tonality2,
+                    pi4,
+                    half_over_pi,
+                )
             };
         }
         #[cfg(target_arch = "aarch64")]
         if crate::neon_enabled() {
-            first = tonality_bins_neon(&out, &mut self.angle, &mut self.d_angle, &mut self.d2_angle, &mut tonality, &mut noisiness, &mut tonality2, pi4, half_over_pi);
+            first = tonality_bins_neon(
+                &out,
+                &mut self.angle,
+                &mut self.d_angle,
+                &mut self.d2_angle,
+                &mut tonality,
+                &mut noisiness,
+                &mut tonality2,
+                pi4,
+                half_over_pi,
+            );
         }
-        tonality_bins(&out, &mut self.angle, &mut self.d_angle, &mut self.d2_angle, &mut tonality, &mut noisiness, &mut tonality2, pi4, half_over_pi, first);
+        tonality_bins(
+            &out,
+            &mut self.angle,
+            &mut self.d_angle,
+            &mut self.d2_angle,
+            &mut tonality,
+            &mut noisiness,
+            &mut tonality2,
+            pi4,
+            half_over_pi,
+            first,
+        );
         for i in 2..N2 - 1 {
             let tt = min32(tonality2[i], max32(tonality2[i - 1], tonality2[i + 1]));
             tonality[i] = 0.9f32 * max32(tonality[i], tt - 0.1f32);
@@ -852,7 +902,8 @@ impl TonalityAnalysis {
             if b >= NB_TBANDS - NB_TONAL_SKIP_BANDS {
                 frame_tonality -= band_tonality[b + NB_TONAL_SKIP_BANDS - NB_TBANDS];
             }
-            max_frame_tonality = max32(max_frame_tonality, (1.0f32 + 0.03f32 * (b as i32 - NB_TBANDS as i32) as f32) * frame_tonality);
+            max_frame_tonality =
+                max32(max_frame_tonality, (1.0f32 + 0.03f32 * (b as i32 - NB_TBANDS as i32) as f32) * frame_tonality);
             slope += band_tonality[b] * (b as i32 - 8) as f32;
             self.prev_band_tonality[b] = band_tonality[b];
         }
@@ -871,7 +922,8 @@ impl TonalityAnalysis {
             leakage_to[b] = max32(leakage_to[b + 1] - leak_slope, leakage_to[b]);
         }
         for b in 0..NB_TBANDS + 1 {
-            let boost = max32(0.0, leakage_to[b] - band_log2[b]) + max32(0.0, band_log2[b] - (leakage_from[b] + LEAKAGE_OFFSET));
+            let boost = max32(0.0, leakage_to[b] - band_log2[b])
+                + max32(0.0, band_log2[b] - (leakage_from[b] + LEAKAGE_OFFSET));
             info.leak_boost[b] = 255.min(((0.5f64 + (64.0f32 * boost) as f64).floor()) as i32) as u8;
         }
         // empty with the current constants (libopus keeps the loop)
@@ -1200,9 +1252,21 @@ mod simd_tests {
             let (mut t_b, mut n_b, mut t2_b) = ([0.0f32; 240], [0.0f32; 240], [0.0f32; 240]);
             tonality_bins(&out, &mut st_a.0, &mut st_a.1, &mut st_a.2, &mut t_a, &mut n_a, &mut t2_a, pi4, hop, 1);
             #[cfg(target_arch = "x86_64")]
-            let first = unsafe { tonality_bins_avx2(&out, &mut st_b.0, &mut st_b.1, &mut st_b.2, &mut t_b, &mut n_b, &mut t2_b, pi4, hop) };
+            let first = unsafe {
+                tonality_bins_avx2(&out, &mut st_b.0, &mut st_b.1, &mut st_b.2, &mut t_b, &mut n_b, &mut t2_b, pi4, hop)
+            };
             #[cfg(target_arch = "aarch64")]
-            let first = tonality_bins_neon(&out, &mut st_b.0, &mut st_b.1, &mut st_b.2, &mut t_b, &mut n_b, &mut t2_b, pi4, hop);
+            let first = tonality_bins_neon(
+                &out,
+                &mut st_b.0,
+                &mut st_b.1,
+                &mut st_b.2,
+                &mut t_b,
+                &mut n_b,
+                &mut t2_b,
+                pi4,
+                hop,
+            );
             #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
             let first = 1;
             tonality_bins(&out, &mut st_b.0, &mut st_b.1, &mut st_b.2, &mut t_b, &mut n_b, &mut t2_b, pi4, hop, first);

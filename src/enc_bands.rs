@@ -32,8 +32,7 @@ fn celt_atan_norm(x: f32) -> f32 {
     const A15: f32 = -4.3554059229791164398193359375e-03f32;
     let x_sq = x * x;
     TWO_OVER_PI
-        * (x + x * x_sq
-            * (A03 + x_sq * (A05 + x_sq * (A07 + x_sq * (A09 + x_sq * (A11 + x_sq * (A13 + x_sq * A15)))))))
+        * (x + x * x_sq * (A03 + x_sq * (A05 + x_sq * (A07 + x_sq * (A09 + x_sq * (A11 + x_sq * (A13 + x_sq * A15)))))))
 }
 
 fn celt_atan2p_norm(y: f32, x: f32) -> f32 {
@@ -112,7 +111,16 @@ const PVQ_PAD: usize = 184;
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[allow(clippy::too_many_arguments)]
-unsafe fn scan_avx2(xa: &[f32; PVQ_PAD], ya: &[f32; PVQ_PAD], n: usize, xy: f32, yy: f32, best_id: &mut usize, best_den: &mut f32, best_num: &mut f32) {
+unsafe fn scan_avx2(
+    xa: &[f32; PVQ_PAD],
+    ya: &[f32; PVQ_PAD],
+    n: usize,
+    xy: f32,
+    yy: f32,
+    best_id: &mut usize,
+    best_den: &mut f32,
+    best_num: &mut f32,
+) {
     use std::arch::x86_64::*;
     let vxy = _mm256_set1_ps(xy);
     let vyy = _mm256_set1_ps(yy);
@@ -124,7 +132,8 @@ unsafe fn scan_avx2(xa: &[f32; PVQ_PAD], ya: &[f32; PVQ_PAD], n: usize, xy: f32,
         let rxy = _mm256_add_ps(vxy, _mm256_loadu_ps(xa.as_ptr().add(j)));
         let rxy2 = _mm256_mul_ps(rxy, rxy);
         let ryy = _mm256_add_ps(vyy, _mm256_loadu_ps(ya.as_ptr().add(j)));
-        let mut m = _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_GT_OQ>(_mm256_mul_ps(vden, rxy2), _mm256_mul_ps(ryy, vnum)));
+        let mut m =
+            _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_GT_OQ>(_mm256_mul_ps(vden, rxy2), _mm256_mul_ps(ryy, vnum)));
         if m != 0 {
             let mut r2 = [0.0f32; 8];
             let mut ry = [0.0f32; 8];
@@ -141,7 +150,10 @@ unsafe fn scan_avx2(xa: &[f32; PVQ_PAD], ya: &[f32; PVQ_PAD], n: usize, xy: f32,
                 if later == 0 {
                     break;
                 }
-                m = _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_GT_OQ>(_mm256_mul_ps(vden, rxy2), _mm256_mul_ps(ryy, vnum))) & later;
+                m = _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_GT_OQ>(
+                    _mm256_mul_ps(vden, rxy2),
+                    _mm256_mul_ps(ryy, vnum),
+                )) & later;
                 if m == 0 {
                     break;
                 }
@@ -154,7 +166,16 @@ unsafe fn scan_avx2(xa: &[f32; PVQ_PAD], ya: &[f32; PVQ_PAD], n: usize, xy: f32,
 /// NEON counterpart of `scan_avx2` (4 lanes, same block/re-test scheme, no FMLA).
 #[cfg(target_arch = "aarch64")]
 #[allow(clippy::too_many_arguments)]
-fn scan_neon(xa: &[f32; PVQ_PAD], ya: &[f32; PVQ_PAD], n: usize, xy: f32, yy: f32, best_id: &mut usize, best_den: &mut f32, best_num: &mut f32) {
+fn scan_neon(
+    xa: &[f32; PVQ_PAD],
+    ya: &[f32; PVQ_PAD],
+    n: usize,
+    xy: f32,
+    yy: f32,
+    best_id: &mut usize,
+    best_den: &mut f32,
+    best_num: &mut f32,
+) {
     use std::arch::aarch64::*;
     assert!(n + 3 <= PVQ_PAD);
     // SAFETY: NEON is baseline; j + 4 <= n + 3 <= PVQ_PAD (j < n, j >= 1).
@@ -206,11 +227,26 @@ unsafe fn lane_mask(m: std::arch::aarch64::uint32x4_t) -> u64 {
 }
 
 /// `op_pvq_search_c` (float build). `x` is destroyed (abs / replaced).
-fn op_pvq_search(x: &mut [f32], iy: &mut [i32], k: i32, pvq_y: &mut [f32; PVQ_PAD], signx: &mut [bool; 176], xa: &mut [f32; PVQ_PAD]) -> f32 {
+fn op_pvq_search(
+    x: &mut [f32],
+    iy: &mut [i32],
+    k: i32,
+    pvq_y: &mut [f32; PVQ_PAD],
+    signx: &mut [bool; 176],
+    xa: &mut [f32; PVQ_PAD],
+) -> f32 {
     op_pvq_search_impl(x, iy, k, pvq_y, signx, xa, true)
 }
 
-fn op_pvq_search_impl(x: &mut [f32], iy: &mut [i32], k: i32, pvq_y: &mut [f32; PVQ_PAD], signx: &mut [bool; 176], xa: &mut [f32; PVQ_PAD], allow_simd: bool) -> f32 {
+fn op_pvq_search_impl(
+    x: &mut [f32],
+    iy: &mut [i32],
+    k: i32,
+    pvq_y: &mut [f32; PVQ_PAD],
+    signx: &mut [bool; 176],
+    xa: &mut [f32; PVQ_PAD],
+    allow_simd: bool,
+) -> f32 {
     let n = x.len();
     let y = pvq_y;
     for j in 0..n {
@@ -255,7 +291,10 @@ fn op_pvq_search_impl(x: &mut [f32], iy: &mut [i32], k: i32, pvq_y: &mut [f32; P
     #[cfg(target_arch = "aarch64")]
     let use_simd = allow_simd && n >= 4 && pulses_left > 0 && crate::neon_enabled();
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    let use_simd = { let _ = allow_simd; false };
+    let use_simd = {
+        let _ = allow_simd;
+        false
+    };
     if use_simd {
         // the last block starts at most at n - 1 and reads up to n + 6
         let pad = (n + 7).min(PVQ_PAD);
@@ -485,9 +524,8 @@ fn compute_theta(
                 let unquantized = (itheta as u32 * 16384 / qn as u32) as i32;
                 let imid = bitexact_cos(unquantized as i16) as i32;
                 let iside = bitexact_cos((16384 - unquantized) as i16) as i32;
-                let delta = (16384
-                    + ((((n - 1) << 7) as i16 as i32) * (bitexact_log2tan(iside, imid) as i16 as i32)))
-                    >> 15;
+                let delta =
+                    (16384 + ((((n - 1) << 7) as i16 as i32) * (bitexact_log2tan(iside, imid) as i16 as i32))) >> 15;
                 if delta > *b {
                     itheta = qn;
                 } else if delta < -*b {
@@ -643,7 +681,13 @@ fn quant_band_n1(ctx: &mut Ctx, x: &mut [f32], y: Option<&mut [f32]>, lowband_ou
 /// `norm_lo` into the area the band itself will fill (see the special hybrid
 /// folding): a copy is returned in that case, since the output slice is
 /// borrowed mutably afterwards.
-fn folding_source<'a>(norm_lo: &'a [f32], norm_hi: &[f32], eff: i32, n: usize, pad: &'a mut [f32; 176]) -> Option<&'a [f32]> {
+fn folding_source<'a>(
+    norm_lo: &'a [f32],
+    norm_hi: &[f32],
+    eff: i32,
+    n: usize,
+    pad: &'a mut [f32; 176],
+) -> Option<&'a [f32]> {
     if eff == -1 {
         return None;
     }
@@ -727,18 +771,10 @@ fn quant_band(
     let n_b0 = n_b;
     if b0 > 1 {
         let tmp = &mut ctx.tmp;
-        unsafe {
-            deinterleave_hadamard(tmp, xp, (n_b >> recombine) as usize, (b0 << recombine) as usize, long_blocks)
-        };
+        unsafe { deinterleave_hadamard(tmp, xp, (n_b >> recombine) as usize, (b0 << recombine) as usize, long_blocks) };
         if copied {
             unsafe {
-                deinterleave_hadamard(
-                    tmp,
-                    scp,
-                    (n_b >> recombine) as usize,
-                    (b0 << recombine) as usize,
-                    long_blocks,
-                )
+                deinterleave_hadamard(tmp, scp, (n_b >> recombine) as usize, (b0 << recombine) as usize, long_blocks)
             };
         }
     }
@@ -964,10 +1000,7 @@ pub fn quant_all_bands(
         } else {
             0
         };
-        if resynth
-            && (m * eb(i) - n >= m * eb(start) || i == start + 1)
-            && (update_lowband || lowband_offset == 0)
-        {
+        if resynth && (m * eb(i) - n >= m * eb(start) || i == start + 1) && (update_lowband || lowband_offset == 0) {
             lowband_offset = i;
         }
         if resynth && i == start + 1 {
@@ -1153,9 +1186,21 @@ mod simd_tests {
                 let x0: Vec<f32> = (0..n)
                     .map(|j| match trial % 4 {
                         0 => lcg(&mut seed),
-                        1 => if j % 3 == 0 { 0.25 } else { -0.25 },   // exact ties
+                        1 => {
+                            if j % 3 == 0 {
+                                0.25
+                            } else {
+                                -0.25
+                            }
+                        } // exact ties
                         2 => (lcg(&mut seed) * 4.0).round() * 0.125, // many equal magnitudes
-                        _ => if j == trial % n { 1.0 } else { 1e-6 * lcg(&mut seed) },
+                        _ => {
+                            if j == trial % n {
+                                1.0
+                            } else {
+                                1e-6 * lcg(&mut seed)
+                            }
+                        }
                     })
                     .collect();
                 let run = |simd: bool| {

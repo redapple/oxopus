@@ -85,11 +85,7 @@ fn silk_fec_and_redundancy() {
 /// check it against exact mode (which is libopus-identical) at > 120 dB SNR.
 #[test]
 fn fast_mode_close_to_exact() {
-    let data = std::fs::read(format!(
-        "{}/tests/data/stereo64.opus",
-        env!("CARGO_MANIFEST_DIR")
-    ))
-    .unwrap();
+    let data = std::fs::read(format!("{}/tests/data/stereo64.opus", env!("CARGO_MANIFEST_DIR"))).unwrap();
     let ogg = ogg::parse(&data).unwrap();
     let (mut e, mut f) = (OpusDecoder::new(), OpusDecoder::new());
     f.set_fast(true);

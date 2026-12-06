@@ -35,10 +35,7 @@ unsafe fn sub(a: V, b: V) -> V {
 }
 #[inline(always)]
 unsafe fn cmul(a: V, b: V) -> V {
-    V {
-        r: vsubq_f32(vmulq_f32(a.r, b.r), vmulq_f32(a.i, b.i)),
-        i: vaddq_f32(vmulq_f32(a.r, b.i), vmulq_f32(a.i, b.r)),
-    }
+    V { r: vsubq_f32(vmulq_f32(a.r, b.r), vmulq_f32(a.i, b.i)), i: vaddq_f32(vmulq_f32(a.r, b.i), vmulq_f32(a.i, b.r)) }
 }
 /// Twiddles `j, j+1, j+2, j+3` times `step`.
 #[inline(always)]
@@ -106,10 +103,7 @@ pub fn bfly3(f: &mut [Cpx], fstride: usize, m: usize, n: usize, mm: usize) {
                 let d = sub(s1, s2);
                 let s0 = V { r: vmulq_f32(d.r, epi3), i: vmulq_f32(d.i, epi3) };
                 let f0 = ld(o);
-                let fm = V {
-                    r: vsubq_f32(f0.r, vmulq_f32(s3.r, half)),
-                    i: vsubq_f32(f0.i, vmulq_f32(s3.i, half)),
-                };
+                let fm = V { r: vsubq_f32(f0.r, vmulq_f32(s3.r, half)), i: vsubq_f32(f0.i, vmulq_f32(s3.i, half)) };
                 st(o, add(f0, s3));
                 st(o.add(2 * m), add_mj(fm, s0));
                 st(o.add(m), add_pj(fm, s0));

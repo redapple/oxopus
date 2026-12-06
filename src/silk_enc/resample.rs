@@ -34,7 +34,15 @@ impl DownResampler {
         while smulww(inv, out_hz) < fs_in {
             inv += 1;
         }
-        DownResampler { coefs, s_iir: [0; 2], s_fir: [0; ORDER], delay_buf: [0; IN_KHZ], input_delay, out_khz: (out_hz / 1000) as usize, inv_ratio_q16: inv }
+        DownResampler {
+            coefs,
+            s_iir: [0; 2],
+            s_fir: [0; ORDER],
+            delay_buf: [0; IN_KHZ],
+            input_delay,
+            out_khz: (out_hz / 1000) as usize,
+            inv_ratio_q16: inv,
+        }
     }
 
     /// `silk_resampler`: `inp.len()` samples at 48 kHz (a multiple of 1 ms,

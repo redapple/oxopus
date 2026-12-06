@@ -237,15 +237,7 @@ const ROT_SCAN_MIN: usize = 32;
 
 /// Spreading rotation (`exp_rotation`), decoder direction only needs dir = -1.
 #[allow(clippy::too_many_arguments)]
-pub fn exp_rotation(
-    x: &mut [f32],
-    len: usize,
-    dir: i32,
-    stride: usize,
-    k: usize,
-    spread: usize,
-    fast: bool,
-) {
+pub fn exp_rotation(x: &mut [f32], len: usize, dir: i32, stride: usize, k: usize, spread: usize, fast: bool) {
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let _ = fast;
     const SPREAD_FACTOR: [i32; 3] = [15, 10, 5];
@@ -450,7 +442,11 @@ mod neon_tests {
                 let mut b = x0.clone();
                 exp_rotation1(&mut a, len, stride, c, s);
                 scalar(&mut b, len, stride, c, s);
-                assert_eq!(a.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), b.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "len {len} stride {stride}");
+                assert_eq!(
+                    a.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    b.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "len {len} stride {stride}"
+                );
             }
         }
     }

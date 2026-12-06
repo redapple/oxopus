@@ -80,7 +80,10 @@ fn read_wav(data: &[u8]) -> Result<Wav, String> {
             let raw = &data[body..body + n * bytes * channels];
             let samples: Vec<f32> = match bits {
                 16 => raw.chunks_exact(2).map(|s| i16::from_le_bytes([s[0], s[1]]) as f32 / 32768.0).collect(),
-                24 => raw.chunks_exact(3).map(|s| ((i32::from_le_bytes([0, s[0], s[1], s[2]]) >> 8) as f32) / 8388608.0).collect(),
+                24 => raw
+                    .chunks_exact(3)
+                    .map(|s| ((i32::from_le_bytes([0, s[0], s[1], s[2]]) >> 8) as f32) / 8388608.0)
+                    .collect(),
                 _ => raw.chunks_exact(4).map(|s| f32::from_le_bytes([s[0], s[1], s[2], s[3]])).collect(),
             };
             return Ok(Wav { rate, channels, samplesize: valid as i32, samples });
@@ -107,19 +110,25 @@ fn main() {
     let mut stock = false;
     let mut files = Vec::new();
     while let Some(a) = args.next() {
-        let mut val = |name: &str| args.next().unwrap_or_else(|| {
-            eprintln!("{name} needs a value");
-            usage()
-        });
+        let mut val = |name: &str| {
+            args.next().unwrap_or_else(|| {
+                eprintln!("{name} needs a value");
+                usage()
+            })
+        };
         match a.as_str() {
             // opusenc: (opus_int32)(atof(optarg)*1000.)
-            "--bitrate" => bitrate = Some((val("--bitrate").parse::<f64>().unwrap_or_else(|_| usage()) * 1000.0) as i32),
+            "--bitrate" => {
+                bitrate = Some((val("--bitrate").parse::<f64>().unwrap_or_else(|_| usage()) * 1000.0) as i32)
+            }
             "--vbr" => mode = RateMode::Vbr,
             "--cvbr" => mode = RateMode::Cvbr,
             "--hard-cbr" => mode = RateMode::Cbr,
             "--comp" => comp = val("--comp").parse().unwrap_or_else(|_| usage()),
             "--serial" => serial = Some(val("--serial").parse::<i64>().unwrap_or_else(|_| usage()) as u32),
-            "--max-delay" => max_delay = (val("--max-delay").parse::<f64>().unwrap_or_else(|_| usage()) * 48.0).floor() as u64,
+            "--max-delay" => {
+                max_delay = (val("--max-delay").parse::<f64>().unwrap_or_else(|_| usage()) * 48.0).floor() as u64
+            }
             "--comment-padding" => padding = val("--comment-padding").parse().unwrap_or_else(|_| usage()),
             "--framesize" => {
                 if val("--framesize") != "20" {
@@ -140,7 +149,11 @@ fn main() {
         usage();
     }
     let mut data = Vec::new();
-    let res = if files[0] == "-" { std::io::stdin().read_to_end(&mut data) } else { std::fs::File::open(&files[0]).and_then(|mut f| f.read_to_end(&mut data)) };
+    let res = if files[0] == "-" {
+        std::io::stdin().read_to_end(&mut data)
+    } else {
+        std::fs::File::open(&files[0]).and_then(|mut f| f.read_to_end(&mut data))
+    };
     if let Err(e) = res {
         eprintln!("{}: {e}", files[0]);
         exit(1);
@@ -167,7 +180,10 @@ fn main() {
         complexity: comp,
         lsb_depth: wav.samplesize.clamp(8, 24),
         serial: serial.unwrap_or_else(|| {
-            let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
+            let t = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0);
             (t ^ (std::process::id() as u64).rotate_left(17)) as u32 & 0x7fff_ffff
         }),
         muxing_delay: max_delay,

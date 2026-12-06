@@ -32,7 +32,8 @@ fn rfc8251_vectors() {
             let len = u32::from_be_bytes(bit[p..p + 4].try_into().unwrap()) as usize;
             let range = u32::from_be_bytes(bit[p + 4..p + 8].try_into().unwrap());
             p += 8;
-            let got = d.decode_packet_into(&bit[p..p + len], &mut pcm).unwrap_or_else(|e| panic!("{name} packet {n}: {e:?}"));
+            let got =
+                d.decode_packet_into(&bit[p..p + len], &mut pcm).unwrap_or_else(|e| panic!("{name} packet {n}: {e:?}"));
             p += len;
             assert_eq!(d.final_range(), range, "{name} packet {n}: final range");
             out.extend(pcm[..2 * got].iter().map(|&x| rint_i16(x)));

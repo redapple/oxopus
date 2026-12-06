@@ -38,7 +38,8 @@ fn main() {
             eprintln!("OXOPUS_FAST: fast mode needs AVX2+FMA (x86-64) or NEON (aarch64)");
             std::process::exit(2);
         }
-        let mut out = if r == 0 { a.get(8).map(|p| std::io::BufWriter::new(std::fs::File::create(p).unwrap())) } else { None };
+        let mut out =
+            if r == 0 { a.get(8).map(|p| std::io::BufWriter::new(std::fs::File::create(p).unwrap())) } else { None };
         let mut buf = [0u8; 4000];
         bytes = 0;
         let t = Instant::now();

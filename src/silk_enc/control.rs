@@ -173,7 +173,8 @@ fn setup_fs(st: &mut EncState, fs_khz: usize, packet_size_ms: i32) -> Result<(),
         st.ltp_mem_length = 20 * fs_khz;
         st.la_pitch = LA_PITCH_MS * fs_khz;
         st.max_pitch_lag = 18 * fs_khz;
-        st.pitch_lpc_win_length = if st.nb_subfr == MAX_NB_SUBFR { FIND_PITCH_LPC_WIN_MS } else { FIND_PITCH_LPC_WIN_MS_2_SF } * fs_khz;
+        st.pitch_lpc_win_length =
+            if st.nb_subfr == MAX_NB_SUBFR { FIND_PITCH_LPC_WIN_MS } else { FIND_PITCH_LPC_WIN_MS_2_SF } * fs_khz;
     }
     ret
 }
@@ -215,7 +216,13 @@ fn setup_lbrr(st: &mut EncState, c: &EncControl) {
 }
 
 /// `silk_control_encoder`.
-pub(crate) fn control_encoder(st: &mut EncState, c: &mut EncControl, allow_bw_switch: bool, channel_nb: usize, force_fs_khz: usize) -> Result<(), ControlError> {
+pub(crate) fn control_encoder(
+    st: &mut EncState,
+    c: &mut EncControl,
+    allow_bw_switch: bool,
+    channel_nb: usize,
+    force_fs_khz: usize,
+) -> Result<(), ControlError> {
     st.use_dtx = c.use_dtx;
     st.use_cbr = c.use_cbr;
     st.api_fs_hz = c.api_sample_rate;

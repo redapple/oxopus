@@ -49,7 +49,7 @@ pub(crate) fn analyze(st: &mut EncState, ctrl: &mut EncCtrl, cond_coding: i32) {
     st.frame_counter = st.frame_counter.wrapping_add(1);
     let fl = st.frame_length;
     let xf = st.ltp_mem_length; // x_frame offset in x_buf
-    // smooth internal-rate transitions
+                                // smooth internal-rate transitions
     let fl_ = st.frame_length;
     super::sigproc::lp_variable_cutoff(&mut st.s_lp, &mut st.input_buf[1..1 + fl_]);
     let la = LA_SHAPE_MS * st.fs_khz;
@@ -85,11 +85,22 @@ pub(crate) fn finish(st: &mut EncState, ctrl: &EncCtrl) {
 
 /// `silk_encode_indices` + `silk_encode_pulses` for the current frame.
 fn encode_payload(st: &mut EncState, enc: &mut RangeEncoder, cond_coding: i32) {
-    let mut cs = CoderState { fs_khz: st.fs_khz, nb_subfr: st.nb_subfr, ec_prev_signal_type: st.ec_prev_signal_type, ec_prev_lag_index: st.ec_prev_lag_index };
+    let mut cs = CoderState {
+        fs_khz: st.fs_khz,
+        nb_subfr: st.nb_subfr,
+        ec_prev_signal_type: st.ec_prev_signal_type,
+        ec_prev_lag_index: st.ec_prev_lag_index,
+    };
     cs.encode_indices(enc, &st.indices, false, cond_coding);
     st.ec_prev_signal_type = cs.ec_prev_signal_type;
     st.ec_prev_lag_index = cs.ec_prev_lag_index;
-    encode_pulses(enc, st.indices.signal_type as usize, st.indices.quant_offset_type as usize, &st.pulses[..st.frame_length], st.frame_length);
+    encode_pulses(
+        enc,
+        st.indices.signal_type as usize,
+        st.indices.quant_offset_type as usize,
+        &st.pulses[..st.frame_length],
+        st.frame_length,
+    );
 }
 
 /// `silk_gains_ID`.
@@ -103,7 +114,13 @@ fn gains_id(ind: &[i8], nb_subfr: usize) -> i32 {
 
 /// `silk_encode_frame_FLP`: analysis, quantisation and the gain/bit-rate
 /// loop. Returns `nBytesOut` (0 for a prefill frame).
-pub(crate) fn encode_frame(st: &mut EncState, enc: &mut RangeEncoder, cond_coding: i32, max_bits: i32, use_cbr: bool) -> i32 {
+pub(crate) fn encode_frame(
+    st: &mut EncState,
+    enc: &mut RangeEncoder,
+    cond_coding: i32,
+    max_bits: i32,
+    use_cbr: bool,
+) -> i32 {
     let mut ctrl = EncCtrl::new();
     let bits_margin = if use_cbr { 5 } else { max_bits / 4 };
     let (mut n_bits_lower, mut n_bits_upper, mut gain_mult_lower, mut gain_mult_upper) = (0i32, 0i32, 0i32, 0i32);
@@ -221,9 +238,14 @@ pub(crate) fn encode_frame(st: &mut EncState, enc: &mut RangeEncoder, cond_codin
                 }
             }
             if !(found_lower && found_upper) {
-                gain_mult_q8 = if n_bits > max_bits { 1024.min(gain_mult_q8 as i32 * 3 / 2) } else { 64.max(gain_mult_q8 as i32 * 4 / 5) } as i16;
+                gain_mult_q8 = if n_bits > max_bits {
+                    1024.min(gain_mult_q8 as i32 * 3 / 2)
+                } else {
+                    64.max(gain_mult_q8 as i32 * 4 / 5)
+                } as i16;
             } else {
-                let mut g = gain_mult_lower + ((gain_mult_upper - gain_mult_lower) * (max_bits - n_bits_lower)) / (n_bits_upper - n_bits_lower);
+                let mut g = gain_mult_lower
+                    + ((gain_mult_upper - gain_mult_lower) * (max_bits - n_bits_lower)) / (n_bits_upper - n_bits_lower);
                 let hi = gain_mult_lower + ((gain_mult_upper - gain_mult_lower) >> 2);
                 let lo = gain_mult_upper - ((gain_mult_upper - gain_mult_lower) >> 2);
                 if g > hi {

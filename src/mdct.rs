@@ -19,61 +19,29 @@ struct FftState {
 
 fn fft_state(k: usize) -> FftState {
     match k {
-        0 => FftState {
-            nfft: FFT0_NFFT,
-            shift: FFT0_SHIFT,
-            factors: &FFT0_FACTORS,
-            bitrev: &FFT0_BITREV,
-        },
-        1 => FftState {
-            nfft: FFT1_NFFT,
-            shift: FFT1_SHIFT,
-            factors: &FFT1_FACTORS,
-            bitrev: &FFT1_BITREV,
-        },
-        2 => FftState {
-            nfft: FFT2_NFFT,
-            shift: FFT2_SHIFT,
-            factors: &FFT2_FACTORS,
-            bitrev: &FFT2_BITREV,
-        },
-        _ => FftState {
-            nfft: FFT3_NFFT,
-            shift: FFT3_SHIFT,
-            factors: &FFT3_FACTORS,
-            bitrev: &FFT3_BITREV,
-        },
+        0 => FftState { nfft: FFT0_NFFT, shift: FFT0_SHIFT, factors: &FFT0_FACTORS, bitrev: &FFT0_BITREV },
+        1 => FftState { nfft: FFT1_NFFT, shift: FFT1_SHIFT, factors: &FFT1_FACTORS, bitrev: &FFT1_BITREV },
+        2 => FftState { nfft: FFT2_NFFT, shift: FFT2_SHIFT, factors: &FFT2_FACTORS, bitrev: &FFT2_BITREV },
+        _ => FftState { nfft: FFT3_NFFT, shift: FFT3_SHIFT, factors: &FFT3_FACTORS, bitrev: &FFT3_BITREV },
     }
 }
 
 #[inline(always)]
 fn tw(i: usize) -> Cpx {
-    Cpx {
-        r: TWIDDLE_RE[i],
-        i: TWIDDLE_IM[i],
-    }
+    Cpx { r: TWIDDLE_RE[i], i: TWIDDLE_IM[i] }
 }
 
 #[inline(always)]
 fn cmul(a: Cpx, b: Cpx) -> Cpx {
-    Cpx {
-        r: a.r * b.r - a.i * b.i,
-        i: a.r * b.i + a.i * b.r,
-    }
+    Cpx { r: a.r * b.r - a.i * b.i, i: a.r * b.i + a.i * b.r }
 }
 #[inline(always)]
 fn cadd(a: Cpx, b: Cpx) -> Cpx {
-    Cpx {
-        r: a.r + b.r,
-        i: a.i + b.i,
-    }
+    Cpx { r: a.r + b.r, i: a.i + b.i }
 }
 #[inline(always)]
 fn csub(a: Cpx, b: Cpx) -> Cpx {
-    Cpx {
-        r: a.r - b.r,
-        i: a.i - b.i,
-    }
+    Cpx { r: a.r - b.r, i: a.i - b.i }
 }
 
 fn bfly2(f: &mut [Cpx], n: usize) {
@@ -84,22 +52,13 @@ fn bfly2(f: &mut [Cpx], n: usize) {
         let t = b[0];
         b[0] = csub(a[0], t);
         a[0] = cadd(a[0], t);
-        let t = Cpx {
-            r: (b[1].r + b[1].i) * tw,
-            i: (b[1].i - b[1].r) * tw,
-        };
+        let t = Cpx { r: (b[1].r + b[1].i) * tw, i: (b[1].i - b[1].r) * tw };
         b[1] = csub(a[1], t);
         a[1] = cadd(a[1], t);
-        let t = Cpx {
-            r: b[2].i,
-            i: -b[2].r,
-        };
+        let t = Cpx { r: b[2].i, i: -b[2].r };
         b[2] = csub(a[2], t);
         a[2] = cadd(a[2], t);
-        let t = Cpx {
-            r: (b[3].i - b[3].r) * tw,
-            i: -(b[3].i + b[3].r) * tw,
-        };
+        let t = Cpx { r: (b[3].i - b[3].r) * tw, i: -(b[3].i + b[3].r) * tw };
         b[3] = csub(a[3], t);
         a[3] = cadd(a[3], t);
         o += 8;
@@ -116,14 +75,8 @@ fn bfly4(f: &mut [Cpx], fstride: usize, m: usize, n: usize, mm: usize) {
             f[o + 2] = csub(f[o], s1);
             f[o] = cadd(f[o], s1);
             s1 = csub(f[o + 1], f[o + 3]);
-            f[o + 1] = Cpx {
-                r: s0.r + s1.i,
-                i: s0.i - s1.r,
-            };
-            f[o + 3] = Cpx {
-                r: s0.r - s1.i,
-                i: s0.i + s1.r,
-            };
+            f[o + 1] = Cpx { r: s0.r + s1.i, i: s0.i - s1.r };
+            f[o + 3] = Cpx { r: s0.r - s1.i, i: s0.i + s1.r };
             o += 4;
         }
     } else {
@@ -141,14 +94,8 @@ fn bfly4(f: &mut [Cpx], fstride: usize, m: usize, n: usize, mm: usize) {
                 let s4 = csub(s0, s2);
                 f[o + m2] = csub(f[o], s3);
                 f[o] = cadd(f[o], s3);
-                f[o + m] = Cpx {
-                    r: s5.r + s4.i,
-                    i: s5.i - s4.r,
-                };
-                f[o + m3] = Cpx {
-                    r: s5.r - s4.i,
-                    i: s5.i + s4.r,
-                };
+                f[o + m] = Cpx { r: s5.r + s4.i, i: s5.i - s4.r };
+                f[o + m3] = Cpx { r: s5.r - s4.i, i: s5.i + s4.r };
             }
         }
     }
@@ -165,21 +112,12 @@ fn bfly3(f: &mut [Cpx], fstride: usize, m: usize, n: usize, mm: usize) {
             let s2 = cmul(f[o + m2], tw(j * fstride * 2));
             let s3 = cadd(s1, s2);
             let mut s0 = csub(s1, s2);
-            f[o + m] = Cpx {
-                r: f[o].r - s3.r * 0.5f32,
-                i: f[o].i - s3.i * 0.5f32,
-            };
+            f[o + m] = Cpx { r: f[o].r - s3.r * 0.5f32, i: f[o].i - s3.i * 0.5f32 };
             s0.r *= epi3.i;
             s0.i *= epi3.i;
             f[o] = cadd(f[o], s3);
-            f[o + m2] = Cpx {
-                r: f[o + m].r + s0.i,
-                i: f[o + m].i - s0.r,
-            };
-            f[o + m] = Cpx {
-                r: f[o + m].r - s0.i,
-                i: f[o + m].i + s0.r,
-            };
+            f[o + m2] = Cpx { r: f[o + m].r + s0.i, i: f[o + m].i - s0.r };
+            f[o + m] = Cpx { r: f[o + m].r - s0.i, i: f[o + m].i + s0.r };
         }
     }
 }
@@ -190,13 +128,7 @@ fn bfly5(f: &mut [Cpx], fstride: usize, m: usize, n: usize, mm: usize) {
     for i in 0..n {
         let base = i * mm;
         for u in 0..m {
-            let (o0, o1, o2, o3, o4) = (
-                base + u,
-                base + u + m,
-                base + u + 2 * m,
-                base + u + 3 * m,
-                base + u + 4 * m,
-            );
+            let (o0, o1, o2, o3, o4) = (base + u, base + u + m, base + u + 2 * m, base + u + 3 * m, base + u + 4 * m);
             let s0 = f[o0];
             let s1 = cmul(f[o1], tw(u * fstride));
             let s2 = cmul(f[o2], tw(2 * u * fstride));
@@ -208,24 +140,12 @@ fn bfly5(f: &mut [Cpx], fstride: usize, m: usize, n: usize, mm: usize) {
             let s9 = csub(s2, s3);
             f[o0].r += s7.r + s8.r;
             f[o0].i += s7.i + s8.i;
-            let s5 = Cpx {
-                r: s0.r + (s7.r * ya.r + s8.r * yb.r),
-                i: s0.i + (s7.i * ya.r + s8.i * yb.r),
-            };
-            let s6 = Cpx {
-                r: s10.i * ya.i + s9.i * yb.i,
-                i: -(s10.r * ya.i + s9.r * yb.i),
-            };
+            let s5 = Cpx { r: s0.r + (s7.r * ya.r + s8.r * yb.r), i: s0.i + (s7.i * ya.r + s8.i * yb.r) };
+            let s6 = Cpx { r: s10.i * ya.i + s9.i * yb.i, i: -(s10.r * ya.i + s9.r * yb.i) };
             f[o1] = csub(s5, s6);
             f[o4] = cadd(s5, s6);
-            let s11 = Cpx {
-                r: s0.r + (s7.r * yb.r + s8.r * ya.r),
-                i: s0.i + (s7.i * yb.r + s8.i * ya.r),
-            };
-            let s12 = Cpx {
-                r: s9.i * ya.i - s10.i * yb.i,
-                i: s10.r * yb.i - s9.r * ya.i,
-            };
+            let s11 = Cpx { r: s0.r + (s7.r * yb.r + s8.r * ya.r), i: s0.i + (s7.i * yb.r + s8.i * ya.r) };
+            let s12 = Cpx { r: s9.i * ya.i - s10.i * yb.i, i: s10.r * yb.i - s9.r * ya.i };
             f[o2] = cadd(s11, s12);
             f[o3] = csub(s11, s12);
         }
@@ -255,11 +175,7 @@ fn fft_impl(st: &FftState, fout: &mut [Cpx]) {
     #[cfg(target_arch = "aarch64")]
     let neon = crate::neon_enabled();
     for i in (0..l).rev() {
-        let m2 = if i != 0 {
-            st.factors[2 * i - 1] as usize
-        } else {
-            1
-        };
+        let m2 = if i != 0 { st.factors[2 * i - 1] as usize } else { 1 };
         let fs = fstride[i] << shift;
         if simd {
             #[cfg(target_arch = "x86_64")]
@@ -326,9 +242,7 @@ pub fn mdct_backward(input: &[f32], in_off: usize, out: &mut [f32], shift: usize
         let mut start = 0usize;
         #[cfg(target_arch = "x86_64")]
         if crate::fft_avx2::available() {
-            start = unsafe {
-                crate::fft_avx2::mdct_pre_rotate(input, in_off, stride, trig, st.bitrev, yp, n2, n4)
-            };
+            start = unsafe { crate::fft_avx2::mdct_pre_rotate(input, in_off, stride, trig, st.bitrev, yp, n2, n4) };
         }
         let mut xp1 = in_off + 2 * stride * start;
         // Wraps (unused) when the SIMD path did every iteration.

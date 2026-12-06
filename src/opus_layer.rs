@@ -68,7 +68,11 @@ impl StereoWidth {
             self.max_follower = if dec > self.smoothed_width { dec } else { self.smoothed_width };
         }
         let v = 20.0f32 * self.max_follower;
-        if 1.0f32 < v { 1.0f32 } else { v }
+        if 1.0f32 < v {
+            1.0f32
+        } else {
+            v
+        }
     }
 }
 
@@ -82,7 +86,14 @@ pub enum EquivMode {
 }
 
 /// `compute_equiv_rate` with no packet loss.
-pub fn compute_equiv_rate(bitrate: i32, channels: i32, frame_rate: i32, vbr: bool, mode: EquivMode, complexity: i32) -> i32 {
+pub fn compute_equiv_rate(
+    bitrate: i32,
+    channels: i32,
+    frame_rate: i32,
+    vbr: bool,
+    mode: EquivMode,
+    complexity: i32,
+) -> i32 {
     let mut equiv = bitrate;
     if frame_rate > 50 {
         equiv -= (40 * channels + 20) * (frame_rate - 50);
@@ -121,19 +132,31 @@ pub fn voice_estimate(voice_ratio: i32) -> i32 {
 
 /// Rate-dependent mono/stereo decision for a stereo input.
 pub fn stream_channels(equiv_rate: i32, voice_est: i32, prev_stream_channels: usize) -> usize {
-    let mut threshold = STEREO_MUSIC_THRESHOLD + ((voice_est * voice_est * (STEREO_VOICE_THRESHOLD - STEREO_MUSIC_THRESHOLD)) >> 14);
+    let mut threshold =
+        STEREO_MUSIC_THRESHOLD + ((voice_est * voice_est * (STEREO_VOICE_THRESHOLD - STEREO_MUSIC_THRESHOLD)) >> 14);
     if prev_stream_channels == 2 {
         threshold -= 1000;
     } else {
         threshold += 1000;
     }
-    if equiv_rate > threshold { 2 } else { 1 }
+    if equiv_rate > threshold {
+        2
+    } else {
+        1
+    }
 }
 
 /// True if libopus would code this frame as CELT-only rather than SILK/hybrid (before the
 /// transition rules). `prev_celt`: `None` for the first frame, else whether the previous
 /// frame's mode (`prev_mode`) was CELT.
-pub fn mode_is_celt(equiv_rate: i32, voice_est: i32, stereo_width: f32, prev_celt: Option<bool>, max_data_bytes: i32, frame_size: i32) -> bool {
+pub fn mode_is_celt(
+    equiv_rate: i32,
+    voice_est: i32,
+    stereo_width: f32,
+    prev_celt: Option<bool>,
+    max_data_bytes: i32,
+    frame_size: i32,
+) -> bool {
     let w = stereo_width;
     let mode_voice = ((1.0f32 - w) * MODE_THRESHOLDS[0][0] as f32 + w * MODE_THRESHOLDS[1][0] as f32) as i32;
     let mode_music = ((1.0f32 - w) * MODE_THRESHOLDS[1][1] as f32 + w * MODE_THRESHOLDS[1][1] as f32) as i32;
@@ -194,8 +217,15 @@ fn from_level(l: i32) -> Bandwidth {
 /// Rate-dependent bandwidth decision (thresholds interpolated between music and voice,
 /// with hysteresis around the previous automatic choice `auto_bw`; `first`: no frame coded
 /// yet). Mediumband is never chosen automatically.
-pub fn auto_bandwidth(equiv_rate: i32, voice_est: i32, stereo_input_not_mono: bool, first: bool, auto_bw: Bandwidth) -> Bandwidth {
-    let (voice, music) = if stereo_input_not_mono { (&STEREO_VOICE_BW, &STEREO_MUSIC_BW) } else { (&MONO_VOICE_BW, &MONO_MUSIC_BW) };
+pub fn auto_bandwidth(
+    equiv_rate: i32,
+    voice_est: i32,
+    stereo_input_not_mono: bool,
+    first: bool,
+    auto_bw: Bandwidth,
+) -> Bandwidth {
+    let (voice, music) =
+        if stereo_input_not_mono { (&STEREO_VOICE_BW, &STEREO_MUSIC_BW) } else { (&MONO_VOICE_BW, &MONO_MUSIC_BW) };
     let mut t = [0i32; 8];
     for i in 0..8 {
         t[i] = music[i] + ((voice_est * voice_est * (voice[i] - music[i])) >> 14);
@@ -227,7 +257,13 @@ pub fn auto_bandwidth(equiv_rate: i32, voice_est: i32, stereo_input_not_mono: bo
 
 /// Limits `bw` to the bandwidth the analysis detected in the signal (made more
 /// conservative at low rates; SILK/hybrid never go below wideband).
-pub fn limit_to_detected(bw: Bandwidth, equiv_rate: i32, detected: Bandwidth, stream_channels: i32, celt: bool) -> Bandwidth {
+pub fn limit_to_detected(
+    bw: Bandwidth,
+    equiv_rate: i32,
+    detected: Bandwidth,
+    stream_channels: i32,
+    celt: bool,
+) -> Bandwidth {
     let sc = stream_channels;
     let min_detected = if celt && equiv_rate <= 18000 * sc {
         1101
@@ -244,7 +280,14 @@ pub fn limit_to_detected(bw: Bandwidth, equiv_rate: i32, detected: Bandwidth, st
 }
 
 /// `compute_silk_rate_for_hybrid` (no FEC): the SILK share of the hybrid rate.
-pub fn silk_rate_for_hybrid(rate: i32, superwideband: bool, frame20ms: bool, vbr: bool, fec: bool, channels: i32) -> i32 {
+pub fn silk_rate_for_hybrid(
+    rate: i32,
+    superwideband: bool,
+    frame20ms: bool,
+    vbr: bool,
+    fec: bool,
+    channels: i32,
+) -> i32 {
     const RATE_TABLE: [[i32; 5]; 7] = [
         [0, 0, 0, 0, 0],
         [12000, 10000, 10000, 11000, 11000],

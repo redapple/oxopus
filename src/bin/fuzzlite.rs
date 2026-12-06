@@ -168,7 +168,11 @@ fn main() {
         let r = panic::catch_unwind(|| f(&input));
         execs += 1;
         if let Err(e) = r {
-            let msg = e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
+            let msg = e
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_default();
             let path = format!("fuzz-crash-{name}-{execs}.bin");
             std::fs::write(&path, &input).unwrap();
             eprintln!("PANIC after {execs} execs: {msg}\ninput saved to {path}");

@@ -384,8 +384,8 @@ impl RangeEncoder {
 
 #[cfg(test)]
 mod tests {
-    
-use super::*;
+
+    use super::*;
     use crate::range::RangeDecoder;
 
     #[test]

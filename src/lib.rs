@@ -26,26 +26,28 @@ pub mod bands;
 pub mod celt;
 pub mod decoder;
 pub(crate) mod ec;
-pub(crate) mod energy;
 pub mod enc_bands;
-pub mod fuzzing;
 pub mod encoder;
+pub(crate) mod energy;
+#[cfg(target_arch = "aarch64")]
+mod fast_neon;
 #[cfg(target_arch = "x86_64")]
 pub mod fft_avx2;
 #[cfg(target_arch = "aarch64")]
-mod fast_neon;
-#[cfg(target_arch = "aarch64")]
 mod fft_neon;
+pub mod fuzzing;
 #[cfg(target_arch = "aarch64")]
 mod imdct_neon;
 pub mod mathops;
 pub mod mdct;
+#[rustfmt::skip]
 pub mod modes;
-pub mod opus_layer;
 pub mod ogg;
 pub mod oggopus_enc;
+pub mod opus_layer;
 pub mod packet;
 pub mod pitch;
+#[rustfmt::skip]
 pub mod pvq_table;
 pub mod range;
 pub mod range_enc;
@@ -53,8 +55,10 @@ pub mod rate;
 pub mod resampler;
 pub mod silk;
 pub mod silk_enc;
+#[rustfmt::skip]
 pub mod silk_tables;
 pub mod stock_x86;
+#[rustfmt::skip]
 pub mod tables;
 pub mod vq;
 
