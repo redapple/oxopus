@@ -253,7 +253,7 @@ fn fft_impl(st: &FftState, fout: &mut [Cpx]) {
     #[cfg(not(target_arch = "x86_64"))]
     let simd = false;
     #[cfg(target_arch = "aarch64")]
-    let neon = std::env::var_os("OXOPUS_NO_SIMD").is_none();
+    let neon = crate::neon_enabled();
     for i in (0..l).rev() {
         let m2 = if i != 0 {
             st.factors[2 * i - 1] as usize
@@ -360,7 +360,7 @@ pub fn mdct_backward(input: &[f32], in_off: usize, out: &mut [f32], shift: usize
             start = unsafe { crate::fft_avx2::mdct_post_rotate(yp, trig, n2, n4) };
         }
         #[cfg(target_arch = "aarch64")]
-        if std::env::var_os("OXOPUS_NO_SIMD").is_none() {
+        if crate::neon_enabled() {
             start = crate::imdct_neon::mdct_post_rotate(yp, trig, n2, n4);
         }
         let mut p0 = 2 * start;
@@ -394,7 +394,7 @@ pub fn mdct_backward(input: &[f32], in_off: usize, out: &mut [f32], shift: usize
             start = unsafe { crate::fft_avx2::mdct_mirror(out, &WINDOW, overlap) };
         }
         #[cfg(target_arch = "aarch64")]
-        if std::env::var_os("OXOPUS_NO_SIMD").is_none() {
+        if crate::neon_enabled() {
             start = crate::imdct_neon::mdct_mirror(out, &WINDOW, overlap);
         }
         let mut xp1 = overlap - 1 - start;

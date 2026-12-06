@@ -151,6 +151,51 @@ unsafe fn scan_avx2(xa: &[f32; PVQ_PAD], ya: &[f32; PVQ_PAD], n: usize, xy: f32,
     }
 }
 
+/// NEON counterpart of `scan_avx2` (4 lanes, same block/re-test scheme, no FMLA).
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+fn scan_neon(xa: &[f32; PVQ_PAD], ya: &[f32; PVQ_PAD], n: usize, xy: f32, yy: f32, best_id: &mut usize, best_den: &mut f32, best_num: &mut f32) {
+    use std::arch::aarch64::*;
+    assert!(n + 3 <= PVQ_PAD);
+    // SAFETY: NEON is baseline; j + 4 <= n + 3 <= PVQ_PAD (j < n, j >= 1).
+    unsafe {
+        let vxy = vdupq_n_f32(xy);
+        let vyy = vdupq_n_f32(yy);
+        let mut vden = vdupq_n_f32(*best_den);
+        let mut vnum = vdupq_n_f32(*best_num);
+        let mut j = 1usize;
+        while j < n {
+            let rxy = vaddq_f32(vxy, vld1q_f32(xa.as_ptr().add(j)));
+            let rxy2 = vmulq_f32(rxy, rxy);
+            let ryy = vaddq_f32(vyy, vld1q_f32(ya.as_ptr().add(j)));
+            let m = vcgtq_f32(vmulq_f32(vden, rxy2), vmulq_f32(ryy, vnum));
+            if vmaxvq_u32(m) != 0 {
+                let mut r2 = [0.0f32; 4];
+                let mut ry = [0.0f32; 4];
+                vst1q_f32(r2.as_mut_ptr(), rxy2);
+                vst1q_f32(ry.as_mut_ptr(), ryy);
+                let mut mm = [0u32; 4];
+                vst1q_u32(mm.as_mut_ptr(), m);
+                let mut h = 0;
+                while h < 4 {
+                    if mm[h] != 0 {
+                        *best_den = ry[h];
+                        *best_num = r2[h];
+                        *best_id = j + h;
+                        vden = vdupq_n_f32(*best_den);
+                        vnum = vdupq_n_f32(*best_num);
+                        // lanes after h are tested again against the new best
+                        let m2 = vcgtq_f32(vmulq_f32(vden, rxy2), vmulq_f32(ryy, vnum));
+                        vst1q_u32(mm.as_mut_ptr(), m2);
+                    }
+                    h += 1;
+                }
+            }
+            j += 4;
+        }
+    }
+}
+
 /// `op_pvq_search_c` (float build). `x` is destroyed (abs / replaced).
 fn op_pvq_search(x: &mut [f32], iy: &mut [i32], k: i32, pvq_y: &mut [f32; PVQ_PAD], signx: &mut [bool; 176], xa: &mut [f32; PVQ_PAD]) -> f32 {
     op_pvq_search_impl(x, iy, k, pvq_y, signx, xa, true)
@@ -198,7 +243,9 @@ fn op_pvq_search_impl(x: &mut [f32], iy: &mut [i32], k: i32, pvq_y: &mut [f32; P
     }
     #[cfg(target_arch = "x86_64")]
     let use_simd = allow_simd && n >= 4 && pulses_left > 0 && crate::fft_avx2::available();
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    let use_simd = allow_simd && n >= 4 && pulses_left > 0 && crate::neon_enabled();
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let use_simd = { let _ = allow_simd; false };
     if use_simd {
         // the last block starts at most at n - 1 and reads up to n + 6
@@ -221,6 +268,8 @@ fn op_pvq_search_impl(x: &mut [f32], iy: &mut [i32], k: i32, pvq_y: &mut [f32; P
             unsafe {
                 scan_avx2(xa, y, n, xy, yy, &mut best_id, &mut best_den, &mut best_num)
             };
+            #[cfg(target_arch = "aarch64")]
+            scan_neon(xa, y, n, xy, yy, &mut best_id, &mut best_den, &mut best_num);
         } else {
             for j in 1..n {
                 let mut rxy = xy + x[j];

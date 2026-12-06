@@ -707,7 +707,7 @@ fn comb_filter(
         x4 = x(buf, i as isize - t1i - 2);
     }
     #[cfg(target_arch = "aarch64")]
-    if overlap > 0 && std::env::var_os("OXOPUS_NO_SIMD").is_none() {
+    if overlap > 0 && crate::neon_enabled() {
         i = crate::imdct_neon::comb_overlap(buf, off, overlap, t0, t1, [g00, g01, g02, g10, g11, g12], &WINDOW);
         x1 = x(buf, i as isize - t1i + 1);
         x2 = x(buf, i as isize - t1i);
@@ -753,7 +753,7 @@ fn comb_filter(
         x1 = buf[o + k0 - t + 1];
     }
     #[cfg(target_arch = "aarch64")]
-    if std::env::var_os("OXOPUS_NO_SIMD").is_none() {
+    if crate::neon_enabled() {
         k0 = crate::imdct_neon::comb_const(buf, o, n - i, t, g10, g11, g12);
         x4 = buf[o + k0 - t - 2];
         x3 = buf[o + k0 - t - 1];
