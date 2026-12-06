@@ -55,3 +55,10 @@ pub mod silk_tables;
 pub mod stock_x86;
 pub mod tables;
 pub mod vq;
+
+/// NEON kernels on, unless `OXOPUS_NO_SIMD` is set (read once: `getenv` per call showed up in profiles).
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn neon_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("OXOPUS_NO_SIMD").is_none())
+}

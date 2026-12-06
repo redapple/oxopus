@@ -39,7 +39,7 @@ pub(crate) fn pitch_xcorr(x: &[f32], y: &[f32], xcorr: &mut [f32], len: usize, m
         return;
     }
     #[cfg(target_arch = "aarch64")]
-    if std::env::var_os("OXOPUS_NO_SIMD").is_none() {
+    if crate::neon_enabled() {
         // SAFETY: NEON is baseline on aarch64; the asserts above bound every access.
         unsafe { xcorr_neon(x, y, xcorr, len, max_pitch) };
         return;
