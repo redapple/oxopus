@@ -631,7 +631,7 @@ experimental modes stay labelled experimental.
 
 ### R1. Legal and metadata (blocking everything else)
 
-- [ ] `LICENSE` file (none exists today although `Cargo.toml` says `BSD-3-Clause`), `NOTICE` with the
+- [~] (2026-12-06: `LICENSE` carries the upstream licenses verbatim, no new copyright line, by decision of Paul; the notices requirement is met, `NOTICE` is not needed) `LICENSE` file (none exists today although `Cargo.toml` says `BSD-3-Clause`), `NOTICE` with the
       Xiph.Org / Skype / Broadcom / Mozilla copyright notices for the ported libopus code, the
       libopusenc and speex-resampler parts (`resampler.rs`, `oggopus_enc.rs`), and the generated tables
       (`modes.rs`, `tables.rs`, `silk_tables.rs`, `pvq_table.rs`, `analysis_tables.rs`). Add a short
