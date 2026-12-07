@@ -9,15 +9,28 @@
 //! `celt/x86/pitch_avx.c` (`celt_pitch_xcorr_avx2`), `celt/x86/vq_sse2.c`
 //! (`op_pvq_search_sse2`), `silk/float/x86/inner_product_FLP_avx2.c`.
 //!
-//! Which kernel runs is chosen per thread by [`active`], which the encoder
-//! sets for the duration of one `encode_float` call ([`Guard`]); the decoder
+//! Which kernel runs is chosen per thread by [`KernelMode`], which the encoder
+//! sets for the duration of one `encode_float` call ([`ModeGuard`]); the decoder
 //! never sets it.
 
 use std::cell::Cell;
 
+/// Which float kernels the encoder runs. One value per `OpusEncoder`, installed in a
+/// thread-local for the duration of an encode call ([`ModeGuard`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum KernelMode {
+    /// Plain-C libopus order: bit-exact with `-DOPUS_DISABLE_INTRINSICS=ON`.
+    #[default]
+    Exact,
+    /// The kernels of a stock x86-64 libopus (`OpusEncoder::set_stock_x86_kernels`).
+    Stock,
+    /// Experimental fast mode (`OpusEncoder::set_fast`): the stock kernels on x86, NEON FMA sums
+    /// on aarch64, plus FMA / blocked scans on the serial recurrences. Matches no libopus build.
+    Fast,
+}
+
 thread_local! {
-    static ACTIVE: Cell<bool> = const { Cell::new(false) };
-    static FAST: Cell<bool> = const { Cell::new(false) };
+    static MODE: Cell<KernelMode> = const { Cell::new(KernelMode::Exact) };
 }
 
 /// Whether the current thread is inside an encode call in the experimental fast mode
@@ -25,43 +38,29 @@ thread_local! {
 /// recurrences. Not bit-exact with any libopus build.
 #[inline(always)]
 pub fn fast() -> bool {
-    FAST.with(|a| a.get())
+    MODE.with(|m| m.get()) == KernelMode::Fast
 }
 
-/// Sets fast mode for the current thread until dropped.
-pub struct FastGuard(bool);
-
-impl FastGuard {
-    pub fn new(on: bool) -> Self {
-        FastGuard(FAST.with(|a| a.replace(on)))
-    }
-}
-
-impl Drop for FastGuard {
-    fn drop(&mut self) {
-        FAST.with(|a| a.set(self.0));
-    }
-}
-
-/// Whether the current thread is inside an encode call in stock x86 mode.
+/// Whether the current thread is inside an encode call that runs the stock x86 kernels
+/// (stock mode, or fast mode which builds on them).
 #[inline(always)]
 #[cfg(target_arch = "x86_64")]
 pub fn active() -> bool {
-    ACTIVE.with(|a| a.get())
+    MODE.with(|m| m.get()) != KernelMode::Exact
 }
 
-/// Sets the mode for the current thread until dropped (restores the previous one).
-pub struct Guard(bool);
+/// Sets the kernel mode for the current thread until dropped (restores the previous one).
+pub(crate) struct ModeGuard(KernelMode);
 
-impl Guard {
-    pub fn new(on: bool) -> Self {
-        Guard(ACTIVE.with(|a| a.replace(on)))
+impl ModeGuard {
+    pub(crate) fn new(mode: KernelMode) -> Self {
+        ModeGuard(MODE.with(|m| m.replace(mode)))
     }
 }
 
-impl Drop for Guard {
+impl Drop for ModeGuard {
     fn drop(&mut self) {
-        ACTIVE.with(|a| a.set(self.0));
+        MODE.with(|m| m.set(self.0));
     }
 }
 

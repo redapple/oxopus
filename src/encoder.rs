@@ -1629,10 +1629,8 @@ pub struct OpusEncoder {
     force_ch: Option<usize>,
     /// `OPUS_SET_FORCE_MODE`: skips the automatic CELT/SILK/hybrid decision.
     force_mode: Option<ForceMode>,
-    /// Stock x86 libopus kernels instead of plain C (see `set_stock_x86_kernels`).
-    stock_x86: bool,
-    /// Experimental fast mode (see `set_fast`).
-    fast: bool,
+    /// Float kernel set (see `set_stock_x86_kernels`, `set_fast`).
+    kernels: crate::stock_x86::KernelMode,
     /// `st->prev_mode`: the mode the next frame transitions from (CELT after a
     /// delayed switch to CELT, whatever was coded); meaningless while `first`.
     prev_mode: Mode,
@@ -1821,9 +1819,8 @@ impl OpusEncoder {
             self.force_ch,
             self.application,
             self.force_mode,
-            self.stock_x86,
+            self.kernels,
         );
-        let fast = self.fast;
         *self = Self::build(self.ch);
         self.bitrate = bitrate;
         self.complexity = complexity;
@@ -1833,8 +1830,7 @@ impl OpusEncoder {
         self.force_ch = fc;
         self.application = app;
         self.force_mode = fm;
-        self.stock_x86 = sx;
-        self.fast = fast;
+        self.kernels = sx;
         self.dbg.on = trace;
     }
 
@@ -1850,8 +1846,15 @@ impl OpusEncoder {
     /// needs x86-64 with AVX2 and FMA, as stock libopus would otherwise pick
     /// other kernels. Off by default.
     pub fn set_stock_x86_kernels(&mut self, on: bool) -> bool {
-        self.stock_x86 = on && crate::stock_x86::supported();
-        self.stock_x86
+        use crate::stock_x86::KernelMode;
+        let ok = on && crate::stock_x86::supported();
+        // Fast mode already runs the stock kernels, so it stays on.
+        if ok && self.kernels == KernelMode::Exact {
+            self.kernels = KernelMode::Stock;
+        } else if !on && self.kernels == KernelMode::Stock {
+            self.kernels = KernelMode::Exact;
+        }
+        ok
     }
 
     /// **EXPERIMENTAL** fast mode (x86-64 with AVX2+FMA, or aarch64 with NEON; returns
@@ -1861,8 +1864,14 @@ impl OpusEncoder {
     /// (transient analysis, analysis downsampler). Packets are valid Opus but match no libopus build and have no
     /// reference to be checked against; the mode may change or be removed.
     pub fn set_fast(&mut self, on: bool) -> bool {
-        self.fast = on && crate::stock_x86::fast_supported();
-        self.fast
+        use crate::stock_x86::KernelMode;
+        let ok = on && crate::stock_x86::fast_supported();
+        if ok {
+            self.kernels = KernelMode::Fast;
+        } else if self.kernels == KernelMode::Fast {
+            self.kernels = KernelMode::Exact;
+        }
+        ok
     }
 
     /// Final range coder state of the last packet (`OPUS_GET_FINAL_RANGE`);
@@ -1903,8 +1912,7 @@ impl OpusEncoder {
         frame_size: usize,
         out: &mut [u8],
     ) -> Result<usize, EncodeError> {
-        let _kernels = crate::stock_x86::Guard::new(self.stock_x86 || self.fast);
-        let _fast = crate::stock_x86::FastGuard::new(self.fast);
+        let _kernels = crate::stock_x86::ModeGuard::new(self.kernels);
         let ch = self.ch;
         if !pcm_ahead.len().is_multiple_of(ch) || pcm_ahead.len() < frame_size * ch {
             return Err(EncodeError::InvalidPcmLength);
@@ -2803,8 +2811,7 @@ impl OpusEncoder {
             stream_ch: ch,
             prev_channels: 0,
             force_ch: None,
-            stock_x86: false,
-            fast: false,
+            kernels: crate::stock_x86::KernelMode::Exact,
             force_mode: None,
             prev_mode: Mode::Celt,
             force_intra: false,
