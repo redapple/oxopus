@@ -7,7 +7,7 @@ license = "BSD-3-Clause"
 
 [features]
 # Everything for working on the crate itself: the fuzz entry points, the SILK unit dumper and the
-# modules the debugging binaries (dump, rawdump, andump, silkunit, fuzzlite) reach into. Off by
+# modules the dev binaries (dump, rawdump, andump, silkunit, fuzzlite, encdbg, encpkts, appbench, encbench) reach into. Off by
 # default: it is not part of the public API and `cargo install` skips those binaries.
 devtools = []
 
@@ -35,6 +35,26 @@ required-features = ["devtools"]
 [[bin]]
 name = "fuzzlite"
 path = "src/bin/fuzzlite.rs"
+required-features = ["devtools"]
+
+[[bin]]
+name = "appbench"
+path = "src/bin/appbench.rs"
+required-features = ["devtools"]
+
+[[bin]]
+name = "encbench"
+path = "src/bin/encbench.rs"
+required-features = ["devtools"]
+
+[[bin]]
+name = "encdbg"
+path = "src/bin/encdbg.rs"
+required-features = ["devtools"]
+
+[[bin]]
+name = "encpkts"
+path = "src/bin/encpkts.rs"
 required-features = ["devtools"]
 
 [[test]]
