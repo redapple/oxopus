@@ -570,8 +570,16 @@ over the speech corpus:
         its function's instructions 2.1x for -8..-10% wall. (b) Time with `tools/cmp-rs` `enc` and
         `app_bench`/`appbench` on the same `.f32`; speech mono 12k / mono 24k / `speech_long` stereo 32k
         plus SQAM 128k and 64k, pinned core, rounds alternated with opus1 (the VM is noisy, +-15% between
-        single runs). (c) Keep an item only if it gains at least 2% wall on one of those and nothing
-        regresses by more than 1%; otherwise note it in `docs/HISTORY.md` and drop it. (d) Bytes identical:
+        single runs). (c) Keep an item if it gains at least 2% wall on one of those and nothing
+        regresses by more than 1%. Smaller items are not dropped on that count alone, since several
+        1-2% gains add up and wall time on this VM cannot resolve 1% in one run: judge them on a stable
+        metric (instructions, or user cycles from `perf stat` on a pinned core, repeatable to ~0.1%) plus
+        cost. A sub-2% item stays if it gains at least 0.5% in that metric, is small (about 30 lines), adds
+        no new `unsafe` and no new kernel or code path, and is bit-exact; it is dropped (note in
+        `docs/HISTORY.md`) if it needs any of those. After a batch of small items, compare the branch
+        against its starting commit with 15 alternating rounds: the batch lands if the total gains at least
+        2% wall; an item that costs more than 1% anywhere is removed from it. Instruction counts alone
+        are not enough (see (a)): wall time confirms. (d) Bytes identical:
         `enc_sweep.sh quick --both` and `quick --stock` per commit, `silk --both` and `hybrid` sampled
         before merging.
     - [ ] **1. NSQ delayed-decision quantizer (`DdLanes` / `quantizer_lanes_avx2`, ~130M, the biggest
