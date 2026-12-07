@@ -66,6 +66,7 @@ pub(crate) mod stock_x86;
 #[rustfmt::skip]
 #[doc(hidden)]
 pub mod tables;
+pub(crate) mod config;
 pub(crate) mod frontend;
 pub(crate) mod tone;
 pub(crate) mod transient;
