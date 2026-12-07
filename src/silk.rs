@@ -841,11 +841,10 @@ struct Ctrl {
     ltp_scale_q14: i32,
 }
 
-/// A CELT redundancy frame found after the SILK payload: `data[offset..]`.
+/// Errors of the SILK decoder.
 #[derive(Debug)]
 pub enum SilkError {
-    /// Stereo, hybrid or other unsupported stream feature.
-    Unsupported(&'static str),
+    /// The payload does not decode (bad indices or range coder state).
     Corrupt,
 }
 

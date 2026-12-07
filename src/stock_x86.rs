@@ -45,6 +45,7 @@ impl Drop for FastGuard {
 
 /// Whether the current thread is inside an encode call in stock x86 mode.
 #[inline(always)]
+#[cfg(target_arch = "x86_64")]
 pub fn active() -> bool {
     ACTIVE.with(|a| a.get())
 }

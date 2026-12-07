@@ -185,7 +185,6 @@ impl OpusDecoder {
             self.silk = Some(silk);
             if let Err(e) = r {
                 return Err(match e {
-                    crate::silk::SilkError::Unsupported(m) => DecodeError::Unsupported(m),
                     crate::silk::SilkError::Corrupt => DecodeError::Corrupt,
                 });
             }
