@@ -1352,8 +1352,14 @@ fn quantizer_lanes(
         dd.xq_q14[sb] = ss_xq[0];
         dd.q_q10[sb] = ss_q[0];
         let mut seed = dd.seed;
+        // one 16-byte store: copy_lane reloads two rows at a time, and a 32-byte load that spans
+        // several narrower stores cannot be forwarded (a stall per copy)
+        let mut row = [0i32; 4];
         for l in 0..4 {
-            dd.pred_q15[sb][l] = ss_exc[0][l].wrapping_shl(1);
+            row[l] = ss_exc[0][l].wrapping_shl(1);
+        }
+        dd.pred_q15[sb] = row;
+        for l in 0..4 {
             seed[l] = seed[l].wrapping_add(round_q10(ss_q[0][l], q.stock));
         }
         dd.seed = seed;
