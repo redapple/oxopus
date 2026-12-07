@@ -7,15 +7,6 @@
 
 use std::arch::aarch64::*;
 
-/// Fast-mode scratch (reused per thread so the per-call buffers are not zeroed).
-pub fn with_scratch<R>(f: impl FnOnce(&mut [f32]) -> R) -> R {
-    use std::cell::RefCell;
-    thread_local! {
-        static S: RefCell<Vec<f32>> = RefCell::new(vec![0.0; 8192]);
-    }
-    S.with(|s| f(&mut s.borrow_mut()))
-}
-
 #[inline(always)]
 unsafe fn hsum(a: float32x4_t, b: float32x4_t) -> f32 {
     vaddvq_f32(vaddq_f32(a, b))
@@ -218,7 +209,7 @@ pub fn lin_rec2(a1: f32, a2: f32, u: &[f32], s: &mut [f32], carry: (f32, f32)) -
 pub fn rot1_scan(x: &mut [f32], c: f32, s: f32) {
     let len = x.len();
     debug_assert!((2..=1024).contains(&len));
-    with_scratch(|sc| {
+    crate::fast::with_scratch(|sc| {
         let (u, t) = sc.split_at_mut(1024);
         for j in 0..len - 1 {
             u[j] = c * x[j + 1];

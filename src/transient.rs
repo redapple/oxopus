@@ -109,22 +109,26 @@ pub(crate) fn sum8(v: &[f32]) -> f32 {
     t
 }
 
-/// aarch64 fast mode: same steps as the x86 `transient_energy_fast_impl`, NEON scans.
-#[cfg(target_arch = "aarch64")]
+/// Fast mode: the transient high-pass, pair energies and the forward / backward masking
+/// recursions of `transient_unmask` for one channel as blocked scans. Writes the masked
+/// energy to `tmp`, returns (mean, max_e).
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn transient_energy_fast(x: &[f32], forward_decay: f32, tmp: &mut [f32]) -> (f32, f32) {
-    use crate::fast_neon::{lin_rec2, max_pos, pair_energy, rev_scale};
-    crate::fast_neon::with_scratch(|sc| {
+    use crate::fast::{lin_rec2, max_pos, pair_energy, rev_scale, with_scratch};
+    with_scratch(|sc| {
         let (u, rest) = sc.split_at_mut(1088);
         let (s, rest) = rest.split_at_mut(1088);
         let (e, rest) = rest.split_at_mut(544);
         let f = &mut rest[..544];
         let n = x.len();
         let len2 = n / 2;
+        // m0[k+1] = m0[k] - 0.5 m0[k-1] + 0.5 x[k-1] - x[k]; y[k] = m0[k] + x[k] (m0[0] = 0)
         u[0] = -x[0];
         for k in 1..n {
             u[k] = 0.5f32 * x[k - 1] - x[k];
         }
         lin_rec2(1.0, -0.5, &u[..n], &mut s[..n], (0.0, 0.0));
+        // y into u: y[0] = x[0], y[k] = s[k-1] + x[k]
         u[0] = x[0];
         for k in 1..n {
             u[k] = s[k - 1] + x[k];
@@ -133,63 +137,12 @@ fn transient_energy_fast(x: &[f32], forward_decay: f32, tmp: &mut [f32]) -> (f32
         e[..6.min(len2)].fill(0.0);
         let mean = sum8(&e[..len2]);
         lin_rec2(1.0f32 - forward_decay, 0.0, &e[..len2], &mut f[..len2], (0.0, 0.0));
+        // backward: memb[i] = fd * f[i] + 0.875 memb[i+1], on the reversed sequence
         rev_scale(&f[..len2], &mut e[..len2], forward_decay);
         lin_rec2(0.875, 0.0, &e[..len2], &mut f[..len2], (0.0, 0.0));
         rev_scale(&f[..len2], &mut tmp[..len2], 0.125);
         (mean, max_pos(&tmp[..len2]))
     })
-}
-
-/// Fast mode: the transient high-pass, pair energies and the forward / backward masking
-/// recursions of `transient_unmask` for one channel as blocked scans. Writes the masked
-/// energy to `tmp`, returns (mean, max_e).
-#[cfg(target_arch = "x86_64")]
-fn transient_energy_fast(x: &[f32], forward_decay: f32, tmp: &mut [f32]) -> (f32, f32) {
-    crate::fft_avx2::with_scratch(|sc| {
-        let (u, rest) = sc.split_at_mut(1088);
-        let (s, rest) = rest.split_at_mut(1088);
-        let (e, rest) = rest.split_at_mut(544);
-        // SAFETY: fast mode implies AVX2+FMA.
-        unsafe { transient_energy_fast_impl(x, forward_decay, tmp, u, s, e, &mut rest[..544]) }
-    })
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn transient_energy_fast_impl(
-    x: &[f32],
-    forward_decay: f32,
-    tmp: &mut [f32],
-    u: &mut [f32],
-    s: &mut [f32],
-    e: &mut [f32],
-    f: &mut [f32],
-) -> (f32, f32) {
-    use crate::fft_avx2::{lin_rec2, max_pos, pair_energy, rev_scale};
-    let n = x.len();
-    let len2 = n / 2;
-    // m0[k+1] = m0[k] - 0.5 m0[k-1] + 0.5 x[k-1] - x[k]; y[k] = m0[k] + x[k] (m0[0] = 0)
-    u[0] = -x[0];
-    for k in 1..n {
-        u[k] = 0.5f32 * x[k - 1] - x[k];
-    }
-    unsafe { lin_rec2(1.0, -0.5, &u[..n], &mut s[..n], (0.0, 0.0)) };
-    // y into u: y[0] = x[0], y[k] = s[k-1] + x[k]
-    u[0] = x[0];
-    for k in 1..n {
-        u[k] = s[k - 1] + x[k];
-    }
-    unsafe { pair_energy(&u[..2 * len2], &mut e[..len2]) };
-    e[..6.min(len2)].fill(0.0);
-    let mean = sum8(&e[..len2]);
-    unsafe { lin_rec2(1.0f32 - forward_decay, 0.0, &e[..len2], &mut f[..len2], (0.0, 0.0)) };
-    // backward: memb[i] = fd * f[i] + 0.875 memb[i+1], on the reversed sequence
-    unsafe { rev_scale(&f[..len2], &mut e[..len2], forward_decay) };
-    unsafe { lin_rec2(0.875, 0.0, &e[..len2], &mut f[..len2], (0.0, 0.0)) };
-    unsafe { rev_scale(&f[..len2], &mut tmp[..len2], 0.125) };
-    let max_e = unsafe { max_pos(&tmp[..len2]) };
-    (mean, max_e)
 }
 
 /// `transient_analysis` (float build). Returns (is_transient, tf_estimate,

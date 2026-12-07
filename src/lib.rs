@@ -32,6 +32,8 @@ pub(crate) mod ec;
 pub(crate) mod enc_bands;
 pub mod encoder;
 pub(crate) mod energy;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) mod fast;
 #[cfg(target_arch = "aarch64")]
 mod fast_neon;
 #[cfg(target_arch = "x86_64")]
