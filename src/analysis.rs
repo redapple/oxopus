@@ -4,7 +4,7 @@
 //! bit-identical to libopus.
 
 use crate::analysis_tables::*;
-use crate::mathops::max32;
+use crate::mathops::{max32, min32};
 use crate::mdct::{opus_fft480, Cpx};
 
 pub const NB_TBANDS: usize = 18;
@@ -18,15 +18,6 @@ const MAX_NEURONS: usize = 32;
 const M_PI: f64 = 3.1415926535897931;
 const LEAKAGE_OFFSET: f32 = 2.5;
 const LEAKAGE_SLOPE: f32 = 2.0;
-
-#[inline(always)]
-fn min32(a: f32, b: f32) -> f32 {
-    if a < b {
-        a
-    } else {
-        b
-    }
-}
 
 #[derive(Clone, Copy, Default, Debug)]
 pub struct AnalysisInfo {
