@@ -71,7 +71,7 @@ The CELT encoder (`encoder.rs`, `enc_bands.rs`, `range_enc.rs`, `analysis.rs`, d
 
 - `ec.rs`: range-coder constants and `tell`/`tell_frac`; `energy.rs`: coarse prediction step and fine/finalise offsets; `mathops.rs`: `ilog`, `inner_prod`, bit-exact trig; `tables.rs`: tables, comb-filter gains/periods, `OVERLAP`.
 - `bands.rs` owns the band helpers used by both `quant_all_bands` ports (`haar1_slice`, `stereo_merge`, `theta_split`, `split_bits`, `take_pulse_budget`, `fill_band`, `compute_qn`, hadamard (de)interleave); `vq.rs` owns `exp_rotation`, CWRS `pvq_u/v`, `renormalise_vector`; `mdct.rs`/`fft_avx2.rs` own the transforms and AVX2 kernels.
-- Add a new shared helper there rather than a second copy in the encoder. Both `quant_partition`/`quant_band`/`quant_band_stereo` ports are still separate (the decoder uses aliasing raw pointers, the encoder also transforms X and can resynthesise); merging them into one generic port is the open item.
+- `bands.rs` also owns the one `quant_partition` (generic over the `PartitionCoder` trait: the decoder and encoder `Ctx` supply `theta`, `pulses` and `no_pulses`). `quant_band`, `quant_band_stereo` and `quant_all_bands` stay as two ports on purpose: the encoder also transforms X (and keeps a lowband copy, resynthesises only when asked, runs the theta RDO) where the decoder transforms only the lowband and post-processes X, so one function would be the two bodies joined by `if encoder` branches. Add a new shared helper in `bands.rs`/`vq.rs` rather than a second copy.
 
 ## Invariants to preserve
 
