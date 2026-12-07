@@ -26,13 +26,29 @@ struct Ctx<'a, 'b> {
     fast: bool,
 }
 
-struct Split {
-    inv: bool,
-    imid: i32,
-    iside: i32,
-    delta: i32,
-    itheta: i32,
-    qalloc: i32,
+/// Result of `compute_theta`, shared by both coders.
+pub(crate) struct Split {
+    pub(crate) inv: bool,
+    pub(crate) imid: i32,
+    pub(crate) iside: i32,
+    pub(crate) delta: i32,
+    pub(crate) itheta: i32,
+    pub(crate) qalloc: i32,
+}
+
+/// What differs between decoding and encoding a partition; `quant_partition` is the shared skeleton
+/// (recursion, bit split, rebalancing). Pointers: `x` holds at least `n` values, `lowband` is null
+/// or holds `n`, and both may alias neighbouring memory (see the module comment).
+pub(crate) trait PartitionCoder {
+    fn band(&self) -> usize;
+    fn remaining_bits(&mut self) -> &mut i32;
+    /// Code the split angle of the two halves of `x` (`n` values each).
+    unsafe fn theta(&mut self, x: *mut f32, n: i32, b: &mut i32, bb: i32, b0: i32, lm: i32, fill: &mut i32) -> Split;
+    /// Code `k` pulses into `x[..n]`; returns the collapse mask.
+    unsafe fn pulses(&mut self, x: *mut f32, n: i32, k: i32, bb: i32, gain: f32) -> u32;
+    /// Band without pulses; returns the collapse mask.
+    unsafe fn no_pulses(&mut self, x: *mut f32, n: i32, lowband: *const f32, fill: &mut i32, bb: i32, gain: f32)
+        -> u32;
 }
 
 #[inline]
@@ -213,9 +229,46 @@ unsafe fn quant_band_n1(ctx: &mut Ctx, x: *mut f32, y: *mut f32, lowband_out: *m
     1
 }
 
+impl PartitionCoder for Ctx<'_, '_> {
+    fn band(&self) -> usize {
+        self.i
+    }
+    fn remaining_bits(&mut self) -> &mut i32 {
+        &mut self.remaining_bits
+    }
+    unsafe fn theta(&mut self, _x: *mut f32, n: i32, b: &mut i32, bb: i32, b0: i32, lm: i32, fill: &mut i32) -> Split {
+        compute_theta(self, n, b, bb, b0, lm, false, fill)
+    }
+    unsafe fn pulses(&mut self, x: *mut f32, n: i32, k: i32, bb: i32, gain: f32) -> u32 {
+        alg_unquant(
+            sl(x, n as usize),
+            n as usize,
+            k as usize,
+            self.spread,
+            bb as usize,
+            self.dec,
+            gain,
+            &mut self.iy,
+            self.fast,
+        )
+    }
+    unsafe fn no_pulses(
+        &mut self,
+        x: *mut f32,
+        n: i32,
+        lowband: *const f32,
+        fill: &mut i32,
+        bb: i32,
+        gain: f32,
+    ) -> u32 {
+        fill_band(x, n as usize, lowband, &mut self.seed, fill, bb, gain)
+    }
+}
+
+/// `quant_partition`, shared by the decoder and the encoder.
 #[allow(clippy::too_many_arguments)]
-unsafe fn quant_partition(
-    ctx: &mut Ctx,
+pub(crate) unsafe fn quant_partition<C: PartitionCoder>(
+    ctx: &mut C,
     x: *mut f32,
     mut n: i32,
     mut b: i32,
@@ -226,7 +279,7 @@ unsafe fn quant_partition(
     mut fill: i32,
 ) -> u32 {
     let b0 = bb;
-    let i = ctx.i;
+    let i = ctx.band();
     let mut cm: u32;
     if lm != -1 && b > max_cache_bits(i, lm) + 12 && n > 2 {
         n >>= 1;
@@ -236,45 +289,34 @@ unsafe fn quant_partition(
             fill = (fill & 1) | (fill << 1);
         }
         bb = (bb + 1) >> 1;
-        let s = compute_theta(ctx, n, &mut b, bb, b0, lm, false, &mut fill);
+        let s = ctx.theta(x, n, &mut b, bb, b0, lm, &mut fill);
         let mid = (1.0f32 / 32768.0) * s.imid as f32;
         let side = (1.0f32 / 32768.0) * s.iside as f32;
         let (mut mbits, mut sbits) = split_bits(b, b0, s.itheta, s.delta, n, lm);
-        ctx.remaining_bits -= s.qalloc;
+        *ctx.remaining_bits() -= s.qalloc;
         let next_lowband2 = if lowband.is_null() { ptr::null_mut() } else { lowband.add(n as usize) };
-        let mut rebalance = ctx.remaining_bits;
+        let mut rebalance = *ctx.remaining_bits();
         if mbits >= sbits {
             cm = quant_partition(ctx, x, n, mbits, bb, lowband, lm, gain * mid, fill);
-            rebalance = mbits - (rebalance - ctx.remaining_bits);
+            rebalance = mbits - (rebalance - *ctx.remaining_bits());
             if rebalance > 3 << BITRES && s.itheta != 0 {
                 sbits += rebalance - (3 << BITRES);
             }
             cm |= quant_partition(ctx, y, n, sbits, bb, next_lowband2, lm, gain * side, fill >> bb) << (b0 >> 1);
         } else {
             cm = quant_partition(ctx, y, n, sbits, bb, next_lowband2, lm, gain * side, fill >> bb) << (b0 >> 1);
-            rebalance = sbits - (rebalance - ctx.remaining_bits);
+            rebalance = sbits - (rebalance - *ctx.remaining_bits());
             if rebalance > 3 << BITRES && s.itheta != 16384 {
                 mbits += rebalance - (3 << BITRES);
             }
             cm |= quant_partition(ctx, x, n, mbits, bb, lowband, lm, gain * mid, fill);
         }
     } else {
-        let q = take_pulse_budget(i, lm, b, &mut ctx.remaining_bits);
+        let q = take_pulse_budget(i, lm, b, ctx.remaining_bits());
         if q != 0 {
-            let k = get_pulses(q);
-            cm = alg_unquant(
-                sl(x, n as usize),
-                n as usize,
-                k as usize,
-                ctx.spread,
-                bb as usize,
-                ctx.dec,
-                gain,
-                &mut ctx.iy,
-                ctx.fast,
-            );
+            cm = ctx.pulses(x, n, get_pulses(q), bb, gain);
         } else {
-            cm = fill_band(x, n as usize, lowband, &mut ctx.seed, &mut fill, bb, gain);
+            cm = ctx.no_pulses(x, n, lowband, &mut fill, bb, gain);
         }
     }
     cm

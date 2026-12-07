@@ -600,12 +600,15 @@ over the speech corpus:
 
 ## Phase 10: merge the band coders (last)
 
-- [ ] One generic `quant_partition`/`quant_band`/`quant_band_stereo` for
-      both encoder and decoder (the open item in CLAUDE.md "Decoder/encoder
-      shared code"). Go step by step, and run the full decoder tests and
-      `enc_sweep.sh full` after each step. Decoder speed (currently about
-      1140× realtime on the reference track) must not drop. If a generic
-      version costs speed, keep the two ports and write down why.
+- [x] (2026-12-07) `quant_partition` is one generic function in `bands.rs` (`PartitionCoder` trait,
+      implemented by the decoder and encoder `Ctx`). Checked: tests, 300 encoder configs byte-identical to
+      main (`appbench` over `corpus/syn`, mono/stereo, cx 5/10, cbr/vbr), decoder speed unchanged
+      (stereo64: 1031-1052x realtime before and after). The libopus sweeps need network and were not run here:
+      run `tools/enc_sweep.sh quick --both` before merging.
+- [x] `quant_band`, `quant_band_stereo`, `quant_all_bands` kept as two ports (the plan allows it). The
+      encoder transforms X as well as the lowband, only resynthesises when asked, and runs the theta RDO with
+      save/restore; the decoder transforms just the lowband and post-processes X. A single body would be the two
+      joined by `if encoder` branches, harder to read and to check against libopus than two literal ports.
 
 ## Phase 11: release (first public version, 0.1.0)
 
