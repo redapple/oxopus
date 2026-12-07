@@ -1276,76 +1276,39 @@ fn quantizer_lanes(
         };
         let xq10 = x_q10[i];
         // --- per-state part, one lane per state
-        let mut seed = dd.seed;
-        for l in 0..4 {
-            seed[l] = silk_rand(seed[l]);
-        }
-        dd.seed = seed;
-        // short-term prediction
         let base = NSQ_LPC_BUF_LENGTH - 1 + i;
-        let mut lpc_pred = x4::short_prediction(&dd.s_lpc[base + 1 - predict_order..=base], a, predict_order);
-        for v in &mut lpc_pred {
-            *v = v.wrapping_shl(4);
-        }
-        // noise shape feedback (warped AR)
-        let (mut n_ar, tmp1) = x4::warped_ar(&mut dd.s_ar2, dd.diff, ar, shaping_order, q.warping_q16);
-        let shape_now = dd.shape_q14[*smpl_buf_idx];
-        let mut n_lf = [0i32; 4];
-        let mut r_q10 = [0i32; 4];
-        let _ = tmp1;
-        for l in 0..4 {
-            n_ar[l] = n_ar[l].wrapping_shl(1);
-            n_ar[l] = smlawb(n_ar[l], dd.lf_ar[l], q.tilt_q14);
-            n_ar[l] = n_ar[l].wrapping_shl(2);
-            n_lf[l] = smulwb(shape_now[l], q.lf_shp_q14);
-            n_lf[l] = smlawt(n_lf[l], dd.lf_ar[l], q.lf_shp_q14);
-            n_lf[l] = n_lf[l].wrapping_shl(2);
-            let t1 = n_ar[l].saturating_add(n_lf[l]);
-            let t2 = n_ltp_q14.wrapping_add(lpc_pred[l]);
-            let t =
-                if q.stock { sar_round_32(t2.saturating_sub(t1), 4) } else { rshift_round(t2.saturating_sub(t1), 4) };
-            let mut r = xq10.wrapping_sub(t);
-            if seed[l] < 0 {
-                r = r.wrapping_neg();
-            }
-            r_q10[l] = r.clamp(-(31 << 10), 30 << 10);
-        }
-        // two candidates per state: [0] the better, [1] the other
-        let mut ss_q = [[0i32; 4]; 2];
-        let mut ss_rd = [[0i32; 4]; 2];
-        for l in 0..4 {
-            let r = r_q10[l];
-            let (q1, q2, rd1, rd2) = quant_candidates(r, q.offset_q10, q.lambda_q10);
-            let rd1 = smlabb(rd1, r - q1, r - q1) >> 10;
-            let rd2 = smlabb(rd2, r - q2, r - q2) >> 10;
-            let first = rd1 < rd2;
-            ss_rd[0][l] = dd.rd[l].wrapping_add(if first { rd1 } else { rd2 });
-            ss_rd[1][l] = dd.rd[l].wrapping_add(if first { rd2 } else { rd1 });
-            ss_q[0][l] = if first { q1 } else { q2 };
-            ss_q[1][l] = if first { q2 } else { q1 };
-        }
-        let mut ss_diff = [[0i32; 4]; 2];
-        let mut ss_shp = [[0i32; 4]; 2];
-        let mut ss_lf_ar = [[0i32; 4]; 2];
-        let mut ss_exc = [[0i32; 4]; 2];
-        let mut ss_xq = [[0i32; 4]; 2];
-        for c in 0..2 {
-            for l in 0..4 {
-                let mut exc_q14 = ss_q[c][l].wrapping_shl(4);
-                if seed[l] < 0 {
-                    exc_q14 = exc_q14.wrapping_neg();
-                }
-                let lpc_exc = exc_q14.wrapping_add(ltp_pred_q14);
-                let xq = lpc_exc.wrapping_add(lpc_pred[l]);
-                let diff = xq.wrapping_sub(xq10.wrapping_shl(4));
-                let s_lf_ar = diff.wrapping_sub(n_ar[l]);
-                ss_diff[c][l] = diff;
-                ss_shp[c][l] = s_lf_ar.saturating_sub(n_lf[l]);
-                ss_lf_ar[c][l] = s_lf_ar;
-                ss_exc[c][l] = lpc_exc;
-                ss_xq[c][l] = xq;
-            }
-        }
+        let lpc_pred = x4::short_prediction(&dd.s_lpc[base + 1 - predict_order..=base], a, predict_order);
+        let (n_ar, _) = x4::warped_ar(&mut dd.s_ar2, dd.diff, ar, shaping_order, q.warping_q16);
+        let input = x4::PerStateIn {
+            seed: dd.seed,
+            lpc_pred,
+            n_ar,
+            lf_ar: dd.lf_ar,
+            shape_now: dd.shape_q14[*smpl_buf_idx],
+            rd: dd.rd,
+        };
+        let c = x4::PerStateConst {
+            xq10,
+            ltp_pred_q14,
+            n_ltp_q14,
+            tilt_q14: q.tilt_q14,
+            lf_shp_q14: q.lf_shp_q14,
+            offset_q10: q.offset_q10,
+            lambda_q10: q.lambda_q10,
+            stock: q.stock,
+        };
+        let x4::PerStateOut {
+            seed,
+            q: mut ss_q,
+            rd: mut ss_rd,
+            diff: ss_diff,
+            shp: mut ss_shp,
+            lf_ar: mut ss_lf_ar,
+            exc: mut ss_exc,
+            xq: mut ss_xq,
+        } = x4::per_state(&input, &c);
+        let mut ss_diff = ss_diff;
+        dd.seed = seed;
         // --- decisions (lanes < n_states only)
         *smpl_buf_idx = (*smpl_buf_idx + DECISION_DELAY - 1) % DECISION_DELAY;
         let last = (*smpl_buf_idx + delay) % DECISION_DELAY;
@@ -1440,6 +1403,274 @@ mod x4 {
             acc = _mm256_add_epi32(acc, _mm256_mul_epi32(v, _mm256_set1_epi32((coef[j] as i32) << 16)));
         }
         high_dwords(acc)
+    }
+
+    /// Inputs of the per-sample, per-state candidate computation (one lane per state).
+    pub(super) struct PerStateIn {
+        pub seed: [i32; 4],
+        pub lpc_pred: [i32; 4],
+        pub n_ar: [i32; 4],
+        pub lf_ar: [i32; 4],
+        pub shape_now: [i32; 4],
+        pub rd: [i32; 4],
+    }
+
+    /// Per-sample values shared by all states.
+    pub(super) struct PerStateConst {
+        pub xq10: i32,
+        pub ltp_pred_q14: i32,
+        pub n_ltp_q14: i32,
+        pub tilt_q14: i32,
+        pub lf_shp_q14: i32,
+        pub offset_q10: i32,
+        pub lambda_q10: i32,
+        pub stock: bool,
+    }
+
+    /// The two candidates per state (`[0]` the better, `[1]` the other) and the next seed.
+    #[derive(Debug, PartialEq, Eq)]
+    pub(super) struct PerStateOut {
+        pub seed: [i32; 4],
+        pub q: [[i32; 4]; 2],
+        pub rd: [[i32; 4]; 2],
+        pub diff: [[i32; 4]; 2],
+        pub shp: [[i32; 4]; 2],
+        pub lf_ar: [[i32; 4]; 2],
+        pub exc: [[i32; 4]; 2],
+        pub xq: [[i32; 4]; 2],
+    }
+
+    #[inline(always)]
+    pub(super) fn per_state(i: &PerStateIn, c: &PerStateConst) -> PerStateOut {
+        #[cfg(target_arch = "x86_64")]
+        if super::lanes_available() {
+            // SAFETY: AVX2 detected.
+            return unsafe { per_state_avx2(i, c) };
+        }
+        per_state_scalar(i, c)
+    }
+
+    /// The scalar form, which is the definition: `per_state_avx2` must match it bit for bit.
+    pub(super) fn per_state_scalar(i: &PerStateIn, c: &PerStateConst) -> PerStateOut {
+        use super::{quant_candidates, rshift_round, sar_round_32, silk_rand, smlawt, smulwb};
+        use crate::silk_enc::sigproc::smlabb;
+        let mut seed = i.seed;
+        for l in 0..4 {
+            seed[l] = silk_rand(seed[l]);
+        }
+        let mut lpc_pred = i.lpc_pred;
+        for v in &mut lpc_pred {
+            *v = v.wrapping_shl(4);
+        }
+        let mut n_ar = i.n_ar;
+        let mut n_lf = [0i32; 4];
+        let mut r_q10 = [0i32; 4];
+        for l in 0..4 {
+            n_ar[l] = n_ar[l].wrapping_shl(1);
+            n_ar[l] = smlawb(n_ar[l], i.lf_ar[l], c.tilt_q14);
+            n_ar[l] = n_ar[l].wrapping_shl(2);
+            n_lf[l] = smulwb(i.shape_now[l], c.lf_shp_q14);
+            n_lf[l] = smlawt(n_lf[l], i.lf_ar[l], c.lf_shp_q14);
+            n_lf[l] = n_lf[l].wrapping_shl(2);
+            let t1 = n_ar[l].saturating_add(n_lf[l]);
+            let t2 = c.n_ltp_q14.wrapping_add(lpc_pred[l]);
+            let t =
+                if c.stock { sar_round_32(t2.saturating_sub(t1), 4) } else { rshift_round(t2.saturating_sub(t1), 4) };
+            let mut r = c.xq10.wrapping_sub(t);
+            if seed[l] < 0 {
+                r = r.wrapping_neg();
+            }
+            r_q10[l] = r.clamp(-(31 << 10), 30 << 10);
+        }
+        let mut o = PerStateOut {
+            seed,
+            q: [[0; 4]; 2],
+            rd: [[0; 4]; 2],
+            diff: [[0; 4]; 2],
+            shp: [[0; 4]; 2],
+            lf_ar: [[0; 4]; 2],
+            exc: [[0; 4]; 2],
+            xq: [[0; 4]; 2],
+        };
+        for l in 0..4 {
+            let r = r_q10[l];
+            let (q1, q2, rd1, rd2) = quant_candidates(r, c.offset_q10, c.lambda_q10);
+            let rd1 = smlabb(rd1, r - q1, r - q1) >> 10;
+            let rd2 = smlabb(rd2, r - q2, r - q2) >> 10;
+            let first = rd1 < rd2;
+            o.rd[0][l] = i.rd[l].wrapping_add(if first { rd1 } else { rd2 });
+            o.rd[1][l] = i.rd[l].wrapping_add(if first { rd2 } else { rd1 });
+            o.q[0][l] = if first { q1 } else { q2 };
+            o.q[1][l] = if first { q2 } else { q1 };
+        }
+        for k in 0..2 {
+            for l in 0..4 {
+                let mut exc_q14 = o.q[k][l].wrapping_shl(4);
+                if seed[l] < 0 {
+                    exc_q14 = exc_q14.wrapping_neg();
+                }
+                let lpc_exc = exc_q14.wrapping_add(c.ltp_pred_q14);
+                let xq = lpc_exc.wrapping_add(lpc_pred[l]);
+                let diff = xq.wrapping_sub(c.xq10.wrapping_shl(4));
+                let s_lf_ar = diff.wrapping_sub(n_ar[l]);
+                o.diff[k][l] = diff;
+                o.shp[k][l] = s_lf_ar.saturating_sub(n_lf[l]);
+                o.lf_ar[k][l] = s_lf_ar;
+                o.exc[k][l] = lpc_exc;
+                o.xq[k][l] = xq;
+            }
+        }
+        o
+    }
+
+    /// `(b * (c as i16)) >> 16` per lane (`silk_SMULWB`), exact: the even and odd lanes go through
+    /// `_mm_mul_epi32` against `c << 16`, whose product's high dword is the result.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn smulwb4(b: __m128i, c16: __m128i) -> __m128i {
+        let even = _mm_srli_epi64::<32>(_mm_mul_epi32(b, c16));
+        let odd = _mm_mul_epi32(_mm_srli_epi64::<32>(b), c16);
+        _mm_blend_epi16::<0b1100_1100>(even, odd)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn sat_add4(a: __m128i, b: __m128i) -> __m128i {
+        let s = _mm_add_epi32(a, b);
+        let ov = _mm_srai_epi32::<31>(_mm_and_si128(_mm_xor_si128(a, s), _mm_xor_si128(b, s)));
+        let sat = _mm_xor_si128(_mm_srai_epi32::<31>(a), _mm_set1_epi32(0x7fff_ffff));
+        _mm_blendv_epi8(s, sat, ov)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn sat_sub4(a: __m128i, b: __m128i) -> __m128i {
+        let d = _mm_sub_epi32(a, b);
+        let ov = _mm_srai_epi32::<31>(_mm_and_si128(_mm_xor_si128(a, b), _mm_xor_si128(a, d)));
+        let sat = _mm_xor_si128(_mm_srai_epi32::<31>(a), _mm_set1_epi32(0x7fff_ffff));
+        _mm_blendv_epi8(d, sat, ov)
+    }
+
+    /// Sign-extends the low 16 bits of each lane (`as i16 as i32`).
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn low16(a: __m128i) -> __m128i {
+        _mm_srai_epi32::<16>(_mm_slli_epi32::<16>(a))
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn per_state_avx2(i: &PerStateIn, c: &PerStateConst) -> PerStateOut {
+        let ld = |v: &[i32; 4]| _mm_loadu_si128(v.as_ptr() as *const __m128i);
+        let st = |v: __m128i| {
+            let mut o = [0i32; 4];
+            _mm_storeu_si128(o.as_mut_ptr() as *mut __m128i, v);
+            o
+        };
+        let set = |x: i32| _mm_set1_epi32(x);
+        // seed = silk_rand(seed)
+        let seed = _mm_add_epi32(set(907633515), _mm_mullo_epi32(ld(&i.seed), set(196314165)));
+        let neg = _mm_srai_epi32::<31>(seed); // all ones where seed < 0
+        let cond_neg = |v: __m128i| _mm_sub_epi32(_mm_xor_si128(v, neg), neg);
+        let lpc_pred = _mm_slli_epi32::<4>(ld(&i.lpc_pred));
+        let lf_ar = ld(&i.lf_ar);
+        // n_AR = (smlawb((n_AR << 1), lf_AR, tilt)) << 2
+        let tilt = set((c.tilt_q14 as i16 as i32) << 16);
+        let n_ar = _mm_slli_epi32::<2>(_mm_add_epi32(_mm_slli_epi32::<1>(ld(&i.n_ar)), smulwb4(lf_ar, tilt)));
+        // n_LF = (smulwb(shape, lf_shp) + smlawt(.., lf_AR, lf_shp)) << 2
+        let lo = set((c.lf_shp_q14 as i16 as i32) << 16);
+        let hi = set(c.lf_shp_q14 & !0xffff); // (lf_shp >> 16) << 16
+        let n_lf = _mm_slli_epi32::<2>(_mm_add_epi32(smulwb4(ld(&i.shape_now), lo), smulwb4(lf_ar, hi)));
+        let t1 = sat_add4(n_ar, n_lf);
+        let t2 = _mm_add_epi32(set(c.n_ltp_q14), lpc_pred);
+        let d = sat_sub4(t2, t1);
+        let t = if c.stock {
+            _mm_srai_epi32::<4>(_mm_add_epi32(d, set(8)))
+        } else {
+            _mm_srai_epi32::<1>(_mm_add_epi32(_mm_srai_epi32::<3>(d), set(1)))
+        };
+        let r = cond_neg(_mm_sub_epi32(set(c.xq10), t));
+        let r = _mm_min_epi32(_mm_max_epi32(r, set(-(31 << 10))), set(30 << 10));
+        // --- quant_candidates, branch-free
+        let off = set(c.offset_q10);
+        let lam = set(c.lambda_q10 as i16 as i32);
+        let q1_q10 = _mm_sub_epi32(r, off);
+        let mut q1_q0 = _mm_srai_epi32::<10>(q1_q10);
+        if c.lambda_q10 > 2048 {
+            let rdo = set(c.lambda_q10 / 2 - 512);
+            let nrdo = set(-(c.lambda_q10 / 2 - 512));
+            let up = _mm_cmpgt_epi32(q1_q10, rdo);
+            let dn = _mm_cmpgt_epi32(nrdo, q1_q10);
+            let neg1 = _mm_srai_epi32::<31>(q1_q10); // q1_q10 < 0 -> -1, else 0
+            let mid = neg1;
+            let a = _mm_srai_epi32::<10>(_mm_sub_epi32(q1_q10, rdo));
+            let b = _mm_srai_epi32::<10>(_mm_add_epi32(q1_q10, rdo));
+            q1_q0 = _mm_blendv_epi8(_mm_blendv_epi8(mid, b, dn), a, up);
+        }
+        let zero = _mm_setzero_si128();
+        let one = set(1024);
+        let adj = set(super::QUANT_LEVEL_ADJUST_Q10);
+        let m_pos = _mm_cmpgt_epi32(q1_q0, zero);
+        let m_zero = _mm_cmpeq_epi32(q1_q0, zero);
+        let m_m1 = _mm_cmpeq_epi32(q1_q0, set(-1));
+        // case > 0
+        let p_q1 = _mm_add_epi32(_mm_sub_epi32(_mm_slli_epi32::<10>(q1_q0), adj), off);
+        let p_q2 = _mm_add_epi32(p_q1, one);
+        // case == 0
+        let z_q1 = off;
+        let z_q2 = _mm_sub_epi32(_mm_add_epi32(off, one), adj);
+        // case == -1
+        let m_q2 = off;
+        let m_q1 = _mm_sub_epi32(m_q2, _mm_sub_epi32(one, adj));
+        // case < -1
+        let n_q1 = _mm_add_epi32(_mm_add_epi32(_mm_slli_epi32::<10>(q1_q0), adj), off);
+        let n_q2 = _mm_add_epi32(n_q1, one);
+        let sel = |p, z, m, n| _mm_blendv_epi8(_mm_blendv_epi8(_mm_blendv_epi8(n, m, m_m1), z, m_zero), p, m_pos);
+        let q1 = sel(p_q1, z_q1, m_q1, n_q1);
+        let q2 = sel(p_q2, z_q2, m_q2, n_q2);
+        // rd = smulbb(+-q, lambda): q1 is negated for q1_q0 < 0, q2 only for q1_q0 < -1
+        let neg_q1 = _mm_cmpgt_epi32(zero, q1_q0);
+        let neg_q2 = _mm_cmpgt_epi32(set(-1), q1_q0);
+        let flip = |v: __m128i, m: __m128i| _mm_sub_epi32(_mm_xor_si128(v, m), m);
+        let sq = |e: __m128i| {
+            let l = low16(e);
+            _mm_mullo_epi32(l, l)
+        };
+        let rd1 = _mm_srai_epi32::<10>(_mm_add_epi32(
+            _mm_mullo_epi32(low16(flip(q1, neg_q1)), lam),
+            sq(_mm_sub_epi32(r, q1)),
+        ));
+        let rd2 = _mm_srai_epi32::<10>(_mm_add_epi32(
+            _mm_mullo_epi32(low16(flip(q2, neg_q2)), lam),
+            sq(_mm_sub_epi32(r, q2)),
+        ));
+        let first = _mm_cmpgt_epi32(rd2, rd1); // rd1 < rd2
+        let rd_in = ld(&i.rd);
+        let rd_a = _mm_add_epi32(rd_in, _mm_blendv_epi8(rd2, rd1, first));
+        let rd_b = _mm_add_epi32(rd_in, _mm_blendv_epi8(rd1, rd2, first));
+        let qa = _mm_blendv_epi8(q2, q1, first);
+        let qb = _mm_blendv_epi8(q1, q2, first);
+        let xq10_16 = set(c.xq10.wrapping_shl(4));
+        let ltp = set(c.ltp_pred_q14);
+        let tail = |q: __m128i| {
+            let exc = _mm_add_epi32(cond_neg(_mm_slli_epi32::<4>(q)), ltp);
+            let xq = _mm_add_epi32(exc, lpc_pred);
+            let diff = _mm_sub_epi32(xq, xq10_16);
+            let s_lf = _mm_sub_epi32(diff, n_ar);
+            (st(diff), st(sat_sub4(s_lf, n_lf)), st(s_lf), st(exc), st(xq))
+        };
+        let (da, sa, la, ea, xa) = tail(qa);
+        let (db, sb, lb, eb, xb) = tail(qb);
+        PerStateOut {
+            seed: st(seed),
+            q: [st(qa), st(qb)],
+            rd: [st(rd_a), st(rd_b)],
+            diff: [da, db],
+            shp: [sa, sb],
+            lf_ar: [la, lb],
+            exc: [ea, eb],
+            xq: [xa, xb],
+        }
     }
 
     /// `row[dst] = row[src]` in every row of every array (lane `dst` takes lane `src`).
@@ -1628,6 +1859,41 @@ mod lane_tests {
             let arrays: [&mut [[i32; 4]]; 7] = std::array::from_fn(|_| it.next().unwrap());
             x4::copy_lane(arrays, dst, src);
             assert_eq!(a, want, "trial {trial}");
+        }
+    }
+
+    /// `per_state_avx2` against its scalar definition over plausible and extreme inputs.
+    #[test]
+    fn per_state_matches_scalar() {
+        if !lanes_available() {
+            return;
+        }
+        let mut seed = 77u64;
+        let offsets = [-100i32, 0, 25, 100, 240, 1024];
+        for trial in 0..200_000 {
+            // odd trials: small values, so the residual covers the whole +-31 << 10 range unclamped
+            let sh = if trial % 2 == 1 { 12 } else { 0 };
+            let v = |seed: &mut u64| -> [i32; 4] { std::array::from_fn(|_| rng(seed) >> sh) };
+            let input = x4::PerStateIn {
+                seed: v(&mut seed),
+                lpc_pred: v(&mut seed),
+                n_ar: v(&mut seed),
+                lf_ar: v(&mut seed),
+                shape_now: v(&mut seed),
+                rd: v(&mut seed),
+            };
+            let lambda = [0, 600, 1500, 2048, 2049, 3000, 5000, rng(&mut seed).abs() % 9000][trial % 8];
+            let c = x4::PerStateConst {
+                xq10: (rng(&mut seed) >> 10) >> (sh / 2),
+                ltp_pred_q14: rng(&mut seed) >> sh,
+                n_ltp_q14: rng(&mut seed) >> sh,
+                tilt_q14: rng(&mut seed) >> 14,
+                lf_shp_q14: rng(&mut seed),
+                offset_q10: offsets[trial % offsets.len()],
+                lambda_q10: lambda,
+                stock: trial % 3 == 0,
+            };
+            assert_eq!(x4::per_state(&input, &c), x4::per_state_scalar(&input, &c), "trial {trial}");
         }
     }
 
