@@ -5,6 +5,43 @@ edition = "2021"
 description = "Contained Opus decoder (CELT, SILK, hybrid), bit-exact with libopus"
 license = "BSD-3-Clause"
 
+[features]
+# Everything for working on the crate itself: the fuzz entry points, the SILK unit dumper and the
+# modules the debugging binaries (dump, rawdump, andump, silkunit, fuzzlite) reach into. Off by
+# default: it is not part of the public API and `cargo install` skips those binaries.
+devtools = []
+
+# Dev binaries that cannot build without `devtools`.
+[[bin]]
+name = "dump"
+path = "src/bin/dump.rs"
+required-features = ["devtools"]
+
+[[bin]]
+name = "rawdump"
+path = "src/bin/rawdump.rs"
+required-features = ["devtools"]
+
+[[bin]]
+name = "andump"
+path = "src/bin/andump.rs"
+required-features = ["devtools"]
+
+[[bin]]
+name = "silkunit"
+path = "src/bin/silkunit.rs"
+required-features = ["devtools"]
+
+[[bin]]
+name = "fuzzlite"
+path = "src/bin/fuzzlite.rs"
+required-features = ["devtools"]
+
+[[test]]
+name = "fuzz_regress"
+path = "tests/fuzz_regress.rs"
+required-features = ["devtools"]
+
 [profile.release]
 lto = "fat"
 codegen-units = 1
@@ -15,7 +52,7 @@ inherits = "release"
 debug = true
 
 # Release with overflow checks and debug assertions, like cargo-fuzz builds:
-# cargo build --profile fuzz --bin fuzzlite
+# cargo build --profile fuzz --features devtools --bin fuzzlite
 [profile.fuzz]
 inherits = "release"
 overflow-checks = true

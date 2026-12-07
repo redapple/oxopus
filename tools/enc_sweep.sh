@@ -5,6 +5,6 @@
 # Builds oxopus once, makes sure the references exist, then runs the sweep in parallel.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-cargo build --release --manifest-path "$ROOT/Cargo.toml" --bins 2>&1 | tail -1
+cargo build --release --manifest-path "$ROOT/Cargo.toml" --bins --features devtools 2>&1 | tail -1
 [ -x "$ROOT/references/bin/enc_ref" ] || "$ROOT/tools/setup_references.sh"
 exec python3 -I "$ROOT/tools/enc_sweep.py" "$@"

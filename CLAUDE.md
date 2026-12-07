@@ -17,7 +17,7 @@ cargo test --release                 # tests/bitexact.rs: FNV-1a hash of f32 out
 cargo test --release silk_wb_20ms    # single test (name filter)
 cargo run --release --bin decode -- in.opus out.f32    # stereo f32le, incl. pre-skip (output is a path arg, not stdout); --raw for .pkts, --fast for fast mode
 cargo run --release --bin bench -- file.opus|file.pkts [reps]   # decode-only throughput; OXOPUS_FAST=1 for fast mode
-cargo run --release --bin dump -- in.opus [out.pkts]       # CELT frame-prefix symbols; writes raw packets
+cargo run --release --features devtools --bin dump -- in.opus [out.pkts]       # CELT frame-prefix symbols; writes raw packets
 OXOPUS_NO_SIMD=1 cargo run ...      # force scalar path (must give identical output)
 cargo test --release --test encoder  # encoder packets vs libopus fixtures (tests/data/enc_*.pkts)
 cargo run --release --bin encode -- in.f32 out.opus [bitrate] [cx] [cbr|vbr|cvbr] [ch]   # f32 -> Ogg Opus (CELT only)
@@ -41,11 +41,11 @@ tools/trace_cmp.py c.trace r.trace   # first differing tag between libopus-trace
 Fuzzing (targets in `src/fuzzing.rs`: `decode_packet`, `ogg_parse`, `encode`, `oggopus`):
 
 ```bash
-cargo build --profile fuzz --bin fuzzlite && target/fuzz/fuzzlite encode 1800 [SEED]   # stable, overflow-checked; run from the repo root (seeds from tests/data)
+cargo build --profile fuzz --features devtools --bin fuzzlite && target/fuzz/fuzzlite encode 1800 [SEED]   # stable, overflow-checked; run from the repo root (seeds from tests/data)
 target/fuzz/fuzzlite encode 0 --repro fuzz-crash-encode-N.bin                          # rerun a saved crash
 cd fuzz && cargo +nightly fuzz run encode -- -max_total_time=1800                      # libFuzzer (cargo install cargo-fuzz)
 cd fuzz && RUSTC_BOOTSTRAP=1 cargo fuzz run --sanitizer none encode -- -max_total_time=600   # same on stable (no nightly needed)
-cargo test --profile fuzz            # whole suite with overflow checks + debug assertions (CI runs it)
+cargo test --profile fuzz --all-features # whole suite with overflow checks + debug assertions (CI runs it)
 ```
 
 CI: `fuzz.yml` runs every target for 60 s on PRs touching the fuzz code, 30 min weekly and on demand (`workflow_dispatch`, input `seconds`). A finding gets a fix and a case in `tests/fuzz_regress.rs`.
@@ -55,6 +55,8 @@ Encoder reference: `tools/enc_ref.c` (libopus, RESTRICTED_LOWDELAY, fullband; op
 `tools/` holds C/Python harnesses (not built by cargo): `refdec.c` (libopus reference decoder over `.pkts`), `cmp.py a.f32 b.f32` (bit-exact/SNR/first-diff report, needs numpy), `snr.c`, `ogg2pkts.py`, `bench_libopus.c`, `bench_ffmpeg.c`, `enc_*.c` (generate test streams), `gen_silk_tables.*`.
 
 Reference decoders: `tools/setup_references.sh` clones libopus (pinned, built as plain C), opus-rs and oxideav-opus into the gitignored `references/`, builds everything into `references/bin` and the `tools/cmp` crate (standalone, own `[workspace]`). `tools/compare.sh file.pkts [reps]` then prints speed and accuracy against libopus. Needs git, cmake, gcc, cargo (and libav dev headers for the FFmpeg timing).
+
+Dev-only code (`fuzzing`, `silk_enc::unit`, and the `dump`, `rawdump`, `andump`, `silkunit`, `fuzzlite` bins plus `tests/fuzz_regress.rs`) is behind the `devtools` cargo feature, off by default and not part of the public API; pass `--features devtools` (or `--all-features`) to build or run it. Without it the modules `analysis`, `celt`, `range`, `silk_enc`, `tables` are `pub(crate)`.
 
 ## Architecture
 

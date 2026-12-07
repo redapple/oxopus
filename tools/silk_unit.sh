@@ -8,7 +8,7 @@ cd "$(dirname "$0")/.."
 R=references/opus
 gcc -O2 -w -DUSE_ALLOCA -I$R/silk -I$R/silk/float -I$R/celt -I$R/include -I$R tools/silk_unit.c \
   references/install/lib/libopus.a -lm -o /tmp/silk_unit_c
-cargo build --release --bin silkunit >/dev/null 2>&1 || cargo build --release --bin silkunit
+cargo build --release --features devtools --bin silkunit >/dev/null 2>&1 || cargo build --release --features devtools --bin silkunit
 T=$(mktemp -d); trap 'rm -rf $T' EXIT
 python3 - "$T" <<'PY'
 import sys, struct, random, os

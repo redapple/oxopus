@@ -23,5 +23,6 @@ pub(crate) mod shape;
 pub(crate) mod sigproc;
 pub(crate) mod state;
 pub(crate) mod stereo;
+#[cfg(feature = "devtools")]
 pub mod unit;
 pub(crate) mod vad;
