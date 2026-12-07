@@ -681,7 +681,7 @@ Today every module is `pub` (about 220 public items in 35 modules), including in
 - [ ] User tools only: `oxenc` (exists; WAV in, opusenc-compatible file out) and a new `oxdec`
       (Ogg Opus in, 16-bit or float WAV out, pre-skip/gain/trim applied; `--raw` stays a dev option).
       Name them so they do not clash with common tools (`decode`, `bench`, `encode` are too generic).
-- [~] (2026-12-07: dump, rawdump, andump, silkunit, fuzzlite done; encdbg, encpkts, appbench, encbench still build by default) All dev tools get `required-features = ["devtools"]` (feature off by default) so `cargo install` and
+- [x] (2026-12-07: all nine dev bins; `decode`, `bench`, `encode` stay until the user tools are renamed) All dev tools get `required-features = ["devtools"]` (feature off by default) so `cargo install` and
       `cargo build` skip them; CI builds with `--all-features`. Update `CLAUDE.md` and the README commands.
 - [ ] `--help`/`--version` and exit codes on `oxenc`/`oxdec`; clear errors for unsupported input (multistream,
       mapping family != 0, sample rates other than what `oxenc` resamples).

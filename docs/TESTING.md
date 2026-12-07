@@ -55,6 +55,7 @@ analysis values when `OPUS_DBG` is set. To find where an encoder diverges:
 
 ```
 OPUS_DBG=1 references/bin/enc_ref_trace in.f32 /dev/null 2 64000 10 20 cvbr 2> c.trace
+# build first: cargo build --release --features devtools --bin encdbg
 OXOPUS_DBG=1 CH=2 CX=10 VBR=cvbr target/release/encdbg in.f32 0 0 o.pkts 960 64000 2> r.trace
 tools/trace_cmp.py c.trace r.trace          # first differing tag/frame/element
 ```

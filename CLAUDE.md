@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-`oxopus` is a dependency-free Rust Opus decoder (CELT, SILK and hybrid; mono/stereo; all frame sizes) and CELT encoder whose goal is to be **bit-exact with plain-C float libopus** (`-DOPUS_DISABLE_INTRINSICS=ON`, no `FLOAT_APPROX`): decoded samples and encoded packets identical to libopus, the decoder as fast as FFmpeg's native one, the encoder faster than libopus. Out of scope: PLC/CNG/DTX, multistream. Mode switches without a redundancy frame return `Unsupported`. See `README.md` for the overview and getting started, `docs/BENCHMARKS.md` for the speed tables, `docs/HISTORY.md` for what was tried, `docs/TESTING.md` for references, corpus and CI, `docs/HYBRID_PLAN.md` for the hybrid/SILK plan, `docs/ENCODER_PLAN.md` for the encoder (reference config, milestones, what was tried).
+`oxopus` is a dependency-free Rust Opus decoder (CELT, SILK and hybrid; mono/stereo; all frame sizes) and encoder (CELT, SILK and hybrid) whose goal is to be **bit-exact with plain-C float libopus** (`-DOPUS_DISABLE_INTRINSICS=ON`, no `FLOAT_APPROX`): decoded samples and encoded packets identical to libopus, the decoder as fast as FFmpeg's native one, the encoder faster than libopus. Out of scope: PLC/CNG/DTX, multistream. Mode switches without a redundancy frame return `Unsupported`. See `README.md` for the overview and getting started, `docs/BENCHMARKS.md` for the speed tables, `docs/HISTORY.md` for what was tried, `docs/TESTING.md` for references, corpus and CI, `docs/HYBRID_PLAN.md` for the hybrid/SILK plan, `docs/ENCODER_PLAN.md` for the encoder (reference config, milestones, what was tried).
 
 **Fresh session: read `docs/HANDOFF.md` first.** **Current work: follow `docs/PLAN.md`** (phases, ground rules, network needs). Take the first unfinished phase unless told otherwise, work on a `plan/pN-*` branch, and update its status table when a phase lands.
 
@@ -20,9 +20,9 @@ cargo run --release --bin bench -- file.opus|file.pkts [reps]   # decode-only th
 cargo run --release --features devtools --bin dump -- in.opus [out.pkts]       # CELT frame-prefix symbols; writes raw packets
 OXOPUS_NO_SIMD=1 cargo run ...      # force scalar path (must give identical output)
 cargo test --release --test encoder  # encoder packets vs libopus fixtures (tests/data/enc_*.pkts)
-cargo run --release --bin encode -- in.f32 out.opus [bitrate] [cx] [cbr|vbr|cvbr] [ch]   # f32 -> Ogg Opus (CELT only)
-CH=2 CX=9 cargo run --release --bin encbench -- in.f32 [reps]   # encode-only throughput
-cargo run --release --bin appbench -- in.f32 ch bitrate cx audio|rld cbr|vbr|cvbr reps [out.pkts]   # same args/output as tools/app_bench.c (libopus), to time and cmp against any libopus build
+cargo run --release --bin encode -- in.f32 out.opus [bitrate] [cx] [cbr|vbr|cvbr] [ch]   # f32 -> Ogg Opus
+CH=2 CX=9 cargo run --release --features devtools --bin encbench -- in.f32 [reps]   # encode-only throughput
+cargo run --release --features devtools --bin appbench -- in.f32 ch bitrate cx audio|rld cbr|vbr|cvbr reps [out.pkts]   # same args/output as tools/app_bench.c (libopus), to time and cmp against any libopus build
 cargo run --release --bin oxenc -- [--bitrate K --vbr|--cvbr|--hard-cbr --comp N --serial N] in.wav out.opus   # same bytes as opusenc (but OpusTags)
 ```
 
@@ -56,7 +56,7 @@ Encoder reference: `tools/enc_ref.c` (libopus, RESTRICTED_LOWDELAY, fullband; op
 
 Reference decoders: `tools/setup_references.sh` clones libopus (pinned, built as plain C), opus-rs and oxideav-opus into the gitignored `references/`, builds everything into `references/bin` and the `tools/cmp` crate (standalone, own `[workspace]`). `tools/compare.sh file.pkts [reps]` then prints speed and accuracy against libopus. Needs git, cmake, gcc, cargo (and libav dev headers for the FFmpeg timing).
 
-Dev-only code (`fuzzing`, `silk_enc::unit`, and the `dump`, `rawdump`, `andump`, `silkunit`, `fuzzlite` bins plus `tests/fuzz_regress.rs`) is behind the `devtools` cargo feature, off by default and not part of the public API; pass `--features devtools` (or `--all-features`) to build or run it. Without it the modules `analysis`, `celt`, `range`, `silk_enc`, `tables` are `pub(crate)`.
+Dev-only code (`fuzzing`, `silk_enc::unit`, and the `dump`, `rawdump`, `andump`, `silkunit`, `fuzzlite`, `encdbg`, `encpkts`, `appbench`, `encbench` bins plus `tests/fuzz_regress.rs`) is behind the `devtools` cargo feature, off by default and not part of the public API; pass `--features devtools` (or `--all-features`) to build or run it. Without it the modules `analysis`, `celt`, `range`, `silk_enc`, `tables` are `pub(crate)`.
 
 ## Architecture
 

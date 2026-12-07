@@ -64,6 +64,7 @@ target/release/decode --raw in.pkts out.f32     # length-prefixed packets instea
 
 # throughput
 target/release/bench in.opus 10                  # decode only, best of 10
+cargo build --release --features devtools --bin encbench   # dev tools are behind the `devtools` feature
 CH=2 CX=9 target/release/encbench in.f32 10      # encode only
 ```
 
