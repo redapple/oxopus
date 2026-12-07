@@ -20,47 +20,52 @@
 //! §3 framing) and [`decoder::OpusDecoder::decode_packet`] (the decoder itself).
 //! Packet loss concealment is not implemented.
 
+#[doc(hidden)]
 pub mod analysis;
-pub mod analysis_tables;
-pub mod bands;
+pub(crate) mod analysis_tables;
+pub(crate) mod bands;
+#[doc(hidden)]
 pub mod celt;
 pub mod decoder;
 pub(crate) mod ec;
-pub mod enc_bands;
+pub(crate) mod enc_bands;
 pub mod encoder;
 pub(crate) mod energy;
 #[cfg(target_arch = "aarch64")]
 mod fast_neon;
 #[cfg(target_arch = "x86_64")]
-pub mod fft_avx2;
+pub(crate) mod fft_avx2;
 #[cfg(target_arch = "aarch64")]
 mod fft_neon;
 pub mod fuzzing;
 #[cfg(target_arch = "aarch64")]
 mod imdct_neon;
-pub mod mathops;
-pub mod mdct;
+pub(crate) mod mathops;
+pub(crate) mod mdct;
 #[rustfmt::skip]
-pub mod modes;
+pub(crate) mod modes;
 pub mod ogg;
 pub mod oggopus_enc;
-pub mod opus_layer;
+pub(crate) mod opus_layer;
 pub mod packet;
-pub mod pitch;
+pub(crate) mod pitch;
 #[rustfmt::skip]
-pub mod pvq_table;
+pub(crate) mod pvq_table;
+#[doc(hidden)]
 pub mod range;
-pub mod range_enc;
-pub mod rate;
-pub mod resampler;
-pub mod silk;
+pub(crate) mod range_enc;
+pub(crate) mod rate;
+pub(crate) mod resampler;
+pub(crate) mod silk;
+#[doc(hidden)]
 pub mod silk_enc;
 #[rustfmt::skip]
-pub mod silk_tables;
-pub mod stock_x86;
+pub(crate) mod silk_tables;
+pub(crate) mod stock_x86;
 #[rustfmt::skip]
+#[doc(hidden)]
 pub mod tables;
-pub mod vq;
+pub(crate) mod vq;
 
 /// NEON kernels on, unless `OXOPUS_NO_SIMD` is set (read once: `getenv` per call showed up in profiles).
 #[cfg(target_arch = "aarch64")]
