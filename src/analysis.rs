@@ -547,7 +547,7 @@ fn resampler_down2_hp_fast(s: &mut [f32; 3], out: &mut [f32], input: &[f32], len
             hp[k] = h * h;
         }
         *s = [s0[len2], s1[len2], s2[len2]];
-        crate::encoder::sum8(hp)
+        crate::transient::sum8(hp)
     })
 }
 
@@ -607,7 +607,7 @@ unsafe fn down2_hp_fast_impl(
         hp[k] = h * h;
     }
     *s = [s0[len2], s1[len2], s2[len2]];
-    crate::encoder::sum8(hp)
+    crate::transient::sum8(hp)
 }
 
 /// `downmix_and_resample` for Fs = 48000. `subframe` and `offset` are at 24 kHz.
