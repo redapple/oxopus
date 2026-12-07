@@ -1352,8 +1352,19 @@ fn quantizer_lanes(
         dd.xq_q14[sb] = ss_xq[0];
         dd.q_q10[sb] = ss_q[0];
         let mut seed = dd.seed;
+        // one 16-byte store: copy_lane reloads two rows at a time, and a 32-byte load that spans
+        // several narrower stores cannot be forwarded (a stall per copy)
+        {
+            use std::arch::x86_64::*;
+            // SAFETY: both rows are [i32; 4] (16 bytes); SSE2 is part of the avx2 target feature.
+            unsafe {
+                _mm_storeu_si128(
+                    dd.pred_q15[sb].as_mut_ptr() as *mut __m128i,
+                    _mm_slli_epi32::<1>(_mm_loadu_si128(ss_exc[0].as_ptr() as *const __m128i)),
+                );
+            }
+        }
         for l in 0..4 {
-            dd.pred_q15[sb][l] = ss_exc[0][l].wrapping_shl(1);
             seed[l] = seed[l].wrapping_add(round_q10(ss_q[0][l], q.stock));
         }
         dd.seed = seed;
