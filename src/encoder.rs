@@ -367,13 +367,9 @@ impl CeltState {
     }
 }
 
-/// `OpusEncoder` created with `OPUS_APPLICATION_RESTRICTED_LOWDELAY`, fullband
-/// (CELT-only, no look-ahead delay compensation, no FEC/DTX).
-pub struct OpusEncoder {
-    /// User settings: survive `reset()`.
-    cfg: Settings,
-    /// CELT encoder state.
-    celt: CeltState,
+/// State of the Opus layer (`opus_encoder.c`'s `st->`): mode and bandwidth decisions, the stereo
+/// width, the delay buffer, the SILK encoder and the analysis, carried from frame to frame.
+struct OpusLayer {
     /// Channels coded in the stream (`st->stream_channels`): 1 or `ch`.
     stream_ch: usize,
     /// `st->prev_channels`: stream channels of the previous frame.
@@ -422,6 +418,50 @@ pub struct OpusEncoder {
     /// MODE_HYBRID), which gives the TOC of the "too little space" frames.
     mode: Mode,
     final_range: u32,
+}
+
+impl OpusLayer {
+    fn new(ch: usize) -> Self {
+        OpusLayer {
+            stream_ch: ch,
+            prev_channels: 0,
+            prev_mode: Mode::Celt,
+            force_intra: false,
+            disable_pf: false,
+            silk: None,
+            silk_ctl: Default::default(),
+            peak_energy: 0.0,
+            hp_mem: [0.0; 2],
+            width_q14: 16384,
+            analysis: TonalityAnalysis::new(),
+            cur_analysis: AnalysisInfo::default(),
+            delay_buf: vec![0.0; ENCODER_BUFFER * ch],
+            last_tell: 0,
+            prev_hb_gain: 1.0,
+            last_bw: Bandwidth::Fullband,
+            st_bw: Bandwidth::Fullband,
+            silk_bw_switch: false,
+            cur_bw: Bandwidth::Fullband,
+            auto_bw: Bandwidth::Fullband,
+            first: true,
+            voice_ratio: -1,
+            detected_bw: None,
+            width_mem: Default::default(),
+            mode: Mode::Hybrid,
+            final_range: 0,
+        }
+    }
+}
+
+/// `OpusEncoder` created with `OPUS_APPLICATION_RESTRICTED_LOWDELAY`, fullband
+/// (CELT-only, no look-ahead delay compensation, no FEC/DTX).
+pub struct OpusEncoder {
+    /// User settings: survive `reset()`.
+    cfg: Settings,
+    /// CELT encoder state.
+    celt: CeltState,
+    /// Opus layer state.
+    opus: OpusLayer,
 }
 
 impl OpusEncoder {
@@ -565,7 +605,7 @@ impl OpusEncoder {
     /// Final range coder state of the last packet (`OPUS_GET_FINAL_RANGE`);
     /// the decoder reproduces it, which makes it a cheap integrity check.
     pub fn final_range(&self) -> u32 {
-        self.final_range
+        self.opus.final_range
     }
 
     /// Samples (48 kHz) of look-ahead the stream carries: the value for the
@@ -622,8 +662,8 @@ impl OpusEncoder {
         let out_data_bytes = max_data;
         // Opus layer: the tonality analysis runs on the raw input at complexity >= 7,
         // before any "too little space" early return.
-        self.cur_analysis = if self.cfg.complexity >= 7 {
-            self.analysis.run(pcm_ahead, pcm_ahead.len() / ch, frame as usize, ch, self.cfg.lsb_depth)
+        self.opus.cur_analysis = if self.cfg.complexity >= 7 {
+            self.opus.analysis.run(pcm_ahead, pcm_ahead.len() / ch, frame as usize, ch, self.cfg.lsb_depth)
         } else {
             AnalysisInfo::default()
         };
@@ -633,35 +673,35 @@ impl OpusEncoder {
             m <= 1.0f32 / (1u32 << self.cfg.lsb_depth) as f32
         };
         if !is_silence {
-            self.voice_ratio = -1;
+            self.opus.voice_ratio = -1;
         }
         // Peak energy for the activity decision (only SILK uses it).
         if self.cfg.application == Application::Audio {
-            let a = &self.cur_analysis;
+            let a = &self.opus.cur_analysis;
             if (!a.valid || a.activity_probability > 0.1f32) && !is_silence {
                 let e = frame_energy(pcm);
-                let d = 0.999f32 * self.peak_energy;
-                self.peak_energy = if d > e { d } else { e };
+                let d = 0.999f32 * self.opus.peak_energy;
+                self.opus.peak_energy = if d > e { d } else { e };
             }
         }
         // compute_stereo_width also advances its state on frames that end up TOC-only
         let stereo_w = if self.cfg.application == Application::Audio && ch == 2 && self.cfg.force_ch != Some(1) {
-            self.width_mem.update(pcm, frame as usize)
+            self.opus.width_mem.update(pcm, frame as usize)
         } else {
             0.0
         };
-        self.detected_bw = None;
-        if self.cur_analysis.valid {
-            let a = &self.cur_analysis;
-            let prob = if self.first {
+        self.opus.detected_bw = None;
+        if self.opus.cur_analysis.valid {
+            let a = &self.opus.cur_analysis;
+            let prob = if self.opus.first {
                 a.music_prob
-            } else if self.prev_mode == Mode::Celt {
+            } else if self.opus.prev_mode == Mode::Celt {
                 a.music_prob_max
             } else {
                 a.music_prob_min
             };
-            self.voice_ratio = (0.5f64 + (100.0f32 * (1.0f32 - prob)) as f64).floor() as i32;
-            self.detected_bw = crate::opus_layer::detected_bandwidth(true, a.bandwidth);
+            self.opus.voice_ratio = (0.5f64 + (100.0f32 * (1.0f32 - prob)) as f64).floor() as i32;
+            self.opus.detected_bw = crate::opus_layer::detected_bandwidth(true, a.bandwidth);
         }
         let frame_rate = 48000 / frame;
         // user_bitrate_to_bitrate
@@ -684,9 +724,9 @@ impl OpusEncoder {
             // Too little space to code anything useful: a TOC-only ("PLC")
             // packet with the previous frame's mode and bandwidth, zero-padded
             // to max_data in CBR.
-            let mut tocmode = self.mode;
+            let mut tocmode = self.opus.mode;
             let mut fr = frame_rate;
-            let mut bw = self.last_bw;
+            let mut bw = self.opus.last_bw;
             let (mut packet_code, mut num_multiframes) = (0u8, 0u8);
             if fr > 100 {
                 tocmode = Mode::Celt;
@@ -723,8 +763,8 @@ impl OpusEncoder {
                 }
                 _ => {}
             }
-            self.final_range = 0;
-            out[0] = gen_toc(tocmode, fr, bw, self.stream_ch) | packet_code;
+            self.opus.final_range = 0;
+            out[0] = gen_toc(tocmode, fr, bw, self.opus.stream_ch) | packet_code;
             let mut ret = if packet_code <= 1 { 1 } else { 2 };
             if packet_code == 3 {
                 out[1] = num_multiframes;
@@ -751,17 +791,17 @@ impl OpusEncoder {
         let sel_bw;
         if self.cfg.application == Application::Audio {
             let w = stereo_w;
-            let voice_est = ol::voice_estimate(self.voice_ratio);
+            let voice_est = ol::voice_estimate(self.opus.voice_ratio);
             let fr = frame_rate;
             let mut equiv =
                 ol::compute_equiv_rate(bitrate, ch as i32, fr, vbr, EquivMode::Unknown, self.cfg.complexity);
             sc = match self.cfg.force_ch {
                 Some(c) if ch == 2 => c,
-                _ if ch == 2 => ol::stream_channels(equiv, voice_est, self.stream_ch),
+                _ if ch == 2 => ol::stream_channels(equiv, voice_est, self.opus.stream_ch),
                 _ => ch,
             };
             equiv = ol::compute_equiv_rate(bitrate, sc as i32, fr, vbr, EquivMode::Unknown, self.cfg.complexity);
-            let prev_celt = (!self.first).then_some(self.prev_mode == Mode::Celt);
+            let prev_celt = (!self.opus.first).then_some(self.opus.prev_mode == Mode::Celt);
             mode = match self.cfg.force_mode {
                 Some(ForceMode::Celt) => Mode::Celt,
                 Some(ForceMode::Silk) => Mode::Silk,
@@ -775,15 +815,15 @@ impl OpusEncoder {
             }
             // switching between CELT and SILK/hybrid: CELT redundancy frames; a switch to CELT
             // of a frame of 10 ms or more is delayed by one SILK/hybrid frame
-            if !self.first
-                && ((mode != Mode::Celt && self.prev_mode == Mode::Celt)
-                    || (mode == Mode::Celt && self.prev_mode != Mode::Celt))
+            if !self.opus.first
+                && ((mode != Mode::Celt && self.opus.prev_mode == Mode::Celt)
+                    || (mode == Mode::Celt && self.opus.prev_mode != Mode::Celt))
             {
                 red.on = true;
                 red.celt_to_silk = mode != Mode::Celt;
                 if !red.celt_to_silk {
                     if frame >= 480 {
-                        mode = self.prev_mode;
+                        mode = self.opus.prev_mode;
                         red.to_celt = true;
                     } else {
                         red.on = false;
@@ -792,33 +832,33 @@ impl OpusEncoder {
             }
             // delay a stereo -> mono transition by one frame so that SILK can downmix smoothly
             if sc == 1
-                && self.prev_channels == 2
-                && !self.silk_ctl.to_mono
+                && self.opus.prev_channels == 2
+                && !self.opus.silk_ctl.to_mono
                 && mode != Mode::Celt
-                && self.prev_mode != Mode::Celt
+                && self.opus.prev_mode != Mode::Celt
             {
-                self.silk_ctl.to_mono = true;
+                self.opus.silk_ctl.to_mono = true;
                 sc = 2;
             } else {
-                self.silk_ctl.to_mono = false;
+                self.opus.silk_ctl.to_mono = false;
             }
             // bandwidth: rate-dependent while CELT codes the frame or SILK may switch its
             // internal rate; otherwise the previous one stays
             let celt = mode == Mode::Celt;
             let equiv_mode = compute_equiv_rate_mode(bitrate, sc as i32, fr, vbr, celt, self.cfg.complexity);
-            let mut bw = self.st_bw;
-            if celt || self.first || self.silk_ctl.allow_bandwidth_switch {
+            let mut bw = self.opus.st_bw;
+            if celt || self.opus.first || self.opus.silk_ctl.allow_bandwidth_switch {
                 let auto = ol::auto_bandwidth(
                     equiv_mode,
                     voice_est,
                     ch == 2 && self.cfg.force_ch != Some(1),
-                    self.first,
-                    self.auto_bw,
+                    self.opus.first,
+                    self.opus.auto_bw,
                 );
-                self.auto_bw = auto;
+                self.opus.auto_bw = auto;
                 bw = auto;
                 // no switch to SWB/FB before SILK has fully switched to WB with the variable LP off
-                if !self.first && !celt && !self.silk_ctl.in_wb_mode_without_variable_lp && bw.above_wb() {
+                if !self.opus.first && !celt && !self.opus.silk_ctl.in_wb_mode_without_variable_lp && bw.above_wb() {
                     bw = Bandwidth::Wideband;
                 }
             }
@@ -830,7 +870,7 @@ impl OpusEncoder {
                 bw = Bandwidth::Wideband;
             }
             if self.cfg.bandwidth == Bandwidth::Auto {
-                if let Some(d) = self.detected_bw {
+                if let Some(d) = self.opus.detected_bw {
                     bw = ol::limit_to_detected(bw, equiv_mode, d, sc as i32, celt);
                 }
             }
@@ -838,7 +878,7 @@ impl OpusEncoder {
             if celt && bw == Bandwidth::Mediumband {
                 bw = Bandwidth::Wideband;
             }
-            self.st_bw = bw;
+            self.opus.st_bw = bw;
             sel_bw = bw;
             // SILK-only up to wideband, hybrid above (never to/from CELT)
             if mode != Mode::Celt {
@@ -855,14 +895,14 @@ impl OpusEncoder {
                 _ => ch,
             };
             cur_bw = self.bandwidth_now();
-            self.st_bw = cur_bw;
+            self.opus.st_bw = cur_bw;
         }
         // CELT has no mediumband: libopus widens it to wideband
         let cur_bw = if mode == Mode::Celt && cur_bw == Bandwidth::Mediumband { Bandwidth::Wideband } else { cur_bw };
-        self.cur_bw = cur_bw;
+        self.opus.cur_bw = cur_bw;
         // first frame at a new SILK internal rate: CELT redundancy frame first, and SILK is
         // primed without resetting its rate control (a CELT frame drops the pending switch)
-        let bw_switch = std::mem::take(&mut self.silk_bw_switch);
+        let bw_switch = std::mem::take(&mut self.opus.silk_bw_switch);
         if bw_switch && mode != Mode::Celt {
             red.on = true;
             red.celt_to_silk = true;
@@ -895,24 +935,24 @@ impl OpusEncoder {
         // opus_encode_frame_native: the CELT frame gets max_data_bytes - 1 bytes
         // (at most 1275), the TOC takes the first byte.
         let nb_compr = (max_data.min(1276) - 1) as usize;
-        self.stream_ch = sc;
-        self.prev_channels = sc;
+        self.opus.stream_ch = sc;
+        self.opus.prev_channels = sc;
         // celt_encoder_ctl(OPUS_SET_BITRATE) caps the rate at 750000 per channel
         let vbr_bitrate = vbr.then(|| bitrate.min(750_000 * ch as i32));
-        self.force_intra = false;
-        self.disable_pf = false;
-        self.celt.celt_ai = self.cur_analysis;
-        if !self.first && self.prev_mode != Mode::Celt {
+        self.opus.force_intra = false;
+        self.opus.disable_pf = false;
+        self.celt.celt_ai = self.opus.cur_analysis;
+        if !self.opus.first && self.opus.prev_mode != Mode::Celt {
             // switch from SILK/hybrid (frames < 10 ms): prime the CELT encoder
             let p = self.prefill_samples();
             self.celt_prefill(&p, vbr_bitrate, None);
         }
         let payload = self.encode_core(pcm, nb_compr, width, vbr_bitrate, None, false);
-        self.mode = Mode::Celt;
-        self.prev_mode = Mode::Celt;
-        self.final_range = self.celt.rng;
-        self.last_bw = cur_bw;
-        self.first = false;
+        self.opus.mode = Mode::Celt;
+        self.opus.prev_mode = Mode::Celt;
+        self.opus.final_range = self.celt.rng;
+        self.opus.last_bw = cur_bw;
+        self.opus.first = false;
         let toc = gen_toc(Mode::Celt, frame_rate, cur_bw, sc);
         let len = payload.len() + 1;
         out[0] = toc;
@@ -989,12 +1029,12 @@ impl OpusEncoder {
         // activity: VAD_NO_DECISION (-1) unless the analysis or silence tells
         let activity = if is_silence {
             0
-        } else if self.cur_analysis.valid {
-            if self.cur_analysis.activity_probability >= 0.1f32 {
+        } else if self.opus.cur_analysis.valid {
+            if self.opus.cur_analysis.activity_probability >= 0.1f32 {
                 1
             } else {
                 let noise = frame_energy(pcm);
-                (self.peak_energy < 316.23f32 * noise) as i32
+                (self.opus.peak_energy < 316.23f32 * noise) as i32
             }
         } else {
             -1
@@ -1008,7 +1048,7 @@ impl OpusEncoder {
         }
         let bits_target = (8 * (max_f - red_bytes)).min(bitrate_to_bits(bitrate, frame)) - 8;
         let total_rate = bits_to_bitrate(bits_target, frame);
-        let cur_bw = self.cur_bw;
+        let cur_bw = self.opus.cur_bw;
         // hybrid: SILK gets a share of the rate, the high band is faded out when
         // CELT gets few bits
         let mut silk_rate = total_rate;
@@ -1025,14 +1065,14 @@ impl OpusEncoder {
             let celt_rate = total_rate - silk_rate;
             hb_gain = 1.0f32 - crate::mathops::celt_exp2(-celt_rate as f32 * (1.0f32 / 1024.0f32));
         }
-        let c = &mut self.silk_ctl;
+        let c = &mut self.opus.silk_ctl;
         c.n_channels_api = self.cfg.ch;
         c.n_channels_internal = sc;
         c.api_sample_rate = 48000;
         c.bit_rate = silk_rate;
         c.payload_size_ms = 1000 * frame / 48000;
         c.complexity = self.cfg.complexity;
-        c.desired_internal_sample_rate = match self.cur_bw {
+        c.desired_internal_sample_rate = match self.opus.cur_bw {
             Bandwidth::Narrowband => 8000,
             Bandwidth::Mediumband => 12000,
             _ => 16000,
@@ -1092,59 +1132,60 @@ impl OpusEncoder {
         // dc_reject and the "ridiculous signal" filter, then the delay buffer
         let cc = self.cfg.ch;
         let mut buf = vec![0.0f32; pcm.len()];
-        dc_reject(pcm, &mut buf, &mut self.hp_mem, cc);
+        dc_reject(pcm, &mut buf, &mut self.opus.hp_mem, cc);
         {
             if crate::mathops::sumsq_not_below(&buf, 1e9f32) {
                 buf.fill(0.0);
-                self.hp_mem = [0.0; 2];
+                self.opus.hp_mem = [0.0; 2];
             }
         }
         // the CELT input is delayed by the delay compensation, taken before the prefill below
         // overwrites the delay buffer
-        let mut celt_in = (red_on || hybrid || !self.first && self.prev_mode == Mode::Celt || red.bw_switch)
+        let mut celt_in = (red_on || hybrid || !self.opus.first && self.opus.prev_mode == Mode::Celt || red.bw_switch)
             .then(|| self.celt_input(&buf, n));
         // coming from CELT: fresh SILK state, primed with the (faded in) end of the delay buffer
         let prefill = if red.bw_switch {
             2
-        } else if !self.first && self.prev_mode == Mode::Celt {
+        } else if !self.opus.first && self.opus.prev_mode == Mode::Celt {
             1
         } else {
             0
         };
         if prefill == 1 {
-            self.silk = None;
+            self.opus.silk = None;
         }
-        let silk = self.silk.get_or_insert_with(|| Box::new(crate::silk_enc::enc_api::SilkEncoder::new()));
+        let silk = self.opus.silk.get_or_insert_with(|| Box::new(crate::silk_enc::enc_api::SilkEncoder::new()));
         if prefill != 0 {
             let off = (ENCODER_BUFFER - DELAY_COMP - 120) * cc;
-            gain_fade(&mut self.delay_buf[off..off + 120 * cc], 0.0, 1.0, cc);
-            self.delay_buf[..off].fill(0.0);
+            gain_fade(&mut self.opus.delay_buf[off..off + 120 * cc], 0.0, 1.0, cc);
+            self.opus.delay_buf[..off].fill(0.0);
             let mut unused = RangeEncoder::new(1);
-            silk.encode(&mut self.silk_ctl, &self.delay_buf, ENCODER_BUFFER, &mut unused, prefill, activity)
+            silk.encode(&mut self.opus.silk_ctl, &self.opus.delay_buf, ENCODER_BUFFER, &mut unused, prefill, activity)
                 .map_err(|_| EncodeError::Unsupported)?;
-            self.silk_ctl.opus_can_switch = false;
+            self.opus.silk_ctl.opus_can_switch = false;
         }
         let mut enc = RangeEncoder::new(max_data as usize - 1);
-        let nb =
-            silk.encode(&mut self.silk_ctl, &buf, n, &mut enc, 0, activity).map_err(|_| EncodeError::Unsupported)?;
+        let nb = silk
+            .encode(&mut self.opus.silk_ctl, &buf, n, &mut enc, 0, activity)
+            .map_err(|_| EncodeError::Unsupported)?;
         let curr_bw = if hybrid {
             cur_bw
         } else {
-            match self.silk_ctl.internal_sample_rate {
+            match self.opus.silk_ctl.internal_sample_rate {
                 8000 => Bandwidth::Narrowband,
                 12000 => Bandwidth::Mediumband,
                 _ => Bandwidth::Wideband,
             }
         };
-        self.silk_ctl.opus_can_switch = self.silk_ctl.switch_ready;
+        self.opus.silk_ctl.opus_can_switch = self.opus.silk_ctl.switch_ready;
         let mut red = red;
-        if nb != 0 && self.silk_ctl.opus_can_switch {
+        if nb != 0 && self.opus.silk_ctl.opus_can_switch {
             // last frame at this internal rate: a CELT redundancy frame follows it and the next
             // frame starts at the new rate
             red_bytes = compute_redundancy_bytes(max_f, bitrate, frame_rate, sc as i32);
             red_on = red_bytes != 0;
             red.celt_to_silk = false;
-            self.silk_bw_switch = true;
+            self.opus.silk_bw_switch = true;
             if red_on && celt_in.is_none() {
                 celt_in = Some(self.celt_input(&buf, n));
             }
@@ -1177,15 +1218,15 @@ impl OpusEncoder {
         self.fade_celt_input(celt_in.as_deref_mut(), 1.0, width);
         let toc = gen_toc(Mode::Silk, frame_rate, curr_bw, sc);
         // the CELT redundancy frames follow the bandwidth SILK ended up with
-        self.cur_bw = curr_bw;
-        self.stream_ch = sc;
-        self.prev_channels = sc;
-        self.mode = Mode::Silk;
-        self.prev_mode = if red.to_celt { Mode::Celt } else { Mode::Silk };
-        self.last_bw = self.st_bw;
-        self.first = false;
+        self.opus.cur_bw = curr_bw;
+        self.opus.stream_ch = sc;
+        self.opus.prev_channels = sc;
+        self.opus.mode = Mode::Silk;
+        self.opus.prev_mode = if red.to_celt { Mode::Celt } else { Mode::Silk };
+        self.opus.last_bw = self.opus.st_bw;
+        self.opus.first = false;
         if nb == 0 {
-            self.final_range = 0;
+            self.opus.final_range = 0;
             out[0] = toc;
             return Ok(1);
         }
@@ -1202,7 +1243,7 @@ impl OpusEncoder {
         }
         if !redundancy {
             red_bytes = 0;
-            self.silk_bw_switch = false;
+            self.opus.silk_bw_switch = false;
         }
         let mut ret = ((enc.tell() + 7) >> 3) as usize;
         enc.done();
@@ -1210,13 +1251,13 @@ impl OpusEncoder {
         let busted = enc.tell() > (max_f - 1) * 8;
         let bytes = enc.bytes();
         out[0] = toc;
-        self.final_range = main_rng;
+        self.opus.final_range = main_rng;
         let (mut red_data, mut red_rng) = (Vec::new(), 0u32);
         if redundancy {
             // 5 ms CELT frame: before the SILK frame's data it was coded for (CELT -> SILK) it
             // leaves a fresh CELT state, after it (SILK -> CELT) the next frame continues from it
             let pb = celt_in.as_deref().unwrap();
-            self.celt.celt_ai = self.cur_analysis;
+            self.celt.celt_ai = self.opus.cur_analysis;
             if red.celt_to_silk {
                 (red_data, red_rng) = self.celt_redundant(&pb[..240 * cc], red_bytes as usize);
                 self.reset_celt();
@@ -1227,7 +1268,7 @@ impl OpusEncoder {
         if busted {
             // tell the decoder to call the PLC
             out[1] = 0;
-            self.final_range = 0;
+            self.opus.final_range = 0;
             ret = 1;
         } else {
             out[1..1 + ret].copy_from_slice(&bytes[..ret]);
@@ -1239,7 +1280,7 @@ impl OpusEncoder {
             }
         }
         out[1 + ret..1 + ret + red_data.len()].copy_from_slice(&red_data);
-        self.final_range ^= red_rng;
+        self.opus.final_range ^= red_rng;
         Ok(Self::pad_cbr(out, toc, ret + 1 + red_bytes as usize, vbr, max_data))
     }
 
@@ -1269,30 +1310,30 @@ impl OpusEncoder {
         let cc = self.cfg.ch;
         let max_f = max_data.min(1276);
         let frame_rate = 48000 / frame;
-        let cur_bw = self.cur_bw;
+        let cur_bw = self.opus.cur_bw;
         let toc = gen_toc(Mode::Hybrid, frame_rate, cur_bw, sc);
-        self.stream_ch = sc;
+        self.opus.stream_ch = sc;
         let new_prev = if red.to_celt { Mode::Celt } else { Mode::Hybrid };
         if silk_bytes == 0 {
             // SILK DTX frame
             self.push_delay(buf, n);
-            self.prev_channels = sc;
-            self.mode = Mode::Hybrid;
-            self.prev_mode = new_prev;
-            self.last_bw = cur_bw;
-            self.first = false;
-            self.final_range = 0;
+            self.opus.prev_channels = sc;
+            self.opus.mode = Mode::Hybrid;
+            self.opus.prev_mode = new_prev;
+            self.opus.last_bw = cur_bw;
+            self.opus.first = false;
+            self.opus.final_range = 0;
             out[0] = toc;
             return Ok(1);
         }
         // CELT priming after a mode switch reads the delay buffer before this frame enters it
-        let switched = !self.first && self.prev_mode != Mode::Hybrid;
+        let switched = !self.opus.first && self.opus.prev_mode != Mode::Hybrid;
         let prefill_in = switched.then(|| self.prefill_samples());
         // the delay buffer is updated before the fades, which must not reach SILK
         self.push_delay(buf, n);
         // stereo width: SILK decides it for stereo streams
         let width = if sc == 2 {
-            self.silk_ctl.stereo_width_q14
+            self.opus.silk_ctl.stereo_width_q14
         } else {
             let equiv =
                 ol::compute_equiv_rate(bitrate, sc as i32, frame_rate, vbr, EquivMode::Silk, self.cfg.complexity);
@@ -1325,10 +1366,10 @@ impl OpusEncoder {
         let nb_compr = (max_f - 1 - red_bytes) as usize;
         enc.shrink(nb_compr);
         // CELT_SET_PREDICTION(2): normal inter-frame prediction
-        self.force_intra = false;
-        self.disable_pf = false;
-        self.celt.celt_ai = self.cur_analysis;
-        self.celt.celt_silk = (self.silk_ctl.signal_type, self.silk_ctl.offset);
+        self.opus.force_intra = false;
+        self.opus.disable_pf = false;
+        self.celt.celt_ai = self.opus.cur_analysis;
+        self.celt.celt_silk = (self.opus.silk_ctl.signal_type, self.opus.silk_ctl.offset);
         let (mut red_data, mut red_rng) = (Vec::new(), 0u32);
         if redundancy && red.celt_to_silk {
             (red_data, red_rng) = self.celt_redundant(&celt_in[..240 * cc], red_bytes as usize);
@@ -1342,7 +1383,7 @@ impl OpusEncoder {
         let payload = if enc.tell() > 8 * nb_compr as i32 {
             // the SILK part busted the budget: CELT is skipped and the packet
             // becomes a PLC frame below
-            self.last_tell = enc.tell();
+            self.opus.last_tell = enc.tell();
             Vec::new()
         } else {
             self.encode_core(&celt_in, nb_compr, width, vbr_bitrate, Some(HybridIn { enc: Some(enc) }), true)
@@ -1351,18 +1392,18 @@ impl OpusEncoder {
         if redundancy && !red.celt_to_silk {
             (red_data, red_rng) = self.celt_redundant_after(&celt_in, n, red_bytes as usize);
         }
-        self.prev_channels = sc;
-        self.mode = Mode::Hybrid;
-        self.prev_mode = new_prev;
-        self.last_bw = cur_bw;
-        self.first = false;
-        self.final_range = main_rng ^ red_rng;
+        self.opus.prev_channels = sc;
+        self.opus.mode = Mode::Hybrid;
+        self.opus.prev_mode = new_prev;
+        self.opus.last_bw = cur_bw;
+        self.opus.first = false;
+        self.opus.final_range = main_rng ^ red_rng;
         out[0] = toc;
         let mut ret = payload.len();
-        if self.last_tell > (max_f - 1) * 8 {
+        if self.opus.last_tell > (max_f - 1) * 8 {
             // tell the decoder to call the PLC
             out[1] = 0;
-            self.final_range = 0;
+            self.opus.final_range = 0;
             ret = 1;
         } else {
             out[1..1 + ret].copy_from_slice(&payload);
@@ -1382,15 +1423,15 @@ impl OpusEncoder {
     fn prefill_samples(&self) -> Vec<f32> {
         let cc = self.cfg.ch;
         let total = if self.cfg.application == Application::Audio { DELAY_COMP } else { 0 };
-        self.delay_buf[(ENCODER_BUFFER - total - 120) * cc..][..120 * cc].to_vec()
+        self.opus.delay_buf[(ENCODER_BUFFER - total - 120) * cc..][..120 * cc].to_vec()
     }
 
     /// Prefill frame: one 2.5 ms frame coded into a 2-byte buffer, only for its effect on
     /// the CELT state.
     fn celt_prime(&mut self, samples: &[f32], vbr_bitrate: Option<i32>, hy: Option<HybridIn>) {
-        let saved = self.last_tell;
+        let saved = self.opus.last_tell;
         self.encode_core(samples, 2, 16384, vbr_bitrate, hy, true);
-        self.last_tell = saved;
+        self.opus.last_tell = saved;
     }
 
     /// CELT prefill after a mode switch (`OPUS_RESET_STATE`, a prefill frame, then
@@ -1398,8 +1439,8 @@ impl OpusEncoder {
     fn celt_prefill(&mut self, samples: &[f32], vbr_bitrate: Option<i32>, hy: Option<HybridIn>) {
         self.reset_celt();
         self.celt_prime(samples, vbr_bitrate, hy);
-        self.force_intra = true;
-        self.disable_pf = true;
+        self.opus.force_intra = true;
+        self.opus.disable_pf = true;
     }
 
     /// SILK -> CELT redundancy frame of a SILK/hybrid frame of `n` samples whose
@@ -1408,8 +1449,8 @@ impl OpusEncoder {
     fn celt_redundant_after(&mut self, pb: &[f32], n: usize, bytes: usize) -> (Vec<u8>, u32) {
         let cc = self.cfg.ch;
         self.reset_celt();
-        self.force_intra = true;
-        self.disable_pf = true;
+        self.opus.force_intra = true;
+        self.opus.disable_pf = true;
         let prime = pb[(n - 240 - 120) * cc..][..120 * cc].to_vec();
         self.celt_prime(&prime, None, None);
         self.celt_redundant(&pb[(n - 240) * cc..][..240 * cc], bytes)
@@ -1421,7 +1462,7 @@ impl OpusEncoder {
         let cc = self.cfg.ch;
         let d = if self.cfg.application == Application::Audio { DELAY_COMP } else { 0 };
         let mut v = vec![0.0f32; n * cc];
-        v[..d.min(n) * cc].copy_from_slice(&self.delay_buf[(ENCODER_BUFFER - d) * cc..][..d.min(n) * cc]);
+        v[..d.min(n) * cc].copy_from_slice(&self.opus.delay_buf[(ENCODER_BUFFER - d) * cc..][..d.min(n) * cc]);
         if n > d {
             v[d * cc..].copy_from_slice(&buf[..(n - d) * cc]);
         }
@@ -1432,11 +1473,11 @@ impl OpusEncoder {
     /// needed) and the state they carry from frame to frame.
     fn fade_celt_input(&mut self, pb: Option<&mut [f32]>, hb_gain: f32, width: i32) {
         let cc = self.cfg.ch;
-        let (g1, w1) = (self.prev_hb_gain, self.width_q14);
-        self.prev_hb_gain = hb_gain;
+        let (g1, w1) = (self.opus.prev_hb_gain, self.opus.width_q14);
+        self.opus.prev_hb_gain = hb_gain;
         let wide = cc == 2 && (w1 < 16384 || width < 16384);
         if wide {
-            self.width_q14 = width;
+            self.opus.width_q14 = width;
         }
         if let Some(pb) = pb {
             if g1 < 1.0 || hb_gain < 1.0 {
@@ -1451,9 +1492,9 @@ impl OpusEncoder {
     /// 5 ms CELT redundancy frame (start band 0, CBR, `bytes` bytes) of the 240 samples
     /// at `pcm`; returns its bytes and final range.
     fn celt_redundant(&mut self, pcm: &[f32], bytes: usize) -> (Vec<u8>, u32) {
-        let saved = self.last_tell;
+        let saved = self.opus.last_tell;
         let out = self.encode_core(pcm, bytes, 16384, None, None, true);
-        self.last_tell = saved;
+        self.opus.last_tell = saved;
         (out, self.celt.rng)
     }
 
@@ -1462,20 +1503,21 @@ impl OpusEncoder {
     fn push_delay(&mut self, buf: &[f32], n: usize) {
         let cc = self.cfg.ch;
         let mut pb = vec![0.0f32; (DELAY_COMP + n) * cc];
-        pb[..DELAY_COMP * cc].copy_from_slice(&self.delay_buf[(ENCODER_BUFFER - DELAY_COMP) * cc..]);
+        pb[..DELAY_COMP * cc].copy_from_slice(&self.opus.delay_buf[(ENCODER_BUFFER - DELAY_COMP) * cc..]);
         pb[DELAY_COMP * cc..].copy_from_slice(buf);
         if ENCODER_BUFFER > n + DELAY_COMP {
             let keep = (ENCODER_BUFFER - n - DELAY_COMP) * cc;
-            self.delay_buf.copy_within(n * cc..n * cc + keep, 0);
-            self.delay_buf[keep..].copy_from_slice(&pb);
+            self.opus.delay_buf.copy_within(n * cc..n * cc + keep, 0);
+            self.opus.delay_buf[keep..].copy_from_slice(&pb);
         } else {
-            self.delay_buf.copy_from_slice(&pb[(n + DELAY_COMP - ENCODER_BUFFER) * cc..]);
+            self.opus.delay_buf.copy_from_slice(&pb[(n + DELAY_COMP - ENCODER_BUFFER) * cc..]);
         }
     }
 
     fn build(ch: usize) -> Self {
         OpusEncoder {
             celt: CeltState::new(ch),
+            opus: OpusLayer::new(ch),
             cfg: Settings {
                 ch,
                 force_ch: None,
@@ -1489,32 +1531,6 @@ impl OpusEncoder {
                 rate_mode: RateMode::Cvbr,
                 dbg: Dbg { on: false },
             },
-            stream_ch: ch,
-            prev_channels: 0,
-            prev_mode: Mode::Celt,
-            force_intra: false,
-            disable_pf: false,
-            silk: None,
-            silk_ctl: Default::default(),
-            peak_energy: 0.0,
-            hp_mem: [0.0; 2],
-            width_q14: 16384,
-            analysis: TonalityAnalysis::new(),
-            cur_analysis: AnalysisInfo::default(),
-            delay_buf: vec![0.0; ENCODER_BUFFER * ch],
-            last_tell: 0,
-            prev_hb_gain: 1.0,
-            last_bw: Bandwidth::Fullband,
-            st_bw: Bandwidth::Fullband,
-            silk_bw_switch: false,
-            cur_bw: Bandwidth::Fullband,
-            auto_bw: Bandwidth::Fullband,
-            first: true,
-            voice_ratio: -1,
-            detected_bw: None,
-            width_mem: Default::default(),
-            mode: Mode::Hybrid,
-            final_range: 0,
         }
     }
 
@@ -1538,7 +1554,7 @@ impl OpusEncoder {
         // `cc`: channels of the input (CELT `CC`), `ch`: channels coded in the
         // stream (CELT `C`); they differ when a stereo input is coded as mono.
         let cc = self.cfg.ch;
-        let ch = self.stream_ch;
+        let ch = self.opus.stream_ch;
         let an_info = self.celt.celt_ai;
         let n = pcm.len() / cc;
         let lm: usize = match n {
@@ -1550,7 +1566,7 @@ impl OpusEncoder {
         };
         #[allow(non_snake_case)]
         let LM = lm;
-        let end = self.cur_bw.end_band();
+        let end = self.opus.cur_bw.end_band();
         let start = if hybrid { 17usize } else { 0 };
         let (tell0, tell0_frac) = hy_enc.as_ref().map_or((1, 8), |e| (e.tell(), e.tell_frac() as i32));
         let nb_filled = if hybrid { (tell0 + 4) >> 3 } else { 0 };
@@ -1586,42 +1602,42 @@ impl OpusEncoder {
         if prepared {
             buf.copy_from_slice(pcm);
         } else {
-            dc_reject(pcm, &mut buf, &mut self.hp_mem, cc);
+            dc_reject(pcm, &mut buf, &mut self.opus.hp_mem, cc);
             // opus_encode_native (float API): filters out NaNs and ridiculous signals
             // by clearing the frame and the high-pass memory.
             if crate::mathops::sumsq_not_below(&buf, 1e9f32) {
                 buf.fill(0.0);
-                self.hp_mem = [0.0; 2];
+                self.opus.hp_mem = [0.0; 2];
             }
         }
         if !prepared && self.cfg.application == Application::Audio {
             // opus_encode_frame_native: the CELT frame is the input delayed by
             // `delay_compensation`; the delay buffer keeps the most recent samples.
             let mut pb = vec![0.0f32; (DELAY_COMP + n) * cc];
-            pb[..DELAY_COMP * cc].copy_from_slice(&self.delay_buf[(ENCODER_BUFFER - DELAY_COMP) * cc..]);
+            pb[..DELAY_COMP * cc].copy_from_slice(&self.opus.delay_buf[(ENCODER_BUFFER - DELAY_COMP) * cc..]);
             pb[DELAY_COMP * cc..].copy_from_slice(&buf);
             if ENCODER_BUFFER > n + DELAY_COMP {
                 let keep = (ENCODER_BUFFER - n - DELAY_COMP) * cc;
-                self.delay_buf.copy_within(n * cc..n * cc + keep, 0);
-                self.delay_buf[keep..].copy_from_slice(&pb);
+                self.opus.delay_buf.copy_within(n * cc..n * cc + keep, 0);
+                self.opus.delay_buf[keep..].copy_from_slice(&pb);
             } else {
-                self.delay_buf.copy_from_slice(&pb[(n + DELAY_COMP - ENCODER_BUFFER) * cc..]);
+                self.opus.delay_buf.copy_from_slice(&pb[(n + DELAY_COMP - ENCODER_BUFFER) * cc..]);
             }
             buf.copy_from_slice(&pb[..n * cc]);
         }
         if !prepared {
             // a CELT frame after hybrid frames fades the high band back in
-            if self.prev_hb_gain < 1.0 {
-                gain_fade(&mut buf, self.prev_hb_gain, 1.0, cc);
+            if self.opus.prev_hb_gain < 1.0 {
+                gain_fade(&mut buf, self.opus.prev_hb_gain, 1.0, cc);
             }
-            self.prev_hb_gain = 1.0;
-            if cc == 2 && (self.width_q14 < 16384 || width_q14 < 16384) {
+            self.opus.prev_hb_gain = 1.0;
+            if cc == 2 && (self.opus.width_q14 < 16384 || width_q14 < 16384) {
                 stereo_fade(
                     &mut buf,
-                    self.width_q14 as f32 * (1.0f32 / 16384.0f32),
+                    self.opus.width_q14 as f32 * (1.0f32 / 16384.0f32),
                     width_q14 as f32 * (1.0f32 / 16384.0f32),
                 );
-                self.width_q14 = width_q14;
+                self.opus.width_q14 = width_q14;
             }
         }
         // Reduces the likelihood of energy instability on fricatives at low
@@ -1654,7 +1670,7 @@ impl OpusEncoder {
             && !hybrid
             && !silence
             && enc.tell() + 16 <= total_bits
-            && !self.disable_pf;
+            && !self.opus.disable_pf;
         let tapset_decision = self.celt.tapset_decision as usize;
         let pf = self.celt.fe.run_prefilter(
             &mut prep,
@@ -1817,7 +1833,7 @@ impl OpusEncoder {
         let mut error = [0.0f32; 2 * NB_EBANDS];
         {
             let mut two_pass = self.cfg.complexity >= 4;
-            let mut intra = self.force_intra
+            let mut intra = self.opus.force_intra
                 || (!two_pass
                     && self.celt.delayed_intra > (2 * ch * (end - start)) as f32
                     && nb_available_bytes > (end - start) as i32 * ch as i32);
@@ -2243,7 +2259,7 @@ impl OpusEncoder {
         }
         self.celt.rng = enc.rng();
         enc.done();
-        self.last_tell = enc.tell();
+        self.opus.last_tell = enc.tell();
         enc.bytes()[..nbytes].to_vec()
     }
 }
