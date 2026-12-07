@@ -951,19 +951,19 @@ impl DdLanes {
     /// `lf_ar`, `diff` and `rd` are copied too, as the scalar struct copy does,
     /// although the caller overwrites them right after.
     fn copy_lane(&mut self, dst: usize, src: usize, i: usize) {
-        for row in &mut self.s_lpc[i..] {
-            row[dst] = row[src];
-        }
-        for row in &mut self.s_ar2 {
-            row[dst] = row[src];
-        }
-        for t in 0..DECISION_DELAY {
-            self.rand_state[t][dst] = self.rand_state[t][src];
-            self.q_q10[t][dst] = self.q_q10[t][src];
-            self.xq_q14[t][dst] = self.xq_q14[t][src];
-            self.pred_q15[t][dst] = self.pred_q15[t][src];
-            self.shape_q14[t][dst] = self.shape_q14[t][src];
-        }
+        x4::copy_lane(
+            [
+                &mut self.s_lpc[i..],
+                &mut self.s_ar2,
+                &mut self.rand_state,
+                &mut self.q_q10,
+                &mut self.xq_q14,
+                &mut self.pred_q15,
+                &mut self.shape_q14,
+            ],
+            dst,
+            src,
+        );
         self.lf_ar[dst] = self.lf_ar[src];
         self.diff[dst] = self.diff[src];
         self.seed[dst] = self.seed[src];
@@ -1442,6 +1442,45 @@ mod x4 {
         high_dwords(acc)
     }
 
+    /// `row[dst] = row[src]` in every row of every array (lane `dst` takes lane `src`).
+    #[inline(always)]
+    pub(super) fn copy_lane(arrays: [&mut [[i32; 4]]; 7], dst: usize, src: usize) {
+        debug_assert!(dst < 4 && src < 4);
+        #[cfg(target_arch = "x86_64")]
+        if super::lanes_available() {
+            // SAFETY: AVX2 detected; dst and src are lane indices below 4.
+            return unsafe { copy_lane_avx2(arrays, dst & 3, src & 3) };
+        }
+        for rows in arrays {
+            for row in rows {
+                row[dst] = row[src];
+            }
+        }
+    }
+
+    /// Two rows (8 dwords) per step: one permute puts `src` into `dst` and keeps the other lanes.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn copy_lane_avx2(arrays: [&mut [[i32; 4]]; 7], dst: usize, src: usize) {
+        let mut idx = [0, 1, 2, 3, 4, 5, 6, 7];
+        idx[dst] = src as i32;
+        idx[dst + 4] = src as i32 + 4;
+        let perm = _mm256_loadu_si256(idx.as_ptr() as *const __m256i);
+        for rows in arrays {
+            let n = rows.len();
+            let p = rows.as_mut_ptr() as *mut i32;
+            let mut r = 0;
+            while r + 2 <= n {
+                let v = _mm256_loadu_si256(p.add(4 * r) as *const __m256i);
+                _mm256_storeu_si256(p.add(4 * r) as *mut __m256i, _mm256_permutevar8x32_epi32(v, perm));
+                r += 2;
+            }
+            if r < n {
+                rows[r][dst] = rows[r][src];
+            }
+        }
+    }
+
     #[cfg(target_arch = "x86_64")]
     #[inline(always)]
     unsafe fn high_dwords(v: __m256i) -> [i32; 4] {
@@ -1568,6 +1607,30 @@ mod lane_tests {
     }
 
     /// The AVX2 lane kernels equal the scalar `smlawb` formulas bit for bit.
+    /// `x4::copy_lane` against the per-row scalar copy, for odd and even row counts.
+    #[test]
+    fn copy_lane_matches_scalar() {
+        let mut seed = 5u64;
+        let lens = [0usize, 1, 2, 3, 16, 40, 41, 100];
+        for trial in 0..2000 {
+            let (dst, src) = (trial % 4, (trial / 4) % 4);
+            let make = |seed: &mut u64, n: usize| -> Vec<[i32; 4]> {
+                (0..n).map(|_| std::array::from_fn(|_| rng(seed))).collect()
+            };
+            let mut a: Vec<Vec<[i32; 4]>> = (0..7).map(|k| make(&mut seed, lens[(trial + k) % lens.len()])).collect();
+            let mut want = a.clone();
+            for rows in &mut want {
+                for row in rows {
+                    row[dst] = row[src];
+                }
+            }
+            let mut it = a.iter_mut().map(|v| v.as_mut_slice());
+            let arrays: [&mut [[i32; 4]]; 7] = std::array::from_fn(|_| it.next().unwrap());
+            x4::copy_lane(arrays, dst, src);
+            assert_eq!(a, want, "trial {trial}");
+        }
+    }
+
     #[test]
     fn x4_kernels_match_scalar() {
         if !lanes_available() {
