@@ -305,11 +305,75 @@ struct Settings {
     dbg: Dbg,
 }
 
+/// State of the CELT encoder proper (`celt_encoder.c`'s `st->`): the energies and decisions it
+/// carries from frame to frame. Reset as a whole on a mode switch (`reset_celt`).
+struct CeltState {
+    fe: Frontend,
+    old_band_e: [f32; 2 * NB_EBANDS],
+    old_log_e: [f32; 2 * NB_EBANDS],
+    old_log_e2: [f32; 2 * NB_EBANDS],
+    energy_error: [f32; 2 * NB_EBANDS],
+    delayed_intra: f32,
+    spread_decision: i32,
+    tonal_average: i32,
+    hf_average: i32,
+    tapset_decision: i32,
+    intensity: i32,
+    stereo_saving: f32,
+    last_coded_bands: usize,
+    consec_transient: i32,
+    /// `st->rng`: final range coder state of the previous frame; seeds the
+    /// folding noise of the resynthesising (complexity >= 8 stereo) band coder.
+    rng: u32,
+    pf: PfState,
+    /// What the CELT encoder holds of it (`CELT_SET_ANALYSIS`, cleared by `OPUS_RESET_STATE`).
+    celt_ai: AnalysisInfo,
+    /// `CELT_SET_SILK_INFO`: SILK `signalType` / quantisation offset of the hybrid frame.
+    celt_silk: (i32, i32),
+    spec_avg: f32,
+    vbr_reservoir: i32,
+    vbr_drift: i32,
+    vbr_offset: i32,
+    vbr_count: i32,
+}
+
+impl CeltState {
+    fn new(ch: usize) -> Self {
+        CeltState {
+            fe: Frontend::new(ch),
+            old_band_e: [0.0; 2 * NB_EBANDS],
+            old_log_e: [-28.0; 2 * NB_EBANDS],
+            old_log_e2: [-28.0; 2 * NB_EBANDS],
+            energy_error: [0.0; 2 * NB_EBANDS],
+            delayed_intra: 1.0,
+            spread_decision: 2,
+            tonal_average: 256,
+            hf_average: 0,
+            tapset_decision: 0,
+            intensity: 0,
+            stereo_saving: 0.0,
+            last_coded_bands: 0,
+            consec_transient: 0,
+            rng: 0,
+            pf: PfState { period: 0, gain: 0.0, tapset: 0 },
+            celt_ai: AnalysisInfo::default(),
+            celt_silk: (0, 0),
+            spec_avg: 0.0,
+            vbr_reservoir: 0,
+            vbr_drift: 0,
+            vbr_offset: 0,
+            vbr_count: 0,
+        }
+    }
+}
+
 /// `OpusEncoder` created with `OPUS_APPLICATION_RESTRICTED_LOWDELAY`, fullband
 /// (CELT-only, no look-ahead delay compensation, no FEC/DTX).
 pub struct OpusEncoder {
     /// User settings: survive `reset()`.
     cfg: Settings,
+    /// CELT encoder state.
+    celt: CeltState,
     /// Channels coded in the stream (`st->stream_channels`): 1 or `ch`.
     stream_ch: usize,
     /// `st->prev_channels`: stream channels of the previous frame.
@@ -328,37 +392,10 @@ pub struct OpusEncoder {
     /// `st->peak_signal_energy` (only tracked when SILK can be selected).
     peak_energy: f32,
     hp_mem: [f32; 2],
-    fe: Frontend,
-    old_band_e: [f32; 2 * NB_EBANDS],
-    old_log_e: [f32; 2 * NB_EBANDS],
-    old_log_e2: [f32; 2 * NB_EBANDS],
-    energy_error: [f32; 2 * NB_EBANDS],
-    delayed_intra: f32,
-    spread_decision: i32,
-    tonal_average: i32,
-    hf_average: i32,
-    tapset_decision: i32,
-    intensity: i32,
-    stereo_saving: f32,
     /// `hybrid_stereo_width_Q14` of the Opus layer (stereo width reduction).
     width_q14: i32,
-    last_coded_bands: usize,
-    consec_transient: i32,
-    /// `st->rng`: final range coder state of the previous frame; seeds the
-    /// folding noise of the resynthesising (complexity >= 8 stereo) band coder.
-    rng: u32,
-    pf: PfState,
     analysis: TonalityAnalysis,
     cur_analysis: AnalysisInfo,
-    /// What the CELT encoder holds of it (`CELT_SET_ANALYSIS`, cleared by `OPUS_RESET_STATE`).
-    celt_ai: AnalysisInfo,
-    /// `CELT_SET_SILK_INFO`: SILK `signalType` / quantisation offset of the hybrid frame.
-    celt_silk: (i32, i32),
-    spec_avg: f32,
-    vbr_reservoir: i32,
-    vbr_drift: i32,
-    vbr_offset: i32,
-    vbr_count: i32,
     /// `st->delay_buffer`: the last `ENCODER_BUFFER` input samples (after DC rejection), interleaved.
     delay_buf: Vec<f32>,
     /// `ec_tell` of the range coder after the last CELT frame
@@ -864,7 +901,7 @@ impl OpusEncoder {
         let vbr_bitrate = vbr.then(|| bitrate.min(750_000 * ch as i32));
         self.force_intra = false;
         self.disable_pf = false;
-        self.celt_ai = self.cur_analysis;
+        self.celt.celt_ai = self.cur_analysis;
         if !self.first && self.prev_mode != Mode::Celt {
             // switch from SILK/hybrid (frames < 10 ms): prime the CELT encoder
             let p = self.prefill_samples();
@@ -873,7 +910,7 @@ impl OpusEncoder {
         let payload = self.encode_core(pcm, nb_compr, width, vbr_bitrate, None, false);
         self.mode = Mode::Celt;
         self.prev_mode = Mode::Celt;
-        self.final_range = self.rng;
+        self.final_range = self.celt.rng;
         self.last_bw = cur_bw;
         self.first = false;
         let toc = gen_toc(Mode::Celt, frame_rate, cur_bw, sc);
@@ -1179,7 +1216,7 @@ impl OpusEncoder {
             // 5 ms CELT frame: before the SILK frame's data it was coded for (CELT -> SILK) it
             // leaves a fresh CELT state, after it (SILK -> CELT) the next frame continues from it
             let pb = celt_in.as_deref().unwrap();
-            self.celt_ai = self.cur_analysis;
+            self.celt.celt_ai = self.cur_analysis;
             if red.celt_to_silk {
                 (red_data, red_rng) = self.celt_redundant(&pb[..240 * cc], red_bytes as usize);
                 self.reset_celt();
@@ -1290,8 +1327,8 @@ impl OpusEncoder {
         // CELT_SET_PREDICTION(2): normal inter-frame prediction
         self.force_intra = false;
         self.disable_pf = false;
-        self.celt_ai = self.cur_analysis;
-        self.celt_silk = (self.silk_ctl.signal_type, self.silk_ctl.offset);
+        self.celt.celt_ai = self.cur_analysis;
+        self.celt.celt_silk = (self.silk_ctl.signal_type, self.silk_ctl.offset);
         let (mut red_data, mut red_rng) = (Vec::new(), 0u32);
         if redundancy && red.celt_to_silk {
             (red_data, red_rng) = self.celt_redundant(&celt_in[..240 * cc], red_bytes as usize);
@@ -1310,7 +1347,7 @@ impl OpusEncoder {
         } else {
             self.encode_core(&celt_in, nb_compr, width, vbr_bitrate, Some(HybridIn { enc: Some(enc) }), true)
         };
-        let main_rng = self.rng;
+        let main_rng = self.celt.rng;
         if redundancy && !red.celt_to_silk {
             (red_data, red_rng) = self.celt_redundant_after(&celt_in, n, red_bytes as usize);
         }
@@ -1337,29 +1374,7 @@ impl OpusEncoder {
     /// CELT `OPUS_RESET_STATE`: clears the coding state of the CELT encoder
     /// (everything from `rng` on) and keeps its settings; the Opus layer is untouched.
     fn reset_celt(&mut self) {
-        self.fe = Frontend::new(self.cfg.ch);
-        self.old_band_e = [0.0; 2 * NB_EBANDS];
-        self.old_log_e = [-28.0; 2 * NB_EBANDS];
-        self.old_log_e2 = [-28.0; 2 * NB_EBANDS];
-        self.energy_error = [0.0; 2 * NB_EBANDS];
-        self.delayed_intra = 1.0;
-        self.spread_decision = 2;
-        self.tonal_average = 256;
-        self.hf_average = 0;
-        self.tapset_decision = 0;
-        self.intensity = 0;
-        self.stereo_saving = 0.0;
-        self.last_coded_bands = 0;
-        self.consec_transient = 0;
-        self.rng = 0;
-        self.celt_ai = AnalysisInfo::default();
-        self.celt_silk = (0, 0);
-        self.pf = PfState { period: 0, gain: 0.0, tapset: 0 };
-        self.spec_avg = 0.0;
-        self.vbr_reservoir = 0;
-        self.vbr_drift = 0;
-        self.vbr_offset = 0;
-        self.vbr_count = 0;
+        self.celt = CeltState::new(self.cfg.ch);
     }
 
     /// The `Fs/400` samples (2.5 ms) of the delay buffer that precede the delay-compensated
@@ -1439,7 +1454,7 @@ impl OpusEncoder {
         let saved = self.last_tell;
         let out = self.encode_core(pcm, bytes, 16384, None, None, true);
         self.last_tell = saved;
-        (out, self.rng)
+        (out, self.celt.rng)
     }
 
     /// Appends `n` DC-rejected samples to the delay buffer (the part of
@@ -1460,6 +1475,7 @@ impl OpusEncoder {
 
     fn build(ch: usize) -> Self {
         OpusEncoder {
+            celt: CeltState::new(ch),
             cfg: Settings {
                 ch,
                 force_ch: None,
@@ -1482,32 +1498,9 @@ impl OpusEncoder {
             silk_ctl: Default::default(),
             peak_energy: 0.0,
             hp_mem: [0.0; 2],
-            fe: Frontend::new(ch),
-            old_band_e: [0.0; 2 * NB_EBANDS],
-            old_log_e: [-28.0; 2 * NB_EBANDS],
-            old_log_e2: [-28.0; 2 * NB_EBANDS],
-            energy_error: [0.0; 2 * NB_EBANDS],
-            delayed_intra: 1.0,
-            spread_decision: 2,
-            tonal_average: 256,
-            hf_average: 0,
-            tapset_decision: 0,
-            intensity: 0,
-            stereo_saving: 0.0,
             width_q14: 16384,
-            last_coded_bands: 0,
-            consec_transient: 0,
-            rng: 0,
-            pf: PfState { period: 0, gain: 0.0, tapset: 0 },
             analysis: TonalityAnalysis::new(),
             cur_analysis: AnalysisInfo::default(),
-            celt_ai: AnalysisInfo::default(),
-            celt_silk: (0, 0),
-            spec_avg: 0.0,
-            vbr_reservoir: 0,
-            vbr_drift: 0,
-            vbr_offset: 0,
-            vbr_count: 0,
             delay_buf: vec![0.0; ENCODER_BUFFER * ch],
             last_tell: 0,
             prev_hb_gain: 1.0,
@@ -1538,7 +1531,7 @@ impl OpusEncoder {
     ) -> Vec<u8> {
         let hybrid = hy.is_some();
         let prepared = prepared || hybrid;
-        let (silk_signal_type, silk_offset) = self.celt_silk;
+        let (silk_signal_type, silk_offset) = self.celt.celt_silk;
         // hybrid: the range coder already holds the SILK frame, `pcm` is the
         // dc-rejected, delay-compensated, gain-faded input
         let mut hy_enc = hy.and_then(|h| h.enc);
@@ -1546,7 +1539,7 @@ impl OpusEncoder {
         // stream (CELT `C`); they differ when a stereo input is coded as mono.
         let cc = self.cfg.ch;
         let ch = self.stream_ch;
-        let an_info = self.celt_ai;
+        let an_info = self.celt.celt_ai;
         let n = pcm.len() / cc;
         let lm: usize = match n {
             120 => 0,
@@ -1578,7 +1571,7 @@ impl OpusEncoder {
         let mut nb_available_bytes = nb_compressed - nb_filled;
         let mut shrink_to: Option<usize> = None;
         if vbr_rate > 0 && constrained {
-            let max_allowed = ((vbr_rate + vbr_rate - self.vbr_reservoir) >> 6).max(2).min(nb_available_bytes);
+            let max_allowed = ((vbr_rate + vbr_rate - self.celt.vbr_reservoir) >> 6).max(2).min(nb_available_bytes);
             if max_allowed < nb_available_bytes {
                 nb_compressed = nb_filled + max_allowed;
                 nb_available_bytes = max_allowed;
@@ -1634,7 +1627,7 @@ impl OpusEncoder {
         // Reduces the likelihood of energy instability on fricatives at low
         // bitrate in hybrid mode, while keeping real transients on vowels.
         let allow_weak = hybrid && effective_bytes < 15 && silk_signal_type != 2;
-        let mut prep = self.fe.prepare(&buf, self.cfg.complexity, self.cfg.lsb_depth, ch, allow_weak, dbg);
+        let mut prep = self.celt.fe.prepare(&buf, self.cfg.complexity, self.cfg.lsb_depth, ch, allow_weak, dbg);
         // the silence flag only exists when the range coder is still empty
         let silence = prep.silence && tell0 == 1;
         let mut tf_estimate = prep.tf_estimate;
@@ -1662,13 +1655,13 @@ impl OpusEncoder {
             && !silence
             && enc.tell() + 16 <= total_bits
             && !self.disable_pf;
-        let tapset_decision = self.tapset_decision as usize;
-        let pf = self.fe.run_prefilter(
+        let tapset_decision = self.celt.tapset_decision as usize;
+        let pf = self.celt.fe.run_prefilter(
             &mut prep,
             pf_enabled,
             self.cfg.complexity,
             nb_available_bytes,
-            &mut self.pf,
+            &mut self.celt.pf,
             tapset_decision,
             an_info.valid.then_some(an_info.max_pitch_ratio),
         );
@@ -1687,10 +1680,10 @@ impl OpusEncoder {
             enc.bits(pf.qg as u32, 3);
             enc.icdf(tapset_decision, &[2, 1, 0], 2);
         }
-        let pitch_change = (pf.gain1 > 0.4f32 || self.pf.gain > 0.4f32)
+        let pitch_change = (pf.gain1 > 0.4f32 || self.celt.pf.gain > 0.4f32)
             && (!an_info.valid || an_info.tonality as f64 > 0.3)
-            && (pf.pitch_index as f64 > 1.26 * self.pf.period as f64
-                || (pf.pitch_index as f64) < 0.79 * self.pf.period as f64);
+            && (pf.pitch_index as f64 > 1.26 * self.celt.pf.period as f64
+                || (pf.pitch_index as f64) < 0.79 * self.celt.pf.period as f64);
         let mut is_transient = prep.is_transient;
         let mut transient_got_disabled = false;
         if LM > 0 && enc.tell() + 3 <= total_bits {
@@ -1699,7 +1692,7 @@ impl OpusEncoder {
             is_transient = false;
             transient_got_disabled = true;
         }
-        let an = self.fe.transform(&prep.inb, LM, is_transient, end, ch);
+        let an = self.celt.fe.transform(&prep.inb, LM, is_transient, end, ch);
         dbg.f("freq", &an.freq);
         dbg.f("bandE", &an.band_e[..ch * NB_EBANDS]);
         dbg.f("bandLogE", &an.band_log_e[..ch * NB_EBANDS]);
@@ -1710,7 +1703,7 @@ impl OpusEncoder {
         // Complexity >= 8: on transient frames the dynalloc analysis compares
         // against the energies of a second, long-block MDCT (`secondMdct`).
         if is_transient && self.cfg.complexity >= 8 {
-            let long = self.fe.transform(&prep.inb, LM, false, end, ch);
+            let long = self.celt.fe.transform(&prep.inb, LM, false, end, ch);
             band_log_e2 = long.band_log_e;
             for c in 0..ch {
                 for i in 0..end {
@@ -1731,8 +1724,8 @@ impl OpusEncoder {
                 frame_avg += follow;
             }
             frame_avg /= (end - start) as f32;
-            let tv = min32(3.0f32, max32(-1.5f32, frame_avg - self.spec_avg));
-            self.spec_avg += 0.02f32 * tv;
+            let tv = min32(3.0f32, max32(-1.5f32, frame_avg - self.celt.spec_avg));
+            self.celt.spec_avg += 0.02f32 * tv;
             tv
         };
         // Last chance to catch a transient missed by the time-domain analysis.
@@ -1741,10 +1734,10 @@ impl OpusEncoder {
             && !is_transient
             && self.cfg.complexity >= 5
             && !hybrid
-            && patch_transient_decision(&band_log_e, &self.old_band_e, start, end, ch)
+            && patch_transient_decision(&band_log_e, &self.celt.old_band_e, start, end, ch)
         {
             is_transient = true;
-            an = self.fe.transform(&prep.inb, LM, true, end, ch);
+            an = self.celt.fe.transform(&prep.inb, LM, true, end, ch);
             band_log_e = an.band_log_e;
             for c in 0..ch {
                 for i in 0..end {
@@ -1760,7 +1753,7 @@ impl OpusEncoder {
             ch,
             &band_log_e,
             &band_log_e2,
-            &self.old_band_e,
+            &self.celt.old_band_e,
             LM,
             effective_bytes,
             is_transient,
@@ -1815,8 +1808,8 @@ impl OpusEncoder {
         for c in 0..ch {
             for i in start..end {
                 let k = i + c * NB_EBANDS;
-                if (band_log_e[k] - self.old_band_e[k]).abs() < 2.0f32 {
-                    band_log_e[k] -= 0.25f32 * self.energy_error[k];
+                if (band_log_e[k] - self.celt.old_band_e[k]).abs() < 2.0f32 {
+                    band_log_e[k] -= 0.25f32 * self.celt.energy_error[k];
                 }
             }
         }
@@ -1826,9 +1819,9 @@ impl OpusEncoder {
             let mut two_pass = self.cfg.complexity >= 4;
             let mut intra = self.force_intra
                 || (!two_pass
-                    && self.delayed_intra > (2 * ch * (end - start)) as f32
+                    && self.celt.delayed_intra > (2 * ch * (end - start)) as f32
                     && nb_available_bytes > (end - start) as i32 * ch as i32);
-            let new_distortion = loss_distortion(&band_log_e, &self.old_band_e, start, end, ch);
+            let new_distortion = loss_distortion(&band_log_e, &self.celt.old_band_e, start, end, ch);
             if enc.tell() + 3 > total_bits {
                 two_pass = false;
                 intra = false;
@@ -1839,7 +1832,7 @@ impl OpusEncoder {
                 max_decay = if max_decay < m { max_decay } else { m };
             }
             let start_state = enc.clone();
-            let mut old_intra = self.old_band_e;
+            let mut old_intra = self.celt.old_band_e;
             let mut error_intra = [0.0f32; 2 * NB_EBANDS];
             let mut badness1 = 0;
             if two_pass || intra {
@@ -1866,7 +1859,7 @@ impl OpusEncoder {
                     start,
                     end,
                     &band_log_e,
-                    &mut self.old_band_e,
+                    &mut self.celt.old_band_e,
                     total_bits,
                     &mut error,
                     &mut enc,
@@ -1879,21 +1872,21 @@ impl OpusEncoder {
                     && (badness1 < badness2 || (badness1 == badness2 && enc.tell_frac() as i32 > tell_intra as i32))
                 {
                     enc = intra_state;
-                    self.old_band_e = old_intra;
+                    self.celt.old_band_e = old_intra;
                     error = error_intra;
                     intra = true;
                 }
             } else {
-                self.old_band_e = old_intra;
+                self.celt.old_band_e = old_intra;
                 error = error_intra;
             }
             if intra {
-                self.delayed_intra = new_distortion;
+                self.celt.delayed_intra = new_distortion;
             } else {
-                self.delayed_intra = (PRED_COEF[LM] * PRED_COEF[LM]) * self.delayed_intra + new_distortion;
+                self.celt.delayed_intra = (PRED_COEF[LM] * PRED_COEF[LM]) * self.celt.delayed_intra + new_distortion;
             }
         }
-        dbg.f("oldBandE", &self.old_band_e[..ch * NB_EBANDS]);
+        dbg.f("oldBandE", &self.celt.old_band_e[..ch * NB_EBANDS]);
         dbg.f("error", &error[..ch * NB_EBANDS]);
         // tf_encode
         {
@@ -1930,7 +1923,7 @@ impl OpusEncoder {
         dbg.one("tf_select", tf_select);
         // Spread decision: complexity 0 -> SPREAD_NONE.
         if enc.tell() + 4 <= total_bits {
-            self.spread_decision = if hybrid {
+            self.celt.spread_decision = if hybrid {
                 if self.cfg.complexity == 0 {
                     0
                 } else if is_transient {
@@ -1948,21 +1941,21 @@ impl OpusEncoder {
                 spreading_decision(
                     ch,
                     &an.x,
-                    &mut self.tonal_average,
-                    self.spread_decision,
-                    &mut self.hf_average,
-                    &mut self.tapset_decision,
+                    &mut self.celt.tonal_average,
+                    self.celt.spread_decision,
+                    &mut self.celt.hf_average,
+                    &mut self.celt.tapset_decision,
                     pf.pf_on && !is_transient,
                     end,
                     LM,
                     &d.spread_weight,
                 )
             };
-            enc.icdf(self.spread_decision as usize, &SPREAD_ICDF, 5);
+            enc.icdf(self.celt.spread_decision as usize, &SPREAD_ICDF, 5);
         } else {
-            self.spread_decision = 2;
+            self.celt.spread_decision = 2;
         }
-        dbg.one("spread", self.spread_decision);
+        dbg.one("spread", self.celt.spread_decision);
         let mut cap = [0i32; NB_EBANDS];
         crate::rate::init_caps(&mut cap, LM, ch);
         dbg.i("cap", &cap);
@@ -2006,13 +1999,13 @@ impl OpusEncoder {
             if LM != 0 {
                 dual_stereo = stereo_analysis(&an.x, LM, n);
             }
-            self.intensity = hysteresis_decision((equiv_rate / 1000) as f32, &THRESH, &HYST, self.intensity);
-            self.intensity = self.intensity.max(start as i32).min(end as i32);
+            self.celt.intensity = hysteresis_decision((equiv_rate / 1000) as f32, &THRESH, &HYST, self.celt.intensity);
+            self.celt.intensity = self.celt.intensity.max(start as i32).min(end as i32);
         }
         // Allocation trim
         let mut alloc_trim = 5i32;
         if tell + (6 << 3) <= total_bits_f - total_boost && start > 0 {
-            self.stereo_saving = 0.0;
+            self.celt.stereo_saving = 0.0;
             enc.icdf(alloc_trim as usize, &TRIM_ICDF, 7);
             tell = enc.tell_frac() as i32;
         } else if tell + (6 << 3) <= total_bits_f - total_boost {
@@ -2023,9 +2016,9 @@ impl OpusEncoder {
                 end,
                 LM,
                 n,
-                &mut self.stereo_saving,
+                &mut self.celt.stereo_saving,
                 tf_estimate,
-                self.intensity,
+                self.celt.intensity,
                 equiv_rate,
                 an_info.valid.then_some(an_info.tonality_slope),
             );
@@ -2049,7 +2042,7 @@ impl OpusEncoder {
                 vbr_rate - ((40 * ch as i32 + 20) << 3)
             };
             if constrained {
-                base_target += self.vbr_offset >> lm_diff;
+                base_target += self.celt.vbr_offset >> lm_diff;
             }
             let mut target = if hybrid {
                 // tonal frames (small offset) need more bits than noisy ones
@@ -2072,11 +2065,11 @@ impl OpusEncoder {
                     base_target,
                     LM,
                     equiv_rate,
-                    self.last_coded_bands,
+                    self.celt.last_coded_bands,
                     ch,
-                    self.intensity,
+                    self.celt.intensity,
                     constrained,
-                    self.stereo_saving,
+                    self.celt.stereo_saving,
                     d.tot_boost,
                     tf_estimate,
                     pitch_change,
@@ -2102,21 +2095,22 @@ impl OpusEncoder {
                 target = (2 * 8) << 3;
                 delta = 0;
             }
-            let alpha = if self.vbr_count < 970 {
-                self.vbr_count += 1;
-                1.0f32 / (self.vbr_count + 20) as f32
+            let alpha = if self.celt.vbr_count < 970 {
+                self.celt.vbr_count += 1;
+                1.0f32 / (self.celt.vbr_count + 20) as f32
             } else {
                 0.001f32
             };
             if constrained {
-                self.vbr_reservoir += target - vbr_rate;
-                self.vbr_drift += (alpha * ((delta * (1 << lm_diff)) - self.vbr_offset - self.vbr_drift) as f32) as i32;
-                self.vbr_offset = -self.vbr_drift;
-                if self.vbr_reservoir < 0 {
+                self.celt.vbr_reservoir += target - vbr_rate;
+                self.celt.vbr_drift +=
+                    (alpha * ((delta * (1 << lm_diff)) - self.celt.vbr_offset - self.celt.vbr_drift) as f32) as i32;
+                self.celt.vbr_offset = -self.celt.vbr_drift;
+                if self.celt.vbr_reservoir < 0 {
                     // Under the minimum: increase the rate, unless coding silence.
-                    let adjust = (-self.vbr_reservoir) / (8 << 3);
+                    let adjust = (-self.celt.vbr_reservoir) / (8 << 3);
                     nb_avail += if silence { 0 } else { adjust };
-                    self.vbr_reservoir = 0;
+                    self.celt.vbr_reservoir = 0;
                 }
             }
             nb_compressed = nb_compressed.min(nb_avail);
@@ -2129,7 +2123,7 @@ impl OpusEncoder {
         bits -= anti_collapse_rsv;
         let mut ea = EncAlloc {
             enc: &mut enc,
-            prev: self.last_coded_bands as i32,
+            prev: self.celt.last_coded_bands as i32,
             signal_bandwidth: if an_info.valid {
                 let c = ch as i32;
                 let min_bw = if equiv_rate < 32000 * c {
@@ -2147,11 +2141,11 @@ impl OpusEncoder {
             } else {
                 end as i32 - 1
             },
-            intensity: self.intensity,
+            intensity: self.celt.intensity,
             dual_stereo,
         };
         let alloc = crate::rate::compute_allocation(start, end, &offsets, &cap, alloc_trim, bits, ch, LM, &mut ea);
-        self.intensity = alloc.intensity;
+        self.celt.intensity = alloc.intensity;
         let dual_stereo = alloc.dual_stereo;
         dbg.i("pulses", &alloc.pulses);
         dbg.i("fine_quant", &alloc.fine_quant);
@@ -2159,13 +2153,13 @@ impl OpusEncoder {
         dbg.one("balance", alloc.balance);
         dbg.one("codedBands", alloc.coded_bands as i32);
         dbg.one("bits", bits);
-        if self.last_coded_bands != 0 {
-            let lcb = self.last_coded_bands;
-            self.last_coded_bands = (lcb + 1).min((lcb.max(1) - 1).max(alloc.coded_bands));
+        if self.celt.last_coded_bands != 0 {
+            let lcb = self.celt.last_coded_bands;
+            self.celt.last_coded_bands = (lcb + 1).min((lcb.max(1) - 1).max(alloc.coded_bands));
         } else {
-            self.last_coded_bands = alloc.coded_bands;
+            self.celt.last_coded_bands = alloc.coded_bands;
         }
-        quant_fine_energy(ch, start, end, &mut self.old_band_e, &mut error, &alloc.fine_quant, &mut enc);
+        quant_fine_energy(ch, start, end, &mut self.celt.old_band_e, &mut error, &alloc.fine_quant, &mut enc);
         let mut x = an.x;
         crate::enc_bands::quant_all_bands(
             ch,
@@ -2175,9 +2169,9 @@ impl OpusEncoder {
             &an.band_e,
             &alloc.pulses,
             is_transient,
-            self.spread_decision as usize,
+            self.celt.spread_decision as usize,
             dual_stereo,
-            self.intensity,
+            self.celt.intensity,
             &tf_res,
             (nbytes as i32) * (8 << 3) - anti_collapse_rsv,
             alloc.balance,
@@ -2185,17 +2179,17 @@ impl OpusEncoder {
             LM as i32,
             alloc.coded_bands,
             self.cfg.complexity,
-            &mut self.rng,
+            &mut self.celt.rng,
         );
         if anti_collapse_rsv > 0 {
-            enc.bits((self.consec_transient < 2) as u32, 1);
+            enc.bits((self.celt.consec_transient < 2) as u32, 1);
         }
         let bits_left = (nbytes * 8) as i32 - enc.tell();
         quant_energy_finalise(
             ch,
             start,
             end,
-            &mut self.old_band_e,
+            &mut self.celt.old_band_e,
             &mut error,
             &alloc.fine_quant,
             &alloc.fine_priority,
@@ -2204,50 +2198,50 @@ impl OpusEncoder {
         );
         // C clears the whole array (OPUS_CLEAR after quant_fine_energy), so bands
         // at or above `end` carry no stale error into a later wider frame.
-        self.energy_error = [0.0; 2 * NB_EBANDS];
+        self.celt.energy_error = [0.0; 2 * NB_EBANDS];
         for c in 0..ch {
             for i in start..end {
                 let e = error[i + c * NB_EBANDS];
-                self.energy_error[i + c * NB_EBANDS] = max32(-0.5f32, min32(0.5f32, e));
+                self.celt.energy_error[i + c * NB_EBANDS] = max32(-0.5f32, min32(0.5f32, e));
             }
         }
         if silence {
-            self.old_band_e = [-28.0; 2 * NB_EBANDS];
+            self.celt.old_band_e = [-28.0; 2 * NB_EBANDS];
         }
-        self.pf.period = pf.pitch_index;
-        self.pf.gain = pf.gain1;
-        self.pf.tapset = tapset_decision;
+        self.celt.pf.period = pf.pitch_index;
+        self.celt.pf.gain = pf.gain1;
+        self.celt.pf.tapset = tapset_decision;
         // State updates (non-transient frame).
         if !is_transient {
-            self.old_log_e2 = self.old_log_e;
-            self.old_log_e = self.old_band_e;
+            self.celt.old_log_e2 = self.celt.old_log_e;
+            self.celt.old_log_e = self.celt.old_band_e;
         } else {
             for i in 0..2 * NB_EBANDS {
-                self.old_log_e[i] = min32(self.old_log_e[i], self.old_band_e[i]);
+                self.celt.old_log_e[i] = min32(self.celt.old_log_e[i], self.celt.old_band_e[i]);
             }
         }
         if cc == 2 && ch == 1 {
-            self.old_band_e.copy_within(0..NB_EBANDS, NB_EBANDS);
+            self.celt.old_band_e.copy_within(0..NB_EBANDS, NB_EBANDS);
         }
         // In case `start` or `end` change between frames: bands outside restart from silence.
         for c in 0..cc {
             for i in 0..start {
-                self.old_band_e[c * NB_EBANDS + i] = 0.0;
-                self.old_log_e[c * NB_EBANDS + i] = -28.0;
-                self.old_log_e2[c * NB_EBANDS + i] = -28.0;
+                self.celt.old_band_e[c * NB_EBANDS + i] = 0.0;
+                self.celt.old_log_e[c * NB_EBANDS + i] = -28.0;
+                self.celt.old_log_e2[c * NB_EBANDS + i] = -28.0;
             }
             for i in end..NB_EBANDS {
-                self.old_band_e[c * NB_EBANDS + i] = 0.0;
-                self.old_log_e[c * NB_EBANDS + i] = -28.0;
-                self.old_log_e2[c * NB_EBANDS + i] = -28.0;
+                self.celt.old_band_e[c * NB_EBANDS + i] = 0.0;
+                self.celt.old_log_e[c * NB_EBANDS + i] = -28.0;
+                self.celt.old_log_e2[c * NB_EBANDS + i] = -28.0;
             }
         }
         if is_transient || transient_got_disabled {
-            self.consec_transient += 1;
+            self.celt.consec_transient += 1;
         } else {
-            self.consec_transient = 0;
+            self.celt.consec_transient = 0;
         }
-        self.rng = enc.rng();
+        self.celt.rng = enc.rng();
         enc.done();
         self.last_tell = enc.tell();
         enc.bytes()[..nbytes].to_vec()
