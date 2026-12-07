@@ -82,7 +82,7 @@ pub fn supported() -> bool {
 pub fn fast_supported() -> bool {
     #[cfg(target_arch = "aarch64")]
     {
-        crate::neon_enabled()
+        crate::cpu::neon()
     }
     #[cfg(not(target_arch = "aarch64"))]
     {

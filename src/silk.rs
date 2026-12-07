@@ -660,7 +660,7 @@ impl Resampler {
         let mut index_q16 = 0i32;
         let mut written = 0usize;
         #[cfg(target_arch = "x86_64")]
-        if crate::fft_avx2::available() {
+        if crate::cpu::avx2() {
             // SAFETY: AVX2 checked; all buffer reads stay within `buf`.
             let (w, idx) = unsafe { fir_batch_avx2(buf, coefs, inv, max_index_q16, out) };
             written = w;
@@ -1171,7 +1171,7 @@ fn lpc_synth<const ORDER: usize>(
     out: &mut [i16],
 ) {
     #[cfg(target_arch = "x86_64")]
-    if crate::fft_avx2::available() {
+    if crate::cpu::avx2() {
         // SAFETY: AVX2 checked.
         unsafe { lpc_synth_avx2::<ORDER>(s_lpc, res_q14, a_q12, gain_q10, out) };
         return;

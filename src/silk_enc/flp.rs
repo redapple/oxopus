@@ -124,7 +124,7 @@ pub(crate) fn lpc_analysis_filter(r: &mut [f32], a: &[f32], s: &[f32], length: u
     #[allow(unused_mut)]
     let mut start = order;
     #[cfg(target_arch = "x86_64")]
-    if length > order && crate::fft_avx2::available() {
+    if length > order && crate::cpu::avx2() {
         // SAFETY: AVX2 detected; the kernel checks the slice lengths and only reads
         // s[ix - order .. ix + 8] with ix + 8 <= length.
         start = unsafe { crate::fft_avx2::lpc_analysis_filter(r, a, s, length, order) };

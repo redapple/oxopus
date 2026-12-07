@@ -579,7 +579,7 @@ impl OpusDecoder {
             return Ok(());
         }
         #[cfg(target_arch = "x86_64")]
-        if self.fast && crate::fft_avx2::fma_available() {
+        if self.fast && crate::cpu::avx2_fma() {
             self.preemph_mem =
                 unsafe { crate::fft_avx2::deemph_fma(x0, x1, &mut pcm[..2 * n], coef0, self.preemph_mem) };
             if dec.tell() > 8 * len {
@@ -643,7 +643,7 @@ fn comb_filter(
     #[allow(unused_mut)]
     let mut i = 0usize;
     #[cfg(target_arch = "x86_64")]
-    if crate::fft_avx2::available() && overlap > 0 {
+    if crate::cpu::avx2() && overlap > 0 {
         i = unsafe {
             crate::fft_avx2::comb_overlap(buf, off, overlap, t0, t1, [g00, g01, g02, g10, g11, g12], &WINDOW)
         };
@@ -654,7 +654,7 @@ fn comb_filter(
         x4 = x(buf, i as isize - t1i - 2);
     }
     #[cfg(target_arch = "aarch64")]
-    if overlap > 0 && crate::neon_enabled() {
+    if overlap > 0 && crate::cpu::neon() {
         i = crate::imdct_neon::comb_overlap(buf, off, overlap, t0, t1, [g00, g01, g02, g10, g11, g12], &WINDOW);
         x1 = x(buf, i as isize - t1i + 1);
         x2 = x(buf, i as isize - t1i);
@@ -692,7 +692,7 @@ fn comb_filter(
     #[allow(unused_mut)]
     let mut k0 = 0usize;
     #[cfg(target_arch = "x86_64")]
-    if crate::fft_avx2::available() {
+    if crate::cpu::avx2() {
         k0 = unsafe { crate::fft_avx2::comb_const(buf, o, n - i, t, g10, g11, g12) };
         x4 = buf[o + k0 - t - 2];
         x3 = buf[o + k0 - t - 1];
@@ -700,7 +700,7 @@ fn comb_filter(
         x1 = buf[o + k0 - t + 1];
     }
     #[cfg(target_arch = "aarch64")]
-    if crate::neon_enabled() {
+    if crate::cpu::neon() {
         k0 = crate::imdct_neon::comb_const(buf, o, n - i, t, g10, g11, g12);
         x4 = buf[o + k0 - t - 2];
         x3 = buf[o + k0 - t - 1];

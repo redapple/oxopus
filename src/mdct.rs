@@ -169,11 +169,11 @@ fn fft_impl(st: &FftState, fout: &mut [Cpx]) {
     }
     m = st.factors[2 * l - 1] as usize;
     #[cfg(target_arch = "x86_64")]
-    let simd = crate::fft_avx2::available();
+    let simd = crate::cpu::avx2();
     #[cfg(not(target_arch = "x86_64"))]
     let simd = false;
     #[cfg(target_arch = "aarch64")]
-    let neon = crate::neon_enabled();
+    let neon = crate::cpu::neon();
     for i in (0..l).rev() {
         let m2 = if i != 0 { st.factors[2 * i - 1] as usize } else { 1 };
         let fs = fstride[i] << shift;
@@ -241,7 +241,7 @@ pub fn mdct_backward(input: &[f32], in_off: usize, out: &mut [f32], shift: usize
         #[allow(unused_mut)]
         let mut start = 0usize;
         #[cfg(target_arch = "x86_64")]
-        if crate::fft_avx2::available() {
+        if crate::cpu::avx2() {
             start = unsafe { crate::fft_avx2::mdct_pre_rotate(input, in_off, stride, trig, st.bitrev, yp, n2, n4) };
         }
         let mut xp1 = in_off + 2 * stride * start;
@@ -270,11 +270,11 @@ pub fn mdct_backward(input: &[f32], in_off: usize, out: &mut [f32], shift: usize
         #[allow(unused_mut)]
         let mut start = 0usize;
         #[cfg(target_arch = "x86_64")]
-        if crate::fft_avx2::available() {
+        if crate::cpu::avx2() {
             start = unsafe { crate::fft_avx2::mdct_post_rotate(yp, trig, n2, n4) };
         }
         #[cfg(target_arch = "aarch64")]
-        if crate::neon_enabled() {
+        if crate::cpu::neon() {
             start = crate::imdct_neon::mdct_post_rotate(yp, trig, n2, n4);
         }
         let mut p0 = 2 * start;
@@ -304,11 +304,11 @@ pub fn mdct_backward(input: &[f32], in_off: usize, out: &mut [f32], shift: usize
         #[allow(unused_mut)]
         let mut start = 0usize;
         #[cfg(target_arch = "x86_64")]
-        if crate::fft_avx2::available() {
+        if crate::cpu::avx2() {
             start = unsafe { crate::fft_avx2::mdct_mirror(out, &WINDOW, overlap) };
         }
         #[cfg(target_arch = "aarch64")]
-        if crate::neon_enabled() {
+        if crate::cpu::neon() {
             start = crate::imdct_neon::mdct_mirror(out, &WINDOW, overlap);
         }
         let mut xp1 = overlap - 1 - start;
@@ -401,7 +401,7 @@ fn mdct_forward_n<const N2: usize, const N4: usize>(input: &[f32], out: &mut [f3
     #[allow(unused_mut)]
     let mut pre_start = 0usize;
     #[cfg(target_arch = "x86_64")]
-    if crate::fft_avx2::available() {
+    if crate::cpu::avx2() {
         // SAFETY: f2 is repr(C) Cpx (2 f32 each); bit-reversed indices are < n4.
         pre_start = unsafe {
             crate::fft_avx2::mdct_fwd_pre_rotate(&f, trig, st.bitrev, f2.as_mut_ptr() as *mut f32, n4, scale)
@@ -419,7 +419,7 @@ fn mdct_forward_n<const N2: usize, const N4: usize>(input: &[f32], out: &mut [f3
     #[allow(unused_mut)]
     let mut post_start = 0usize;
     #[cfg(target_arch = "x86_64")]
-    if stride == 1 && crate::fft_avx2::available() {
+    if stride == 1 && crate::cpu::avx2() {
         // SAFETY: Cpx is repr(C) of two f32; `out` holds at least n2 floats.
         let f2f = unsafe { std::slice::from_raw_parts(f2.as_ptr() as *const f32, 2 * n4) };
         post_start = unsafe { crate::fft_avx2::mdct_fwd_post_rotate(f2f, trig, out, n2, n4) };

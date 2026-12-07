@@ -766,7 +766,7 @@ impl TonalityAnalysis {
         let mut tonality2 = [0.0f32; 240];
         let mut first = 1;
         #[cfg(target_arch = "x86_64")]
-        if crate::fft_avx2::available() {
+        if crate::cpu::avx2() {
             // SAFETY: AVX2 detected.
             first = unsafe {
                 tonality_bins_avx2(
@@ -783,7 +783,7 @@ impl TonalityAnalysis {
             };
         }
         #[cfg(target_arch = "aarch64")]
-        if crate::neon_enabled() {
+        if crate::cpu::neon() {
             first = tonality_bins_neon(
                 &out,
                 &mut self.angle,
@@ -1223,7 +1223,7 @@ mod simd_tests {
     #[test]
     fn tonality_bins_avx2_matches_scalar() {
         #[cfg(target_arch = "x86_64")]
-        if !crate::fft_avx2::available() {
+        if !crate::cpu::avx2() {
             return;
         }
         let pi4 = (M_PI * M_PI * M_PI * M_PI) as f32;
