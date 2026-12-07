@@ -20,12 +20,18 @@
 //! §3 framing) and [`decoder::OpusDecoder::decode_packet`] (the decoder itself).
 //! Packet loss concealment is not implemented.
 
+#[cfg(feature = "devtools")]
 #[doc(hidden)]
 pub mod analysis;
+#[cfg(not(feature = "devtools"))]
+pub(crate) mod analysis;
 pub(crate) mod analysis_tables;
 pub(crate) mod bands;
+#[cfg(feature = "devtools")]
 #[doc(hidden)]
 pub mod celt;
+#[cfg(not(feature = "devtools"))]
+pub(crate) mod celt;
 pub(crate) mod cpu;
 pub mod decoder;
 pub(crate) mod ec;
@@ -40,6 +46,8 @@ mod fast_neon;
 pub(crate) mod fft_avx2;
 #[cfg(target_arch = "aarch64")]
 mod fft_neon;
+#[cfg(feature = "devtools")]
+#[doc(hidden)]
 pub mod fuzzing;
 #[cfg(target_arch = "aarch64")]
 mod imdct_neon;
@@ -54,20 +62,30 @@ pub mod packet;
 pub(crate) mod pitch;
 #[rustfmt::skip]
 pub(crate) mod pvq_table;
+#[cfg(feature = "devtools")]
 #[doc(hidden)]
 pub mod range;
+#[cfg(not(feature = "devtools"))]
+pub(crate) mod range;
 pub(crate) mod range_enc;
 pub(crate) mod rate;
 pub(crate) mod resampler;
 pub(crate) mod silk;
+#[cfg(feature = "devtools")]
 #[doc(hidden)]
 pub mod silk_enc;
+#[cfg(not(feature = "devtools"))]
+pub(crate) mod silk_enc;
 #[rustfmt::skip]
 pub(crate) mod silk_tables;
 pub(crate) mod stock_x86;
 #[rustfmt::skip]
+#[cfg(feature = "devtools")]
 #[doc(hidden)]
 pub mod tables;
+#[rustfmt::skip]
+#[cfg(not(feature = "devtools"))]
+pub(crate) mod tables;
 pub(crate) mod band_decisions;
 pub(crate) mod config;
 pub(crate) mod frontend;
