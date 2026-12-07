@@ -1253,6 +1253,9 @@ fn quantizer_lanes(
     let gain_q10 = q.gain_q16 >> 6;
     let a = &a_q12[..predict_order];
     let ar = &ar_shp_q13[..shaping_order];
+    // the coefficients are the same for every sample: broadcast them once, not per tap and sample
+    let a_cv: [[i32; 8]; 16] = x4::coef_vectors(a);
+    let ar_cv: [[i32; 8]; 24] = x4::coef_vectors(ar);
     for i in 0..q.length {
         let ltp_pred_q14 = if q.signal_type == TYPE_VOICED {
             let pl = pred_lag as usize;
@@ -1277,8 +1280,8 @@ fn quantizer_lanes(
         let xq10 = x_q10[i];
         // --- per-state part, one lane per state
         let base = NSQ_LPC_BUF_LENGTH - 1 + i;
-        let lpc_pred = x4::short_prediction(&dd.s_lpc[base + 1 - predict_order..=base], a, predict_order);
-        let (n_ar, _) = x4::warped_ar(&mut dd.s_ar2, dd.diff, ar, shaping_order, q.warping_q16);
+        let lpc_pred = x4::short_prediction(&dd.s_lpc[base + 1 - predict_order..=base], a, &a_cv, predict_order);
+        let (n_ar, _) = x4::warped_ar(&mut dd.s_ar2, dd.diff, ar, &ar_cv, shaping_order, q.warping_q16);
         let input = x4::PerStateIn {
             seed: dd.seed,
             lpc_pred,
@@ -1376,12 +1379,22 @@ mod x4 {
 
     /// `short_prediction` for 4 states: `rows[k]` is `s_lpc[base - order + 1 + k]`.
     #[inline(always)]
-    pub(super) fn short_prediction(rows: &[[i32; 4]], coef: &[i16], order: usize) -> [i32; 4] {
+    /// `(c as i32) << 16` broadcast over 8 lanes, per coefficient (rest zero): the multiplier form
+    /// `_mm256_mul_epi32` wants, built once per subframe.
+    pub(super) fn coef_vectors<const N: usize>(c: &[i16]) -> [[i32; 8]; N] {
+        let mut out = [[0i32; 8]; N];
+        for (o, &v) in out.iter_mut().zip(c) {
+            *o = [(v as i32) << 16; 8];
+        }
+        out
+    }
+
+    pub(super) fn short_prediction(rows: &[[i32; 4]], coef: &[i16], cv: &[[i32; 8]], order: usize) -> [i32; 4] {
         debug_assert!(rows.len() == order && coef.len() >= order);
         #[cfg(target_arch = "x86_64")]
         if super::lanes_available() {
             // SAFETY: AVX2 detected; rows/coef bounds as asserted.
-            return unsafe { short_prediction_avx2(rows, coef, order) };
+            return unsafe { short_prediction_avx2(rows, cv, order) };
         }
         let mut out = [(order >> 1) as i32; 4];
         for j in 0..order {
@@ -1395,12 +1408,13 @@ mod x4 {
 
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
-    unsafe fn short_prediction_avx2(rows: &[[i32; 4]], coef: &[i16], order: usize) -> [i32; 4] {
+    unsafe fn short_prediction_avx2(rows: &[[i32; 4]], cv: &[[i32; 8]], order: usize) -> [i32; 4] {
         let mut acc = _mm256_set1_epi64x(((order >> 1) as i64) << 32);
         let top = rows.as_ptr().add(order - 1);
         for j in 0..order {
             let v = _mm256_cvtepi32_epi64(_mm_loadu_si128(top.sub(j) as *const __m128i));
-            acc = _mm256_add_epi32(acc, _mm256_mul_epi32(v, _mm256_set1_epi32((coef[j] as i32) << 16)));
+            let c = _mm256_loadu_si256(cv.as_ptr().add(j) as *const __m256i);
+            acc = _mm256_add_epi32(acc, _mm256_mul_epi32(v, c));
         }
         high_dwords(acc)
     }
@@ -1729,13 +1743,14 @@ mod x4 {
         s_ar2: &mut [[i32; 4]],
         diff: [i32; 4],
         ar: &[i16],
+        arv: &[[i32; 8]],
         order: usize,
         w: i32,
     ) -> ([i32; 4], [i32; 4]) {
         #[cfg(target_arch = "x86_64")]
         if super::lanes_available() {
-            // SAFETY: AVX2 detected; order <= s_ar2.len() - 1 (even, <= 24) and ar.len() >= order.
-            return unsafe { warped_ar_avx2(s_ar2, diff, ar, order, w) };
+            // SAFETY: AVX2 detected; order <= s_ar2.len() - 1 (even, <= 24) and arv.len() >= order.
+            return unsafe { warped_ar_avx2(s_ar2, diff, arv, order, w) };
         }
         let mut tmp2 = [0i32; 4];
         let mut tmp1 = [0i32; 4];
@@ -1779,7 +1794,7 @@ mod x4 {
     unsafe fn warped_ar_avx2(
         s_ar2: &mut [[i32; 4]],
         diff: [i32; 4],
-        ar: &[i16],
+        arv: &[[i32; 8]],
         order: usize,
         w: i32,
     ) -> ([i32; 4], [i32; 4]) {
@@ -1798,23 +1813,24 @@ mod x4 {
         st(0, tmp2);
         // n_AR in the high dwords of the products, summed as 32-bit lanes
         let mut acc = _mm256_set1_epi64x(((order >> 1) as i64) << 32);
-        let mac = |acc: __m256i, x: __m256i, c: i16| {
-            _mm256_add_epi32(acc, _mm256_mul_epi32(x, _mm256_set1_epi32((c as i32) << 16)))
+        let mac = |acc: __m256i, x: __m256i, k: usize| {
+            let c = _mm256_loadu_si256(arv.as_ptr().add(k) as *const __m256i);
+            _mm256_add_epi32(acc, _mm256_mul_epi32(x, c))
         };
-        acc = mac(acc, tmp2, ar[0]);
+        acc = mac(acc, tmp2, 0);
         let mut j = 2;
         while j < order {
             let sj = ld(p.add(j));
             tmp2 = smlaw(ld(p.add(j - 1)), _mm256_sub_epi32(sj, tmp1));
-            acc = mac(acc, tmp1, ar[j - 1]);
+            acc = mac(acc, tmp1, j - 1);
             st(j - 1, tmp1);
             tmp1 = smlaw(sj, _mm256_sub_epi32(ld(p.add(j + 1)), tmp2));
-            acc = mac(acc, tmp2, ar[j]);
+            acc = mac(acc, tmp2, j);
             st(j, tmp2);
             j += 2;
         }
         st(order - 1, tmp1);
-        acc = mac(acc, tmp1, ar[order - 1]);
+        acc = mac(acc, tmp1, order - 1);
         let mut t1 = [0i32; 4];
         _mm_storeu_si128(t1.as_mut_ptr() as *mut __m128i, pack(tmp1));
         (high_dwords(acc), t1)
@@ -1913,7 +1929,11 @@ mod lane_tests {
                     want[l] = smlawb(want[l], rows[order - 1 - j][l], coef[j] as i32);
                 }
             }
-            assert_eq!(x4::short_prediction(&rows, &coef, order), want, "short_prediction trial {trial}");
+            assert_eq!(
+                x4::short_prediction(&rows, &coef[..order], &x4::coef_vectors::<16>(&coef[..order]), order),
+                want,
+                "short_prediction trial {trial}"
+            );
 
             let sorder = [12usize, 14, 16, 20, 24][trial % 5];
             let s_ar2: Vec<[i32; 4]> =
@@ -1951,7 +1971,8 @@ mod lane_tests {
                 ref_t1[l] = tmp1;
             }
             let mut got_s = s_ar2.clone();
-            let (n_ar, t1) = x4::warped_ar(&mut got_s, diff, &ar, sorder, w);
+            let (n_ar, t1) =
+                x4::warped_ar(&mut got_s, diff, &ar[..sorder], &x4::coef_vectors::<24>(&ar[..sorder]), sorder, w);
             assert_eq!((n_ar, t1), (ref_nar, ref_t1), "warped_ar trial {trial}");
             assert_eq!(got_s, ref_s, "warped_ar state, trial {trial}");
         }
