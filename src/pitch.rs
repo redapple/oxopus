@@ -1,15 +1,12 @@
 //! Pitch estimation for the encoder's prefilter (`celt/pitch.c`,
 //! `_celt_autocorr`, `_celt_lpc`), float build, plain C operation order.
 
+/// Whether the encode call sums in the reassociated order (see `fast::reassociated`).
 #[inline(always)]
 fn stock() -> bool {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
-        crate::stock_x86::active()
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        crate::stock_x86::fast()
+        crate::fast::reassociated()
     }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
@@ -26,20 +23,15 @@ fn inner_prod(x: &[f32], y: &[f32], n: usize) -> f32 {
 pub(crate) fn pitch_xcorr(x: &[f32], y: &[f32], xcorr: &mut [f32], len: usize, max_pitch: usize) {
     assert!(x.len() >= len && xcorr.len() >= max_pitch);
     assert!(max_pitch == 0 || y.len() >= max_pitch - 1 + len);
-    #[cfg(target_arch = "x86_64")]
-    if crate::stock_x86::active() {
-        crate::stock_x86::pitch_xcorr(x, y, xcorr, len, max_pitch);
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    if crate::fast::reassociated() {
+        crate::fast::pitch_xcorr(x, y, xcorr, len, max_pitch);
         return;
     }
     #[cfg(target_arch = "x86_64")]
     if crate::cpu::avx2() {
         // SAFETY: AVX2 detected; the asserts above bound every access.
         unsafe { xcorr_avx2(x, y, xcorr, len, max_pitch) };
-        return;
-    }
-    #[cfg(target_arch = "aarch64")]
-    if crate::stock_x86::fast() {
-        crate::fast_neon::pitch_xcorr(x, y, xcorr, len, max_pitch);
         return;
     }
     #[cfg(target_arch = "aarch64")]
