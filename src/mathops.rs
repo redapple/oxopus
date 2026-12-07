@@ -133,7 +133,7 @@ pub fn sumsq_not_below(x: &[f32], limit: f32) -> bool {
         return !(sum < limit) || sum.is_nan();
     }
     #[cfg(target_arch = "x86_64")]
-    if x.len() <= 1 << 14 && crate::fft_avx2::available() {
+    if x.len() <= 1 << 14 && crate::cpu::avx2() {
         // SAFETY: AVX2 detected.
         let s = unsafe { sumsq_avx2(x) };
         if s.is_nan() || s == f32::INFINITY {
@@ -213,14 +213,14 @@ pub fn round_even_sat(x: f32) -> i32 {
 /// lanes freely and falls back to the scalar loop when it sees a NaN.
 pub fn maxabs_seq(s: &[f32]) -> f32 {
     #[cfg(target_arch = "x86_64")]
-    if s.len() >= 16 && crate::fft_avx2::available() {
+    if s.len() >= 16 && crate::cpu::avx2() {
         // SAFETY: AVX2 detected.
         if let Some(m) = unsafe { maxabs_avx2(s) } {
             return m;
         }
     }
     #[cfg(target_arch = "aarch64")]
-    if s.len() >= 16 && crate::neon_enabled() {
+    if s.len() >= 16 && crate::cpu::neon() {
         // SAFETY: NEON is baseline on aarch64.
         if let Some(m) = unsafe { maxabs_neon(s) } {
             return m;

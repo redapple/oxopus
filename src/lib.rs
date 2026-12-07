@@ -26,6 +26,7 @@ pub(crate) mod analysis_tables;
 pub(crate) mod bands;
 #[doc(hidden)]
 pub mod celt;
+pub(crate) mod cpu;
 pub mod decoder;
 pub(crate) mod ec;
 pub(crate) mod enc_bands;
@@ -66,10 +67,3 @@ pub(crate) mod stock_x86;
 #[doc(hidden)]
 pub mod tables;
 pub(crate) mod vq;
-
-/// NEON kernels on, unless `OXOPUS_NO_SIMD` is set (read once: `getenv` per call showed up in profiles).
-#[cfg(target_arch = "aarch64")]
-pub(crate) fn neon_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("OXOPUS_NO_SIMD").is_none())
-}

@@ -72,11 +72,6 @@ pub fn plans() -> &'static Plans {
     })
 }
 
-pub fn available() -> bool {
-    static A: OnceLock<bool> = OnceLock::new();
-    *A.get_or_init(|| std::arch::is_x86_feature_detected!("avx2") && std::env::var_os("OXOPUS_NO_SIMD").is_none())
-}
-
 #[inline(always)]
 unsafe fn ld(p: *const Cpx) -> __m256 {
     _mm256_loadu_ps(p as *const f32)
@@ -603,11 +598,6 @@ pub unsafe fn rot_backward4(x: &mut [f32], top: usize, stride: usize, c: f32, s:
 // Fast mode (not bit-exact): FMA on the two serial recurrences, which halves
 // their per-step latency (one fused multiply-add instead of mul + add).
 
-pub fn fma_available() -> bool {
-    static A: OnceLock<bool> = OnceLock::new();
-    *A.get_or_init(|| available() && std::arch::is_x86_feature_detected!("fma"))
-}
-
 /// Stride-1 `exp_rotation1` with the recurrence variable fused.
 #[target_feature(enable = "avx2,fma")]
 pub unsafe fn rot1_fma(x: &mut [f32], len: usize, c: f32, s: f32) {
@@ -764,7 +754,7 @@ pub unsafe fn lin_rec2(a1: f32, a2: f32, u: &[f32], s: &mut [f32], carry: (f32, 
 mod lin_rec_tests {
     #[test]
     fn lin_rec2_matches_f64() {
-        if !super::fma_available() {
+        if !crate::cpu::avx2_fma() {
             return;
         }
         let mut seed = 3u32;
@@ -847,7 +837,7 @@ pub unsafe fn rot1_scan(x: &mut [f32], c: f32, s: f32) {
 mod rot_scan_tests {
     #[test]
     fn rot1_scan_close_to_exact() {
-        if !super::fma_available() {
+        if !crate::cpu::avx2_fma() {
             return;
         }
         let mut seed = 5u32;

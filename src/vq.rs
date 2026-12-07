@@ -158,7 +158,7 @@ fn exp_rotation1(x: &mut [f32], len: usize, stride: usize, c: f32, s: f32) {
     #[allow(unused_mut)]
     let mut start = 0usize;
     #[cfg(target_arch = "x86_64")]
-    if stride >= 4 && crate::fft_avx2::available() {
+    if stride >= 4 && crate::cpu::avx2() {
         start = unsafe {
             if stride >= 8 {
                 crate::fft_avx2::rot_forward(x, len, stride, c, s)
@@ -168,7 +168,7 @@ fn exp_rotation1(x: &mut [f32], len: usize, stride: usize, c: f32, s: f32) {
         };
     }
     #[cfg(target_arch = "aarch64")]
-    if stride >= 4 && crate::neon_enabled() {
+    if stride >= 4 && crate::cpu::neon() {
         start = neon_rot_forward(x, len, stride, c, s);
     }
     for i in start..len - stride {
@@ -183,7 +183,7 @@ fn exp_rotation1(x: &mut [f32], len: usize, stride: usize, c: f32, s: f32) {
     #[allow(unused_mut)]
     let mut top = (len - 2 * stride - 1) as isize;
     #[cfg(target_arch = "x86_64")]
-    if stride >= 4 && crate::fft_avx2::available() {
+    if stride >= 4 && crate::cpu::avx2() {
         top = unsafe {
             if stride >= 8 {
                 crate::fft_avx2::rot_backward(x, top as usize, stride, c, s)
@@ -193,7 +193,7 @@ fn exp_rotation1(x: &mut [f32], len: usize, stride: usize, c: f32, s: f32) {
         };
     }
     #[cfg(target_arch = "aarch64")]
-    if stride >= 4 && crate::neon_enabled() && top >= 0 {
+    if stride >= 4 && crate::cpu::neon() && top >= 0 {
         top = neon_rot_backward(x, top as usize, stride, c, s);
     }
     if top < 0 {
@@ -261,7 +261,7 @@ pub fn exp_rotation(x: &mut [f32], len: usize, dir: i32, stride: usize, k: usize
                 exp_rotation1(xs, l, stride2, s, c);
             }
             #[cfg(target_arch = "x86_64")]
-            if fast && l >= 2 && crate::fft_avx2::fma_available() {
+            if fast && l >= 2 && crate::cpu::avx2_fma() {
                 unsafe {
                     if l >= ROT_SCAN_MIN && crate::stock_x86::fast() {
                         crate::fft_avx2::rot1_scan(xs, c, s)
@@ -283,7 +283,7 @@ pub fn exp_rotation(x: &mut [f32], len: usize, dir: i32, stride: usize, k: usize
             exp_rotation1(xs, l, 1, c, s);
         } else {
             #[cfg(target_arch = "x86_64")]
-            if fast && l >= 2 && crate::fft_avx2::fma_available() {
+            if fast && l >= 2 && crate::cpu::avx2_fma() {
                 unsafe {
                     if l >= ROT_SCAN_MIN && crate::stock_x86::fast() {
                         crate::fft_avx2::rot1_scan(xs, c, -s)

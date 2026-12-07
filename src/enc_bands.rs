@@ -282,9 +282,9 @@ fn op_pvq_search_impl(
         pulses_left = 0;
     }
     #[cfg(target_arch = "x86_64")]
-    let use_simd = allow_simd && n >= 4 && pulses_left > 0 && crate::fft_avx2::available();
+    let use_simd = allow_simd && n >= 4 && pulses_left > 0 && crate::cpu::avx2();
     #[cfg(target_arch = "aarch64")]
-    let use_simd = allow_simd && n >= 4 && pulses_left > 0 && crate::neon_enabled();
+    let use_simd = allow_simd && n >= 4 && pulses_left > 0 && crate::cpu::neon();
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let use_simd = {
         let _ = allow_simd;

@@ -32,7 +32,7 @@ pub(crate) fn pitch_xcorr(x: &[f32], y: &[f32], xcorr: &mut [f32], len: usize, m
         return;
     }
     #[cfg(target_arch = "x86_64")]
-    if crate::fft_avx2::available() {
+    if crate::cpu::avx2() {
         // SAFETY: AVX2 detected; the asserts above bound every access.
         unsafe { xcorr_avx2(x, y, xcorr, len, max_pitch) };
         return;
@@ -43,7 +43,7 @@ pub(crate) fn pitch_xcorr(x: &[f32], y: &[f32], xcorr: &mut [f32], len: usize, m
         return;
     }
     #[cfg(target_arch = "aarch64")]
-    if crate::neon_enabled() {
+    if crate::cpu::neon() {
         // SAFETY: NEON is baseline on aarch64; the asserts above bound every access.
         unsafe { xcorr_neon(x, y, xcorr, len, max_pitch) };
         return;
@@ -185,9 +185,9 @@ fn celt_fir5(x: &mut [f32], num: &[f32; 5], n: usize) {
     // independent. The AVX2 path computes 8 outputs per step from a copy of the
     // input, with the scalar sum order per lane.
     #[cfg(target_arch = "x86_64")]
-    let simd = crate::fft_avx2::available();
+    let simd = crate::cpu::avx2();
     #[cfg(target_arch = "aarch64")]
-    let simd = crate::neon_enabled();
+    let simd = crate::cpu::neon();
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     if (16..=1024).contains(&n) && simd {
         let mut src = [0.0f32; 1029];
@@ -296,9 +296,9 @@ pub fn pitch_downsample(x: &[&[f32]], x_lp: &mut [f32], len: usize) {
     let offset = factor / 2;
     let x0 = x[0];
     #[cfg(target_arch = "x86_64")]
-    let simd = crate::fft_avx2::available();
+    let simd = crate::cpu::avx2();
     #[cfg(target_arch = "aarch64")]
-    let simd = crate::neon_enabled();
+    let simd = crate::cpu::neon();
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let simd = false;
     let mut first = 1;
@@ -361,9 +361,9 @@ fn find_best_pitch(xcorr: &[f32], y: &[f32], len: usize, max_pitch: usize) -> [u
     // has nonzero xcorr only around twice the coarse picks.
     let end = xcorr[..max_pitch].iter().rposition(|&v| v > 0.0).map_or(0, |p| p + 1);
     #[cfg(target_arch = "x86_64")]
-    let simd = crate::fft_avx2::available();
+    let simd = crate::cpu::avx2();
     #[cfg(target_arch = "aarch64")]
-    let simd = crate::neon_enabled();
+    let simd = crate::cpu::neon();
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     if (16..=SYY_MAX).contains(&end) && simd {
         let mut syys = [0.0f32; SYY_MAX];

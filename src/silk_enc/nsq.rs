@@ -998,7 +998,7 @@ fn lane_argmax(v: &[i32; 4], n: usize) -> usize {
 fn lanes_available() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
-        crate::fft_avx2::available()
+        crate::cpu::avx2()
     }
     #[cfg(not(target_arch = "x86_64"))]
     {

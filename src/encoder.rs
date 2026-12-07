@@ -295,7 +295,7 @@ unsafe fn tone_sums_avx2(x: &[f32]) -> [(f32, f32, f32); 6] {
 /// `tone_detect` (float build, mono). Returns (freq, toneishness).
 pub fn tone_detect(inb: &[f32]) -> (f32, f32) {
     #[cfg(target_arch = "x86_64")]
-    if inb.len() > 66 && inb.len() <= 2048 && crate::fft_avx2::available() {
+    if inb.len() > 66 && inb.len() <= 2048 && crate::cpu::avx2() {
         // SAFETY: AVX2 detected; length checked.
         let sums = unsafe { tone_sums_avx2(inb) };
         let (a, b, c) = sums[0];
@@ -4167,7 +4167,7 @@ mod tone_tests_avx2 {
     fn tone_sums_avx2_match_scalar() {
         #[cfg(target_arch = "x86_64")]
         {
-            if !crate::fft_avx2::available() {
+            if !crate::cpu::avx2() {
                 return;
             }
             let mut seed = 21u32;
