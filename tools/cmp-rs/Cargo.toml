@@ -1,0 +1,21 @@
+# Speed / accuracy comparison against other pure-Rust Opus codecs (decode and encode):
+# opus-rs and oxideav-opus are cloned by tools/setup_references.sh; ropus and opus1 come
+# from crates.io (opus1 needs a recent stable Rust). Standalone package, not part of the
+# oxopus build. See docs/BENCHMARKS.md ("Versus ropus and opus1").
+[package]
+name = "cmp-rs"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+oxopus = { path = "../.." }
+opus-rs = { path = "../../references/opus-rs" }
+ropus = "=0.12.18"
+opus1 = "=0.3.0"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1

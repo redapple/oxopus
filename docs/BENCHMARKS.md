@@ -304,6 +304,75 @@ was tuned or profiled by us; both implement PLC and multistream, which
 oxopus does not. The harness adds a small per-packet cost to the two crates
 (allocation, i16 to f32 conversion, output copy), not enough to explain the gaps.
 
+### Versus ropus and opus1 (2026-12-07)
+
+Two more pure-Rust codecs, both with encoders: [ropus](https://crates.io/crates/ropus) 0.12.18
+(a port of the **fixed-point** libopus) and [opus1](https://crates.io/crates/opus1) 0.3.0 (a fork of
+opus-rs that follows libopus 1.6; bit-exact with it on arm64 only, "correct but not bit-exact" on
+x86-64 by its own account). `tools/cmp-rs` times all of them with the same inputs:
+
+    cargo build --release --manifest-path tools/cmp-rs/Cargo.toml
+    tools/cmp-rs/target/release/cmp-rs dec ropus file.pkts 7           # decode, best of 7
+    tools/cmp-rs/target/release/cmp-rs enc opus1 in.f32 2 128000 10 cvbr 3 out.pkts   # encode
+
+Machine: a 2-vCPU cloud Xeon at 2.1 GHz (AVX2, AVX-512), one pinned core, interleaved rounds, best
+of N; run-to-run noise on that VM is up to ~15%, so the close calls were settled with 15 alternating
+rounds and with callgrind instruction counts. 60 s of audio per column: SQAM music (stereo, 128k
+CVBR and 64k VBR, CELT), LibriSpeech (stereo 32k and mono 24k, hybrid; mono 12k, SILK), all encoded
+by plain-C libopus 1.6.1, complexity 10. The ropus/opus1 default builds are timed (the crates' own
+`target-cpu=x86-64-v3` build was within noise of them, except ropus on 128k music: 141 vs 154 ms).
+
+Decode, ms (lower is better):
+
+| stream | oxopus | opus1 | ropus | libopus C | libopus stock x86 |
+|---|---:|---:|---:|---:|---:|
+| music 128k | 85 | 86 | 154 | 97 | 98 |
+| music 64k | 66 | 61 | 123 | 78 | 75 |
+| hybrid stereo 32k | 64 | 60 | 127 | 92 | 95 |
+| hybrid mono 24k | 47 | 50 | 109 | 76 | 75 |
+| SILK mono 12k | 28 | 26 | 48 | 33 | 34 |
+
+oxopus and opus1 are within noise on wall time (15 alternating rounds: opus1/oxopus = 0.90 to 1.04
+on best-of, 0.88 to 1.03 on medians). Instructions executed, 60 s: opus1 is 1% below oxopus on CELT
+music (863M vs 874M), 8% on hybrid (768M vs 838M) and 12% on SILK (330M vs 376M); ropus executes
+2.2-2.8x oxopus, libopus C 1.3-1.6x. ropus is not slow because of Rust: it is fixed-point, and plain
+fixed-point libopus decodes at 130 / 116-141 / 35-45 ms on the 128k / hybrid 32k / SILK streams,
+10-30% ahead of it.
+
+Encode, ms for 60 s, `Application::Audio` (lower is better; oxopus before the warped-autocorrelation
+change):
+
+| config | oxopus | opus1 | ropus | libopus C | libopus stock x86 | libopus fixed |
+|---|---:|---:|---:|---:|---:|---:|
+| music 128k CVBR c10 | 344 | 310 | 662 | 588 | 396 | 481 |
+| music 64k VBR c10 | 238 | 224 | 464 | 426 | 302 | 321 |
+| music 128k CVBR c5 | 221 | 199 | 415 | 374 | 256 | 280 |
+| speech mono 24k VBR (hybrid) c10 | 447 | 295 | 728 | 660 | 458 | 513 |
+| speech mono 12k VBR (SILK) c10 | 418 | 259 | 656 | 704 | 413 | 485 |
+
+oxopus is 9% (128k music) to 38% (SILK) behind opus1 on encode; against everything else it is
+ahead, except SILK-only 12k where libopus's stock x86 build is level (413 vs 418 ms). Instructions
+executed: opus1 is 12% below oxopus on music and 36% below on speech. Where the speech gap sits
+(SILK-only 12k, 10 s, instructions, inclusive; oxopus before the warped-autocorrelation change):
+noise-shaping quantizer 304M vs 174M, warped autocorrelation ~145M vs 44M (opus1 uses SILK's
+fixed-point front end with SIMD; oxopus must keep libopus's float one, in f64), tonality analysis
+51M vs 19M. In oxopus's own profiles per-frame zeroed allocations (`calloc`, `memset`) are 3-5% of
+the total.
+
+Accuracy against libopus 1.6.1, decoded float output (share of identical samples / SNR):
+
+| | vs plain-C float libopus | vs fixed-point libopus |
+|---|---|---|
+| oxopus | 100% (every stream, default and AVX2 builds) | 0.01-0.65% / 62-78 dB (100% on SILK-only) |
+| ropus | 0.01-0.65% / 62-78 dB (100% on SILK-only) | 100% |
+| opus1 | 40-91% / 139-157 dB (100% on SILK-only) | 0.01-0.65% |
+
+Encoded packets: oxopus is byte-identical to plain-C float libopus on every stream above. ropus is byte-identical to fixed-point
+libopus on music; on speech its output is within 0.2% of that build's size (its README allows ~5%
+byte drift in the analysis step). opus1's output size equals libopus's to within 1 byte on music
+and is 0.07-0.27% larger on speech. A third-party user reports ropus 0.12.18 drifting from libopus
+in PLC and comfort noise (videocall-rs PR 925); oxopus has neither.
+
 ### CELT vs FFmpeg at low bitrates (2026-12-02)
 
 Folding noise picks a random +-1/256 sign per coefficient; that branch was
