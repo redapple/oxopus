@@ -1536,6 +1536,27 @@ impl OpusEncoder {
 
     /// Frame encoder. CBR: `nbytes` payload bytes. VBR (`vbr_bitrate` set):
     /// `nbytes` is the cap; the size comes from `compute_vbr` and the reservoir.
+    ///
+    /// The body follows `celt_encode_with_ec` and runs in these phases (each starts with a
+    /// `// ---- N. ... ----` header below); the order is the bitstream order and must not change:
+    ///
+    /// 1. Frame setup: geometry, channels, band range
+    /// 2. Byte budget
+    /// 3. Input conditioning: DC rejection, NaN guard, delay compensation, fades
+    /// 4. Time-domain analysis, silence flag, range coder start
+    /// 5. Prefilter (pitch search and comb filter)
+    /// 6. Transient flag and forward MDCT
+    /// 7. Inputs of the dynalloc analysis: second MDCT, temporal VBR, late transient patch
+    /// 8. Dynalloc analysis
+    /// 9. Coarse energy
+    /// 10. TF resolution
+    /// 11. Spreading decision
+    /// 12. Dynalloc coding
+    /// 13. Allocation trim
+    /// 14. VBR: final size of the frame
+    /// 15. Bit allocation
+    /// 16. Fine energy, band quantisation, anti-collapse bit, leftover energy bits
+    /// 17. State updates and output
     fn encode_core(
         &mut self,
         pcm: &[f32],
@@ -1545,6 +1566,7 @@ impl OpusEncoder {
         hy: Option<HybridIn>,
         prepared: bool,
     ) -> Vec<u8> {
+        // ---- 1. Frame setup: geometry, channels, band range ----
         let hybrid = hy.is_some();
         let prepared = prepared || hybrid;
         let (silk_signal_type, silk_offset) = self.celt.celt_silk;
@@ -1570,6 +1592,7 @@ impl OpusEncoder {
         let start = if hybrid { 17usize } else { 0 };
         let (tell0, tell0_frac) = hy_enc.as_ref().map_or((1, 8), |e| (e.tell(), e.tell_frac() as i32));
         let nb_filled = if hybrid { (tell0 + 4) >> 3 } else { 0 };
+        // ---- 2. Byte budget ----
         // Byte budget. VBR starts from the cap the Opus layer hands to CELT
         // (`nbytes`, at most 1275) and is cut down by the CVBR bound, by
         // silence, and finally by the VBR target.
@@ -1598,6 +1621,7 @@ impl OpusEncoder {
         let mut effective_bytes = effective_bytes;
         let dbg = &self.cfg.dbg;
         dbg.one("frame", n as i32);
+        // ---- 3. Input conditioning: DC rejection, NaN guard, delay compensation, fades ----
         let mut buf = vec![0.0f32; pcm.len()];
         if prepared {
             buf.copy_from_slice(pcm);
@@ -1640,6 +1664,7 @@ impl OpusEncoder {
                 self.opus.width_q14 = width_q14;
             }
         }
+        // ---- 4. Time-domain analysis, silence flag, range coder start ----
         // Reduces the likelihood of energy instability on fricatives at low
         // bitrate in hybrid mode, while keeping real transients on vowels.
         let allow_weak = hybrid && effective_bytes < 15 && silk_signal_type != 2;
@@ -1665,6 +1690,7 @@ impl OpusEncoder {
             let t = total_bits - enc.tell();
             enc.add_nbits_total(t);
         }
+        // ---- 5. Prefilter (pitch search and comb filter) ----
         // Prefilter: `tell` is 1 here unless silence moved it to the payload end.
         let pf_enabled = nb_available_bytes > 12 * ch as i32
             && !hybrid
@@ -1700,6 +1726,7 @@ impl OpusEncoder {
             && (!an_info.valid || an_info.tonality as f64 > 0.3)
             && (pf.pitch_index as f64 > 1.26 * self.celt.pf.period as f64
                 || (pf.pitch_index as f64) < 0.79 * self.celt.pf.period as f64);
+        // ---- 6. Transient flag and forward MDCT ----
         let mut is_transient = prep.is_transient;
         let mut transient_got_disabled = false;
         if LM > 0 && enc.tell() + 3 <= total_bits {
@@ -1716,6 +1743,7 @@ impl OpusEncoder {
         let mut an = an;
         let mut band_log_e = an.band_log_e;
         let mut band_log_e2 = band_log_e;
+        // ---- 7. Inputs of the dynalloc analysis: second MDCT, temporal VBR, late transient patch ----
         // Complexity >= 8: on transient frames the dynalloc analysis compares
         // against the energies of a second, long-block MDCT (`secondMdct`).
         if is_transient && self.cfg.complexity >= 8 {
@@ -1765,6 +1793,7 @@ impl OpusEncoder {
         if LM > 0 && enc.tell() + 3 <= total_bits {
             enc.bit_logp(is_transient, 3);
         }
+        // ---- 8. Dynalloc analysis ----
         let d = dynalloc_analysis(
             ch,
             &band_log_e,
@@ -1829,6 +1858,7 @@ impl OpusEncoder {
                 }
             }
         }
+        // ---- 9. Coarse energy ----
         // quant_coarse_energy (optionally two-pass for complexity >= 4)
         let mut error = [0.0f32; 2 * NB_EBANDS];
         {
@@ -1904,6 +1934,7 @@ impl OpusEncoder {
         }
         dbg.f("oldBandE", &self.celt.old_band_e[..ch * NB_EBANDS]);
         dbg.f("error", &error[..ch * NB_EBANDS]);
+        // ---- 10. TF resolution ----
         // tf_encode
         {
             let mut budget = (enc.storage() * 8) as i32;
@@ -1937,6 +1968,7 @@ impl OpusEncoder {
         }
         dbg.i("tf_res", &tf_res);
         dbg.one("tf_select", tf_select);
+        // ---- 11. Spreading decision ----
         // Spread decision: complexity 0 -> SPREAD_NONE.
         if enc.tell() + 4 <= total_bits {
             self.celt.spread_decision = if hybrid {
@@ -1975,6 +2007,7 @@ impl OpusEncoder {
         let mut cap = [0i32; NB_EBANDS];
         crate::rate::init_caps(&mut cap, LM, ch);
         dbg.i("cap", &cap);
+        // ---- 12. Dynalloc coding ----
         // Dynalloc coding
         let mut offsets = d.offsets;
         let mut dynalloc_logp = 6i32;
@@ -2018,6 +2051,7 @@ impl OpusEncoder {
             self.celt.intensity = hysteresis_decision((equiv_rate / 1000) as f32, &THRESH, &HYST, self.celt.intensity);
             self.celt.intensity = self.celt.intensity.max(start as i32).min(end as i32);
         }
+        // ---- 13. Allocation trim ----
         // Allocation trim
         let mut alloc_trim = 5i32;
         if tell + (6 << 3) <= total_bits_f - total_boost && start > 0 {
@@ -2043,6 +2077,7 @@ impl OpusEncoder {
             dbg.one("alloc_trim", alloc_trim);
             dbg.one("tell_after_trim", tell);
         }
+        // ---- 14. VBR: final size of the frame ----
         // Variable bitrate: pick the final size of this frame.
         if vbr_rate > 0 {
             let mut min_allowed = ((tell + total_boost + (1 << 6) - 1) >> 6) + 2;
@@ -2133,6 +2168,7 @@ impl OpusEncoder {
             enc.shrink(nb_compressed as usize);
         }
         let nbytes = nb_compressed as usize;
+        // ---- 15. Bit allocation ----
         // Bit allocation
         let mut bits = ((nbytes as i32) << 3 << 3) - enc.tell_frac() as i32 - 1;
         let anti_collapse_rsv = if is_transient && LM >= 2 && bits >= ((LM as i32 + 2) << 3) { 1 << 3 } else { 0 };
@@ -2175,6 +2211,7 @@ impl OpusEncoder {
         } else {
             self.celt.last_coded_bands = alloc.coded_bands;
         }
+        // ---- 16. Fine energy, band quantisation, anti-collapse bit, leftover energy bits ----
         quant_fine_energy(ch, start, end, &mut self.celt.old_band_e, &mut error, &alloc.fine_quant, &mut enc);
         let mut x = an.x;
         crate::enc_bands::quant_all_bands(
@@ -2212,6 +2249,7 @@ impl OpusEncoder {
             bits_left,
             &mut enc,
         );
+        // ---- 17. State updates and output ----
         // C clears the whole array (OPUS_CLEAR after quant_fine_energy), so bands
         // at or above `end` carry no stale error into a later wider frame.
         self.celt.energy_error = [0.0; 2 * NB_EBANDS];
