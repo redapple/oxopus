@@ -233,13 +233,9 @@ fn rotation_coefs(len: i32, fk: i32) -> (f32, f32) {
 }
 
 /// Encoder fast mode: bands at least this long use the blocked-scan rotation.
-const ROT_SCAN_MIN: usize = 32;
-
 /// Spreading rotation (`exp_rotation`), decoder direction only needs dir = -1.
 #[allow(clippy::too_many_arguments)]
 pub fn exp_rotation(x: &mut [f32], len: usize, dir: i32, stride: usize, k: usize, spread: usize, fast: bool) {
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    let _ = fast;
     const SPREAD_FACTOR: [i32; 3] = [15, 10, 5];
     if 2 * k >= len || spread == 0 {
         return;
@@ -260,57 +256,29 @@ pub fn exp_rotation(x: &mut [f32], len: usize, dir: i32, stride: usize, k: usize
             if stride2 != 0 {
                 exp_rotation1(xs, l, stride2, s, c);
             }
-            #[cfg(target_arch = "x86_64")]
-            if fast && l >= 2 && crate::cpu::avx2_fma() {
-                unsafe {
-                    if l >= ROT_SCAN_MIN && crate::stock_x86::fast() {
-                        crate::fft_avx2::rot1_scan(xs, c, s)
-                    } else {
-                        crate::fft_avx2::rot1_fma(xs, l, c, s)
-                    }
-                };
-                continue;
-            }
-            #[cfg(target_arch = "aarch64")]
-            if fast && l >= 2 {
-                if l >= ROT_SCAN_MIN {
-                    crate::fast_neon::rot1_scan(xs, c, s)
-                } else {
-                    crate::fast_neon::rot1_fma(xs, l, c, s)
-                }
-                continue;
-            }
-            exp_rotation1(xs, l, 1, c, s);
+            rotate_stride1(xs, l, c, s, fast);
         } else {
-            #[cfg(target_arch = "x86_64")]
-            if fast && l >= 2 && crate::cpu::avx2_fma() {
-                unsafe {
-                    if l >= ROT_SCAN_MIN && crate::stock_x86::fast() {
-                        crate::fft_avx2::rot1_scan(xs, c, -s)
-                    } else {
-                        crate::fft_avx2::rot1_fma(xs, l, c, -s)
-                    }
-                };
-            } else {
-                exp_rotation1(xs, l, 1, c, -s);
-            }
-            #[cfg(target_arch = "aarch64")]
-            if fast && l >= 2 {
-                if l >= ROT_SCAN_MIN {
-                    crate::fast_neon::rot1_scan(xs, c, -s)
-                } else {
-                    crate::fast_neon::rot1_fma(xs, l, c, -s)
-                }
-            } else {
-                exp_rotation1(xs, l, 1, c, -s);
-            }
-            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-            exp_rotation1(xs, l, 1, c, -s);
+            rotate_stride1(xs, l, c, -s, fast);
             if stride2 != 0 {
                 exp_rotation1(xs, l, stride2, s, -c);
             }
         }
     }
+}
+
+/// The stride-1 rotation: in fast mode the FMA kernels (see `fast::rot1`), else `exp_rotation1`.
+fn rotate_stride1(xs: &mut [f32], l: usize, c: f32, s: f32, fast: bool) {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    if fast && l >= 2 && crate::fast::available() {
+        // The blocked scan is used by the encoder's fast mode on both architectures, and by the
+        // decoder's on aarch64 only: on x86-64 the decoder keeps the FMA recurrence.
+        let scan = if cfg!(target_arch = "x86_64") { crate::stock_x86::fast() } else { true };
+        crate::fast::rot1(xs, l, c, s, scan);
+        return;
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let _ = fast;
+    exp_rotation1(xs, l, 1, c, s);
 }
 
 /// Decodes K pulses into `x` (length n), normalised to `gain`; returns the

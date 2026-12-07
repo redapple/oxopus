@@ -785,22 +785,13 @@ mod lin_rec_tests {
     }
 }
 
-/// Fast-mode scratch (reused per thread so the per-call buffers are not zeroed).
-pub fn with_scratch<R>(f: impl FnOnce(&mut [f32]) -> R) -> R {
-    use std::cell::RefCell;
-    thread_local! {
-        static S: RefCell<Vec<f32>> = RefCell::new(vec![0.0; 8192]);
-    }
-    S.with(|s| f(&mut s.borrow_mut()))
-}
-
 /// Fast mode, long bands: stride-1 `exp_rotation1` with both carried recurrences
 /// (forward x1' = s x1 + c x[i+1], backward x2' = -s x2 + c x[i]) as blocked scans.
 #[target_feature(enable = "avx2,fma")]
 pub unsafe fn rot1_scan(x: &mut [f32], c: f32, s: f32) {
     let len = x.len();
     debug_assert!((2..=1024).contains(&len));
-    with_scratch(|sc| {
+    crate::fast::with_scratch(|sc| {
         let (u, t) = sc.split_at_mut(1024);
         // forward
         for j in 0..len - 1 {

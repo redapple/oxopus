@@ -504,18 +504,19 @@ fn resampler_down2_hp(s: &mut [f32; 3], out: &mut [f32], input: &[f32], in_len: 
     hp_ener
 }
 
-/// aarch64 fast mode: same as the x86 `down2_hp_fast_impl`, NEON scans.
-#[cfg(target_arch = "aarch64")]
+/// Fast mode: each first-order allpass state s' = (1 + c) in - c s as a blocked scan.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn resampler_down2_hp_fast(s: &mut [f32; 3], out: &mut [f32], input: &[f32], len2: usize) -> f32 {
-    use crate::fast_neon::lin_rec2;
+    use crate::fast::{lin_rec2, with_scratch};
     const C0: f32 = 0.6074371;
     const C1: f32 = 0.15063;
-    crate::fast_neon::with_scratch(|sc| {
+    with_scratch(|sc| {
         let (u, r) = sc.split_at_mut(1024);
         let (s0, r) = r.split_at_mut(1025);
         let (s1, r) = r.split_at_mut(1025);
         let (s2, r) = r.split_at_mut(1025);
         let hp = &mut r[..len2];
+        // sK[0] = state before step 0, sK[k + 1] = state after step k
         (s0[0], s1[0], s2[0]) = (s[0], s[1], s[2]);
         for k in 0..len2 {
             u[k] = (1.0 + C0) * input[2 * k];
@@ -529,8 +530,10 @@ fn resampler_down2_hp_fast(s: &mut [f32; 3], out: &mut [f32], input: &[f32], len
             u[k] = -u[k];
         }
         lin_rec2(-C1, 0.0, &u[..len2], &mut s2[1..=len2], (s[2], 0.0));
+        let out = &mut out[..len2];
+        let ip = &input[..2 * len2];
         for k in 0..len2 {
-            let (e, o) = (input[2 * k], input[2 * k + 1]);
+            let (e, o) = (ip[2 * k], ip[2 * k + 1]);
             let (p0, p1, p2) = (s0[k], s1[k], s2[k]);
             let o0 = p0 + C0 * (e - p0);
             out[k] = 0.5f32 * (o0 + p1 + C1 * (o - p1));
@@ -540,65 +543,6 @@ fn resampler_down2_hp_fast(s: &mut [f32; 3], out: &mut [f32], input: &[f32], len
         *s = [s0[len2], s1[len2], s2[len2]];
         crate::transient::sum8(hp)
     })
-}
-
-/// Fast mode: each first-order allpass state s' = (1 + c) in - c s as a blocked scan.
-#[cfg(target_arch = "x86_64")]
-fn resampler_down2_hp_fast(s: &mut [f32; 3], out: &mut [f32], input: &[f32], len2: usize) -> f32 {
-    crate::fft_avx2::with_scratch(|sc| {
-        let (u, r) = sc.split_at_mut(1024);
-        let (s0, r) = r.split_at_mut(1025);
-        let (s1, r) = r.split_at_mut(1025);
-        let (s2, r) = r.split_at_mut(1025);
-        // SAFETY: fast mode implies AVX2+FMA.
-        unsafe { down2_hp_fast_impl(s, out, input, len2, u, s0, s1, s2, &mut r[..1024]) }
-    })
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn down2_hp_fast_impl(
-    s: &mut [f32; 3],
-    out: &mut [f32],
-    input: &[f32],
-    len2: usize,
-    u: &mut [f32],
-    s0: &mut [f32],
-    s1: &mut [f32],
-    s2: &mut [f32],
-    hp: &mut [f32],
-) -> f32 {
-    use crate::fft_avx2::lin_rec2;
-    const C0: f32 = 0.6074371;
-    const C1: f32 = 0.15063;
-    // sK[0] = state before step 0, sK[k + 1] = state after step k
-    (s0[0], s1[0], s2[0]) = (s[0], s[1], s[2]);
-    for k in 0..len2 {
-        u[k] = (1.0 + C0) * input[2 * k];
-    }
-    unsafe { lin_rec2(-C0, 0.0, &u[..len2], &mut s0[1..=len2], (s[0], 0.0)) };
-    for k in 0..len2 {
-        u[k] = (1.0 + C1) * input[2 * k + 1];
-    }
-    unsafe { lin_rec2(-C1, 0.0, &u[..len2], &mut s1[1..=len2], (s[1], 0.0)) };
-    for k in 0..len2 {
-        u[k] = -u[k];
-    }
-    unsafe { lin_rec2(-C1, 0.0, &u[..len2], &mut s2[1..=len2], (s[2], 0.0)) };
-    let out = &mut out[..len2];
-    let hp = &mut hp[..len2];
-    let ip = &input[..2 * len2];
-    for k in 0..len2 {
-        let (e, o) = (ip[2 * k], ip[2 * k + 1]);
-        let (p0, p1, p2) = (s0[k], s1[k], s2[k]);
-        let o0 = p0 + C0 * (e - p0);
-        out[k] = 0.5f32 * (o0 + p1 + C1 * (o - p1));
-        let h = o0 + p2 + C1 * (-o - p2);
-        hp[k] = h * h;
-    }
-    *s = [s0[len2], s1[len2], s2[len2]];
-    crate::transient::sum8(hp)
 }
 
 /// `downmix_and_resample` for Fs = 48000. `subframe` and `offset` are at 24 kHz.
