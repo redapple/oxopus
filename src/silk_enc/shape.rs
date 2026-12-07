@@ -135,6 +135,11 @@ fn limit_coefs(coefs: &mut [f32], limit: f32, order: usize) {
 
 /// `silk_warped_autocorrelation_FLP`.
 fn warped_autocorrelation(corr: &mut [f32], input: &[f32], warping: f32, length: usize, order: usize) {
+    #[cfg(target_arch = "x86_64")]
+    if crate::cpu::avx2() && order <= MAX_SHAPE_LPC_ORDER && length <= WAVE_MAX_LEN {
+        // SAFETY: AVX2 detected; `order` and `length` are within the kernel's fixed buffers.
+        return unsafe { warped_autocorrelation_wave(corr, input, warping, length, order) };
+    }
     // the shaping orders of the complexity table, as constants so that the
     // section loop unrolls; same operations either way
     match order {
@@ -144,6 +149,97 @@ fn warped_autocorrelation(corr: &mut [f32], input: &[f32], warping: f32, length:
         20 => warped_autocorrelation_n::<20>(corr, input, warping, length),
         24 => warped_autocorrelation_n::<24>(corr, input, warping, length),
         _ => warped_autocorrelation_dyn(corr, input, warping, length, order),
+    }
+}
+
+/// Longest window the wavefront kernel takes on the stack (the encoder's is at most 240 samples).
+#[cfg(target_arch = "x86_64")]
+const WAVE_MAX_LEN: usize = 448;
+
+/// [`warped_autocorrelation_dyn`] on AVX2, bit for bit.
+///
+/// The scalar loop is one serial chain per sample: with `a_k(n)` the value at tap `k` for sample
+/// `n` (`a_0(n)` the input, `state[k]` holding `a_k(n-1)`), every tap is
+///
+/// `a_k(n) = a_{k-1}(n-1) + w * a_k(n-1) - w * a_{k-1}(n)`
+///
+/// which is exactly what the scalar code computes (`state[i] + w * state[i+1] - w * t1`, left to
+/// right, no fused multiply-add). Cell `(k, n)` needs `(k-1, n)`, `(k, n-1)` and `(k-1, n-1)`,
+/// i.e. only cells of earlier anti-diagonals `t = k + n`. So all taps of one anti-diagonal are
+/// independent: this walks `t` and does 4 taps per vector op, every lane running the same
+/// unfused f64 mul / add / sub the scalar code does, and each `c[k]` still sums its products in
+/// the order of `n`. The anti-diagonals live in registers (`k-1` neighbours come from lane
+/// shifts, not memory: offset loads of just-stored vectors defeat store forwarding). Cells with
+/// `n < 0` are zero (the initial state); past the end the input is zero, so they add `+0.0`,
+/// which leaves every `c[k]` unchanged. The scalar loop is bound by the latency of its chain
+/// (order x one dependent add per sample); this is bound by throughput.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn warped_autocorrelation_wave_avx2<const NV: usize>(
+    corr: &mut [f32],
+    input: &[f32],
+    warping: f32,
+    length: usize,
+    order: usize,
+) {
+    use core::arch::x86_64::*;
+    const PAD: usize = 32;
+    assert!(order < 4 * NV && order <= MAX_SHAPE_LPC_ORDER && length <= WAVE_MAX_LEN);
+    assert!(corr.len() > order && input.len() >= length);
+    // x_n stored reversed so the 4 lanes (k, k+1, ..) of an anti-diagonal read x_{t-k} contiguously:
+    // x_n at r[q - n], zero outside 0..length
+    let q = PAD + length.max(1) - 1;
+    let mut r = [0f64; WAVE_MAX_LEN + 2 * PAD + 8];
+    for n in 0..length {
+        r[q - n] = input[n] as f64;
+    }
+    let zero = _mm256_setzero_pd();
+    let w = _mm256_set1_pd(warping as f64);
+    let (mut w1, mut w2s, mut c) = ([zero; NV], [zero; NV], [zero; NV]); // taps at t-1; taps k-1 at t-2
+    for t in 0..length + order {
+        let xt = _mm256_set1_pd(if t < length { r[q - t] } else { 0.0 });
+        // taps k-1 of the previous anti-diagonal, for lanes k0..k0+3
+        let mut w1s = [zero; NV];
+        for v in 0..NV {
+            let prev = if v == 0 { zero } else { w1[v - 1] };
+            w1s[v] = _mm256_shuffle_pd(_mm256_permute2f128_pd(prev, w1[v], 0x21), w1[v], 0b0101);
+        }
+        let mut nw = [zero; NV];
+        for v in 0..NV {
+            // W2[k-1] + w * W1[k] - w * W1[k-1]
+            let mut nv = _mm256_sub_pd(_mm256_add_pd(w2s[v], _mm256_mul_pd(w, w1[v])), _mm256_mul_pd(w, w1s[v]));
+            if v == 0 {
+                nv = _mm256_blend_pd(nv, xt, 0b0001); // tap 0 is the input itself
+            }
+            // c[k] += x_{t-k} * a_k(t-k)
+            let xv = _mm256_loadu_pd(r.as_ptr().add(q + 4 * v - t));
+            c[v] = _mm256_add_pd(c[v], _mm256_mul_pd(xv, nv));
+            nw[v] = nv;
+        }
+        w2s = w1s;
+        w1 = nw;
+    }
+    let mut out = [0f64; 28];
+    for v in 0..NV {
+        _mm256_storeu_pd(out.as_mut_ptr().add(4 * v), c[v]);
+    }
+    for i in 0..=order {
+        corr[i] = out[i] as f32;
+    }
+}
+
+/// Picks the kernel width for `order` (taps `0..=order`, 4 per vector).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn warped_autocorrelation_wave(corr: &mut [f32], input: &[f32], warping: f32, length: usize, order: usize) {
+    match order {
+        0..=3 => warped_autocorrelation_wave_avx2::<1>(corr, input, warping, length, order),
+        4..=7 => warped_autocorrelation_wave_avx2::<2>(corr, input, warping, length, order),
+        8..=11 => warped_autocorrelation_wave_avx2::<3>(corr, input, warping, length, order),
+        12..=15 => warped_autocorrelation_wave_avx2::<4>(corr, input, warping, length, order),
+        16..=19 => warped_autocorrelation_wave_avx2::<5>(corr, input, warping, length, order),
+        20..=23 => warped_autocorrelation_wave_avx2::<6>(corr, input, warping, length, order),
+        _ => warped_autocorrelation_wave_avx2::<7>(corr, input, warping, length, order),
     }
 }
 
@@ -343,6 +439,65 @@ mod wa_tests {
                 warped_autocorrelation_dyn(&mut b, &x, w, 400, order);
                 assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits), "order {order} w {w}");
             }
+        }
+    }
+
+    /// The dispatching entry point (AVX2 wavefront where available) against the scalar loop, over
+    /// every shaping order, several windows (incl. very short ones) and warping values.
+    #[test]
+    fn warped_autocorrelation_dispatch_matches_dyn() {
+        let mut seed = 11u32;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) as f32 / (1 << 24) as f32 - 0.5
+        };
+        for len in [0usize, 1, 2, 3, 5, 23, 24, 25, 60, 240, 399, 448] {
+            let x: Vec<f32> = (0..len).map(|i| rnd() * if i % 97 == 0 { 3e4 } else { 3e3 }).collect();
+            for order in [2usize, 8, 12, 14, 16, 20, 24] {
+                for w in [0.0f32, 0.0123, 0.12, 0.31, -0.2] {
+                    let (mut a, mut b) = ([7f32; 25], [7f32; 25]);
+                    warped_autocorrelation(&mut a, &x, w, len, order);
+                    warped_autocorrelation_dyn(&mut b, &x, w, len, order);
+                    assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits), "len {len} order {order} w {w}");
+                }
+            }
+        }
+    }
+
+    /// `cargo test --release --lib -- --ignored --nocapture warped_bench`
+    #[test]
+    #[ignore]
+    fn warped_bench() {
+        let mut seed = 3u32;
+        let x: Vec<f32> = (0..240)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                ((seed >> 8) as f32 / (1 << 24) as f32 - 0.5) * 3e4
+            })
+            .collect();
+        for order in [16usize, 24] {
+            let mut c = [0f32; 25];
+            let (mut best_s, mut best_v) = (f64::MAX, f64::MAX);
+            for _ in 0..7 {
+                let t = std::time::Instant::now();
+                for _ in 0..20000 {
+                    match order {
+                        16 => warped_autocorrelation_n::<16>(&mut c, std::hint::black_box(&x), 0.1, 240),
+                        _ => warped_autocorrelation_n::<24>(&mut c, std::hint::black_box(&x), 0.1, 240),
+                    }
+                }
+                best_s = best_s.min(t.elapsed().as_secs_f64());
+                let t = std::time::Instant::now();
+                for _ in 0..20000 {
+                    warped_autocorrelation(&mut c, std::hint::black_box(&x), 0.1, 240, order);
+                }
+                best_v = best_v.min(t.elapsed().as_secs_f64());
+            }
+            println!(
+                "order {order}: scalar {:.2} us, dispatch {:.2} us",
+                best_s / 20000.0 * 1e6,
+                best_v / 20000.0 * 1e6
+            );
         }
     }
 }
