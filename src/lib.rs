@@ -67,4 +67,5 @@ pub(crate) mod stock_x86;
 #[doc(hidden)]
 pub mod tables;
 pub(crate) mod tone;
+pub(crate) mod transient;
 pub(crate) mod vq;
