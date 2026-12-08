@@ -355,7 +355,7 @@ default settings (96 kb/s VBR, complexity 10), best of 5, ms (Xeon @ 2.1 GHz):
 
 [opus1](https://github.com/RealEffect/opus1) is a pure-Rust port of libopus 1.6 (a hard fork of opus-rs); the
 numbers use the redapple fork at `8ff38d5`. `tools/head2head.sh` reproduces them (`tools/cmp_opus1` is the
-harness). Same inputs as above: 60 s of the SQAM tracks (stereo) and of the long LibriSpeech file (mono), streams
+harness; it also prints an `oxfast` column, oxopus in its non-bit-exact fast mode). Same inputs as above: 60 s of the SQAM tracks (stereo) and of the long LibriSpeech file (mono), streams
 made by plain-C libopus 1.6.1, `APPLICATION_AUDIO`, 20 ms frames. 2-vCPU Xeon @ 2.1 GHz, one core, alternating
 runs (10 rounds decode, 5 rounds encode), minimum in ms, oxopus at `6c4fd00`. This VM is noisy (single runs vary
 by 15% or more), so treat differences under about 5% as ties.
@@ -385,6 +385,6 @@ On speech the remaining gap is in the SILK encoder: the NSQ quantiser (371 M vs 
 autocorrelation (128 M vs 88 M) and the Burg and NLSF stages.
 
 Exactness: oxopus is byte-identical to plain-C libopus on all five encodes and sample-identical on all decodes.
-opus1 is not bit-exact on x86-64 (its README says so): 141-158 dB SNR against libopus on music and hybrid
+opus1 aims at bit-exactness only on 64-bit ARM, where its tests compare it with libopus 1.6.1; on x86-64 its vector kernels do not follow libopus's and it is not bit-exact (its README says so): 141-158 dB SNR against libopus on music and hybrid
 decodes (47-91% of samples identical), identical on SILK 12k; its packets differ slightly (for instance
 188451 against 187938 bytes on speech 24k).

@@ -1,4 +1,5 @@
 // dec <which> file.pkts reps [out.f32] ; enc <which> in.f32 ch bitrate cx cbr|vbr|cvbr reps [out.pkts]
+// which: oxopus | opus1; OXOPUS_FAST=1 runs oxopus in fast mode (decoder and encoder, not bit-exact)
 use std::io::Write;
 use std::num::NonZeroU32;
 use std::time::Instant;
@@ -28,6 +29,7 @@ fn dec(a: &[String]) {
         match which.as_str() {
             "oxopus" => {
                 let mut d = oxopus::decoder::OpusDecoder::new();
+                d.set_fast(std::env::var_os("OXOPUS_FAST").is_some());
                 for p in &pk { if d.decode_packet(p, &mut pcm).is_err() { errs += 1; } }
             }
             "opus1" => {
@@ -68,6 +70,9 @@ fn enc(a: &[String]) {
                 let cfg = EncoderConfig { channels: ch, bitrate: Bitrate::Bits(bitrate), complexity: cx as i32, rate_mode, lsb_depth: 24 };
                 let mut e = OpusEncoder::new(cfg).unwrap();
                 e.set_application(Application::Audio);
+                if std::env::var_os("OXOPUS_FAST").is_some() && !e.set_fast(true) {
+                    panic!("OXOPUS_FAST: fast mode needs AVX2+FMA or NEON");
+                }
                 Enc::Ox(e)
             }
             "opus1" => {
