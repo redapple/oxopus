@@ -582,7 +582,13 @@ over the speech corpus:
         are not enough (see (a)): wall time confirms. (d) Bytes identical:
         `enc_sweep.sh quick --both` and `quick --stock` per commit, `silk --both` and `hybrid` sampled
         before merging.
-    - [ ] **1. NSQ delayed-decision quantizer (`DdLanes` / `quantizer_lanes_avx2`, ~130M, the biggest
+    - **Status 2026-12-08** (i7-1370P, `tools/head2head.sh`, 60 s, exact mode vs opus1 at `8ff38d5`): speech
+      24k 263 vs 228 ms (1.16x), SILK 12k 226 vs 196 ms (1.16x), music 128k 266 vs 234 ms (1.14x); fast mode
+      0.89-0.92x of opus1 on music, 1.07x on speech; decode level except SILK 12k (1.08x). Landed: #65, #66, #72
+      (item 1, partly), #71 (item 2), #67 (item 4), #73 (warped autocorrelation, strided layout), #70 (fast mode:
+      SILK float analysis). Tried and dropped: see ENCODER_PLAN.md milestone 7, "Round 6 speech". Next: profile
+      the music encode (exact mode, untouched this round); Burg (item 5); tonality (item 3).
+    - [ ] **1. NSQ delayed-decision quantizer** (partly done: #65 coefficient vectors hoisted, #66 pred row as one store, #72 live `s_lpc` window and unrolled warped AR; left: opus1's history-by-index layout, a large rewrite) ** (`DdLanes` / `quantizer_lanes_avx2`, ~130M, the biggest
           item; ~55% of the instruction gap).** Already an exact port of `NSQ_del_dec_avx2` (3-4 states in
           lanes), so the question is why opus1's `quantize_subframe_avx2::<4, 24>` needs 0.55x of the
           instructions (about 1.3k vs 2.3k per sample at 12 kHz). Steps: (i) read both side by side and write
@@ -597,7 +603,7 @@ over the speech corpus:
           as long as every intermediate is the same wrapped 32-bit value; this is the one place where
           exactness does not stand between us and opus1's structure (stock mode's `NSQ_del_dec_avx2`
           rounding differences must keep matching). Expected: up to ~10% wall on speech if half the gap goes.
-    - [ ] **2. NLSF delayed-decision quantiser** (left over from the speech item above; opus1 has it as
+    - [x] **2. NLSF delayed-decision quantiser** (done: #71, four survivors' searches stepped together, branch-free pruning; -3.8% on speech by itself, -2.8% with #72) (left over from the speech item above; opus1 has it as
           `nlsf_del_dec_quant`, 27M in its profile; ours is inside `find_pred_coefs`, 158M inclusive).
           Profile `find_pred_coefs` by callee first (Burg, LPC -> NLSF, NLSF quant, NLSF -> LPC, LTP
           analysis); only the NLSF quant part is a candidate. Integer, so free to reorder.
@@ -608,7 +614,7 @@ over the speech corpus:
           serial sum order), not the terms of one sum. Independent of that, the existing "run it on another
           thread" item removes the whole cost from the critical path at c7+ and is the larger win; do
           that one first if both are wanted.
-    - [ ] **4. `DownResampler::down_fir` (39M vs 25M).** The SILK resampler is fixed-point, so an AVX2
+    - [x] **4. `DownResampler::down_fir` (39M vs 25M).** Done: #67, -3.0% wall on speech. The SILK resampler is fixed-point, so an AVX2
           FIR over 8 outputs with `mullo`/`madd_epi16` is exact whatever the order. Check what the current
           loop does (2 of the 8 taps per iteration?) before writing anything.
     - [ ] **5. `burg_modified` (46M vs 38M; the float version, so the sums keep their order).** Small; look
