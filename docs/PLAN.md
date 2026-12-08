@@ -542,8 +542,97 @@ over the speech corpus:
         audio-music 400, api 1500, quick), 0 differences. Full SQAM c10 64 kb/s 1772 ms vs 1740 for libopus
         + AVX2 series, 1983 plain mode, 2364 stock libopus. Shared wins (both modes): no trace copy of the
         input, lock-step prefilter |x| sums, fixed transient buffers, in-place preemphasis.
-  - [ ] Speech, remaining ~4% vs the exact libopus: warped autocorrelation (serial f64 recurrence;
-        a 2-4 sample skewed wavefront in lanes would keep the op order), NLSF del-dec quant.
+  - [x] Speech, warped autocorrelation (serial f64 recurrence): done 2026-12-07 on
+        `perf/warped-autocorr-wavefront` (not merged yet), as the skewed wavefront in lanes this item
+        predicted: all taps of one anti-diagonal `k + n = t` are independent, 4 per AVX2 op, anti-diagonals
+        kept in registers (a first version through memory was bit-exact but not faster: offset loads of
+        just-stored vectors defeat store forwarding). Kernel 5.1 -> 2.4 us at 24 taps x 240 samples;
+        encode 60 s: hybrid 24k 447 -> 403 ms, SILK 12k 418 -> 385, music 128k 344 -> 332; bytes identical.
+        Still open from this item: NLSF del-dec quant (see round 6).
+  - [ ] **Encoder round 6: the gap to opus1 (planned 2026-12-07; speech first).** opus1 0.3.0 (pure Rust,
+        `tools/cmp-rs`, `docs/BENCHMARKS.md` "Versus ropus and opus1") encodes 60 s of speech in 0.65-0.73x
+        of oxopus's time after the wavefront (hybrid 24k 296 vs 403 ms, SILK 12k 250 vs 385) and music in
+        0.91x (303 vs 332 ms). Decode is level. opus1 is only "correct", not bit-exact, on x86, so not every
+        item below is open to us; each one is marked. Where the SILK-only 12k gap sits (10 s of speech,
+        callgrind instructions, inclusive, oxopus after the wavefront vs opus1; 751M vs 516M in total):
+
+        | part | oxopus | opus1 | gap | exact-compatible? |
+        |---|---:|---:|---:|---|
+        | NSQ del-dec quantizer | 304M | 174M | 130M | yes: integer arithmetic, see 1 |
+        | tonality analysis | 51M | 19M | 32M | yes, see 3 |
+        | warped autocorrelation | 72M | 44M | 28M | partly: opus1 runs SILK's fixed-point front end, we must keep the f64 one |
+        | down-resampler (`down_fir`) | 39M | 25M | 14M | yes: SILK resampler is integer, see 4 |
+        | Burg (`burg_modified`) | 46M | 38M | 8M | small, see 5 |
+        | pitch analysis | 26M | 34M | -8M | oxopus is ahead |
+
+        Ground rules for this round. (a) Instruction counts pick the suspects, `perf` + interleaved
+        best-of-N picks the winners: callgrind overstated allocations several-fold in round 1 (7.6% memset vs ~1% of wall), and the wavefront cut
+        its function's instructions 2.1x for -8..-10% wall. (b) Time with `tools/cmp-rs` `enc` and
+        `app_bench`/`appbench` on the same `.f32`; speech mono 12k / mono 24k / `speech_long` stereo 32k
+        plus SQAM 128k and 64k, pinned core, rounds alternated with opus1 (the VM is noisy, +-15% between
+        single runs). (c) Keep an item if it gains at least 2% wall on one of those and nothing
+        regresses by more than 1%. Smaller items are not dropped on that count alone, since several
+        1-2% gains add up and wall time on this VM cannot resolve 1% in one run: judge them on a stable
+        metric (instructions, or user cycles from `perf stat` on a pinned core, repeatable to ~0.1%) plus
+        cost. A sub-2% item stays if it gains at least 0.5% in that metric, is small (about 30 lines), adds
+        no new `unsafe` and no new kernel or code path, and is bit-exact; it is dropped (note in
+        `docs/HISTORY.md`) if it needs any of those. After a batch of small items, compare the branch
+        against its starting commit with 15 alternating rounds: the batch lands if the total gains at least
+        2% wall; an item that costs more than 1% anywhere is removed from it. Instruction counts alone
+        are not enough (see (a)): wall time confirms. (d) Bytes identical:
+        `enc_sweep.sh quick --both` and `quick --stock` per commit, `silk --both` and `hybrid` sampled
+        before merging.
+    - [ ] **1. NSQ delayed-decision quantizer (`DdLanes` / `quantizer_lanes_avx2`, ~130M, the biggest
+          item; ~55% of the instruction gap).** Already an exact port of `NSQ_del_dec_avx2` (3-4 states in
+          lanes), so the question is why opus1's `quantize_subframe_avx2::<4, 24>` needs 0.55x of the
+          instructions (about 1.3k vs 2.3k per sample at 12 kHz). Steps: (i) read both side by side and write
+          down per-sample cost by phase (short-term prediction, shaping AR, LTP, rd/quantise, sort and
+          select, state update); (ii) check whether our loops are specialised on LPC order (10/16), shaping
+          order (12/16/24) and LTP (0 or 5) the way opus1's are (const generics), since runtime trip counts
+          cost both unrolling and register allocation; (iii) check how `SMULWB`/`SMLAWB`-style 32x16 products
+          are emulated (a 64-bit multiply and shift per lane is much dearer than `mulhi_epi16`-based or
+          `_mm256_mul_epi32` forms) and whether per-state data stays in registers across the tap loops;
+          (iv) lane layout: 4 states fit a 128-bit half, so check that two samples or two channels are not
+          wasting the upper half. NSQ is integer arithmetic, so lane layout and the order of adds are free
+          as long as every intermediate is the same wrapped 32-bit value; this is the one place where
+          exactness does not stand between us and opus1's structure (stock mode's `NSQ_del_dec_avx2`
+          rounding differences must keep matching). Expected: up to ~10% wall on speech if half the gap goes.
+    - [ ] **2. NLSF delayed-decision quantiser** (left over from the speech item above; opus1 has it as
+          `nlsf_del_dec_quant`, 27M in its profile; ours is inside `find_pred_coefs`, 158M inclusive).
+          Profile `find_pred_coefs` by callee first (Burg, LPC -> NLSF, NLSF quant, NLSF -> LPC, LTP
+          analysis); only the NLSF quant part is a candidate. Integer, so free to reorder.
+    - [ ] **3. Tonality analysis (51M vs 19M; 6.8% of a speech encode, 8.4% of music).** `perf` first;
+          from callgrind it is spread out: `downmix_and_resample` 17M (serial IIR, as in libopus; already
+          listed under the CELT items), `compute_dense` / GRU, FFT and the per-bin loop (already AVX2).
+          Exact trick for the dense layers: put independent *outputs* in lanes (each output keeps its
+          serial sum order), not the terms of one sum. Independent of that, the existing "run it on another
+          thread" item removes the whole cost from the critical path at c7+ and is the larger win; do
+          that one first if both are wanted.
+    - [ ] **4. `DownResampler::down_fir` (39M vs 25M).** The SILK resampler is fixed-point, so an AVX2
+          FIR over 8 outputs with `mullo`/`madd_epi16` is exact whatever the order. Check what the current
+          loop does (2 of the 8 taps per iteration?) before writing anything.
+    - [ ] **5. `burg_modified` (46M vs 38M; the float version, so the sums keep their order).** Small; look
+          at it only after 1-4, and only for lane-parallel independent sums.
+    - [ ] **6. aarch64.** The wavefront (and the AVX2 NSQ lanes) have no NEON version, so the Galaxy S10e
+          encoder still runs the scalar kernels. Measure first with `oxenc` / `appbench` on the phone
+          (scalar f64 chain: each tap is one dependent `fsub`, ~4 cycles on big cores, so a 24-tap sample
+          is ~100 cycles); then a 2-lane `float64x2_t` wavefront (same anti-diagonal scheme, `vmulq_f64`/
+          `vaddq_f64`/`vsubq_f64`, no `vfmaq`) mirrors the AVX2 one, with `fast_neon.rs`-style test
+          against the scalar loop. Keep `warped_autocorrelation_dyn` as the reference.
+    - [ ] **7. Per-frame allocation (calloc/memset), measured not assumed.** Already a TODO above (c0-c3
+          buffers) with two warnings: `perf` gave ~1% wall where callgrind gave 7.6%, and a thread-local
+          `mdct_forward` scratch was not faster. New data point: callgrind shows `calloc` at 4.7% of a
+          stereo 128k encode (`encode_core` 1.9%, `Frontend::transform` 1.9%, `alloc_zeroed` 0.9%,
+          `downmix_and_resample` 0.4%) and `memset` at 3% of SILK-only speech. Do this only if `perf`
+          on the speech and music sets shows `memset`/`calloc` above 2% of cycles.
+    - [ ] **8. Housekeeping from this round.** (a) `CLAUDE.md` still says "CELT encoder" in "What this is"
+          and `(CELT only)` on the `encode` line; the encoder covers CELT, SILK and hybrid
+          (PLAN.md Phase 8). (b) `docs/BENCHMARKS.md` quotes callgrind shares for `calloc`/`memset`; add the
+          "overstates wall time" caveat from item 7. (c) Merge `perf/warped-autocorr-wavefront` and
+          `bench/ropus-opus1`; re-run the opus1 and ropus rows after item 1 or any other round-6 change that
+          lands, and update the README speed claim if the encoder ordering changes.
+    - Not worth retrying (reasons above): the wavefront through memory; porting opus1's fixed-point SILK
+      front end (not bit-exact with libopus's float analysis); ropus (fixed-point, 2x slower on x86).
   - [ ] Remaining CELT items (each 1-4% of a c10 encode): `remove_doubling`'s `dots8` (8 dot
         products, a transpose would vectorise it), `downmix_and_resample` (serial IIR, as in libopus), `exp_rotation` strides 2-3.
   - [x] **Encoder round 5 (2026-12-05)**: `tone_detect` takes every retry delay from eight shared
@@ -758,6 +847,6 @@ About 3-4 days of work plus the long sweeps, which run in the background.
 | 6 AUDIO application | done 2026-12-03 (PR #7; SILK/hybrid frames return `Unsupported`, see `docs/MODE_REPORT.md`) |
 | 7 opusenc parity | done 2026-12-03 (`opusenc_sweep.sh full`: 1800 files, 0 differences, 12 SILK/hybrid; oxenc 1.08x opusenc wall time) |
 | 8 SILK/hybrid encoder | S1–S8a done (SILK-only, hybrid, automatic mode/bandwidth, mode switches, byte-identical on both sweeps); open: hybrid 40/60 ms |
-| 9 speed | in progress (encoder at libopus+AVX2 parity in stock mode; open: decoder high-bitrate band decoding, speech tail, PGO) |
+| 9 speed | in progress (encoder at libopus+AVX2 parity in stock mode; round 6, the gap to opus1 on speech, planned 2026-12-07: NSQ quantizer first; open: decoder high-bitrate band decoding, PGO) |
 | 10 band-coder merge | not started |
 | 11 release | planned (audit 2026-12-05: no LICENSE file, package pulls untracked build dirs, all modules public, 13 bins installed by `cargo install`, README is a dev log) |
