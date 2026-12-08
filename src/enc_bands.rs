@@ -157,6 +157,63 @@ unsafe fn scan_avx2(
     }
 }
 
+/// Branch-free pulse search for one pulse: the index libopus's serial loop would pick, or
+/// `None` on a near-tie. The serial loop keeps a candidate while `best_den * rxy2 > ryy * best_num`;
+/// with float rounding that compare is not transitive, so its result can depend on the order of
+/// the elements, but only between elements whose ratios `rxy2 / ryy` lie within a few ulp. When
+/// the largest ratio beats every other one by more than `1 - 2^-20` (far above the rounding of the
+/// division and of the two products), the serial loop must end on it: it wins its compare against
+/// whatever is best when it is reached, and nothing after it can win against it. Covers
+/// elements 0..n (element 0 is the loop's starting best).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn argmax_avx2(xa: &[f32; PVQ_PAD], ya: &[f32; PVQ_PAD], n: usize, xy: f32, yy: f32) -> Option<usize> {
+    use std::arch::x86_64::*;
+    let vxy = _mm256_set1_ps(xy);
+    let vyy = _mm256_set1_ps(yy);
+    let mut top1 = _mm256_set1_ps(-1.0);
+    let mut top2 = _mm256_set1_ps(-1.0);
+    let mut idx = _mm256_setzero_si256();
+    let mut cur = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+    let eight = _mm256_set1_epi32(8);
+    let mut j = 0usize;
+    while j < n {
+        // SAFETY: j + 8 <= n + 7 <= PVQ_PAD; lanes past n read the padding (x 0, y +inf: ratio 0).
+        let rxy = _mm256_add_ps(vxy, _mm256_loadu_ps(xa.as_ptr().add(j)));
+        let ryy = _mm256_add_ps(vyy, _mm256_loadu_ps(ya.as_ptr().add(j)));
+        let r = _mm256_div_ps(_mm256_mul_ps(rxy, rxy), ryy);
+        let gt = _mm256_cmp_ps::<_CMP_GT_OQ>(r, top1);
+        top2 = _mm256_max_ps(top2, _mm256_min_ps(top1, r));
+        top1 = _mm256_max_ps(top1, r);
+        idx = _mm256_blendv_epi8(idx, cur, _mm256_castps_si256(gt));
+        cur = _mm256_add_epi32(cur, eight);
+        j += 8;
+    }
+    // horizontal max of top1, then the first lane holding it
+    let hmax = |v: __m256| {
+        let m = _mm256_max_ps(v, _mm256_permute2f128_ps::<1>(v, v));
+        let m = _mm256_max_ps(m, _mm256_shuffle_ps::<0b01_00_11_10>(m, m));
+        _mm256_max_ps(m, _mm256_shuffle_ps::<0b10_11_00_01>(m, m))
+    };
+    let vm = hmax(top1);
+    let eq = _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_EQ_OQ>(top1, vm)) as u32;
+    let w = (eq | 0x100).trailing_zeros() as usize & 7;
+    let mut id = [0i32; 8];
+    _mm256_storeu_si256(id.as_mut_ptr() as *mut __m256i, idx);
+    // everything but lane w's top1 (lanes equal to the max other than w make it a tie)
+    let one_lane =
+        _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7), _mm256_set1_epi32(w as i32)));
+    let rest = _mm256_max_ps(top2, _mm256_blendv_ps(top1, top2, one_lane));
+    let second = _mm256_cvtss_f32(hmax(rest));
+    let m = _mm256_cvtss_f32(vm);
+    // NaN-safe: anything but a clear win goes to the serial search
+    if second < m * (1.0 - 1.0 / (1 << 20) as f32) {
+        Some(id[w] as usize)
+    } else {
+        None
+    }
+}
+
 /// NEON counterpart of `scan_avx2` (4 lanes, same block/re-test scheme, no FMLA).
 #[cfg(target_arch = "aarch64")]
 #[allow(clippy::too_many_arguments)]
@@ -308,7 +365,10 @@ fn op_pvq_search_impl(
             #[cfg(target_arch = "x86_64")]
             // SAFETY: AVX2 detected; reads stay inside the padded arrays.
             unsafe {
-                scan_avx2(xa, y, n, xy, yy, &mut best_id, &mut best_den, &mut best_num)
+                match argmax_avx2(xa, y, n, xy, yy) {
+                    Some(b) => best_id = b,
+                    None => scan_avx2(xa, y, n, xy, yy, &mut best_id, &mut best_den, &mut best_num),
+                }
             };
             #[cfg(target_arch = "aarch64")]
             scan_neon(xa, y, n, xy, yy, &mut best_id, &mut best_den, &mut best_num);
@@ -1150,8 +1210,8 @@ mod simd_tests {
         (*seed >> 8) as f32 / (1 << 24) as f32 - 0.5
     }
 
-    /// The padded AVX2 scan with vector replay picks the same pulses as the scalar search,
-    /// for every band size CELT uses, sparse to dense K, ties and near-ties included.
+    /// The branch-free argmax and the padded AVX2 scan with vector replay pick the same pulses as the scalar search,
+    /// for every band size CELT uses, sparse to dense K, exact ties and ulp-level near-ties included.
     #[test]
     fn pvq_search_avx2_matches_scalar() {
         let mut seed = 11u32;
@@ -1159,7 +1219,7 @@ mod simd_tests {
             for trial in 0..40 {
                 let k = [1i32, 2, 3, 5, 8, (n / 2) as i32, n as i32, 2 * n as i32 + 5, 40, 128][trial % 10].max(1);
                 let x0: Vec<f32> = (0..n)
-                    .map(|j| match trial % 4 {
+                    .map(|j| match trial % 5 {
                         0 => lcg(&mut seed),
                         1 => {
                             if j % 3 == 0 {
@@ -1169,6 +1229,9 @@ mod simd_tests {
                             }
                         } // exact ties
                         2 => (lcg(&mut seed) * 4.0).round() * 0.125, // many equal magnitudes
+                        // near-ties: magnitudes a few ulp apart, where the serial compare is not
+                        // transitive and the branch-free argmax must hand over to the scan
+                        3 => 0.3 * (1.0 + (j % 5) as f32 * f32::EPSILON) * if j % 2 == 0 { 1.0 } else { -1.0 },
                         _ => {
                             if j == trial % n {
                                 1.0
