@@ -677,7 +677,7 @@ over the speech corpus:
         (c) Keep an item if it gains >= 0.5% wall on the ARM bench below and the arm64 sweep passes.
 
         Steps:
-    1. **Measurement on ARM first.** Turn the `exp/arm-profile*` experiments into a permanent
+    1. **Measurement on ARM first** (done: `arm-bench.yml`, corpus in the draft release). Turn the `exp/arm-profile*` experiments into a permanent
        `arm-bench.yml` (`workflow_dispatch`, inputs: two refs, workload). On `ubuntu-24.04-arm` it
        builds both refs plus opus1 (`tools/cmp_opus1`) and libopus plain C, checks packets are
        identical, prints `perf stat` instructions/cycles/branch-misses (paranoid -1 worked there)
@@ -689,9 +689,28 @@ over the speech corpus:
        gcc contracts to FMA by default on aarch64 in GNU mode; check it does, or the reference
        itself is wrong). The Galaxy S10e (`android-bench` branch) only confirms at the end of
        the round: a phone run per step is too slow a loop.
-    2. **Baseline.** head2head on the arm runner (oxopus exact / fast, opus1, libopus plain C and
-       NEON), speech and music, encode and decode, plus the top-20 profiles. Write the gap table
-       here like round 6's; reorder steps 3-6 by it.
+    2. **Baseline (done 2026-12-09, arm-bench run 48186262757 on main f281b8e, Neoverse-N2, 4 vCPU).**
+       Same packets as plain-C libopus on all four configs. Median of 7 interleaved rounds, ms:
+
+       | | libopus C | oxopus | oxopus fast | opus1 | oxopus / opus1 | x86 (i7-1370P) |
+       |---|---:|---:|---:|---:|---:|---:|
+       | enc music 128k c10 | 273.5 | 201.4 | 180.0 | 136.8 | **1.47** | 1.06 |
+       | enc music 64k c10 | 225.3 | 155.4 | 137.1 | 101.1 | **1.54** | 1.09 |
+       | enc speech 24k c10 | 686.2 | 654.4 | 646.9 | 318.7 | **2.05** | 1.16 |
+       | enc speech 12k c10 | 614.0 | 586.4 | 582.1 | 283.8 | **2.07** | 1.12 |
+       | dec music 128k | 56.2 | 46.6 | 46.1 | 42.3 | 1.10 | ~1.0 |
+       | dec music 64k | 46.1 | 36.1 | 35.8 | 31.6 | 1.14 | ~1.0 |
+       | dec speech 24k | 84.6 | 56.5 | 56.3 | 48.8 | 1.16 | ~1.0 |
+       | dec speech 12k | 34.4 | 30.5 | 30.5 | 23.1 | 1.32 | 1.07 |
+
+       Instructions (3 reps): speech 24k oxopus 19.3G vs libopus 17.4G vs opus1 8.1G (oxopus runs
+       *more* instructions than plain C here: the scalar fallbacks of the AVX2 lane kernels);
+       music 128k 5.1G vs 6.6G vs 3.7G. Profiles: speech `SilkEncoder::encode` (NSQ inlined) 37-43%,
+       `frame::analyze` (warped autocorrelation inlined) 18%, `lpc_analysis_filter` 6%,
+       `find_pred_coefs` 6%, Burg 4%, `down_fir` 2.4%; music 128k `quant_partition` 29% (16% on
+       x86: no NEON argmax), `encode_core` 20%, `compute_theta` 5%, `pitch_xcorr` 4.7%, FFT 4.2%,
+       tonality 3.7%, `downmix_and_resample` 3.6%, `mdct_forward` 2.8%. Order stands: speech
+       (steps 3-4, plus `lpc_analysis_filter`) first, then music (step 5).
     3. **SILK encoder (speech), integer NSQ lanes.** Port the five `nsq.rs` kernels together (they
        share the lane layout). `SMULWB(a, b)` is one exact `vqdmulhq_s32(a, b16 << 15)`: doubling
        high half = floor(a*b16 / 2^16), and it can't saturate since |b16 << 15| <= 2^30 (x86 needs
