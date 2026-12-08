@@ -105,6 +105,9 @@ LIBOPUS_TRACE="$REF/build-opus-trace/libopus.a"
 gcc "${CFLAGS[@]}" "$ROOT/tools/refdec.c"        "$LIBOPUS" -lm -o "$BIN/refdec"
 gcc "${CFLAGS[@]}" "$ROOT/tools/bench_libopus.c" "$LIBOPUS" -lm -o "$BIN/bench_libopus" 2>/dev/null
 gcc "${CFLAGS[@]}" "$ROOT/tools/app_bench.c"     "$LIBOPUS" -lm -o "$BIN/app_bench"
+# stock x86 libopus (its SIMD on): what most users run, for tools/flac_bench.sh
+gcc "${CFLAGS[@]}" "$ROOT/tools/app_bench.c"     "$LIBOPUS_STOCK" -lm -o "$BIN/app_bench_stock"
+gcc "${CFLAGS[@]}" "$ROOT/tools/bench_libopus.c" "$LIBOPUS_STOCK" -lm -o "$BIN/bench_libopus_stock" 2>/dev/null
 gcc "${CFLAGS[@]}" "$ROOT/tools/enc_ref.c"       "$LIBOPUS" -lm -o "$BIN/enc_ref"
 gcc "${CFLAGS[@]}" "$ROOT/tools/enc_ref.c"       "$LIBOPUS_STOCK" -lm -o "$BIN/enc_ref_stock"
 gcc "${CFLAGS[@]}" "$ROOT/tools/enc_ref.c"       "$LIBOPUS_TRACE" -lm -o "$BIN/enc_ref_trace"

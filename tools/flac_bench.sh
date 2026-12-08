@@ -19,8 +19,13 @@ S="${2:-30}"; R="${3:-3}"; OFF="${FB_OFFSET:-30}"
 CONFIGS="${FB_CONFIGS:-128000 10 cvbr;64000 10 vbr}"
 W="$ROOT/corpus/flac"; mkdir -p "$W"
 B="$ROOT/references/bin"
-for b in app_bench app_bench_stock bench_libopus bench_libopus_stock; do
-  [ -x "$B/$b" ] || { echo "missing $B/$b: run tools/setup_references.sh" >&2; exit 1; }
+# build the libopus harnesses that are missing (plain C and stock x86 libraries from setup_references.sh)
+REF="$ROOT/references"
+for b in app_bench bench_libopus app_bench_stock bench_libopus_stock; do
+  [ -x "$B/$b" ] && continue
+  case $b in *_stock) lib="$REF/build-opus-stock/libopus.a" ;; *) lib="$REF/build-opus-c/libopus.a" ;; esac
+  [ -f "$lib" ] || { echo "missing $lib: run tools/setup_references.sh" >&2; exit 1; }
+  gcc -O2 -I"$REF/opus/include" "$ROOT/tools/${b%_stock}.c" "$lib" -lm -o "$B/$b"
 done
 command -v ffmpeg >/dev/null || { echo "needs ffmpeg" >&2; exit 1; }
 (cd "$ROOT" && cargo build --release -q --features devtools --bin appbench --bin bench)
