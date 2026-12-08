@@ -315,11 +315,8 @@ unsafe fn maxabs_avx2(s: &[f32]) -> Option<f32> {
 #[inline(always)]
 pub fn floor_i32(x: f32) -> i32 {
     let t = x as i32;
-    if (t as f32) > x {
-        t.saturating_sub(1)
-    } else {
-        t
-    }
+    // no branch: whether the truncation went up is data (the PVQ projection calls this per sample)
+    t.saturating_sub(((t as f32) > x) as i32)
 }
 
 /// `MAX32` for floats: `b` wins when `a > b` is false (so NaN in `a` yields `b`), as in libopus.

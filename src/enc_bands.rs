@@ -345,9 +345,10 @@ fn icwrs(n: usize, y: &[i32]) -> u32 {
         j -= 1;
         i = i.wrapping_add(pvq_u(n - j, k));
         k += y[j].unsigned_abs() as usize;
-        if y[j] < 0 {
-            i = i.wrapping_add(pvq_u(n - j, k + 1));
-        }
+        // added under a mask rather than an `if`: the sign of a pulse is data, the branch
+        // mispredicted about half the time
+        let neg = ((y[j] < 0) as u32).wrapping_neg();
+        i = i.wrapping_add(pvq_u(n - j, k + 1) & neg);
         if j == 0 {
             break;
         }
