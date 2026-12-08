@@ -145,6 +145,18 @@ control (CBR shrink / VBR `compute_vbr`), stereo analysis (C = 2).
    scan with vector replay, AVX2 tonality per-bin loop, `cvtss2si` float2int, AVX2 frame
    checks, lock-step stereo `dc_reject`, AVX2 `pitch_downsample`/`celt_fir5`, itheta reuse in
    the theta RDO. Full SQAM c10 64 kb/s stereo: 2556 -> 2031 ms; speech 1154 -> 1055 ms.
+   Round 6 speech (2026-12-08, i7-1370P, `tools/ab_time.sh` on 20 s of LibriSpeech, 24 kb/s):
+   kept #66 (NSQ pred row as one store), #67 (`down_fir` AVX2), #71 (NLSF delayed-decision search
+   grouped by 4 survivors, branch-free pruning), #72 (NSQ: copy only the live `s_lpc` window,
+   unrolled warped AR), #73 (warped autocorrelation with taps laid out by stride: one lane shift
+   per anti-diagonal instead of 14 shuffle uops). Tried, no gain, not kept: (a) NSQ lane selects
+   instead of single-lane stores around a state copy (perf showed the loads after them hot; median
+   0.499 vs 0.499 s); (b) warped autocorrelation split into two passes so its 21 live vectors do
+   not spill (slower: order 24 1.56 -> 1.97 us; each pass becomes latency-bound on the tap chain);
+   (c) interleaving the subframes' warped autocorrelations, not built: the kernel is
+   throughput-bound (~28 cycles per anti-diagonal against a 12-cycle chain); (d) the strided
+   layout for the fast-mode FMA kernel (fast packets unchanged, kernel -5..12% on a Xeon, encode
+   ratio 1.003 on the i7).
 8. SIMD (AVX2) for the proven hot spots only after the scalar path is exact.
 
 Profile libopus (callgrind) before milestone 6 to confirm the hot spots:
