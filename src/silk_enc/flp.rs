@@ -129,6 +129,10 @@ pub(crate) fn lpc_analysis_filter(r: &mut [f32], a: &[f32], s: &[f32], length: u
         // s[ix - order .. ix + 8] with ix + 8 <= length.
         start = unsafe { crate::fft_avx2::lpc_analysis_filter(r, a, s, length, order) };
     }
+    #[cfg(target_arch = "aarch64")]
+    if length > order && crate::cpu::neon() {
+        start = lpc_analysis_filter_neon(r, a, s, length, order);
+    }
     for ix in start..length {
         let mut pred = s[ix - 1] * a[0];
         for j in 1..order {
@@ -139,6 +143,35 @@ pub(crate) fn lpc_analysis_filter(r: &mut [f32], a: &[f32], s: &[f32], length: u
     for v in &mut r[..order] {
         *v = 0.0;
     }
+}
+
+/// The outputs `ix .. ix + 8` in two NEON vectors, each lane summing its taps in the scalar order
+/// (unfused mul then add); returns where the scalar loop takes over.
+#[cfg(target_arch = "aarch64")]
+fn lpc_analysis_filter_neon(r: &mut [f32], a: &[f32], s: &[f32], length: usize, order: usize) -> usize {
+    use core::arch::aarch64::*;
+    assert!(order >= 1 && a.len() >= order && s.len() >= length && r.len() >= length);
+    let mut ix = order;
+    // SAFETY: NEON is baseline; reads s[ix - order .. ix + 8] and writes r[ix .. ix + 8] with
+    // ix >= order and ix + 8 <= length (asserted lengths).
+    unsafe {
+        while ix + 8 <= length {
+            let p = s.as_ptr().add(ix - 1);
+            let a0 = vdupq_n_f32(a[0]);
+            let mut lo = vmulq_f32(vld1q_f32(p), a0);
+            let mut hi = vmulq_f32(vld1q_f32(p.add(4)), a0);
+            for j in 1..order {
+                let c = vdupq_n_f32(*a.get_unchecked(j));
+                lo = vaddq_f32(lo, vmulq_f32(vld1q_f32(p.sub(j)), c));
+                hi = vaddq_f32(hi, vmulq_f32(vld1q_f32(p.sub(j).add(4)), c));
+            }
+            let cur = s.as_ptr().add(ix);
+            vst1q_f32(r.as_mut_ptr().add(ix), vsubq_f32(vld1q_f32(cur), lo));
+            vst1q_f32(r.as_mut_ptr().add(ix + 4), vsubq_f32(vld1q_f32(cur.add(4)), hi));
+            ix += 8;
+        }
+    }
+    ix
 }
 
 /// `silk_insertion_sort_decreasing_FLP`: the K largest of a[..L] in
@@ -189,5 +222,40 @@ pub(crate) fn float2int(x: f32) -> i32 {
 pub(crate) fn float2short(out: &mut [i16], x: &[f32]) {
     for (o, &v) in out.iter_mut().zip(x) {
         *o = float2int(v).clamp(-32768, 32767) as i16;
+    }
+}
+
+#[cfg(test)]
+mod simd_tests {
+    /// The AVX2 / NEON `lpc_analysis_filter` against the scalar loop, for the SILK orders and
+    /// lengths around the 8-output blocks.
+    #[test]
+    fn lpc_analysis_filter_matches_scalar() {
+        let mut seed = 7u32;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) as f32 / (1 << 24) as f32 - 0.5
+        };
+        for order in [6usize, 8, 10, 12, 16] {
+            for length in [order, order + 1, order + 7, order + 8, order + 9, 80, 101, 160, 324] {
+                let s: Vec<f32> = (0..length).map(|_| rnd() * 3e4).collect();
+                let a: Vec<f32> = (0..order).map(|_| rnd() * 2.0).collect();
+                let mut got = vec![7f32; length];
+                super::lpc_analysis_filter(&mut got, &a, &s, length, order);
+                let mut want = vec![0f32; length];
+                for ix in order..length {
+                    let mut pred = s[ix - 1] * a[0];
+                    for j in 1..order {
+                        pred += s[ix - 1 - j] * a[j];
+                    }
+                    want[ix] = s[ix] - pred;
+                }
+                assert_eq!(
+                    got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "order {order} length {length}"
+                );
+            }
+        }
     }
 }
