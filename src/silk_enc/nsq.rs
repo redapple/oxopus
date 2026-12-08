@@ -1003,7 +1003,11 @@ fn lanes_available() -> bool {
     {
         crate::cpu::avx2()
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    {
+        crate::cpu::neon()
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         false
     }
@@ -1379,12 +1383,35 @@ fn quantizer_lanes(
 /// `NSQ_del_dec_avx2.c`. `_mm256_mul_epi32(b, c << 16)` gives `b * c * 2^16` in
 /// a 64-bit lane whose high dword is `(b * c) >> 16` exactly (`floor`, as the
 /// scalar `>> 16`); 32-bit adds on those dwords are the scalar wrapping adds.
-/// Without AVX2 the same functions run the scalar formulas lane by lane.
+/// On aarch64 the NEON versions use `SQDMULH` against `c << 15` (see `smulw4`) for the same
+/// products. Without either, the same functions run the scalar formulas lane by lane.
 mod x4 {
     use crate::silk::smlawb;
 
     #[cfg(target_arch = "x86_64")]
     use std::arch::x86_64::*;
+
+    #[cfg(target_arch = "aarch64")]
+    use std::arch::aarch64::*;
+
+    /// `(b * c) >> 16` per lane with `c` a 16-bit value (`silk_SMULWB` with `c = c as i16`), exact:
+    /// `SQDMULH` returns the high half of `2 * b * (c << 15)`, which is `floor(b * c / 2^16)`, and
+    /// cannot saturate since `|c << 15| <= 2^30` (it saturates only for `i32::MIN * i32::MIN`).
+    /// `c15` is `(c as i16 as i32) << 15` (or `(c >> 16) << 15` for `SMLAWT`'s top half).
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    fn smulw4(b: int32x4_t, c15: int32x4_t) -> int32x4_t {
+        // SAFETY: NEON is baseline on aarch64.
+        unsafe { vqdmulhq_s32(b, c15) }
+    }
+
+    /// `(c as i16 as i32) << 15`, the multiplier `smulw4` wants.
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    fn c15(c: i32) -> int32x4_t {
+        // SAFETY: NEON is baseline on aarch64.
+        unsafe { vdupq_n_s32(((c as i16) as i32) << 15) }
+    }
 
     /// `short_prediction` for 4 states: `rows[k]` is `s_lpc[base - order + 1 + k]`.
     #[inline(always)]
@@ -1400,10 +1427,16 @@ mod x4 {
 
     pub(super) fn short_prediction(rows: &[[i32; 4]], coef: &[i16], cv: &[[i32; 8]], order: usize) -> [i32; 4] {
         debug_assert!(rows.len() == order && coef.len() >= order);
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = cv; // the AVX2 form of `coef`
         #[cfg(target_arch = "x86_64")]
         if super::lanes_available() {
             // SAFETY: AVX2 detected; rows/coef bounds as asserted.
             return unsafe { short_prediction_avx2(rows, cv, order) };
+        }
+        #[cfg(target_arch = "aarch64")]
+        if super::lanes_available() {
+            return short_prediction_neon(rows, coef, order);
         }
         let mut out = [(order >> 1) as i32; 4];
         for j in 0..order {
@@ -1426,6 +1459,25 @@ mod x4 {
             acc = _mm256_add_epi32(acc, _mm256_mul_epi32(v, c));
         }
         high_dwords(acc)
+    }
+
+    /// Four independent 2-tap accumulators would reorder wrapping adds, which is exact for
+    /// integers, but one chain of `SQDMULH` + add per tap is already short; kept in tap order.
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    fn short_prediction_neon(rows: &[[i32; 4]], coef: &[i16], order: usize) -> [i32; 4] {
+        // SAFETY: NEON is baseline; rows.len() == order and coef.len() >= order (asserted by the caller).
+        unsafe {
+            let mut acc = vdupq_n_s32((order >> 1) as i32);
+            let top = rows.as_ptr().add(order - 1);
+            for j in 0..order {
+                let v = vld1q_s32(top.sub(j) as *const i32);
+                acc = vaddq_s32(acc, smulw4(v, c15(*coef.get_unchecked(j) as i32)));
+            }
+            let mut out = [0i32; 4];
+            vst1q_s32(out.as_mut_ptr(), acc);
+            out
+        }
     }
 
     /// Inputs of the per-sample, per-state candidate computation (one lane per state).
@@ -1469,6 +1521,10 @@ mod x4 {
         if super::lanes_available() {
             // SAFETY: AVX2 detected.
             return unsafe { per_state_avx2(i, c) };
+        }
+        #[cfg(target_arch = "aarch64")]
+        if super::lanes_available() {
+            return per_state_neon(i, c);
         }
         per_state_scalar(i, c)
     }
@@ -1696,6 +1752,113 @@ mod x4 {
         }
     }
 
+    /// `per_state_avx2` in NEON: the same branch-free steps, with native saturating adds and
+    /// `SQDMULH` for the 32x16 products.
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    fn per_state_neon(i: &PerStateIn, c: &PerStateConst) -> PerStateOut {
+        // SAFETY: NEON is baseline on aarch64; every pointer is a local [i32; 4].
+        unsafe {
+            let ld = |v: &[i32; 4]| vld1q_s32(v.as_ptr());
+            let st = |v: int32x4_t| {
+                let mut o = [0i32; 4];
+                vst1q_s32(o.as_mut_ptr(), v);
+                o
+            };
+            let set = |x: i32| vdupq_n_s32(x);
+            let sel = |m: uint32x4_t, a: int32x4_t, b: int32x4_t| vbslq_s32(m, a, b); // m ? a : b
+                                                                                      // seed = silk_rand(seed)
+            let seed = vmlaq_s32(set(907633515), ld(&i.seed), set(196314165));
+            let neg = vshrq_n_s32::<31>(seed); // all ones where seed < 0
+            let cond_neg = |v: int32x4_t| vsubq_s32(veorq_s32(v, neg), neg);
+            let lpc_pred = vshlq_n_s32::<4>(ld(&i.lpc_pred));
+            let lf_ar = ld(&i.lf_ar);
+            let n_ar = vshlq_n_s32::<2>(vaddq_s32(vshlq_n_s32::<1>(ld(&i.n_ar)), smulw4(lf_ar, c15(c.tilt_q14))));
+            let hi = set((c.lf_shp_q14 >> 16) << 15); // SMLAWT: the top half of lf_shp
+            let n_lf = vshlq_n_s32::<2>(vaddq_s32(smulw4(ld(&i.shape_now), c15(c.lf_shp_q14)), smulw4(lf_ar, hi)));
+            let t1 = vqaddq_s32(n_ar, n_lf);
+            let t2 = vaddq_s32(set(c.n_ltp_q14), lpc_pred);
+            let d = vqsubq_s32(t2, t1);
+            let t = if c.stock {
+                vshrq_n_s32::<4>(vaddq_s32(d, set(8)))
+            } else {
+                vshrq_n_s32::<1>(vaddq_s32(vshrq_n_s32::<3>(d), set(1)))
+            };
+            let r = cond_neg(vsubq_s32(set(c.xq10), t));
+            let r = vminq_s32(vmaxq_s32(r, set(-(31 << 10))), set(30 << 10));
+            // --- quant_candidates, branch-free
+            let off = set(c.offset_q10);
+            let lam = set(c.lambda_q10 as i16 as i32);
+            let q1_q10 = vsubq_s32(r, off);
+            let mut q1_q0 = vshrq_n_s32::<10>(q1_q10);
+            if c.lambda_q10 > 2048 {
+                let rdo = set(c.lambda_q10 / 2 - 512);
+                let nrdo = set(-(c.lambda_q10 / 2 - 512));
+                let up = vcgtq_s32(q1_q10, rdo);
+                let dn = vcgtq_s32(nrdo, q1_q10);
+                let mid = vshrq_n_s32::<31>(q1_q10); // q1_q10 < 0 -> -1, else 0
+                let a = vshrq_n_s32::<10>(vsubq_s32(q1_q10, rdo));
+                let b = vshrq_n_s32::<10>(vaddq_s32(q1_q10, rdo));
+                q1_q0 = sel(up, a, sel(dn, b, mid));
+            }
+            let zero = set(0);
+            let one = set(1024);
+            let adj = set(super::QUANT_LEVEL_ADJUST_Q10);
+            let m_pos = vcgtq_s32(q1_q0, zero);
+            let m_zero = vceqq_s32(q1_q0, zero);
+            let m_m1 = vceqq_s32(q1_q0, set(-1));
+            let p_q1 = vaddq_s32(vsubq_s32(vshlq_n_s32::<10>(q1_q0), adj), off);
+            let p_q2 = vaddq_s32(p_q1, one);
+            let z_q1 = off;
+            let z_q2 = vsubq_s32(vaddq_s32(off, one), adj);
+            let m_q2 = off;
+            let m_q1 = vsubq_s32(m_q2, vsubq_s32(one, adj));
+            let n_q1 = vaddq_s32(vaddq_s32(vshlq_n_s32::<10>(q1_q0), adj), off);
+            let n_q2 = vaddq_s32(n_q1, one);
+            let pick = |p, z, m, n| sel(m_pos, p, sel(m_zero, z, sel(m_m1, m, n)));
+            let q1 = pick(p_q1, z_q1, m_q1, n_q1);
+            let q2 = pick(p_q2, z_q2, m_q2, n_q2);
+            // rd = smulbb(+-q, lambda): q1 is negated for q1_q0 < 0, q2 only for q1_q0 < -1
+            let neg_q1 = vreinterpretq_s32_u32(vcltq_s32(q1_q0, zero));
+            let neg_q2 = vreinterpretq_s32_u32(vcltq_s32(q1_q0, set(-1)));
+            let flip = |v: int32x4_t, m: int32x4_t| vsubq_s32(veorq_s32(v, m), m);
+            let low16 = |a: int32x4_t| vshrq_n_s32::<16>(vshlq_n_s32::<16>(a));
+            let sq = |e: int32x4_t| {
+                let l = low16(e);
+                vmulq_s32(l, l)
+            };
+            let rd1 = vshrq_n_s32::<10>(vaddq_s32(vmulq_s32(low16(flip(q1, neg_q1)), lam), sq(vsubq_s32(r, q1))));
+            let rd2 = vshrq_n_s32::<10>(vaddq_s32(vmulq_s32(low16(flip(q2, neg_q2)), lam), sq(vsubq_s32(r, q2))));
+            let first = vcgtq_s32(rd2, rd1); // rd1 < rd2
+            let rd_in = ld(&i.rd);
+            let rd_a = vaddq_s32(rd_in, sel(first, rd1, rd2));
+            let rd_b = vaddq_s32(rd_in, sel(first, rd2, rd1));
+            let qa = sel(first, q1, q2);
+            let qb = sel(first, q2, q1);
+            let xq10_16 = set(c.xq10.wrapping_shl(4));
+            let ltp = set(c.ltp_pred_q14);
+            let tail = |q: int32x4_t| {
+                let exc = vaddq_s32(cond_neg(vshlq_n_s32::<4>(q)), ltp);
+                let xq = vaddq_s32(exc, lpc_pred);
+                let diff = vsubq_s32(xq, xq10_16);
+                let s_lf = vsubq_s32(diff, n_ar);
+                (st(diff), st(vqsubq_s32(s_lf, n_lf)), st(s_lf), st(exc), st(xq))
+            };
+            let (da, sa, la, ea, xa) = tail(qa);
+            let (db, sb, lb, eb, xb) = tail(qb);
+            PerStateOut {
+                seed: st(seed),
+                q: [st(qa), st(qb)],
+                rd: [st(rd_a), st(rd_b)],
+                diff: [da, db],
+                shp: [sa, sb],
+                lf_ar: [la, lb],
+                exc: [ea, eb],
+                xq: [xa, xb],
+            }
+        }
+    }
+
     /// `row[dst] = row[src]` in every row of every array (lane `dst` takes lane `src`).
     #[inline(always)]
     pub(super) fn copy_lane(arrays: [&mut [[i32; 4]]; 7], dst: usize, src: usize) {
@@ -1768,6 +1931,17 @@ mod x4 {
                     16 => warped_ar_avx2::<16>(s_ar2, diff, arv, order, w),
                     _ => warped_ar_avx2::<0>(s_ar2, diff, arv, order, w),
                 }
+            };
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = arv; // the AVX2 form of `ar`
+        #[cfg(target_arch = "aarch64")]
+        if super::lanes_available() {
+            return match order {
+                24 => warped_ar_neon::<24>(s_ar2, diff, ar, order, w),
+                20 => warped_ar_neon::<20>(s_ar2, diff, ar, order, w),
+                16 => warped_ar_neon::<16>(s_ar2, diff, ar, order, w),
+                _ => warped_ar_neon::<0>(s_ar2, diff, ar, order, w),
             };
         }
         let mut tmp2 = [0i32; 4];
@@ -1855,6 +2029,51 @@ mod x4 {
         _mm_storeu_si128(t1.as_mut_ptr() as *mut __m128i, pack(tmp1));
         (high_dwords(acc), t1)
     }
+    /// `warped_ar` in NEON: one row is one `int32x4_t`, the chain step is sub, `SQDMULH`, add.
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    fn warped_ar_neon<const O: usize>(
+        s_ar2: &mut [[i32; 4]],
+        diff: [i32; 4],
+        ar: &[i16],
+        order: usize,
+        w: i32,
+    ) -> ([i32; 4], [i32; 4]) {
+        let order = if O > 0 { O } else { order };
+        assert!(order >= 2 && order <= s_ar2.len() && ar.len() >= order);
+        // SAFETY: NEON is baseline; rows 0..=order of s_ar2 and taps 0..order of ar exist (asserted).
+        unsafe {
+            let p = s_ar2.as_mut_ptr() as *mut i32;
+            let ld = |k: usize| vld1q_s32(p.add(4 * k));
+            let st = |k: usize, v: int32x4_t| vst1q_s32(p.add(4 * k), v);
+            let wv = c15(w);
+            let smlaw = |a: int32x4_t, b: int32x4_t| vaddq_s32(a, smulw4(b, wv));
+            let mac =
+                |acc: int32x4_t, x: int32x4_t, k: usize| vaddq_s32(acc, smulw4(x, c15(*ar.get_unchecked(k) as i32)));
+            let s0 = ld(0);
+            let mut tmp2 = smlaw(vld1q_s32(diff.as_ptr()), s0);
+            let mut tmp1 = smlaw(s0, vsubq_s32(ld(1), tmp2));
+            st(0, tmp2);
+            let mut acc = mac(vdupq_n_s32((order >> 1) as i32), tmp2, 0);
+            let mut j = 2;
+            while j < order {
+                let sj = ld(j);
+                tmp2 = smlaw(ld(j - 1), vsubq_s32(sj, tmp1));
+                acc = mac(acc, tmp1, j - 1);
+                st(j - 1, tmp1);
+                tmp1 = smlaw(sj, vsubq_s32(ld(j + 1), tmp2));
+                acc = mac(acc, tmp2, j);
+                st(j, tmp2);
+                j += 2;
+            }
+            st(order - 1, tmp1);
+            acc = mac(acc, tmp1, order - 1);
+            let (mut n, mut t1) = ([0i32; 4], [0i32; 4]);
+            vst1q_s32(n.as_mut_ptr(), acc);
+            vst1q_s32(t1.as_mut_ptr(), tmp1);
+            (n, t1)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1873,7 +2092,7 @@ mod lane_tests {
         }
     }
 
-    /// The AVX2 lane kernels equal the scalar `smlawb` formulas bit for bit.
+    /// The AVX2 / NEON lane kernels equal the scalar `smlawb` formulas bit for bit.
     /// `x4::copy_lane` against the per-row scalar copy, for odd and even row counts.
     #[test]
     fn copy_lane_matches_scalar() {
@@ -1898,7 +2117,7 @@ mod lane_tests {
         }
     }
 
-    /// `per_state_avx2` against its scalar definition over plausible and extreme inputs.
+    /// `per_state_avx2` / `per_state_neon` against its scalar definition over plausible and extreme inputs.
     #[test]
     fn per_state_matches_scalar() {
         if !lanes_available() {
