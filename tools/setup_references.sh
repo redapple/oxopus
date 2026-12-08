@@ -2,7 +2,8 @@
 # Clones the reference decoders into ./references (gitignored) at pinned
 # commits and builds the comparison tools into ./references/bin.
 #
-#   libopus   plain C float build (-DOPUS_DISABLE_INTRINSICS=ON): the bit-exact reference
+#   libopus   plain C float build (-DOPUS_DISABLE_INTRINSICS=ON, -ffp-contract=off: gcc and
+#             clang fuse multiply-adds by default on aarch64): the bit-exact reference
 #   opus-rs, oxideav-opus: other pure-Rust decoders (tools/cmp)
 #   opusenc, opusdec: opus-tools 0.2 + libopusenc 0.3 + opusfile 0.12 + libogg
 #                     1.3.5 (release tarballs, sha256 pinned below), linked
@@ -42,6 +43,7 @@ fi
 if [ "$(cat "$REF/build-opus-c/.stamp" 2>/dev/null)" != "$OPUS_REV" ]; then
   cmake -S "$REF/opus" -B "$REF/build-opus-c" -DCMAKE_BUILD_TYPE=Release \
     -DOPUS_DISABLE_INTRINSICS=ON -DOPUS_FLOAT_APPROX=OFF -DBUILD_SHARED_LIBS=OFF \
+    -DCMAKE_C_FLAGS=-ffp-contract=off \
     -DOPUS_BUILD_PROGRAMS=OFF -DOPUS_BUILD_TESTING=OFF -DCMAKE_INSTALL_PREFIX="$PFX" >/dev/null
   cmake --build "$REF/build-opus-c" --target opus -j"$(nproc)" >/dev/null
   cmake --install "$REF/build-opus-c" >/dev/null

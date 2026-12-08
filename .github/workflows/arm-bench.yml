@@ -1,0 +1,147 @@
+# aarch64 speed: two oxopus refs against opus1 and plain-C libopus on GitHub's arm64 runner
+# (PLAN.md Phase 9, round 7). Run from the Actions tab or:
+#   gh workflow run arm-bench.yml -f b=plan/my-branch [-f a=main] [-f rounds=9] [-f sweep=true]
+# Input: the draft release "bench corpus (CI only)" (30 s SQAM stereo, 60 s LibriSpeech mono).
+name: arm-bench
+on:
+  workflow_dispatch:
+    inputs:
+      a: { description: "baseline ref", default: main }
+      b: { description: "ref under test", default: main }
+      rounds: { description: "interleaved timing rounds", default: "7" }
+      sweep: { description: "also run enc_sweep.sh quick --both (needs setup_references.sh, ~15 min)", type: boolean, default: false }
+  push:
+    branches: [ci/arm-bench]
+permissions:
+  contents: write # draft release assets are visible only with write access
+concurrency: { group: arm-bench, cancel-in-progress: false }
+jobs:
+  bench:
+    runs-on: ubuntu-24.04-arm
+    env:
+      A: ${{ inputs.a || 'main' }}
+      B: ${{ inputs.b || github.ref_name }}
+      ROUNDS: ${{ inputs.rounds || '7' }}
+      GH_TOKEN: ${{ github.token }}
+      OPUS_REV: v1.6.1
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - name: Tools and CPU
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q linux-tools-common linux-tools-generic zstd cmake >/dev/null
+          lscpu | grep -E 'Model name|Vendor|BogoMIPS|^CPU\(s\)|L1d|L2|L3'
+      - name: Corpus
+        run: |
+          mkdir -p /tmp/c && cd /tmp/c
+          for n in music_30s_s.f32.zst speech_60s_m.f32.zst; do
+            id=$(gh api "repos/$GITHUB_REPOSITORY/releases" --jq ".[] | select(.name==\"bench corpus (CI only)\") | .assets[] | select(.name==\"$n\") | .id")
+            gh api -H "Accept: application/octet-stream" "repos/$GITHUB_REPOSITORY/releases/assets/$id" > "$n"
+            zstd -dq --rm "$n"
+          done
+          ls -l
+      - name: libopus plain C (the bit-exact reference)
+        run: |
+          git clone -q --depth 1 --branch "$OPUS_REV" https://github.com/xiph/opus.git /tmp/opus
+          cmake -S /tmp/opus -B /tmp/opus-c -DCMAKE_BUILD_TYPE=Release -DOPUS_DISABLE_INTRINSICS=ON \
+            -DOPUS_FLOAT_APPROX=OFF -DBUILD_SHARED_LIBS=OFF -DCMAKE_C_FLAGS=-ffp-contract=off \
+            -DOPUS_BUILD_PROGRAMS=OFF -DOPUS_BUILD_TESTING=OFF >/dev/null
+          cmake --build /tmp/opus-c --target opus -j"$(nproc)" >/dev/null
+          mkdir -p /tmp/bin
+          gcc -O2 -I/tmp/opus/include tools/app_bench.c /tmp/opus-c/libopus.a -lm -o /tmp/bin/libopus_enc
+          gcc -O2 -I/tmp/opus/include tools/bench_libopus.c /tmp/opus-c/libopus.a -lm -o /tmp/bin/libopus_dec
+      - name: Build oxopus (A, B) and opus1
+        run: |
+          for r in "$A" "$B"; do
+            s=$(git rev-parse --short "origin/$r" 2>/dev/null || git rev-parse --short "$r")
+            d=/tmp/w/$s; [ -d "$d" ] || git worktree add -q "$d" "$s"
+            (cd "$d" && cargo build -q --release --features devtools --bin appbench --bin bench)
+            echo "$r -> $s"
+          done
+          sa=$(git rev-parse --short "origin/$A" 2>/dev/null || git rev-parse --short "$A")
+          sb=$(git rev-parse --short "origin/$B" 2>/dev/null || git rev-parse --short "$B")
+          cp /tmp/w/$sa/target/release/appbench /tmp/bin/A_enc; cp /tmp/w/$sa/target/release/bench /tmp/bin/A_dec
+          cp /tmp/w/$sb/target/release/appbench /tmp/bin/B_enc; cp /tmp/w/$sb/target/release/bench /tmp/bin/B_dec
+          (cd tools/cmp_opus1 && cargo build -q --release) && cp tools/cmp_opus1/target/release/cmp_opus1 /tmp/bin/opus1
+          echo "A=$A ($sa)  B=$B ($sb)" | tee /tmp/bin/refs.txt
+      - name: Same packets (A, B, plain-C libopus)
+        run: |
+          cd /tmp/c; bad=0
+          while read -r tag in ch br cx mode; do
+            /tmp/bin/libopus_enc "$in" "$ch" "$br" "$cx" audio "$mode" 1 "ref_$tag.pkts" >/dev/null
+            for v in A B; do
+              /tmp/bin/${v}_enc "$in" "$ch" "$br" "$cx" audio "$mode" 1 "$v.pkts" >/dev/null
+              if cmp -s "ref_$tag.pkts" "$v.pkts"; then echo "same: $v $tag"; else echo "DIFFERENT: $v $tag"; bad=1; fi
+            done
+          done < <(printf '%s\n' "music_128k music_30s_s.f32 2 128000 10 cvbr" "music_64k music_30s_s.f32 2 64000 10 vbr" \
+                     "speech_24k speech_60s_m.f32 1 24000 10 vbr" "speech_12k speech_60s_m.f32 1 12000 10 vbr" | tee /tmp/c/configs.txt)
+          exit $bad
+      - name: Instructions, cycles, branch misses (perf stat, 3 reps)
+        run: |
+          sudo sysctl -q kernel.perf_event_paranoid=-1
+          PERF=$(ls /usr/lib/linux-tools*/*/perf /usr/lib/linux-tools/*/perf 2>/dev/null | head -1)
+          cd /tmp/c
+          while read -r tag in ch br cx mode; do
+            for v in libopus_enc A_enc B_enc; do
+              printf '%-12s %-8s ' "$tag" "${v%_enc}"
+              $PERF stat -x, -e instructions,cycles,branch-misses /tmp/bin/$v "$in" "$ch" "$br" "$cx" audio "$mode" 3 2>&1 >/dev/null \
+                | awk -F, '/instructions|cycles|branch-misses/ {printf "%s %.3fG  ", $3, $1/1e9} END {print ""}'
+            done
+            printf '%-12s %-8s ' "$tag" opus1
+            $PERF stat -x, -e instructions,cycles,branch-misses /tmp/bin/opus1 enc opus1 "$in" "$ch" "$br" "$cx" "$mode" 3 2>&1 >/dev/null \
+              | awk -F, '/instructions|cycles|branch-misses/ {printf "%s %.3fG  ", $3, $1/1e9} END {print ""}'
+          done < configs.txt
+      - name: Timing (interleaved rounds, best of 3 reps per run)
+        run: |
+          cd /tmp/c; : > t.log
+          for r in $(seq "$ROUNDS"); do
+            while read -r tag in ch br cx mode; do
+              o() { echo "enc $tag $1 $(grep -oE '[0-9.]+ ms' <<<"$2" | head -1)" >> t.log; }
+              o libopus "$(/tmp/bin/libopus_enc "$in" "$ch" "$br" "$cx" audio "$mode" 3)"
+              o A "$(/tmp/bin/A_enc "$in" "$ch" "$br" "$cx" audio "$mode" 3)"
+              o B "$(/tmp/bin/B_enc "$in" "$ch" "$br" "$cx" audio "$mode" 3)"
+              o B_fast "$(OXOPUS_FAST=1 /tmp/bin/B_enc "$in" "$ch" "$br" "$cx" audio "$mode" 3)"
+              o opus1 "$(/tmp/bin/opus1 enc opus1 "$in" "$ch" "$br" "$cx" "$mode" 3)"
+              d() { echo "dec $tag $1 $(grep -oE '[0-9.]+ ms' <<<"$2" | head -1)" >> t.log; }
+              d libopus "$(/tmp/bin/libopus_dec "ref_$tag.pkts" 5)"
+              d A "$(/tmp/bin/A_dec "ref_$tag.pkts" 5)"
+              d B "$(/tmp/bin/B_dec "ref_$tag.pkts" 5)"
+              d B_fast "$(OXOPUS_FAST=1 /tmp/bin/B_dec "ref_$tag.pkts" 5)"
+              d opus1 "$(/tmp/bin/opus1 dec opus1 "ref_$tag.pkts" 5)"
+            done < configs.txt
+          done
+          cat /tmp/bin/refs.txt
+          python3 - <<'PY'
+          import collections, statistics as st
+          s = collections.defaultdict(list)
+          for l in open("t.log"):
+              op, tag, codec, ms, _ = l.split()
+              s[(op, tag, codec)].append(float(ms))
+          for op in ("enc", "dec"):
+              print(f"\n{op} (ms, median of rounds; ratios of medians)")
+              for tag in dict.fromkeys(k[1] for k in s if k[0] == op):
+                  m = {c: st.median(s[(op, tag, c)]) for c in ("libopus", "A", "B", "B_fast", "opus1")}
+                  print(f"  {tag:11} libopus {m['libopus']:7.1f}  A {m['A']:7.1f}  B {m['B']:7.1f}  B_fast {m['B_fast']:7.1f}  opus1 {m['opus1']:7.1f}"
+                        f"   B/A {m['B']/m['A']:.3f}  B/opus1 {m['B']/m['opus1']:.3f}  B_fast/opus1 {m['B_fast']/m['opus1']:.3f}  B/libopus {m['B']/m['libopus']:.3f}")
+          PY
+      - name: Profile of B (perf record, top 25 per config)
+        run: |
+          PERF=$(ls /usr/lib/linux-tools*/*/perf /usr/lib/linux-tools/*/perf 2>/dev/null | head -1)
+          cd /tmp/c
+          while read -r tag in ch br cx mode; do
+            echo "== $tag"
+            $PERF record -q -o p.data -F 4999 /tmp/bin/B_enc "$in" "$ch" "$br" "$cx" audio "$mode" 3 >/dev/null 2>&1
+            $PERF report -i p.data --no-children --percent-limit 1 --stdio 2>/dev/null | grep -v '^#' | grep -v '^$' | head -25
+          done < configs.txt
+
+  sweep:
+    if: ${{ inputs.sweep }}
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: "${{ inputs.b }}" }
+      - run: sudo apt-get update -q && sudo apt-get install -y -q cmake build-essential >/dev/null
+      - run: tools/setup_references.sh
+      # synthetic inputs, as in ci.yml's sweep-quick; libopus is built with -ffp-contract=off
+      - run: python3 -I tools/gen_signals.py corpus/syn
+      - run: tools/enc_sweep.sh quick --both
