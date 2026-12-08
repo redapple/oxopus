@@ -18,6 +18,11 @@ pub(crate) fn burg_modified(
     nb_subfr: usize,
     d: usize,
 ) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    if crate::stock_x86::fast() && crate::cpu::avx2_fma() && d <= 24 && subfr_length <= MAX_BURG_L {
+        // SAFETY: AVX2 and FMA detected.
+        return unsafe { burg_modified_fast(a, x, min_inv_gain, subfr_length, nb_subfr, d) };
+    }
     let mut c0 = flp::energy(x, nb_subfr * subfr_length);
     let mut c_first = [0f64; 24];
     for s in 0..nb_subfr {
@@ -119,6 +124,160 @@ pub(crate) fn burg_modified(
             let at = af[k];
             nf += caf[k + 1] * at;
             t1 += at * at;
+            a[k] = (-at) as f32;
+        }
+        nf -= FIND_LPC_COND_FAC as f64 * c0 * t1;
+        nf
+    };
+    nrg_f as f32
+}
+
+#[cfg(target_arch = "x86_64")]
+const MAX_BURG_L: usize = 128;
+
+/// Sum of `a[i] * b[i]` in four interleaved FMA accumulators (fast mode).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn dot4(a: &[f32], b: &[f64]) -> f64 {
+    let n = a.len().min(b.len());
+    let mut acc = [0f64; 4];
+    let mut i = 0;
+    while i + 4 <= n {
+        for l in 0..4 {
+            acc[l] = (a[i + l] as f64).mul_add(b[i + l], acc[l]);
+        }
+        i += 4;
+    }
+    let mut r = (acc[0] + acc[2]) + (acc[1] + acc[3]);
+    while i < n {
+        r = (a[i] as f64).mul_add(b[i], r);
+        i += 1;
+    }
+    r
+}
+
+/// Fast mode [`burg_modified`]: each segment is also kept reversed, so every inner loop runs
+/// forward over contiguous data; the sums are reassociated into lanes and use FMA. Not bit-exact.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn burg_modified_fast(
+    a: &mut [f32],
+    x: &[f32],
+    min_inv_gain: f32,
+    subfr_length: usize,
+    nb_subfr: usize,
+    d: usize,
+) -> f32 {
+    let l = subfr_length;
+    let mut rev = [[0f32; MAX_BURG_L]; MAX_NB_SUBFR];
+    for s in 0..nb_subfr {
+        for i in 0..l {
+            rev[s][l - 1 - i] = x[s * l + i];
+        }
+    }
+    let mut c0 = flp::energy(x, nb_subfr * l);
+    let mut c_first = [0f64; 24];
+    for s in 0..nb_subfr {
+        let xp = &x[s * l..];
+        for n in 1..=d {
+            c_first[n - 1] += flp::inner_product(xp, &xp[n..], l - n);
+        }
+    }
+    let mut c_last = c_first;
+    let mut caf = [0f64; 25];
+    let mut cab = [0f64; 25];
+    let mut af = [0f64; 24];
+    let init = c0 + FIND_LPC_COND_FAC as f64 * c0 + 1e-9f32 as f64;
+    caf[0] = init;
+    cab[0] = init;
+    let mut inv_gain = 1.0f64;
+    let mut reached_max_gain = false;
+    let min_inv = min_inv_gain as f64;
+    for n in 0..d {
+        for s in 0..nb_subfr {
+            let (f, r) = (&x[s * l..s * l + l], &rev[s][..l]);
+            // xp[n - k - 1] = r[l - n + k], xp[l - n + k] = f[l - n + k], xp[n - k] = r[l - 1 - n + k]
+            let (xn, xe) = (f[n] as f64, f[l - n - 1] as f64);
+            let rb = &r[l - n..l];
+            let fb = &f[l - n..l];
+            for k in 0..n {
+                c_first[k] = (-xn).mul_add(rb[k] as f64, c_first[k]);
+                c_last[k] = (-xe).mul_add(fb[k] as f64, c_last[k]);
+            }
+            let tmp1 = xn + dot4(rb, &af[..n]);
+            let tmp2 = xe + dot4(fb, &af[..n]);
+            let rc_ = &r[l - 1 - n..l];
+            let fc = &f[l - n - 1..l];
+            for k in 0..=n {
+                caf[k] = (-tmp1).mul_add(rc_[k] as f64, caf[k]);
+                cab[k] = (-tmp2).mul_add(fc[k] as f64, cab[k]);
+            }
+        }
+        let mut tmp1 = c_first[n];
+        let mut tmp2 = c_last[n];
+        for k in 0..n {
+            let at = af[k];
+            tmp1 = c_last[n - k - 1].mul_add(at, tmp1);
+            tmp2 = c_first[n - k - 1].mul_add(at, tmp2);
+        }
+        caf[n + 1] = tmp1;
+        cab[n + 1] = tmp2;
+        let mut num = cab[n + 1];
+        let mut nrg_b = cab[0];
+        let mut nrg_f = caf[0];
+        for k in 0..n {
+            let at = af[k];
+            num = cab[n - k].mul_add(at, num);
+            nrg_b = cab[k + 1].mul_add(at, nrg_b);
+            nrg_f = caf[k + 1].mul_add(at, nrg_f);
+        }
+        let mut rc = -2.0 * num / (nrg_f + nrg_b);
+        let t = inv_gain * (1.0 - rc * rc);
+        if t <= min_inv {
+            rc = (1.0 - min_inv / inv_gain).sqrt();
+            if num > 0.0 {
+                rc = -rc;
+            }
+            inv_gain = min_inv;
+            reached_max_gain = true;
+        } else {
+            inv_gain = t;
+        }
+        for k in 0..(n + 1) >> 1 {
+            let t1 = af[k];
+            let t2 = af[n - k - 1];
+            af[k] = rc.mul_add(t2, t1);
+            af[n - k - 1] = rc.mul_add(t1, t2);
+        }
+        af[n] = rc;
+        if reached_max_gain {
+            for v in &mut af[n + 1..d] {
+                *v = 0.0;
+            }
+            break;
+        }
+        for k in 0..=n + 1 {
+            let t1 = caf[k];
+            caf[k] = rc.mul_add(cab[n + 1 - k], caf[k]);
+            cab[n + 1 - k] = rc.mul_add(t1, cab[n + 1 - k]);
+        }
+    }
+    let nrg_f = if reached_max_gain {
+        for k in 0..d {
+            a[k] = (-af[k]) as f32;
+        }
+        for s in 0..nb_subfr {
+            c0 -= flp::energy(&x[s * l..], d);
+        }
+        c0 * inv_gain
+    } else {
+        let mut nf = caf[0];
+        let mut t1 = 1.0f64;
+        for k in 0..d {
+            let at = af[k];
+            nf = caf[k + 1].mul_add(at, nf);
+            t1 = at.mul_add(at, t1);
             a[k] = (-at) as f32;
         }
         nf -= FIND_LPC_COND_FAC as f64 * c0 * t1;
