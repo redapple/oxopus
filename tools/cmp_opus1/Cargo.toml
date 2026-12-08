@@ -1,0 +1,18 @@
+[package]
+name = "cmp_opus1"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "oxopus vs opus1 head to head: decode and encode timing (used by tools/head2head.sh)"
+
+# Standalone, like tools/cmp: not part of the oxopus workspace. opus1 needs Rust 1.98 or newer.
+[workspace]
+
+[dependencies]
+oxopus = { path = "../.." }
+# Pinned to the fork's commit that the numbers in docs/BENCHMARKS.md were taken at.
+opus1 = { git = "https://github.com/redapple/opus1", rev = "8ff38d5" }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1

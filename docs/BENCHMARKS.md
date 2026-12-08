@@ -350,3 +350,46 @@ default settings (96 kb/s VBR, complexity 10), best of 5, ms (Xeon @ 2.1 GHz):
 | 65 orchestra (Strauss) | 60 | 742 | 657 | 1.13x |
 | 69 ABBA | 33 | 379 | 383 | 0.99x |
 | total | 226 | 2668 | 2480 | 1.08x |
+
+## Versus opus1 (2026-12-08)
+
+[opus1](https://github.com/RealEffect/opus1) is a pure-Rust port of libopus 1.6 (a hard fork of opus-rs); the
+numbers use the redapple fork at `8ff38d5`. `tools/head2head.sh` reproduces them (`tools/cmp_opus1` is the
+harness; the `oxfast` column is oxopus in its non-bit-exact fast mode). Inputs: 60 s of the SQAM tracks (stereo)
+and of the long LibriSpeech file (mono); decode streams made by plain-C libopus 1.6.1; `APPLICATION_AUDIO`,
+20 ms frames. i7-1370P (Latitude 7440), one core, 5 alternating rounds, minimum in ms (medians within about 2%),
+oxopus at `ddea1fa` (after #70).
+
+| decode | oxopus | oxopus fast | opus1 |
+|---|---:|---:|---:|
+| CELT music 128k | 69.3 | 66.5 | 69.1 |
+| CELT music 64k | 50.4 | 48.4 | 50.5 |
+| hybrid stereo 32k | 50.9 | 50.4 | 49.3 |
+| hybrid mono 24k | 38.0 | 37.9 | 39.5 |
+| SILK mono 12k | 20.8 | 21.0 | 19.1 |
+
+| encode | oxopus | oxopus fast | opus1 |
+|---|---:|---:|---:|
+| music 128k CVBR, complexity 10 | 266 | 216 | 233 |
+| music 64k VBR, complexity 10 | 193 | 160 | 174 |
+| music 128k CVBR, complexity 5 | 174 | 139 | 156 |
+| speech 24k VBR (hybrid) | 273 | 250 | 227 |
+| speech 12k VBR (SILK) | 233 | 216 | 195 |
+
+Decoding is level except SILK 12k (opus1 9% faster). On encode, opus1 is 12-14% faster than exact oxopus on
+music and 17-20% on speech; oxopus fast mode is 7-11% faster than opus1 on music and 10% slower on speech.
+
+Instructions (callgrind, 20 s clips, exact encode, on a 2-vCPU Xeon @ 2.1 GHz before #70): opus1 executes 12% fewer on music 128k, 14% on music 64k and
+18% on speech. Part of that is a callgrind artifact: oxopus zeroes about 4 KB buffers in several places (pitch,
+MDCT, warped autocorrelation, NSQ wrapper), the C library does it with `rep stosb`, and callgrind counts each
+iteration as an instruction (115 M of oxopus's 1247 M on music, 106 M of 1475 M on speech, against about
+7 M for opus1). Without it the instruction gaps are 3% (music 128k) and 11% (speech 24k), smaller than the
+wall-time gaps above, so instruction counts understate opus1's lead here.
+On speech the gap is in the SILK encoder: the NSQ quantiser (371 M vs 321 M), the warped
+autocorrelation (128 M vs 88 M, 78 M in fast mode since #70), Burg (91 M vs 76 M, 48 M in fast mode) and NLSF
+(`find_pred_coefs` 150 M vs `silk_nlsf_encode` 106 M).
+
+Exactness: oxopus is byte-identical to plain-C libopus on all five encodes and sample-identical on all decodes.
+opus1 aims at bit-exactness only on 64-bit ARM, where its tests compare it with libopus 1.6.1; on x86-64 its vector kernels do not follow libopus's and it is not bit-exact (its README says so): 141-158 dB SNR against libopus on music and hybrid
+decodes (47-91% of samples identical), identical on SILK 12k; its packets differ slightly (for instance
+188451 against 187938 bytes on speech 24k).
