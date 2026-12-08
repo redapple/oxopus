@@ -380,12 +380,14 @@ Decoding is level except SILK 12k (opus1 9% faster). On encode, opus1 is 12-14% 
 music and 17-20% on speech; oxopus fast mode is 7-11% faster than opus1 on music and 10% slower on speech.
 
 Instructions (callgrind, 20 s clips, exact encode, on a 2-vCPU Xeon @ 2.1 GHz before #70): opus1 executes 12% fewer on music 128k, 14% on music 64k and
-18% on speech. Most of the music gap is not real: oxopus zeroes about 4 KB buffers in several places (pitch,
+18% on speech. Part of that is a callgrind artifact: oxopus zeroes about 4 KB buffers in several places (pitch,
 MDCT, warped autocorrelation, NSQ wrapper), the C library does it with `rep stosb`, and callgrind counts each
 iteration as an instruction (115 M of oxopus's 1247 M on music, 106 M of 1475 M on speech, against about
-7 M for opus1). Without it the gaps are 3% (music 128k) and 11% (speech 24k).
-On speech the remaining gap is in the SILK encoder: the NSQ quantiser (371 M vs 321 M), the warped
-autocorrelation (128 M vs 88 M) and the Burg and NLSF stages.
+7 M for opus1). Without it the instruction gaps are 3% (music 128k) and 11% (speech 24k), smaller than the
+wall-time gaps above, so instruction counts understate opus1's lead here.
+On speech the gap is in the SILK encoder: the NSQ quantiser (371 M vs 321 M), the warped
+autocorrelation (128 M vs 88 M, 78 M in fast mode since #70), Burg (91 M vs 76 M, 48 M in fast mode) and NLSF
+(`find_pred_coefs` 150 M vs `silk_nlsf_encode` 106 M).
 
 Exactness: oxopus is byte-identical to plain-C libopus on all five encodes and sample-identical on all decodes.
 opus1 aims at bit-exactness only on 64-bit ARM, where its tests compare it with libopus 1.6.1; on x86-64 its vector kernels do not follow libopus's and it is not bit-exact (its README says so): 141-158 dB SNR against libopus on music and hybrid
