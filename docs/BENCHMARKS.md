@@ -380,7 +380,7 @@ Instructions (callgrind, 20 s clips, encode): opus1 executes 12% fewer on music 
 18% on speech. Most of the music gap is not real: oxopus zeroes about 4 KB buffers in several places (pitch,
 MDCT, warped autocorrelation, NSQ wrapper), the C library does it with `rep stosb`, and callgrind counts each
 iteration as an instruction (115 M of oxopus's 1247 M on music, 106 M of 1475 M on speech, against about
-7 M for opus1). Without it the gaps are 4% (music) and 12% (speech 24k), in line with the wall times on music.
+7 M for opus1). Without it the gaps are 3% (music 128k) and 11% (speech 24k), in line with the wall times on music.
 On speech the remaining gap is in the SILK encoder: the NSQ quantiser (371 M vs 321 M), the warped
 autocorrelation (128 M vs 88 M) and the Burg and NLSF stages.
 
