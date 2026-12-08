@@ -949,11 +949,14 @@ struct DdLanes {
 impl DdLanes {
     /// `dd[dst].copy_from(&dd[src], i)`: the whole state except `s_lpc[..i]`.
     /// `lf_ar`, `diff` and `rd` are copied too, as the scalar struct copy does,
-    /// although the caller overwrites them right after.
+    /// although the caller overwrites them right after. Of `s_lpc` only the 16 rows
+    /// `i..i + NSQ_LPC_BUF_LENGTH` are copied: rows below `i` are not read again, and every row
+    /// from `i + NSQ_LPC_BUF_LENGTH` on is written (by each state) before it is read. A fixed
+    /// count also keeps the copy loop's exit predictable.
     fn copy_lane(&mut self, dst: usize, src: usize, i: usize) {
         x4::copy_lane(
             [
-                &mut self.s_lpc[i..],
+                &mut self.s_lpc[i..i + NSQ_LPC_BUF_LENGTH],
                 &mut self.s_ar2,
                 &mut self.rand_state,
                 &mut self.q_q10,
@@ -1756,7 +1759,16 @@ mod x4 {
         #[cfg(target_arch = "x86_64")]
         if super::lanes_available() {
             // SAFETY: AVX2 detected; order <= s_ar2.len() - 1 (even, <= 24) and arv.len() >= order.
-            return unsafe { warped_ar_avx2(s_ar2, diff, arv, order, w) };
+            // The orders of complexity 4 to 10 as constants, so the tap loop is unrolled (its exit
+            // branch was a regular mispredict).
+            return unsafe {
+                match order {
+                    24 => warped_ar_avx2::<24>(s_ar2, diff, arv, order, w),
+                    20 => warped_ar_avx2::<20>(s_ar2, diff, arv, order, w),
+                    16 => warped_ar_avx2::<16>(s_ar2, diff, arv, order, w),
+                    _ => warped_ar_avx2::<0>(s_ar2, diff, arv, order, w),
+                }
+            };
         }
         let mut tmp2 = [0i32; 4];
         let mut tmp1 = [0i32; 4];
@@ -1797,13 +1809,15 @@ mod x4 {
     /// back to `s_ar2` pack the low dwords.
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
-    unsafe fn warped_ar_avx2(
+    unsafe fn warped_ar_avx2<const O: usize>(
         s_ar2: &mut [[i32; 4]],
         diff: [i32; 4],
         arv: &[[i32; 8]],
         order: usize,
         w: i32,
     ) -> ([i32; 4], [i32; 4]) {
+        // `O` is the order when known at compile time, 0 otherwise
+        let order = if O > 0 { O } else { order };
         let p = s_ar2.as_mut_ptr();
         // row -> 64-bit lanes (value in the low dword)
         let ld = |r: *const [i32; 4]| _mm256_cvtepi32_epi64(_mm_loadu_si128(r as *const __m128i));
