@@ -13,6 +13,11 @@ W="$ROOT/corpus/h2h"; mkdir -p "$W"
 B="$ROOT/references/bin"; F="$ROOT/corpus/f32"
 (cd "$ROOT/tools/cmp_opus1" && cargo build --release -q)
 C="$ROOT/tools/cmp_opus1/target/release/cmp_opus1"
+if [ ! -x "$B/app_bench" ]; then # plain-C libopus encoder that makes the decode streams
+  L="$ROOT/references/build-opus-c/libopus.a"
+  [ -f "$L" ] || { echo "run tools/setup_references.sh first (no $L)" >&2; exit 1; }
+  gcc -O2 -I"$ROOT/references/opus/include" "$ROOT/tools/app_bench.c" "$L" -lm -o "$B/app_bench"
+fi
 pin() { if command -v taskset >/dev/null; then taskset -c "${H2H_CPU:-1}" "$@"; else "$@"; fi; }
 cd "$W"
 if [ ! -f .inputs ]; then
