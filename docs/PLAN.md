@@ -588,8 +588,10 @@ over the speech corpus:
       (item 1, partly), #71 (item 2), #67 (item 4), #73 (warped autocorrelation, strided layout), #70 (fast mode:
       SILK float analysis). Tried and dropped: see ENCODER_PLAN.md milestone 7, "Round 6 speech". Next: profile
       the music encode (exact mode, untouched this round); Burg (item 5); tonality (item 3).
-    - [ ] **1. NSQ delayed-decision quantizer** (partly done: #65 coefficient vectors hoisted, #66 pred row as one store, #72 live `s_lpc` window and unrolled warped AR; left: opus1's history-by-index layout, a large rewrite) ** (`DdLanes` / `quantizer_lanes_avx2`, ~130M, the biggest
-          item; ~55% of the instruction gap).** Already an exact port of `NSQ_del_dec_avx2` (3-4 states in
+    - [ ] **1. NSQ delayed-decision quantizer (`DdLanes` / `quantizer_lanes_avx2`, ~130M, the biggest
+          item; ~55% of the instruction gap).** Partly done: #65 (coefficient vectors hoisted), #66 (pred
+          row as one store), #72 (live `s_lpc` window, unrolled warped AR); left: opus1's history-by-index
+          layout, a large rewrite. Already an exact port of `NSQ_del_dec_avx2` (3-4 states in
           lanes), so the question is why opus1's `quantize_subframe_avx2::<4, 24>` needs 0.55x of the
           instructions (about 1.3k vs 2.3k per sample at 12 kHz). Steps: (i) read both side by side and write
           down per-sample cost by phase (short-term prediction, shaping AR, LTP, rd/quantise, sort and
