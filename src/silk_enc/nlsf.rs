@@ -604,7 +604,7 @@ mod group_tests {
                     nlsf_unpack(&mut ec[d], &mut inp[d].pred_q8, cb, ind1);
                     let amp = if trial % 3 == 0 { 30000 } else { 3000 };
                     for i in 0..o {
-                        inp[d].x_q10[i] = (rnd() % (2 * amp) as u32) as i32 as i16 - amp as i16;
+                        inp[d].x_q10[i] = ((rnd() % (2 * amp) as u32) as i32 - amp) as i16;
                         inp[d].w_q5[i] = (rnd() % 30000) as i16 + 1;
                         inp[d].row[i] = (ec[d][i] / (2 * MAX_AMP + 1) as i16) as u8;
                     }
