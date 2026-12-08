@@ -350,3 +350,41 @@ default settings (96 kb/s VBR, complexity 10), best of 5, ms (Xeon @ 2.1 GHz):
 | 65 orchestra (Strauss) | 60 | 742 | 657 | 1.13x |
 | 69 ABBA | 33 | 379 | 383 | 0.99x |
 | total | 226 | 2668 | 2480 | 1.08x |
+
+## Versus opus1 (2026-12-08)
+
+[opus1](https://github.com/RealEffect/opus1) is a pure-Rust port of libopus 1.6 (a hard fork of opus-rs); the
+numbers use the redapple fork at `8ff38d5`. `tools/head2head.sh` reproduces them (`tools/cmp_opus1` is the
+harness). Same inputs as above: 60 s of the SQAM tracks (stereo) and of the long LibriSpeech file (mono), streams
+made by plain-C libopus 1.6.1, `APPLICATION_AUDIO`, 20 ms frames. 2-vCPU Xeon @ 2.1 GHz, one core, alternating
+runs (10 rounds decode, 5 rounds encode), minimum in ms, oxopus at `6c4fd00`. This VM is noisy (single runs vary
+by 15% or more), so treat differences under about 5% as ties.
+
+| decode | oxopus | opus1 | libopus C |
+|---|---:|---:|---:|
+| CELT music 128k | 85.2 | 83.7 | 95.0 |
+| CELT music 64k | 66.2 | 62.2 | 73.4 |
+| hybrid stereo 32k | 63.7 | 59.6 | 93.0 |
+| hybrid mono 24k | 46.8 | 48.7 | 72.0 |
+| SILK mono 12k | 26.0 | 23.9 | 32.5 |
+
+| encode | oxopus | opus1 | libopus C |
+|---|---:|---:|---:|
+| music 128k CVBR, complexity 10 | 354 | 347 | 563 |
+| music 64k VBR, complexity 10 | 249 | 238 | 434 |
+| music 128k CVBR, complexity 5 | 263 | 218 | 337 |
+| speech 24k VBR (hybrid) | 380 | 279 | 766 |
+| speech 12k VBR (SILK) | 335 | 276 | 571 |
+
+Instructions (callgrind, 20 s clips, encode): opus1 executes 12% fewer on music 128k, 14% on music 64k and
+18% on speech. Most of the music gap is not real: oxopus zeroes about 4 KB buffers in several places (pitch,
+MDCT, warped autocorrelation, NSQ wrapper), the C library does it with `rep stosb`, and callgrind counts each
+iteration as an instruction (115 M of oxopus's 1247 M on music, 106 M of 1475 M on speech, against about
+7 M for opus1). Without it the gaps are 4% (music) and 12% (speech 24k), in line with the wall times on music.
+On speech the remaining gap is in the SILK encoder: the NSQ quantiser (371 M vs 321 M), the warped
+autocorrelation (128 M vs 88 M) and the Burg and NLSF stages.
+
+Exactness: oxopus is byte-identical to plain-C libopus on all five encodes and sample-identical on all decodes.
+opus1 is not bit-exact on x86-64 (its README says so): 141-158 dB SNR against libopus on music and hybrid
+decodes (47-91% of samples identical), identical on SILK 12k; its packets differ slightly (for instance
+188451 against 187938 bytes on speech 24k).
