@@ -743,6 +743,19 @@ The README is a 34 KB development log. Users need a front page; the log stays, i
 Order: R1 (needs Paul's license answer) -> R2 -> R3 -> R4 -> R5 -> R6 in parallel with R4 -> final gates -> publish.
 About 3-4 days of work plus the long sweeps, which run in the background.
 
+### Next: round 6 continued (Phase 9 speed, written 2026-12-08)
+
+Landed: #65 (coefficient broadcast hoisting), #66 (pred_q15 single store), #67 (`down_fir` AVX2, -3.0% wall on speech).
+
+1. [ ] Profile the new main (`perf record` on the speech file, see "Perf methodology" in HISTORY) and paste the ranking plus the `burg_modified` annotate; the order below follows it.
+2. [ ] Burg elementwise f64 loops (`burg_modified`, about 3.9%): vectorise the elementwise loops only; reductions keep their summation order.
+3. [ ] Tonality analysis: scope from the profile, take it only if it clears rule (c).
+4. [ ] NLSF `del_dec_quant` (about 8.3% of total, flat and branchy, needs gathers and masks): last, only if 2 and 3 fall short.
+5. [ ] Housekeeping: retarget PR #61 to main if its base is gone; delete remote `exp/*` branches; commit `tools/ab_time.sh` if it is not; mark the items above done.
+
+Each item: small branch off main; packets identical on SIMD and `OXOPUS_NO_SIMD=1`; `enc_sweep.sh quick --both` and `--stock`; 15 alternating rounds with `tools/ab_time.sh`; keep at least 0.5% wall.
+Deferred: aarch64/NEON wavefront and NSQ, the decoder fast-mode keep/drop decision, `android/`.
+
 ---
 
 ## Status
