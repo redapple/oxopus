@@ -732,3 +732,58 @@ fn fast_mode_close_to_exact() {
         assert!(snr > 20.0, "config {k}: fast vs exact decode SNR {snr:.1} dB");
     }
 }
+
+/// Fast mode on SILK and hybrid: its float analysis (warped autocorrelation, Burg) rounds
+/// differently, which changes SILK's quantisation decisions, so the decode is not close to the
+/// exact decode sample by sample. It must still decode and stay as close to the input: the SNR
+/// against the input (at the codec delay found on the exact decode) within 1 dB of exact mode.
+#[test]
+fn fast_mode_speech_close_to_input() {
+    use oxopus::decoder::OpusDecoder;
+    let mut pcm = read_f32("tests/data/enc_mono_40f.f32");
+    pcm.extend(read_f32("tests/data/enc_syn_1s.f32"));
+    let frames = pcm.len() / 960;
+    for (mode, bw, br) in [
+        (ForceMode::Silk, Bandwidth::Wideband, 12000),
+        (ForceMode::Silk, Bandwidth::Wideband, 24000),
+        (ForceMode::Hybrid, Bandwidth::Fullband, 24000),
+    ] {
+        let mut dec_out = Vec::new();
+        for fast in [false, true] {
+            let cfg = EncoderConfig {
+                channels: 1,
+                bitrate: Bitrate::Bits(br),
+                complexity: 10,
+                rate_mode: RateMode::Vbr,
+                lsb_depth: 24,
+            };
+            let mut enc = OpusEncoder::new(cfg).unwrap();
+            enc.set_application(Application::Audio);
+            enc.set_force_mode(Some(mode));
+            enc.set_bandwidth(bw);
+            if fast && !enc.set_fast(true) {
+                return; // no AVX2+FMA: fast mode unavailable
+            }
+            let mut dec = OpusDecoder::new();
+            let (mut buf, mut out) = ([0u8; 4000], Vec::new());
+            for f in pcm.chunks_exact(960).take(frames) {
+                let n = enc.encode_float(f, &mut buf).unwrap();
+                dec.decode_packet(&buf[..n], &mut out).unwrap();
+            }
+            // decoder output is interleaved stereo; the input is mono
+            dec_out.push(out.iter().step_by(2).map(|&v| v as f64).collect::<Vec<_>>());
+        }
+        let x: Vec<f64> = pcm.iter().map(|&v| v as f64).collect();
+        let snr = |y: &[f64], lag: usize| {
+            let n = (x.len()).min(y.len() - lag);
+            let sig: f64 = x[..n].iter().map(|v| v * v).sum();
+            let err: f64 = x[..n].iter().zip(&y[lag..lag + n]).map(|(a, b)| (a - b).powi(2)).sum();
+            10.0 * (sig / err.max(1e-30)).log10()
+        };
+        let lag = (0..1200).max_by(|&a, &b| snr(&dec_out[0], a).total_cmp(&snr(&dec_out[0], b))).unwrap();
+        let (exact, fast) = (snr(&dec_out[0], lag), snr(&dec_out[1], lag));
+        assert!(exact > 3.0, "{mode:?} {br}: exact SNR vs input only {exact:.2} dB (lag {lag})");
+        assert!(fast > exact - 1.0, "{mode:?} {br}: fast {fast:.2} dB vs exact {exact:.2} dB against the input");
+        eprintln!("{mode:?} {br}: lag {lag}, exact {exact:.2} dB, fast {fast:.2} dB");
+    }
+}
