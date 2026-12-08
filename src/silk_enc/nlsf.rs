@@ -94,6 +94,7 @@ pub(crate) fn insertion_sort_increasing(a: &mut [i32], idx: &mut [usize], l: usi
 
 /// `silk_NLSF_del_dec_quant`: delayed-decision second-stage quantisation.
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 fn del_dec_quant(
     indices: &mut [i8],
     x_q10: &[i16],
@@ -238,6 +239,242 @@ fn del_dec_quant(
     min_q25
 }
 
+/// What [`del_dec_quant_group`] needs of one search: the inputs of `silk_NLSF_del_dec_quant`
+/// for one survivor, with the entropy-table offsets turned into row numbers.
+#[derive(Clone, Copy, Default)]
+struct DdInput {
+    x_q10: [i16; MAX_LPC_ORDER],
+    w_q5: [i16; MAX_LPC_ORDER],
+    pred_q8: [u8; MAX_LPC_ORDER],
+    row: [u8; MAX_LPC_ORDER],
+}
+
+/// Values shared by every search of one `nlsf_encode` call.
+struct DdShared {
+    out0: [i32; 2 * MAX_AMP_EXT as usize],
+    out1: [i32; 2 * MAX_AMP_EXT as usize],
+    /// `smulbb(mu_q20, rate)` of both candidates for every index, per entropy table (row).
+    cost0: [[i32; 2 * MAX_AMP_EXT as usize]; 8],
+    cost1: [[i32; 2 * MAX_AMP_EXT as usize]; 8],
+    inv_step_q6: i32,
+}
+
+impl DdShared {
+    fn new(cb: &NlsfCb, mu_q20: i32) -> Self {
+        let q = cb.quant_step_size_q16;
+        let (mut out0, mut out1) = ([0i32; 20], [0i32; 20]);
+        for i in -MAX_AMP_EXT..MAX_AMP_EXT {
+            let mut o0 = (i << 10) as i16;
+            let mut o1 = add16(o0 as i32, 1024);
+            if i > 0 {
+                o0 = add16(o0 as i32, -LEVEL_ADJ_Q10);
+                o1 = add16(o1 as i32, -LEVEL_ADJ_Q10);
+            } else if i == 0 {
+                o1 = add16(o1 as i32, -LEVEL_ADJ_Q10);
+            } else if i == -1 {
+                o0 = add16(o0 as i32, LEVEL_ADJ_Q10);
+            } else {
+                o0 = add16(o0 as i32, LEVEL_ADJ_Q10);
+                o1 = add16(o1 as i32, LEVEL_ADJ_Q10);
+            }
+            out0[(i + MAX_AMP_EXT) as usize] = smulbb(o0 as i32, q) >> 16;
+            out1[(i + MAX_AMP_EXT) as usize] = smulbb(o1 as i32, q) >> 16;
+        }
+        let (mut cost0, mut cost1) = ([[0i32; 20]; 8], [[0i32; 20]; 8]);
+        let width = (2 * MAX_AMP + 1) as usize;
+        for row in 0..8 {
+            if (row + 1) * width > cb.ec_rates_q5.len() {
+                break;
+            }
+            let rates = &cb.ec_rates_q5[row * width..];
+            for ind in -MAX_AMP_EXT..MAX_AMP_EXT {
+                // the rate selection of silk_NLSF_del_dec_quant
+                let (rate0, rate1);
+                if ind + 1 >= MAX_AMP {
+                    if ind + 1 == MAX_AMP {
+                        rate0 = rates[(ind + MAX_AMP) as usize] as i32;
+                        rate1 = 280;
+                    } else {
+                        rate0 = smlabb(280 - 43 * MAX_AMP, 43, ind);
+                        rate1 = add16(rate0, 43) as i32;
+                    }
+                } else if ind <= -MAX_AMP {
+                    if ind == -MAX_AMP {
+                        rate0 = 280;
+                        rate1 = rates[(ind + 1 + MAX_AMP) as usize] as i32;
+                    } else {
+                        rate0 = smlabb(280 - 43 * MAX_AMP, -43, ind);
+                        rate1 = add16(rate0, -43) as i32;
+                    }
+                } else {
+                    rate0 = rates[(ind + MAX_AMP) as usize] as i32;
+                    rate1 = rates[(ind + 1 + MAX_AMP) as usize] as i32;
+                }
+                cost0[row][(ind + MAX_AMP_EXT) as usize] = smulbb(mu_q20, rate0);
+                cost1[row][(ind + MAX_AMP_EXT) as usize] = smulbb(mu_q20, rate1);
+            }
+        }
+        DdShared { out0, out1, cost0, cost1, inv_step_q6: cb.inv_quant_step_size_q6 as i32 }
+    }
+}
+
+/// `silk_NLSF_del_dec_quant` for `K` searches at once, same results.
+///
+/// One search is a chain: each coefficient needs the survivors of the one before. The searches
+/// of different survivors are independent, so each coefficient is done for all `K` before the
+/// next one and the processor works on `K` chains at a time (the idea of opus1's
+/// `silk_nlsf_del_dec_quant_group`). The rates are looked up in tables built once per call,
+/// so the per-state step has no branch. Writes each search's indices to `out[k]` and returns
+/// its rate-distortion value.
+fn del_dec_quant_group<const K: usize>(
+    out: &mut [[i8; MAX_LPC_ORDER]],
+    inp: &[DdInput],
+    sh: &DdShared,
+    order: usize,
+) -> [i32; K] {
+    let ext = MAX_AMP_EXT as usize;
+    let mut ind = [[[0i8; MAX_LPC_ORDER]; DD_STATES]; K];
+    let mut prev_out = [[0i16; 2 * DD_STATES]; K];
+    let mut rd = [[0i32; 2 * DD_STATES]; K];
+    let mut n_states = 1usize;
+    for i in (0..order).rev() {
+        for k in 0..K {
+            let d = &inp[k];
+            let in_q10 = d.x_q10[i] as i32;
+            let pc = d.pred_q8[i] as i32;
+            let w = d.w_q5[i] as i32;
+            let (c0, c1) = (&sh.cost0[d.row[i] as usize], &sh.cost1[d.row[i] as usize]);
+            let (po, r) = (&mut prev_out[k], &mut rd[k]);
+            for j in 0..n_states {
+                let pred_q10 = smulbb(pc, po[j] as i32) >> 8;
+                let res_q10 = add16(in_q10, -pred_q10) as i32;
+                let it = (smulbb(sh.inv_step_q6, res_q10) >> 16).clamp(-MAX_AMP_EXT, MAX_AMP_EXT - 1);
+                ind[k][j][i] = it as i8;
+                let t = (it + MAX_AMP_EXT) as usize;
+                let out0 = add16(sh.out0[t], pred_q10);
+                let out1 = add16(sh.out1[t], pred_q10);
+                po[j] = out0;
+                po[j + n_states] = out1;
+                let rd_tmp = r[j];
+                let d0 = add16(in_q10, -(out0 as i32)) as i32;
+                let d1 = add16(in_q10, -(out1 as i32)) as i32;
+                r[j] = rd_tmp.wrapping_add(smulbb(d0, d0).wrapping_mul(w)).wrapping_add(c0[t]);
+                r[j + n_states] = rd_tmp.wrapping_add(smulbb(d1, d1).wrapping_mul(w)).wrapping_add(c1[t]);
+            }
+        }
+        let _ = ext;
+        if n_states <= DD_STATES / 2 {
+            for k in 0..K {
+                for j in 0..n_states {
+                    ind[k][j + n_states][i] = ind[k][j][i].wrapping_add(1);
+                }
+            }
+            n_states <<= 1;
+            for k in 0..K {
+                for j in n_states..DD_STATES {
+                    ind[k][j][i] = ind[k][j - n_states][i];
+                }
+            }
+        } else {
+            for k in 0..K {
+                prune(&mut rd[k], &mut prev_out[k], &mut ind[k], i);
+            }
+        }
+    }
+    let mut res = [0i32; K];
+    for k in 0..K {
+        let mut best = 0usize;
+        let mut min_q25 = i32::MAX;
+        for (j, &r) in rd[k].iter().enumerate() {
+            if min_q25 > r {
+                min_q25 = r;
+                best = j;
+            }
+        }
+        out[k][..order].copy_from_slice(&ind[k][best & (DD_STATES - 1)][..order]);
+        out[k][0] = out[k][0].wrapping_add((best >> DD_STATES_LOG2) as i8);
+        res[k] = min_q25;
+    }
+    res
+}
+
+/// One step of the replacement loop of `silk_NLSF_del_dec_quant`: the state with the largest
+/// smaller value (`max_min`, first index on ties, not above 0 means none) is replaced by the
+/// worse candidate of the state with the smallest larger value (`min_max`, first index on
+/// ties) if that is lower. Without branches: when nothing is replaced, every write puts back
+/// what was there. Returns whether a replacement happened.
+#[inline(always)]
+fn prune_step(
+    rd: &mut [i32; 2 * DD_STATES],
+    prev_out: &mut [i16; 2 * DD_STATES],
+    ind: &mut [[i8; MAX_LPC_ORDER]; DD_STATES],
+    rd_min: &mut [i32; DD_STATES],
+    rd_max: &mut [i32; DD_STATES],
+    ind_sort: &mut [usize; DD_STATES],
+) -> bool {
+    let (mut min_max, mut imn) = (rd_max[0], 0usize);
+    let (mut max_min, mut imx) = (0i32.max(rd_min[0]), 0usize);
+    for j in 1..DD_STATES {
+        let lt = rd_max[j] < min_max;
+        min_max = if lt { rd_max[j] } else { min_max };
+        imn = if lt { j } else { imn };
+        let gt = rd_min[j] > max_min;
+        max_min = if gt { rd_min[j] } else { max_min };
+        imx = if gt { j } else { imx };
+    }
+    let rep = min_max < max_min;
+    // masks rather than `if`: LLVM turns these selects into branches, which mispredict
+    let m = (rep as i32).wrapping_neg();
+    let mu = m as usize;
+    let from = (imn & mu) | (imx & !mu);
+    ind_sort[imx] = ((ind_sort[imn] ^ DD_STATES) & mu) | (ind_sort[imx] & !mu);
+    rd[imx] = (rd[imn + DD_STATES] & m) | (rd[imx] & !m);
+    prev_out[imx] = ((prev_out[imn + DD_STATES] as i32 & m) | (prev_out[imx] as i32 & !m)) as i16;
+    rd_min[imx] &= !m;
+    rd_max[imn] = (i32::MAX & m) | (rd_max[imn] & !m);
+    ind[imx] = ind[from];
+    rep
+}
+
+/// The survivor selection of `silk_NLSF_del_dec_quant` for coefficient `i` (four states, eight
+/// candidates), same result. The swaps and the first two replacements run without branches
+/// (with no negative value there are at most two, see opus1's `prune`); a branch handles any
+/// further one.
+#[inline(always)]
+fn prune(
+    rd: &mut [i32; 2 * DD_STATES],
+    prev_out: &mut [i16; 2 * DD_STATES],
+    ind: &mut [[i8; MAX_LPC_ORDER]; DD_STATES],
+    i: usize,
+) {
+    let mut rd_min = [0i32; DD_STATES];
+    let mut rd_max = [0i32; DD_STATES];
+    let mut ind_sort = [0usize; DD_STATES];
+    for j in 0..DD_STATES {
+        let (a, b) = (rd[j], rd[j + DD_STATES]);
+        let sw = a > b;
+        let (lo, hi) = (a.min(b), a.max(b));
+        rd[j] = lo;
+        rd[j + DD_STATES] = hi;
+        rd_min[j] = lo;
+        rd_max[j] = hi;
+        // swap by mask (an `if` here becomes a mispredicting branch)
+        let (p, q) = (prev_out[j], prev_out[j + DD_STATES]);
+        let x = (p ^ q) & (sw as i16).wrapping_neg();
+        prev_out[j] = p ^ x;
+        prev_out[j + DD_STATES] = q ^ x;
+        ind_sort[j] = j + ((sw as usize) << DD_STATES_LOG2);
+    }
+    let r1 = prune_step(rd, prev_out, ind, &mut rd_min, &mut rd_max, &mut ind_sort);
+    let r2 = prune_step(rd, prev_out, ind, &mut rd_min, &mut rd_max, &mut ind_sort);
+    if r1 & r2 {
+        while prune_step(rd, prev_out, ind, &mut rd_min, &mut rd_max, &mut ind_sort) {}
+    }
+    for j in 0..DD_STATES {
+        ind[j][i] = ind[j][i].wrapping_add((ind_sort[j] >> DD_STATES_LOG2) as i8);
+    }
+}
+
 /// `silk_NLSF_encode`: quantises `nlsf_q15` in place (to the decoded NLSFs)
 /// and writes `indices[0..=order]`; returns the RD value.
 pub(crate) fn nlsf_encode(
@@ -257,33 +494,38 @@ pub(crate) fn nlsf_encode(
     insertion_sort_increasing(&mut err_q24, &mut temp1, cb.n_vectors, n_survivors);
     let mut rd_q25 = [0i32; 32];
     let mut temp2 = [[0i8; MAX_LPC_ORDER]; 32];
+    let sh = DdShared::new(cb, mu_q20);
+    let width = (2 * MAX_AMP + 1) as i16;
+    let mut inp = [DdInput::default(); 32];
     for s in 0..n_survivors {
         let ind1 = temp1[s];
         let cbv = &cb.cb1_nlsf_q8[ind1 * o..];
         let cbw = &cb.cb1_wght_q9[ind1 * o..];
-        let mut res_q10 = [0i16; MAX_LPC_ORDER];
-        let mut w_adj_q5 = [0i16; MAX_LPC_ORDER];
+        let d = &mut inp[s];
         for i in 0..o {
             let tmp = (cbv[i] as i32) << 7;
             let w9 = cbw[i] as i32;
-            res_q10[i] = (smulbb(nlsf_q15[i] as i32 - tmp, w9) >> 14) as i16;
-            w_adj_q5[i] = div32_varq(w_q2[i] as i32, smulbb(w9, w9), 21) as i16;
+            d.x_q10[i] = (smulbb(nlsf_q15[i] as i32 - tmp, w9) >> 14) as i16;
+            d.w_q5[i] = div32_varq(w_q2[i] as i32, smulbb(w9, w9), 21) as i16;
         }
         let mut ec_ix = [0i16; MAX_LPC_ORDER];
-        let mut pred_q8 = [0u8; MAX_LPC_ORDER];
-        nlsf_unpack(&mut ec_ix, &mut pred_q8, cb, ind1);
-        rd_q25[s] = del_dec_quant(
-            &mut temp2[s],
-            &res_q10,
-            &w_adj_q5,
-            &pred_q8,
-            &ec_ix,
-            cb.ec_rates_q5,
-            cb.quant_step_size_q16,
-            cb.inv_quant_step_size_q6,
-            mu_q20,
-            o,
-        );
+        nlsf_unpack(&mut ec_ix, &mut d.pred_q8, cb, ind1);
+        for i in 0..o {
+            d.row[i] = (ec_ix[i] / width) as u8;
+        }
+    }
+    let mut s = 0;
+    while s + 4 <= n_survivors {
+        let r = del_dec_quant_group::<4>(&mut temp2[s..], &inp[s..], &sh, o);
+        rd_q25[s..s + 4].copy_from_slice(&r);
+        s += 4;
+    }
+    while s < n_survivors {
+        rd_q25[s] = del_dec_quant_group::<1>(&mut temp2[s..], &inp[s..], &sh, o)[0];
+        s += 1;
+    }
+    for s in 0..n_survivors {
+        let ind1 = temp1[s];
         let icdf = &cb.cb1_icdf[(signal_type as usize >> 1) * cb.n_vectors..];
         let prob_q8 = if ind1 == 0 { 256 - icdf[0] as i32 } else { icdf[ind1 - 1] as i32 - icdf[ind1] as i32 };
         let bits_q7 = (8 << 7) - lin2log(prob_q8);
@@ -335,5 +577,57 @@ pub(crate) fn process_nlsfs(
     } else {
         let (a, b) = pred_coef_q12.split_at_mut(1);
         a[0][..order].copy_from_slice(&b[0][..order]);
+    }
+}
+
+#[cfg(test)]
+mod group_tests {
+    use super::*;
+
+    /// The grouped search against the line-by-line one on random inputs, every codebook.
+    #[test]
+    fn del_dec_quant_group_matches_reference() {
+        let mut seed = 0x1234_5678u32;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed >> 8
+        };
+        for cb in [&crate::silk::CB_NB_MB, &crate::silk::CB_WB] {
+            let o = cb.order;
+            for trial in 0..3000 {
+                let mu_q20 = 500 + (rnd() % 40000) as i32;
+                let sh = DdShared::new(cb, mu_q20);
+                let mut inp = [DdInput::default(); 4];
+                let mut ec = [[0i16; MAX_LPC_ORDER]; 4];
+                for d in 0..4 {
+                    let ind1 = rnd() as usize % cb.n_vectors;
+                    nlsf_unpack(&mut ec[d], &mut inp[d].pred_q8, cb, ind1);
+                    let amp = if trial % 3 == 0 { 30000 } else { 3000 };
+                    for i in 0..o {
+                        inp[d].x_q10[i] = ((rnd() % (2 * amp) as u32) as i32 - amp) as i16;
+                        inp[d].w_q5[i] = (rnd() % 30000) as i16 + 1;
+                        inp[d].row[i] = (ec[d][i] / (2 * MAX_AMP + 1) as i16) as u8;
+                    }
+                }
+                let mut got = [[0i8; MAX_LPC_ORDER]; 4];
+                let r = del_dec_quant_group::<4>(&mut got, &inp, &sh, o);
+                for d in 0..4 {
+                    let mut want = [0i8; MAX_LPC_ORDER];
+                    let w = del_dec_quant(
+                        &mut want,
+                        &inp[d].x_q10,
+                        &inp[d].w_q5,
+                        &inp[d].pred_q8,
+                        &ec[d],
+                        cb.ec_rates_q5,
+                        cb.quant_step_size_q16,
+                        cb.inv_quant_step_size_q6,
+                        mu_q20,
+                        o,
+                    );
+                    assert_eq!((r[d], &got[d][..o]), (w, &want[..o]), "trial {trial} search {d}");
+                }
+            }
+        }
     }
 }
