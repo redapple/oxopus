@@ -621,7 +621,7 @@ over the speech corpus:
           loop does (2 of the 8 taps per iteration?) before writing anything.
     - [ ] **5. `burg_modified` (46M vs 38M; the float version, so the sums keep their order).** Small; look
           at it only after 1-4, and only for lane-parallel independent sums.
-    - [ ] **6. aarch64.** The wavefront (and the AVX2 NSQ lanes) have no NEON version, so the Galaxy S10e
+    - [ ] **6. aarch64** (moved to round 7, steps 3-4). The wavefront (and the AVX2 NSQ lanes) have no NEON version, so the Galaxy S10e
           encoder still runs the scalar kernels. Measure first with `oxenc` / `appbench` on the phone
           (scalar f64 chain: each tap is one dependent `fsub`, ~4 cycles on big cores, so a 24-tap sample
           is ~100 cycles); then a 2-lane `float64x2_t` wavefront (same anti-diagonal scheme, `vmulq_f64`/
@@ -641,6 +641,99 @@ over the speech corpus:
           lands, and update the README speed claim if the encoder ordering changes.
     - Not worth retrying (reasons above): the wavefront through memory; porting opus1's fixed-point SILK
       front end (not bit-exact with libopus's float analysis); ropus (fixed-point, 2x slower on x86).
+  - [ ] **Round 7: aarch64 (planned 2026-12-09).** Bring rounds 5-6 to ARM. On aarch64 every AVX2
+        kernel without a NEON twin falls back to the scalar code, so the speech encoder (NSQ lanes,
+        warped autocorrelation, `down_fir`) and parts of music (forward MDCT, PVQ argmax) run scalar
+        there. opus1 is bit-exact *on arm64* and tuned there, so it is the bar; libopus plain C (built
+        with `-ffp-contract=off`) is the reference, as on x86. Last numbers on ARM: Galaxy S10e
+        2026-12-06 (BENCHMARKS.md), oxopus 8% ahead of libopus on encode, 11% on decode, before rounds 5-6.
+
+        What already carries over (plain Rust, no work): `icwrs`/`floor_i32` masks (#76), NLSF grouped
+        search (#71), NSQ loop exits and lane copy ranges (#66, #72 scalar parts), find_best_pitch
+        early stop, tonality bins, the pitch front end, CELT FFT radix 3/4/5, IMDCT post-rotation,
+        TDAC mirror, comb filter, PVQ scan with replay, spreading rotation (NEON since 2026-12-06),
+        and fast mode's inner products / `lin_rec2` / `rot1` (`fast_neon.rs`).
+
+        Missing on NEON (x86 kernel -> where it runs, exact unless noted):
+
+        | kernel (x86) | path | kind | NEON notes |
+        |---|---|---|---|
+        | `nsq.rs` `quantizer_lanes`, `short_prediction`, `per_state`, `warped_ar`, `copy_lane` | SILK enc | i32 | 4 states = one `int32x4_t`: the AVX2 kernels use 128-bit halves anyway |
+        | `shape.rs` `warped_autocorrelation_strided` | SILK enc | f64 | 2 lanes (`float64x2_t`); round 6 item 6 |
+        | `resample.rs` `fir_interpol` | SILK enc | i32 | `vmlaq_s32`, 8 taps = 2 vectors |
+        | `enc_bands.rs` `argmax_avx2` (#77) | CELT enc | f32 | `vdivq_f32` is IEEE; `vmaxvq_f32` gives the horizontal max in one op |
+        | `fft_avx2` `mdct_fwd_pre_rotate` / `mdct_fwd_post_rotate` | CELT enc | f32 | mirror of `imdct_neon::mdct_post_rotate` |
+        | `fft_avx2` `bfly2`, `bfly4_m1` (first stage, m = 1) | both | f32 | NEON skips m = 1 today |
+        | `fft_avx2` `mdct_pre_rotate` | dec | f32 | IMDCT; post-rotation already NEON |
+        | `silk.rs` `lpc_synth`, `fir_batch` | SILK dec | i32 | the 12k decode gap to opus1 |
+        | `flp.rs` `lpc_analysis_filter`, `mathops` `sumsq`, `tone.rs` `tone_sums` | enc | f32 | small, lane-parallel |
+        | `pred.rs` `burg_modified_fast`, `shape.rs` `warped_autocorrelation_wave_fma`, `deemph_fma` | fast mode | f32 FMA | `vfmaq`; last, no reference |
+
+        Rules, as on x86: (a) float NEON lanes do the scalar operations in the scalar order, `vmulq` +
+        `vaddq`, never `vfmaq` in exact mode (write the multiply and the add as
+        separate `vmulq_f32` / `vaddq_f32`, as `fft_neon.rs` does); integer kernels may reorder freely as long as
+        every intermediate is the same wrapped i32. (b) Each kernel gets a `*_matches_scalar` test
+        next to the AVX2 one (CI's `ubuntu-24.04-arm` job runs `cargo test` and `OXOPUS_NO_SIMD=1`).
+        (c) Keep an item if it gains >= 0.5% wall on the ARM bench below and the arm64 sweep passes.
+
+        Steps:
+    1. **Measurement on ARM first** (done: `arm-bench.yml`, corpus in the draft release). Turn the `exp/arm-profile*` experiments into a permanent
+       `arm-bench.yml` (`workflow_dispatch`, inputs: two refs, workload). On `ubuntu-24.04-arm` it
+       builds both refs plus opus1 (`tools/cmp_opus1`) and libopus plain C, checks packets are
+       identical, prints `perf stat` instructions/cycles/branch-misses (paranoid -1 worked there)
+       and 7+ interleaved timing rounds; plus a `perf record` top-20 for the head ref. Input: the
+       SQAM/LibriSpeech slices can't be fetched by scripts, so Paul uploads one 30 s music + 60 s
+       speech `.f32.zst` as a release asset (`gh release upload bench-corpus ...`) and the job
+       downloads it; fall back to decoding `tests/data/*.opus` as `arm-profile` did. Add an arm64
+       `sweep-quick` job (`setup_references.sh` must pass `-DCMAKE_C_FLAGS=-ffp-contract=off`:
+       gcc contracts to FMA by default on aarch64 in GNU mode; check it does, or the reference
+       itself is wrong). The Galaxy S10e (`android-bench` branch) only confirms at the end of
+       the round: a phone run per step is too slow a loop.
+    2. **Baseline (done 2026-12-09, arm-bench run 48186262757 on main f281b8e, Neoverse-N2, 4 vCPU).**
+       Same packets as plain-C libopus on all four configs. Median of 7 interleaved rounds, ms:
+
+       | | libopus C | oxopus | oxopus fast | opus1 | oxopus / opus1 | x86 (i7-1370P) |
+       |---|---:|---:|---:|---:|---:|---:|
+       | enc music 128k c10 | 273.5 | 201.4 | 180.0 | 136.8 | **1.47** | 1.06 |
+       | enc music 64k c10 | 225.3 | 155.4 | 137.1 | 101.1 | **1.54** | 1.09 |
+       | enc speech 24k c10 | 686.2 | 654.4 | 646.9 | 318.7 | **2.05** | 1.16 |
+       | enc speech 12k c10 | 614.0 | 586.4 | 582.1 | 283.8 | **2.07** | 1.12 |
+       | dec music 128k | 56.2 | 46.6 | 46.1 | 42.3 | 1.10 | ~1.0 |
+       | dec music 64k | 46.1 | 36.1 | 35.8 | 31.6 | 1.14 | ~1.0 |
+       | dec speech 24k | 84.6 | 56.5 | 56.3 | 48.8 | 1.16 | ~1.0 |
+       | dec speech 12k | 34.4 | 30.5 | 30.5 | 23.1 | 1.32 | 1.07 |
+
+       Instructions (3 reps): speech 24k oxopus 19.3G vs libopus 17.4G vs opus1 8.1G (oxopus runs
+       *more* instructions than plain C here: the scalar fallbacks of the AVX2 lane kernels);
+       music 128k 5.1G vs 6.6G vs 3.7G. Profiles: speech `SilkEncoder::encode` (NSQ inlined) 37-43%,
+       `frame::analyze` (warped autocorrelation inlined) 18%, `lpc_analysis_filter` 6%,
+       `find_pred_coefs` 6%, Burg 4%, `down_fir` 2.4%; music 128k `quant_partition` 29% (16% on
+       x86: no NEON argmax), `encode_core` 20%, `compute_theta` 5%, `pitch_xcorr` 4.7%, FFT 4.2%,
+       tonality 3.7%, `downmix_and_resample` 3.6%, `mdct_forward` 2.8%. Order stands: speech
+       (steps 3-4, plus `lpc_analysis_filter`) first, then music (step 5).
+    3. **SILK encoder (speech), integer NSQ lanes.** Port the five `nsq.rs` kernels together (they
+       share the lane layout). `SMULWB(a, b)` is one exact `vqdmulhq_s32(a, b16 << 15)`: doubling
+       high half = floor(a*b16 / 2^16), and it can't saturate since |b16 << 15| <= 2^30 (x86 needs
+       `mul_epi32` + shifts). `SMULWW`/`SMLAWT` build on that per libopus's macros; the test covers
+       extreme values. Then `fir_interpol`. Expected: the largest gain of the round (on x86 these
+       kernels were most of the speech work of round 6).
+    4. **Warped autocorrelation, f64 x 2.** The strided layout of #73 with NV vectors of 2 lanes;
+       the kernel was throughput-bound on x86, so check the S10e/Neoverse f64 add throughput before
+       picking NV. Replaces round 6 item 6.
+    5. **CELT encoder (music).** `argmax` (#77) with the same 2^-20 guard and fallback to
+       `scan_neon` (NaN: `vmaxq_f32` propagates NaN where `maxps` does not; the guard's compare is
+       false on NaN either way, keep the test with NaN inputs); forward MDCT rotations; FFT first
+       stage; then `sumsq`/`tone_sums`/`lpc_analysis_filter` if the profile still shows them.
+    6. **Decoder.** `lpc_synth`/`fir_batch` (SILK 12k), IMDCT pre-rotation, FFT first stage
+       (shared with 5).
+    7. **Fast mode** last: `vfmaq` versions of the Burg, warped-autocorrelation and de-emphasis
+       kernels, covered by `fast_mode_close_to_exact` / `fast_mode_speech_close_to_input` on the arm
+       runner. Not worth doing if steps 3-6 leave exact mode level with opus1 on ARM.
+    8. **Confirm on the phone** (`android-bench`: oxopus exact/fast, libopus plain C/NEON,
+       FFmpeg; add opus1), update the Galaxy S10e table in BENCHMARKS.md.
+    - Out of scope: a "stock arm64" mode like `stock_x86.rs`. Android's libopus is built by clang,
+      which fuses multiply-adds unless told not to, so there is no single stock arm64 output to
+      reproduce.
   - [ ] Remaining CELT items (each 1-4% of a c10 encode): `remove_doubling`'s `dots8` (8 dot
         products, a transpose would vectorise it), `downmix_and_resample` (serial IIR, as in libopus), `exp_rotation` strides 2-3.
   - [x] **Encoder round 5 (2026-12-05)**: `tone_detect` takes every retry delay from eight shared
@@ -855,6 +948,6 @@ About 3-4 days of work plus the long sweeps, which run in the background.
 | 6 AUDIO application | done 2026-12-03 (PR #7; SILK/hybrid frames return `Unsupported`, see `docs/MODE_REPORT.md`) |
 | 7 opusenc parity | done 2026-12-03 (`opusenc_sweep.sh full`: 1800 files, 0 differences, 12 SILK/hybrid; oxenc 1.08x opusenc wall time) |
 | 8 SILK/hybrid encoder | S1–S8a done (SILK-only, hybrid, automatic mode/bandwidth, mode switches, byte-identical on both sweeps); open: hybrid 40/60 ms |
-| 9 speed | in progress (encoder at libopus+AVX2 parity in stock mode; round 6, the gap to opus1 on speech, planned 2026-12-07: NSQ quantizer first; open: decoder high-bitrate band decoding, PGO) |
+| 9 speed | in progress (encoder at libopus+AVX2 parity in stock mode; round 6, the gap to opus1 on speech, planned 2026-12-07: NSQ quantizer first; round 7, aarch64 NEON ports, planned 2026-12-09; open: decoder high-bitrate band decoding, PGO) |
 | 10 band-coder merge | not started |
 | 11 release | planned (audit 2026-12-05: no LICENSE file, package pulls untracked build dirs, all modules public, 13 bins installed by `cargo install`, README is a dev log) |
