@@ -173,7 +173,13 @@ fn apply_sine_window_f<const F: bool>(out: &mut [f32], x: &[f32], win_type: i32,
 pub(crate) fn lpc_analysis_filter(r: &mut [f32], a: &[f32], s: &[f32], length: usize, order: usize) {
     if crate::stock_x86::arm_fma() {
         // clang (arm64): the unrolled `s[-1]*a0 + s[-2]*a1 + ...` is fma(..., fma(s[-3], a2, fma(s[-1], a0, s[-2]*a1)))
-        for ix in order..length {
+        #[allow(unused_mut)]
+        let mut start = order;
+        #[cfg(target_arch = "aarch64")]
+        if length > order && order >= 2 {
+            start = lpc_analysis_filter_neon::<true>(r, a, s, length, order);
+        }
+        for ix in start..length {
             let mut pred = s[ix - 1].mul_add(a[0], s[ix - 2] * a[1]);
             for j in 2..order {
                 pred = s[ix - 1 - j].mul_add(a[j], pred);
@@ -195,7 +201,7 @@ pub(crate) fn lpc_analysis_filter(r: &mut [f32], a: &[f32], s: &[f32], length: u
     }
     #[cfg(target_arch = "aarch64")]
     if length > order && crate::cpu::neon() {
-        start = lpc_analysis_filter_neon(r, a, s, length, order);
+        start = lpc_analysis_filter_neon::<false>(r, a, s, length, order);
     }
     for ix in start..length {
         let mut pred = s[ix - 1] * a[0];
@@ -212,9 +218,9 @@ pub(crate) fn lpc_analysis_filter(r: &mut [f32], a: &[f32], s: &[f32], length: u
 /// The outputs `ix .. ix + 8` in two NEON vectors, each lane summing its taps in the scalar order
 /// (unfused mul then add); returns where the scalar loop takes over.
 #[cfg(target_arch = "aarch64")]
-fn lpc_analysis_filter_neon(r: &mut [f32], a: &[f32], s: &[f32], length: usize, order: usize) -> usize {
+fn lpc_analysis_filter_neon<const F: bool>(r: &mut [f32], a: &[f32], s: &[f32], length: usize, order: usize) -> usize {
     use core::arch::aarch64::*;
-    assert!(order >= 1 && a.len() >= order && s.len() >= length && r.len() >= length);
+    assert!(order >= 1 + F as usize && a.len() >= order && s.len() >= length && r.len() >= length);
     let mut ix = order;
     // SAFETY: NEON is baseline; reads s[ix - order .. ix + 8] and writes r[ix .. ix + 8] with
     // ix >= order and ix + 8 <= length (asserted lengths).
@@ -222,12 +228,25 @@ fn lpc_analysis_filter_neon(r: &mut [f32], a: &[f32], s: &[f32], length: usize, 
         while ix + 8 <= length {
             let p = s.as_ptr().add(ix - 1);
             let a0 = vdupq_n_f32(a[0]);
-            let mut lo = vmulq_f32(vld1q_f32(p), a0);
-            let mut hi = vmulq_f32(vld1q_f32(p.add(4)), a0);
-            for j in 1..order {
-                let c = vdupq_n_f32(*a.get_unchecked(j));
-                lo = vaddq_f32(lo, vmulq_f32(vld1q_f32(p.sub(j)), c));
-                hi = vaddq_f32(hi, vmulq_f32(vld1q_f32(p.sub(j).add(4)), c));
+            let (mut lo, mut hi);
+            if F {
+                // stock arm64: fma(s[-1], a0, s[-2]*a1), then fma(s[-1-j], a[j], .) per lane
+                let a1 = vdupq_n_f32(a[1]);
+                lo = vfmaq_f32(vmulq_f32(vld1q_f32(p.sub(1)), a1), vld1q_f32(p), a0);
+                hi = vfmaq_f32(vmulq_f32(vld1q_f32(p.sub(1).add(4)), a1), vld1q_f32(p.add(4)), a0);
+                for j in 2..order {
+                    let c = vdupq_n_f32(*a.get_unchecked(j));
+                    lo = vfmaq_f32(lo, vld1q_f32(p.sub(j)), c);
+                    hi = vfmaq_f32(hi, vld1q_f32(p.sub(j).add(4)), c);
+                }
+            } else {
+                lo = vmulq_f32(vld1q_f32(p), a0);
+                hi = vmulq_f32(vld1q_f32(p.add(4)), a0);
+                for j in 1..order {
+                    let c = vdupq_n_f32(*a.get_unchecked(j));
+                    lo = vaddq_f32(lo, vmulq_f32(vld1q_f32(p.sub(j)), c));
+                    hi = vaddq_f32(hi, vmulq_f32(vld1q_f32(p.sub(j).add(4)), c));
+                }
             }
             let cur = s.as_ptr().add(ix);
             vst1q_f32(r.as_mut_ptr().add(ix), vsubq_f32(vld1q_f32(cur), lo));
@@ -319,6 +338,23 @@ mod simd_tests {
                     want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
                     "order {order} length {length}"
                 );
+                // stock arm64's fused kernel against the fused scalar chain
+                #[cfg(target_arch = "aarch64")]
+                if length > order {
+                    let mut got = vec![7f32; length];
+                    let start = super::lpc_analysis_filter_neon::<true>(&mut got, &a, &s, length, order);
+                    for ix in order..start {
+                        let mut pred = s[ix - 1].mul_add(a[0], s[ix - 2] * a[1]);
+                        for j in 2..order {
+                            pred = s[ix - 1 - j].mul_add(a[j], pred);
+                        }
+                        assert_eq!(
+                            got[ix].to_bits(),
+                            (s[ix] - pred).to_bits(),
+                            "fma order {order} length {length} ix {ix}"
+                        );
+                    }
+                }
             }
         }
     }
