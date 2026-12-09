@@ -51,20 +51,7 @@ pub fn plans() -> &'static Plans {
     static P: OnceLock<Plans> = OnceLock::new();
     P.get_or_init(|| {
         let mut stages = Vec::new();
-        // (radix, fstride (already shifted), m) for nfft = 480, 240, 120, 60.
-        let list: &[(usize, usize, usize)] = &[
-            (4, 15, 8),
-            (3, 5, 32),
-            (5, 1, 96),
-            (4, 30, 4),
-            (3, 10, 16),
-            (5, 2, 48),
-            (3, 20, 8),
-            (5, 4, 24),
-            (3, 40, 4),
-            (5, 8, 12),
-        ];
-        for &(p, fstride, m) in list {
+        for &(p, fstride, m) in &crate::mdct::FFT_STAGES {
             let tws = (1..p).map(|k| Tw::new(m, k * fstride)).collect();
             stages.push(((p, fstride, m), tws));
         }

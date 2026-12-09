@@ -26,7 +26,22 @@ fn fft_state(k: usize) -> FftState {
     }
 }
 
-#[inline(always)]
+/// `(radix, fstride already shifted, m)` of every radix-3/4/5 stage with `m > 1` of the four CELT
+/// FFT sizes (480, 240, 120, 60): the keys of the SIMD butterflies' per-stage twiddle tables.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) const FFT_STAGES: [(usize, usize, usize); 10] = [
+    (4, 15, 8),
+    (3, 5, 32),
+    (5, 1, 96),
+    (4, 30, 4),
+    (3, 10, 16),
+    (5, 2, 48),
+    (3, 20, 8),
+    (5, 4, 24),
+    (3, 40, 4),
+    (5, 8, 12),
+];
+
 fn tw(i: usize) -> Cpx {
     Cpx { r: TWIDDLE_RE[i], i: TWIDDLE_IM[i] }
 }
@@ -188,9 +203,16 @@ fn fft_impl(st: &FftState, fout: &mut [Cpx]) {
             let m2 = if i != 0 { st.factors[2 * i - 1] as usize } else { 1 };
             let fs = fstride[i] << shift;
             #[cfg(target_arch = "aarch64")]
-            if neon && m != 1 && st.factors[2 * i] != 2 {
+            if neon {
                 use crate::fft_neon as v;
                 match st.factors[2 * i] {
+                    2 => v::bfly2(fout, fstride[i]),
+                    4 if m == 1 => {
+                        let done = v::bfly4_m1(fout, fstride[i]);
+                        if done < fstride[i] {
+                            bfly4::<true>(&mut fout[4 * done..], fs, 1, fstride[i] - done, m2);
+                        }
+                    }
                     4 => v::bfly4::<true>(fout, fs, m, fstride[i], m2),
                     3 => v::bfly3::<true>(fout, fs, m, fstride[i], m2),
                     5 => v::bfly5::<true>(fout, fs, m, fstride[i], m2),
@@ -233,9 +255,16 @@ fn fft_impl(st: &FftState, fout: &mut [Cpx]) {
             }
         } else {
             #[cfg(target_arch = "aarch64")]
-            if neon && m != 1 && st.factors[2 * i] != 2 {
+            if neon {
                 use crate::fft_neon as v;
                 match st.factors[2 * i] {
+                    2 => v::bfly2(fout, fstride[i]),
+                    4 if m == 1 => {
+                        let done = v::bfly4_m1(fout, fstride[i]);
+                        if done < fstride[i] {
+                            bfly4::<false>(&mut fout[4 * done..], fs, 1, fstride[i] - done, m2);
+                        }
+                    }
                     4 => v::bfly4::<false>(fout, fs, m, fstride[i], m2),
                     3 => v::bfly3::<false>(fout, fs, m, fstride[i], m2),
                     5 => v::bfly5::<false>(fout, fs, m, fstride[i], m2),
@@ -508,4 +537,70 @@ pub fn opus_fft480(input: &[Cpx], out: &mut [Cpx]) {
         out[r] = Cpx { r: FFT0_SCALE * input[i].r, i: FFT0_SCALE * input[i].i };
     }
     fft_impl(&st, &mut out[..st.nfft]);
+}
+
+#[cfg(test)]
+mod fft_tests {
+    use super::*;
+
+    /// All stages through the scalar butterflies (`F`: stock arm64's fused ones).
+    fn fft_scalar<const F: bool>(st: &FftState, fout: &mut [Cpx]) {
+        let shift = if st.shift > 0 { st.shift as usize } else { 0 };
+        let mut fstride = [0usize; 9];
+        fstride[0] = 1;
+        let mut l = 0;
+        let mut m;
+        loop {
+            let p = st.factors[2 * l] as usize;
+            m = st.factors[2 * l + 1] as usize;
+            fstride[l + 1] = fstride[l] * p;
+            l += 1;
+            if m == 1 {
+                break;
+            }
+        }
+        m = st.factors[2 * l - 1] as usize;
+        for i in (0..l).rev() {
+            let m2 = if i != 0 { st.factors[2 * i - 1] as usize } else { 1 };
+            let fs = fstride[i] << shift;
+            match st.factors[2 * i] {
+                2 => bfly2(fout, fstride[i]),
+                4 => bfly4::<F>(fout, fs, m, fstride[i], m2),
+                3 => bfly3::<F>(fout, fs, m, fstride[i], m2),
+                5 => bfly5::<F>(fout, fs, m, fstride[i], m2),
+                _ => unreachable!(),
+            }
+            m = m2;
+        }
+    }
+
+    /// The dispatched FFT (SIMD butterflies where there are any) against the scalar stages, every
+    /// CELT size, in exact mode and, on aarch64, stock arm64 mode.
+    #[test]
+    fn fft_impl_matches_scalar() {
+        let mut seed = 21u32;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((seed >> 8) as f32 / (1 << 24) as f32 - 0.5) * if seed.is_multiple_of(7) { 3e4 } else { 2.0 }
+        };
+        for k in 0..4 {
+            let st = fft_state(k);
+            for _ in 0..4 {
+                let x: Vec<Cpx> = (0..st.nfft).map(|_| Cpx { r: rnd(), i: rnd() }).collect();
+                let bits = |v: &[Cpx]| v.iter().flat_map(|c| [c.r.to_bits(), c.i.to_bits()]).collect::<Vec<_>>();
+                let (mut a, mut b) = (x.clone(), x.clone());
+                fft_impl(&st, &mut a);
+                fft_scalar::<false>(&st, &mut b);
+                assert_eq!(bits(&a), bits(&b), "exact nfft {}", st.nfft);
+                #[cfg(target_arch = "aarch64")]
+                {
+                    let _g = crate::stock_x86::ModeGuard::new(crate::stock_x86::KernelMode::Stock);
+                    let (mut a, mut b) = (x.clone(), x.clone());
+                    fft_impl(&st, &mut a);
+                    fft_scalar::<true>(&st, &mut b);
+                    assert_eq!(bits(&a), bits(&b), "stock nfft {}", st.nfft);
+                }
+            }
+        }
+    }
 }
