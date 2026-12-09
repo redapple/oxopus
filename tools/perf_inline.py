@@ -46,11 +46,16 @@ def main():
     binary, script = args[0], args[1]
     pat = re.compile(args[2] if len(args) > 2 else r"encode_core")
 
-    # file address of the symbol (nm), to turn runtime IPs into file addresses (PIE bias)
-    nm = subprocess.run(["nm", "-C", binary], capture_output=True, text=True, check=True).stdout
-    cands = [l.split(None, 2) for l in nm.splitlines()]
-    cands = [(int(a, 16), n) for a, t, n in (c for c in cands if len(c) == 3) if t in "tT" and pat.search(n)]
-    if not cands:
+    # file addresses of all text symbols, by mangled and demangled name, to turn runtime IPs into
+    # file addresses (PIE bias); perf prints either form depending on its demangler
+    addr = {}
+    for flags in ([], ["-C"]):
+        nm = subprocess.run(["nm", *flags, binary], capture_output=True, text=True, check=True).stdout
+        for l in nm.splitlines():
+            c = l.split(None, 2)
+            if len(c) == 3 and c[1] in "tTwW":
+                addr.setdefault(c[2], int(c[0], 16))
+    if not any(pat.search(n) for n in addr):
         sys.exit(f"no symbol matching {pat.pattern} in {binary}")
 
     line_re = re.compile(r"^\s*([0-9a-f]+)\s+(.+)\+0x([0-9a-f]+)\s*$")
@@ -65,11 +70,12 @@ def main():
         ip, sym, off = int(m.group(1), 16), m.group(2), int(m.group(3), 16)
         if not pat.search(sym):
             continue
-        if bias is None:
-            # pick the nm candidate whose demangled name best matches perf's
-            base = min(cands, key=lambda c: (c[1] != sym, len(c[1])))[0]
-            bias = ip - off - base
-        ips[ip - bias] += 1
+        if bias is None and sym in addr:
+            bias = ip - off - addr[sym]
+        ips[ip] += 1
+    if bias is None:
+        sys.exit(f"perf's symbol names for {pat.pattern} not found by nm")
+    ips = collections.Counter({ip - bias: c for ip, c in ips.items()})
     if not ips:
         sys.exit(f"no samples in a symbol matching {pat.pattern} ({total} samples read)")
     n = sum(ips.values())
