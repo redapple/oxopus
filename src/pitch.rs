@@ -67,6 +67,19 @@ unsafe fn xcorr_neon(x: &[f32], y: &[f32], out: &mut [f32], len: usize, n_out: u
         }
         i += 16;
     }
+    if i + 8 <= n_out {
+        // two independent chains (the fine pass of `pitch_search` asks for 8 lags)
+        let (mut a, mut b) = (vdupq_n_f32(0.0), vdupq_n_f32(0.0));
+        for j in 0..len {
+            let xv = vdupq_n_f32(*xp.add(j));
+            let p = yp.add(i + j);
+            a = vaddq_f32(a, vmulq_f32(xv, vld1q_f32(p)));
+            b = vaddq_f32(b, vmulq_f32(xv, vld1q_f32(p.add(4))));
+        }
+        vst1q_f32(op.add(i), a);
+        vst1q_f32(op.add(i + 4), b);
+        i += 8;
+    }
     while i + 4 <= n_out {
         let mut a = vdupq_n_f32(0.0);
         for j in 0..len {
@@ -585,6 +598,36 @@ unsafe fn best_pitch_scan_avx2(xcorr: &[f32], syys: &[f32]) -> [usize; 2] {
     st.best_pitch
 }
 
+/// The fine pass of `pitch_search` in plain-C order: `xcorr[i] = max(-1, sum_j x[j] * y[i + j])`
+/// for the lags `i` within 2 of `2 * best[0]` or `2 * best[1]`, 0 elsewhere. Each window is
+/// computed as a block of up to 8 consecutive lags by `pitch_xcorr` (one sequential sum per
+/// lane, as `celt_inner_prod`), so the 5-10 serial sums run side by side instead of one after
+/// the other; the extra lags of a block are discarded.
+fn fine_xcorr(x: &[f32], y: &[f32], xcorr: &mut [f32], len: usize, best: [usize; 2]) {
+    let half = xcorr.len();
+    xcorr.fill(0.0);
+    let win = |b: usize| ((2 * b).saturating_sub(2), (2 * b + 3).min(half));
+    let (mut w0, mut w1) = (win(best[0]), win(best[1]));
+    if w0.0 > w1.0 {
+        std::mem::swap(&mut w0, &mut w1);
+    }
+    let ranges = if w1.0 <= w0.1 { [(w0.0, w0.1.max(w1.1)), (0, 0)] } else { [w0, w1] };
+    let mut tmp = [0.0f32; 16];
+    for (lo, hi) in ranges {
+        if lo >= hi {
+            continue;
+        }
+        // widen to 8 lags (16 when the windows merged) inside [0, half)
+        let w = if hi - lo > 8 { 16 } else { 8 }.min(half);
+        let start = lo.min(half - w);
+        let w = w.max(hi - start);
+        pitch_xcorr(x, &y[start..], &mut tmp[..w], len, w);
+        for i in lo..hi {
+            xcorr[i] = crate::mathops::max32(-1.0, tmp[i - start]);
+        }
+    }
+}
+
 /// `pitch_search`: `x_lp` and `y` as in the C code (`y` starts at the same
 /// buffer, `x_lp` is `y[max_period/2..]`).
 pub fn pitch_search(x_lp: &[f32], y: &[f32], len: usize, max_pitch: usize) -> i32 {
@@ -594,13 +637,19 @@ pub fn pitch_search(x_lp: &[f32], y: &[f32], len: usize, max_pitch: usize) -> i3
     let mut xcorr = vec![0.0f32; max_pitch >> 1];
     pitch_xcorr(&x_lp4, &y_lp4, &mut xcorr, len >> 2, max_pitch >> 2);
     let mut best = find_best_pitch(&xcorr, &y_lp4, len >> 2, max_pitch >> 2);
-    for i in 0..max_pitch >> 1 {
-        xcorr[i] = 0.0;
-        if (i as i32 - 2 * best[0] as i32).abs() > 2 && (i as i32 - 2 * best[1] as i32).abs() > 2 {
-            continue;
+    let half = max_pitch >> 1;
+    if stock() {
+        // the stock / fast kernels sum each lag on its own
+        for i in 0..half {
+            xcorr[i] = 0.0;
+            if (i as i32 - 2 * best[0] as i32).abs() > 2 && (i as i32 - 2 * best[1] as i32).abs() > 2 {
+                continue;
+            }
+            let sum = inner_prod(x_lp, &y[i..], len >> 1);
+            xcorr[i] = crate::mathops::max32(-1.0, sum);
         }
-        let sum = inner_prod(x_lp, &y[i..], len >> 1);
-        xcorr[i] = crate::mathops::max32(-1.0, sum);
+    } else {
+        fine_xcorr(x_lp, y, &mut xcorr[..half], len >> 1, best);
     }
     best = find_best_pitch(&xcorr, y, len >> 1, max_pitch >> 1);
     let offset = if best[0] > 0 && best[0] < (max_pitch >> 1) - 1 {
