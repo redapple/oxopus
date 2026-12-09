@@ -151,7 +151,7 @@ mod tests {
 
     fn rnd(seed: &mut u32) -> f32 {
         *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-        ((*seed >> 8) as f32 / (1 << 24) as f32 - 0.5) * if *seed % 13 == 0 { 3e4 } else { 2.0 }
+        ((*seed >> 8) as f32 / (1 << 24) as f32 - 0.5) * if (*seed).is_multiple_of(13) { 3e4 } else { 2.0 }
     }
 
     /// The dispatched kernels (NEON on aarch64) against the scalar reference loops.

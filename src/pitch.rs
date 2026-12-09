@@ -446,7 +446,6 @@ fn find_best_pitch(xcorr: &[f32], y: &[f32], len: usize, max_pitch: usize) -> [u
 }
 
 /// `find_best_pitch` with stock arm64 mode (`F`) chosen once per call, so exact mode runs the plain loops.
-
 fn find_best_pitch_f<const F: bool>(xcorr: &[f32], y: &[f32], len: usize, max_pitch: usize) -> [usize; 2] {
     let mut syy = 1.0f32;
     // stock arm64: clang vectorizes this sum 8 wide unfused with a fused remainder, and fuses

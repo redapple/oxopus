@@ -123,7 +123,6 @@ fn compute_dense(bias: &[i8], w: &[i8], m: usize, n: usize, sigmoid: bool, outpu
 }
 
 /// `compute_dense` with stock arm64 mode (`F`) chosen once per call, so exact mode runs the plain loops.
-
 fn compute_dense_f<const F: bool>(
     bias: &[i8],
     w: &[i8],
@@ -155,7 +154,6 @@ fn compute_gru(state: &mut [f32], input: &[f32]) {
 }
 
 /// `compute_gru` with stock arm64 mode (`F`) chosen once per call, so exact mode runs the plain loops.
-
 fn compute_gru_f<const F: bool>(state: &mut [f32], input: &[f32]) {
     let fma = F;
     let (m, n) = (32usize, 24usize);
@@ -749,7 +747,6 @@ impl TonalityAnalysis {
     }
 
     /// `tonality_analysis` with stock arm64 mode (`F`) chosen once per call, so exact mode runs the plain loops.
-
     fn tonality_analysis_f<const F: bool>(&mut self, x: &[f32], len: usize, offset: usize, c: usize, lsb_depth: i32) {
         const N: usize = 480;
         const N2: usize = 240;

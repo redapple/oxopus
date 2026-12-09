@@ -351,7 +351,6 @@ fn op_pvq_search_impl(
 }
 
 /// `op_pvq_search_impl` with stock arm64 mode (`F`) chosen once per call, so exact mode runs the plain loops.
-
 fn op_pvq_search_impl_f<const F: bool>(
     x: &mut [f32],
     iy: &mut [i32],
