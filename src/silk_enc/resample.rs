@@ -37,6 +37,10 @@ fn fir_interpol(buf: &[i32], out: &mut [i16], max_index: i32, inv: i32, fir: &[i
         // SAFETY: AVX2 detected; every read is at most `index >> 16` + 35 < buf.len().
         return unsafe { fir_interpol_avx2(buf, out, max_index, inv, v) };
     }
+    #[cfg(target_arch = "aarch64")]
+    if crate::cpu::neon() {
+        return fir_interpol_neon(buf, out, max_index, inv, fir);
+    }
     let _ = v;
     let (mut index, mut w) = (0i32, 0);
     while index < max_index {
@@ -78,6 +82,42 @@ unsafe fn fir_interpol_avx2(buf: &[i32], out: &mut [i16], max_index: i32, inv: i
         out[w] = sat16(rshift_round(r, 6)) as i16;
         w += 1;
         index += inv;
+    }
+    w
+}
+
+/// Four taps per step: the symmetric pairs `b[j] + b[35 - j]` as one add of a load and a reversed
+/// load, the 32x16 products as `SQDMULH` against `fir[j] << 15` (`floor(s * fir / 2^16)`, exact, see
+/// `nsq::x4::smulw4`), wrapping 32-bit adds. Taps 18 and 19 are zero.
+#[cfg(target_arch = "aarch64")]
+fn fir_interpol_neon(buf: &[i32], out: &mut [i16], max_index: i32, inv: i32, fir: &[i16]) -> usize {
+    use std::arch::aarch64::*;
+    let mut c = [0i32; 20];
+    for j in 0..18 {
+        c[j] = (fir[j] as i32) << 15;
+    }
+    let (mut index, mut w) = (0i32, 0);
+    // SAFETY: NEON is baseline; reads b[0 .. 36] with (index >> 16) + 36 <= buf.len() (asserted).
+    unsafe {
+        let cv: [int32x4_t; 5] = std::array::from_fn(|g| vld1q_s32(c.as_ptr().add(4 * g)));
+        let rev = |v: int32x4_t| {
+            let r = vrev64q_s32(v);
+            vextq_s32::<2>(r, r)
+        };
+        while index < max_index {
+            assert!(((index >> 16) as usize) + 36 <= buf.len());
+            let b = buf.as_ptr().add((index >> 16) as usize);
+            let mut acc = vdupq_n_s32(0);
+            for g in 0..5 {
+                // taps 4g .. 4g + 4 pair with b[35 - 4g - 3 .. 35 - 4g + 1] reversed
+                let s = vaddq_s32(vld1q_s32(b.add(4 * g)), rev(vld1q_s32(b.add(32 - 4 * g))));
+                acc = vaddq_s32(acc, vqdmulhq_s32(s, cv[g]));
+            }
+            let r = vaddvq_s32(acc);
+            out[w] = sat16(rshift_round(r, 6)) as i16;
+            w += 1;
+            index += inv;
+        }
     }
     w
 }
