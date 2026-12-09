@@ -325,6 +325,13 @@ pub(crate) unsafe fn quant_partition<C: PartitionCoder>(
 /// `haar1`: in-place Haar transform of `stride` interleaved blocks of `n0` values.
 pub(crate) fn haar1_slice(x: &mut [f32], n0: usize, stride: usize) {
     let n0 = n0 >> 1;
+    #[cfg(target_arch = "aarch64")]
+    if crate::cpu::neon() && (stride == 1 || stride == 2 || stride % 4 == 0) {
+        let x = &mut x[..2 * n0 * stride];
+        // SAFETY: `x` holds `2 * n0 * stride` values; in place (equal pointers) is allowed.
+        unsafe { haar1_neon(x.as_ptr(), x.as_mut_ptr(), n0, stride) };
+        return;
+    }
     for i in 0..stride {
         for j in 0..n0 {
             let a = x[stride * 2 * j + i];
@@ -335,6 +342,83 @@ pub(crate) fn haar1_slice(x: &mut [f32], n0: usize, stride: usize) {
             x[stride * (2 * j + 1) + i] = tmp1 - tmp2;
         }
     }
+}
+
+/// NEON `haar1` for `stride` 1, 2 or a multiple of 4, from `src` into `dst` (the same pointer for in
+/// place): both hold `2 * n0 * stride` values in `2 * n0` rows of `stride`; row `2j` is the `a` of
+/// pair `j`, row `2j + 1` its `b`. Four values per step, each lane the scalar
+/// `(k*a + k*b, k*a - k*b)` (separate products, no fusing).
+///
+/// # Safety
+/// `src` and `dst` are valid for `2 * n0 * stride` values and are either equal or do not overlap.
+#[cfg(target_arch = "aarch64")]
+unsafe fn haar1_neon(src: *const f32, dst: *mut f32, n0: usize, stride: usize) {
+    use std::arch::aarch64::*;
+    debug_assert!(stride == 1 || stride == 2 || stride % 4 == 0);
+    let k = vdupq_n_f32(0.70710678f32);
+    let mut j = 0;
+    match stride {
+        1 => {
+            while j + 4 <= n0 {
+                let float32x4x2_t(a, b) = vld2q_f32(src.add(2 * j));
+                let (t1, t2) = (vmulq_f32(k, a), vmulq_f32(k, b));
+                vst2q_f32(dst.add(2 * j), float32x4x2_t(vaddq_f32(t1, t2), vsubq_f32(t1, t2)));
+                j += 4;
+            }
+        }
+        2 => {
+            // a pair of rows is [a0 a1 b0 b1]: treat (a0 a1) and (b0 b1) as two 64-bit lanes
+            while j + 2 <= n0 {
+                let float64x2x2_t(a, b) = vld2q_f64(src.add(4 * j) as *const f64);
+                let (a, b) = (vreinterpretq_f32_f64(a), vreinterpretq_f32_f64(b));
+                let (t1, t2) = (vmulq_f32(k, a), vmulq_f32(k, b));
+                let (na, nb) = (vaddq_f32(t1, t2), vsubq_f32(t1, t2));
+                vst2q_f64(
+                    dst.add(4 * j) as *mut f64,
+                    float64x2x2_t(vreinterpretq_f64_f32(na), vreinterpretq_f64_f32(nb)),
+                );
+                j += 2;
+            }
+        }
+        _ => {
+            for j in 0..n0 {
+                let (sa, sb) = (src.add(2 * j * stride), src.add((2 * j + 1) * stride));
+                let (da, db) = (dst.add(2 * j * stride), dst.add((2 * j + 1) * stride));
+                for i in (0..stride).step_by(4) {
+                    let (a, b) = (vld1q_f32(sa.add(i)), vld1q_f32(sb.add(i)));
+                    let (t1, t2) = (vmulq_f32(k, a), vmulq_f32(k, b));
+                    vst1q_f32(da.add(i), vaddq_f32(t1, t2));
+                    vst1q_f32(db.add(i), vsubq_f32(t1, t2));
+                }
+            }
+            return;
+        }
+    }
+    // the pairs left over (stride 1 or 2)
+    for j in j..n0 {
+        for i in 0..stride {
+            let (ia, ib) = (stride * 2 * j + i, stride * (2 * j + 1) + i);
+            let (a, b) = (*src.add(ia), *src.add(ib));
+            let (t1, t2) = (0.70710678f32 * a, 0.70710678f32 * b);
+            *dst.add(ia) = t1 + t2;
+            *dst.add(ib) = t1 - t2;
+        }
+    }
+}
+
+/// `haar1` from `src` into `dst` (distinct slices, at least `2 * (n0 / 2) * stride` values each):
+/// `dst = haar1(src)` without the copy that `copy_from_slice` + [`haar1_slice`] would need.
+pub(crate) fn haar1_to(src: &[f32], dst: &mut [f32], n0: usize, stride: usize) {
+    let len = 2 * (n0 >> 1) * stride;
+    let (src, dst) = (&src[..len], &mut dst[..len]);
+    #[cfg(target_arch = "aarch64")]
+    if crate::cpu::neon() && (stride == 1 || stride == 2 || stride % 4 == 0) {
+        // SAFETY: both slices hold `len` values and cannot overlap (`&` and `&mut`).
+        unsafe { haar1_neon(src.as_ptr(), dst.as_mut_ptr(), n0 >> 1, stride) };
+        return;
+    }
+    dst.copy_from_slice(src);
+    haar1_slice(dst, n0, stride);
 }
 
 /// Pointer form of [`haar1_slice`] for the aliasing band code.
@@ -910,5 +994,37 @@ pub fn denormalise_bands(
     }
     for v in freq[bound..n].iter_mut() {
         *v = 0.0;
+    }
+}
+
+#[cfg(test)]
+mod haar_tests {
+    use super::haar1_slice;
+
+    #[test]
+    fn haar1_slice_matches_scalar_definition() {
+        let mut seed = 3u32;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) as f32 / (1 << 24) as f32 - 0.5
+        };
+        for stride in [1usize, 2, 3, 4, 8, 16] {
+            for n0 in 0..=45usize {
+                let len = 2 * (n0 >> 1) * stride;
+                let x0: Vec<f32> = (0..len + 5).map(|_| rnd()).collect();
+                let mut want = x0.clone();
+                for i in 0..stride {
+                    for j in 0..n0 >> 1 {
+                        let (a, b) = (want[stride * 2 * j + i], want[stride * (2 * j + 1) + i]);
+                        let (t1, t2) = (0.70710678f32 * a, 0.70710678f32 * b);
+                        want[stride * 2 * j + i] = t1 + t2;
+                        want[stride * (2 * j + 1) + i] = t1 - t2;
+                    }
+                }
+                let mut got = x0.clone();
+                haar1_slice(&mut got, n0, stride);
+                assert!(got.iter().zip(&want).all(|(p, q)| p.to_bits() == q.to_bits()), "stride {stride} n0 {n0}");
+            }
+        }
     }
 }
