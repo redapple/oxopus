@@ -851,6 +851,19 @@ over the speech corpus:
        mode needs each lag's sum in serial order: a kernel that computes many lags at once with
        one serial chain per lag is still exact. Stock mode must keep `celt_pitch_xcorr_float_neon`'s
        lane scheme (`stock_arm.rs`).
+
+       **Pre-filter, done so far** (cycle profiles, run 48364106466: B exact 6,363 cycle samples,
+       opus1 4,683; pre-filter about 580 of the 1,680 gap): #93 fine pass of `pitch_search` as lag
+       blocks of `pitch_xcorr` (`pitch::inner_prod` was 136 cycle samples; B/A 0.982 / 0.977 music
+       128k / 64k), #94 NEON/AVX2 constant part of `comb_filter_oop` and NEON `abs_sums` (0.991 /
+       0.989). What is left is mostly structural in exact mode: `pitch_xcorr` (285) runs two
+       FP-pipe operations per 4 lag-terms (mul + add), against one `fmla` in opus1, and is near
+       that floor; the `remove_doubling` dot products (`dots8`, ~110) need a 4x4 transpose per
+       16 terms to keep each lag's sum serial, where clang libopus and opus1 use
+       `dual_inner_prod_neon`'s lane-reassociated sums. Open: run `remove_doubling`'s 512-step `yy`
+       chain inside the `dots8` loop (opus1 does this, round 7 of its guide; <= 0.5%), and the
+       stock arm64 `pitch_xcorr` (260 cycle samples, same as exact: one lag per two `fmla` chains,
+       where opus1's ~136 shares window loads across lags).
     6. **Band quantisation.** Study opus1's `pvq_place_pulses` (the per-pulse check in 5
        instructions, the next pulse placed in advance) and `quant_band_stereo_rdo` /
        `compute_theta`; port what keeps the bits. `compute_theta` alone is 962 vs opus1's theta
