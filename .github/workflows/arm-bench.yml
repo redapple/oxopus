@@ -29,7 +29,7 @@ jobs:
         with: { fetch-depth: 0 }
       - name: Tools and CPU
         run: |
-          sudo apt-get update -q && sudo apt-get install -y -q linux-tools-common linux-tools-generic zstd cmake >/dev/null
+          sudo apt-get update -q && sudo apt-get install -y -q linux-tools-common linux-tools-generic zstd cmake llvm >/dev/null
           lscpu | grep -E 'Model name|Vendor|BogoMIPS|^CPU\(s\)|L1d|L2|L3'
       - name: Corpus
         run: |
@@ -69,6 +69,9 @@ jobs:
           sb=$(git rev-parse --short "origin/$B" 2>/dev/null || git rev-parse --short "$B")
           cp /tmp/w/$sa/target/release/appbench /tmp/bin/A_enc; cp /tmp/w/$sa/target/release/bench /tmp/bin/A_dec
           cp /tmp/w/$sb/target/release/appbench /tmp/bin/B_enc; cp /tmp/w/$sb/target/release/bench /tmp/bin/B_dec
+          # B with line tables (same codegen as release) for the inline-aware split of encode_core
+          (cd /tmp/w/$sb && CARGO_PROFILE_PROFILING_DEBUG=line-tables-only cargo build -q --profile profiling --features devtools --bin appbench)
+          cp /tmp/w/$sb/target/profiling/appbench /tmp/bin/B_enc_lines
           (cd tools/cmp_opus1 && cargo build -q --release) && cp tools/cmp_opus1/target/release/cmp_opus1 /tmp/bin/opus1
           echo "A=$A ($sa)  B=$B ($sb)" | tee /tmp/bin/refs.txt
       - name: Same packets (A, B, plain-C libopus)
@@ -179,6 +182,17 @@ jobs:
             $PERF report -i $v.data --no-children --sort symbol --stdio -F overhead,sample,symbol 2>/dev/null | grep '%' > $v.txt
             awk '{s+=$2} END {print "total samples:", s}' $v.txt
             sort -k2 -rn $v.txt | head -60 | awk '{printf "%7d  %s\n", $2, $4}'
+          done
+      - name: Inside encode_core, B exact and stock (music_128k, inline-aware, PLAN.md round 8 step 1)
+        run: |
+          PERF=$(ls /usr/lib/linux-tools*/*/perf /usr/lib/linux-tools/*/perf 2>/dev/null | head -1)
+          cd /tmp/c
+          for v in x s; do
+            [ $v = s ] && export OXOPUS_STOCK=1 || unset OXOPUS_STOCK
+            $PERF record -q -e instructions:u -c 100003 -o l$v.data /tmp/bin/B_enc_lines music_30s_s.f32 2 128000 10 audio cvbr 1 >/dev/null 2>&1
+            $PERF script -i l$v.data -F ip,sym,symoff 2>/dev/null > l$v.txt
+            echo "== B $([ $v = s ] && echo stock || echo exact): encode_core"
+            python3 -I $GITHUB_WORKSPACE/tools/perf_inline.py /tmp/bin/B_enc_lines l$v.txt encode_core --top 40
           done
       - name: Profile of B in stock mode (speech_24k, music_128k)
         run: |
