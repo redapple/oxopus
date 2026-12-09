@@ -30,6 +30,9 @@ fn transient_unmask<const C: usize>(chs: [&[f32]; C], forward_decay: f32) -> [i3
         }
         return out;
     }
+    // stock arm64: the four `a + b*c` of the C loops below are fused (clang)
+    let fma = crate::stock_x86::arm_fma();
+    let mad = |a: f32, b: f32, c: f32| crate::mathops::madd(a, b, c, fma);
     let (mut mem0, mut mem1) = ([0.0f32; C], [0.0f32; C]);
     let mut mean = [0.0f32; C];
     let mut memf = [0.0f32; C];
@@ -42,15 +45,15 @@ fn transient_unmask<const C: usize>(chs: [&[f32]; C], forward_decay: f32) -> [i3
                 let x = chs[c][2 * i + k];
                 y[k] = mem0[c] + x;
                 let mem00 = mem0[c];
-                mem0[c] = mem0[c] - x + 0.5f32 * mem1[c];
+                mem0[c] = mad(0.5f32, mem1[c], mem0[c] - x);
                 mem1[c] = x - mem00;
             }
             if 2 * i < 12 {
                 y = [0.0, 0.0];
             }
-            let x2 = y[0] * y[0] + y[1] * y[1];
+            let x2 = mad(y[0], y[0], y[1] * y[1]);
             mean[c] += x2;
-            memf[c] = x2 + (1.0f32 - forward_decay) * memf[c];
+            memf[c] = mad(1.0f32 - forward_decay, memf[c], x2);
             tmp[c][i] = forward_decay * memf[c];
         }
     }
@@ -58,7 +61,7 @@ fn transient_unmask<const C: usize>(chs: [&[f32]; C], forward_decay: f32) -> [i3
     let mut max_e = [0.0f32; C];
     for i in (0..len2).rev() {
         for c in 0..C {
-            memb[c] = tmp[c][i] + 0.875f32 * memb[c];
+            memb[c] = mad(0.875f32, memb[c], tmp[c][i]);
             tmp[c][i] = 0.125f32 * memb[c];
             max_e[c] = max32(max_e[c], 0.125f32 * memb[c]);
         }

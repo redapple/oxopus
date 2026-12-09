@@ -1767,7 +1767,12 @@ impl OpusEncoder {
             band_log_e2 = long.band_log_e;
             for c in 0..ch {
                 for i in 0..end {
-                    band_log_e2[NB_EBANDS * c + i] += 0.5f32 * LM as f32;
+                    band_log_e2[NB_EBANDS * c + i] = crate::mathops::madd(
+                        0.5f32,
+                        LM as f32,
+                        band_log_e2[NB_EBANDS * c + i],
+                        crate::stock_x86::arm_fma(),
+                    );
                 }
             }
         }
@@ -1785,7 +1790,7 @@ impl OpusEncoder {
             }
             frame_avg /= (end - start) as f32;
             let tv = min32(3.0f32, max32(-1.5f32, frame_avg - self.celt.spec_avg));
-            self.celt.spec_avg += 0.02f32 * tv;
+            self.celt.spec_avg = crate::mathops::madd(0.02f32, tv, self.celt.spec_avg, crate::stock_x86::arm_fma());
             tv
         };
         // Last chance to catch a transient missed by the time-domain analysis.
@@ -1801,7 +1806,12 @@ impl OpusEncoder {
             band_log_e = an.band_log_e;
             for c in 0..ch {
                 for i in 0..end {
-                    band_log_e2[NB_EBANDS * c + i] += 0.5f32 * LM as f32;
+                    band_log_e2[NB_EBANDS * c + i] = crate::mathops::madd(
+                        0.5f32,
+                        LM as f32,
+                        band_log_e2[NB_EBANDS * c + i],
+                        crate::stock_x86::arm_fma(),
+                    );
                 }
             }
             tf_estimate = 0.2f32;
@@ -1870,7 +1880,12 @@ impl OpusEncoder {
             for i in start..end {
                 let k = i + c * NB_EBANDS;
                 if (band_log_e[k] - self.celt.old_band_e[k]).abs() < 2.0f32 {
-                    band_log_e[k] -= 0.25f32 * self.celt.energy_error[k];
+                    band_log_e[k] = crate::mathops::madd(
+                        -0.25f32,
+                        self.celt.energy_error[k],
+                        band_log_e[k],
+                        crate::stock_x86::arm_fma(),
+                    );
                 }
             }
         }
@@ -2426,7 +2441,7 @@ fn alloc_trim_analysis(
         trim = 4.0f32;
     } else if equiv_rate < 80000 {
         let frac = (equiv_rate - 64000) >> 10;
-        trim = 4.0f32 + (1.0f32 / 16.0f32) * frac as f32;
+        trim = crate::mathops::madd(1.0f32 / 16.0f32, frac as f32, 4.0f32, crate::stock_x86::arm_fma());
     }
     if c == 2 {
         let band = |i: usize| {
@@ -2445,15 +2460,28 @@ fn alloc_trim_analysis(
             min_xc = min32(min_xc, band(i).abs());
         }
         min_xc = min32(1.0f32, min_xc.abs());
-        let log_xc = celt_log2(1.001f32 - sum * sum);
-        let log_xc2 = max32(0.5f32 * log_xc, celt_log2(1.001f32 - min_xc * min_xc));
+        let fma = crate::stock_x86::arm_fma();
+        let log_xc = celt_log2(crate::mathops::madd(-sum, sum, 1.001f32, fma));
+        let log_xc2 = max32(0.5f32 * log_xc, celt_log2(crate::mathops::madd(-min_xc, min_xc, 1.001f32, fma)));
         trim += max32(-4.0f32, 0.75f32 * log_xc);
         *stereo_saving = min32(*stereo_saving + 0.25f32, -(0.5f32 * log_xc2));
     }
     let mut diff = 0.0f32;
+    // stock arm64: clang vectorizes each channel's loop 8 wide with the sum unfused, the scalar
+    // remainder fused
+    let fma = crate::stock_x86::arm_fma();
+    let nb = end - 1;
+    let fused_from = if !fma {
+        nb
+    } else if nb >= 8 {
+        nb & !7
+    } else {
+        0
+    };
     for ch in 0..c {
-        for i in 0..end - 1 {
-            diff += band_log_e[i + ch * NB_EBANDS] * (2 + 2 * i as i32 - end as i32) as f32;
+        for i in 0..nb {
+            let (v, k) = (band_log_e[i + ch * NB_EBANDS], (2 + 2 * i as i32 - end as i32) as f32);
+            diff = if i < fused_from { diff + v * k } else { v.mul_add(k, diff) };
         }
     }
     diff /= (c * (end - 1)) as f32;

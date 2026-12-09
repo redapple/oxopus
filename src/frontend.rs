@@ -264,8 +264,9 @@ impl Frontend {
         let (before, after) = abs_sums(&pre, &outs, max_period, n, ch);
         let cancel_pitch = if ch == 2 {
             let g = 0.25f32 * gain1;
-            let thresh0 = g * before[0] + 0.01f32 * before[1];
-            let thresh1 = g * before[1] + 0.01f32 * before[0];
+            let fma = crate::stock_x86::arm_fma();
+            let thresh0 = crate::mathops::madd(g, before[0], 0.01f32 * before[1], fma);
+            let thresh1 = crate::mathops::madd(g, before[1], 0.01f32 * before[0], fma);
             let mut cancel = false;
             if after[0] - before[0] > thresh0 || after[1] - before[1] > thresh1 {
                 cancel = true;
@@ -329,7 +330,7 @@ impl Frontend {
         if ch == 2 && stream_ch == 1 {
             // compute_mdcts: the mono stream codes the average of both channels
             for i in 0..n {
-                freq[i] = 0.5f32 * freq[i] + 0.5f32 * freq[n + i];
+                freq[i] = crate::mathops::madd(0.5f32, freq[i], 0.5f32 * freq[n + i], crate::stock_x86::arm_fma());
             }
         }
         for c in 0..stream_ch {

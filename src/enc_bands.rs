@@ -25,12 +25,20 @@ fn celt_atan_norm(x: f32) -> f32 {
     const A13: f32 = 2.30401363223791122436523437500e-02f32;
     const A15: f32 = -4.3554059229791164398193359375e-03f32;
     let x_sq = x * x;
+    if crate::stock_x86::arm_fma() {
+        // clang (arm64): Horner steps fused from the inside out, then `x + (x*x_sq)*poly` fused
+        let mut p = x_sq.mul_add(A15, A13);
+        for a in [A11, A09, A07, A05, A03] {
+            p = x_sq.mul_add(p, a);
+        }
+        return TWO_OVER_PI * (x * x_sq).mul_add(p, x);
+    }
     TWO_OVER_PI
         * (x + x * x_sq * (A03 + x_sq * (A05 + x_sq * (A07 + x_sq * (A09 + x_sq * (A11 + x_sq * (A13 + x_sq * A15)))))))
 }
 
 fn celt_atan2p_norm(y: f32, x: f32) -> f32 {
-    if x * x + y * y < 1e-18f32 {
+    if crate::mathops::madd(x, x, y * y, crate::stock_x86::arm_fma()) < 1e-18f32 {
         return 0.0;
     }
     if y < x {
@@ -53,11 +61,24 @@ fn split_itheta(x: &[f32], y: &[f32]) -> i32 {
 /// `stereo_itheta` with `stereo == 1` (L/R -> mid/side angle).
 fn stereo_itheta(x: &[f32], y: &[f32]) -> i32 {
     let (mut emid, mut eside) = (0.0f32, 0.0f32);
-    for (&a, &b) in x.iter().zip(y) {
+    // stock arm64: clang vectorizes this 8 wide (n >= 8) with the sums unfused, the scalar
+    // remainder fused
+    let n = x.len().min(y.len());
+    let fused_from = match (crate::stock_x86::arm_fma(), n >= 8) {
+        (false, _) => n,
+        (true, true) => n & !7,
+        (true, false) => 0,
+    };
+    for (j, (&a, &b)) in x.iter().zip(y).enumerate() {
         let m = a + b;
         let s = a - b;
-        emid += m * m;
-        eside += s * s;
+        if j < fused_from {
+            emid += m * m;
+            eside += s * s;
+        } else {
+            emid = m.mul_add(m, emid);
+            eside = s.mul_add(s, eside);
+        }
     }
     let mid = celt_sqrt(emid);
     let side = celt_sqrt(eside);
@@ -69,11 +90,13 @@ fn intensity_stereo(band_e: &[f32], band_id: usize, x: &mut [f32], y: &[f32]) {
     const EPSILON: f32 = 1e-15f32;
     let left = band_e[band_id];
     let right = band_e[band_id + NB_EBANDS];
-    let norm = EPSILON + celt_sqrt(EPSILON + left * left + right * right);
+    let fma = crate::stock_x86::arm_fma();
+    let mad = |a: f32, b: f32, c: f32| crate::mathops::madd(a, b, c, fma);
+    let norm = EPSILON + celt_sqrt(mad(right, right, mad(left, left, EPSILON)));
     let a1 = left / norm;
     let a2 = right / norm;
     for (a, &b) in x.iter_mut().zip(y) {
-        *a = a1 * *a + a2 * b;
+        *a = mad(a1, *a, a2 * b);
     }
 }
 
@@ -300,6 +323,7 @@ fn op_pvq_search_impl(
 ) -> f32 {
     let n = x.len();
     let y = pvq_y;
+    let fma = crate::stock_x86::arm_fma();
     for j in 0..n {
         signx[j] = x[j] < 0.0;
         x[j] = x[j].abs();
@@ -321,19 +345,33 @@ fn op_pvq_search_impl(
             sum = 1.0;
         }
         let rcp = (k as f32 + 0.8f32) * (1.0f32 / sum);
+        // stock arm64: clang vectorizes this loop 8 wide (n >= 8) with the sums unfused; the
+        // scalar remainder keeps `yy += y*y`, `xy += x*y` fused
+        let fused_from = if fma && n >= 8 {
+            n & !7
+        } else if fma {
+            0
+        } else {
+            n
+        };
         for j in 0..n {
             iy[j] = floor_i32(rcp * x[j]);
             y[j] = iy[j] as f32;
-            yy += y[j] * y[j];
-            xy += x[j] * y[j];
+            if j < fused_from {
+                yy += y[j] * y[j];
+                xy += x[j] * y[j];
+            } else {
+                yy = y[j].mul_add(y[j], yy);
+                xy = x[j].mul_add(y[j], xy);
+            }
             y[j] *= 2.0;
             pulses_left -= iy[j];
         }
     }
     if pulses_left > n as i32 + 3 {
         let tmp = pulses_left as f32;
-        yy += tmp * tmp;
-        yy += tmp * y[0];
+        yy = crate::mathops::madd(tmp, tmp, yy, fma);
+        yy = crate::mathops::madd(tmp, y[0], yy, fma);
         iy[0] += pulses_left;
         pulses_left = 0;
     }
@@ -895,7 +933,7 @@ fn quant_band_stereo(
         let (x2, y2) = if c { (&mut *y, &mut *x) } else { (&mut *x, &mut *y) };
         let mut sign = 0i32;
         if sbits != 0 {
-            let sg = x2[0] * y2[1] - x2[1] * y2[0] < 0.0;
+            let sg = crate::mathops::madd(x2[0], y2[1], -(x2[1] * y2[0]), crate::stock_x86::arm_fma()) < 0.0;
             ctx.enc.bits(sg as u32, 1);
             sign = sg as i32;
         }
@@ -1124,7 +1162,13 @@ pub fn quant_all_bands(
                     Some(&mut lb_scratch),
                     cm as i32,
                 );
-                let dist0 = w[0] * celt_inner_prod(&x_save[..nu], xb) + w[1] * celt_inner_prod(&y_save[..nu], yb);
+                let fma = crate::stock_x86::arm_fma();
+                let dist0 = crate::mathops::madd(
+                    w[0],
+                    celt_inner_prod(&x_save[..nu], xb),
+                    w[1] * celt_inner_prod(&y_save[..nu], yb),
+                    fma,
+                );
                 // Without a coded angle (qn == 1) both trials are identical and
                 // trial 1 wins the tie: nothing to compare.
                 if ctx.theta_rounded {
@@ -1154,7 +1198,12 @@ pub fn quant_all_bands(
                         Some(&mut lb_scratch),
                         cm as i32,
                     );
-                    let dist1 = w[0] * celt_inner_prod(&x_save[..nu], xb) + w[1] * celt_inner_prod(&y_save[..nu], yb);
+                    let dist1 = crate::mathops::madd(
+                        w[0],
+                        celt_inner_prod(&x_save[..nu], xb),
+                        w[1] * celt_inner_prod(&y_save[..nu], yb),
+                        fma,
+                    );
                     if dist0 >= dist1 {
                         x_cm = cm2;
                         ctx.enc.restore(&ec_save2);
