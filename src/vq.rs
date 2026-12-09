@@ -115,74 +115,106 @@ fn decode_pulses(y: &mut [i32], n: usize, k: usize, dec: &mut RangeDecoder) -> f
     cwrsi(n, k, idx, y)
 }
 
-/// `exp_rotation1` for stride 1. Both passes are serial recurrences; keeping
-/// the carried value in a register (instead of re-reading what the previous
-/// step just stored) takes the store-forwarding latency off the critical path.
-/// Same operations in the same order as the generic loops.
-fn exp_rotation1_stride1(x: &mut [f32], c: f32, s: f32) {
-    let ms = -s;
-    let len = x.len();
-    if len <= 1 {
-        return;
-    }
-    // Forward: x[i+1] = c*x[i+1] + s*x[i]' (x[i]' = new value), x[i] from the old pair.
-    let mut x1 = x[0];
-    for i in 0..len - 1 {
-        let x2 = x[i + 1];
-        x[i] = c * x1 + ms * x2;
-        x1 = c * x2 + s * x1;
-    }
-    x[len - 1] = x1;
-    if len < 3 {
-        return;
-    }
-    // Backward from i = len - 3: the carried value is the freshly written x[i+1].
-    let mut x2 = x[len - 2];
-    for i in (0..=len - 3).rev() {
-        let x1 = x[i];
-        x[i + 1] = c * x2 + s * x1;
-        x2 = c * x1 + ms * x2;
-    }
-    x[0] = x2;
-}
-
-/// `exp_rotation1` as clang builds it for arm64 (stock arm64 mode): `MAC16_16(MULT16_16(c, x2), s, x1)`
-/// is `fma(c, x2, s*x1)`, both passes, every stride.
-#[inline(never)]
-fn exp_rotation1_fma(x: &mut [f32], len: usize, stride: usize, c: f32, s: f32) {
-    let ms = -s;
-    for i in 0..len - stride {
-        let (x1, x2) = (x[i], x[i + stride]);
-        x[i + stride] = c.mul_add(x2, s * x1);
-        x[i] = c.mul_add(x1, ms * x2);
-    }
-    if len < 2 * stride + 1 {
-        return;
-    }
-    for i in (0..=len - 2 * stride - 1).rev() {
-        let (x1, x2) = (x[i], x[i + stride]);
-        x[i + stride] = c.mul_add(x2, s * x1);
-        x[i] = c.mul_add(x1, ms * x2);
+/// One step of the spreading rotation: `(x1, x2)` becomes `(c*x1 + ms*x2, c*x2 + s*x1)` with
+/// `ms = -s`. With `F` (stock arm64 mode) clang fuses the second product of each sum: `fma(c, x2, s*x1)`.
+#[inline(always)]
+fn rot_pair<const F: bool>(x1: f32, x2: f32, c: f32, s: f32, ms: f32) -> (f32, f32) {
+    if F {
+        (c.mul_add(x1, ms * x2), c.mul_add(x2, s * x1))
+    } else {
+        (c * x1 + ms * x2, c * x2 + s * x1)
     }
 }
 
+/// `exp_rotation1` for a small stride `S` (1, 2 or 3). In the plain loops every step reads a value
+/// that the step `S` before it stored, so each step waits for a store and a reload. Here the `S`
+/// carried values stay in registers; each element still gets exactly the operations of the plain
+/// loops, in the same order. Needs `len > S`.
+#[inline(always)]
+fn rotate_carry<const S: usize, const F: bool>(x: &mut [f32], len: usize, c: f32, s: f32) {
+    use std::cell::Cell;
+    let ms = -s;
+    let cells = Cell::from_mut(&mut x[..len]).as_slice_of_cells();
+    // Forward: step i rotates (x[i], x[i + S]), i in 0..len - S. A group is S consecutive steps;
+    // carry[l] is the current x[i] of lane l, the freshly computed x[i + S] of the step before it.
+    let steps = len - S;
+    let groups = steps / S;
+    let mut carry = [0.0f32; S];
+    for (v, cell) in carry.iter_mut().zip(cells) {
+        *v = cell.get();
+    }
+    let (lo, _) = cells[..groups * S].as_chunks::<S>();
+    let (hi, _) = cells[S..S + groups * S].as_chunks::<S>();
+    for (lo, hi) in lo.iter().zip(hi) {
+        for l in 0..S {
+            let (y1, y2) = rot_pair::<F>(carry[l], hi[l].get(), c, s, ms);
+            lo[l].set(y1);
+            carry[l] = y2;
+        }
+    }
+    for l in 0..S {
+        cells[groups * S + l].set(carry[l]);
+    }
+    for i in groups * S..steps {
+        let (y1, y2) = rot_pair::<F>(cells[i].get(), cells[i + S].get(), c, s, ms);
+        cells[i + S].set(y2);
+        cells[i].set(y1);
+    }
+    // Backward: step i for i in (0..len - 2S).rev(); a group is the S steps of one chunk (they do
+    // not depend on each other). carry[l] is the current x[i + S] of lane l (the x[i] the step S
+    // above it computed).
+    if len < 2 * S {
+        return;
+    }
+    let top = len - 2 * S;
+    let rem = top % S;
+    for (l, v) in carry.iter_mut().enumerate() {
+        *v = cells[top + l].get();
+    }
+    let (_, lo) = cells[..top].as_rchunks::<S>();
+    let (_, hi) = cells[S..S + top].as_rchunks::<S>();
+    for (lo, hi) in lo.iter().zip(hi).rev() {
+        for l in 0..S {
+            let (y1, y2) = rot_pair::<F>(lo[l].get(), carry[l], c, s, ms);
+            hi[l].set(y2);
+            carry[l] = y1;
+        }
+    }
+    for l in 0..S {
+        cells[rem + l].set(carry[l]);
+    }
+    for i in (0..rem).rev() {
+        let (y1, y2) = rot_pair::<F>(cells[i].get(), cells[i + S].get(), c, s, ms);
+        cells[i + S].set(y2);
+        cells[i].set(y1);
+    }
+}
+
+/// `exp_rotation1`: stock arm64 mode (`arm_fma`) chosen once per call, so exact mode keeps its loops.
 fn exp_rotation1(x: &mut [f32], len: usize, stride: usize, c: f32, s: f32) {
-    let ms = -s;
     if len <= stride {
         return;
     }
     if crate::stock_x86::arm_fma() {
-        exp_rotation1_fma(x, len, stride, c, s);
-        return;
+        exp_rotation1_f::<true>(x, len, stride, c, s);
+    } else {
+        exp_rotation1_f::<false>(x, len, stride, c, s);
     }
-    if stride == 1 {
-        exp_rotation1_stride1(&mut x[..len], c, s);
-        return;
+}
+
+#[inline(always)]
+fn exp_rotation1_f<const F: bool>(x: &mut [f32], len: usize, stride: usize, c: f32, s: f32) {
+    match stride {
+        1 => return rotate_carry::<1, F>(x, len, c, s),
+        2 => return rotate_carry::<2, F>(x, len, c, s),
+        3 => return rotate_carry::<3, F>(x, len, c, s),
+        _ => {}
     }
+    let ms = -s;
     #[allow(unused_mut)]
     let mut start = 0usize;
     #[cfg(target_arch = "x86_64")]
-    if stride >= 4 && crate::cpu::avx2() {
+    if !F && stride >= 4 && crate::cpu::avx2() {
         start = unsafe {
             if stride >= 8 {
                 crate::fft_avx2::rot_forward(x, len, stride, c, s)
@@ -193,13 +225,12 @@ fn exp_rotation1(x: &mut [f32], len: usize, stride: usize, c: f32, s: f32) {
     }
     #[cfg(target_arch = "aarch64")]
     if stride >= 4 && crate::cpu::neon() {
-        start = neon_rot_forward(x, len, stride, c, s);
+        start = neon_rot_forward::<F>(x, len, stride, c, s);
     }
     for i in start..len - stride {
-        let x1 = x[i];
-        let x2 = x[i + stride];
-        x[i + stride] = c * x2 + s * x1;
-        x[i] = c * x1 + ms * x2;
+        let (y1, y2) = rot_pair::<F>(x[i], x[i + stride], c, s, ms);
+        x[i + stride] = y2;
+        x[i] = y1;
     }
     if len < 2 * stride + 1 {
         return;
@@ -207,7 +238,7 @@ fn exp_rotation1(x: &mut [f32], len: usize, stride: usize, c: f32, s: f32) {
     #[allow(unused_mut)]
     let mut top = (len - 2 * stride - 1) as isize;
     #[cfg(target_arch = "x86_64")]
-    if stride >= 4 && crate::cpu::avx2() {
+    if !F && stride >= 4 && crate::cpu::avx2() {
         top = unsafe {
             if stride >= 8 {
                 crate::fft_avx2::rot_backward(x, top as usize, stride, c, s)
@@ -218,16 +249,15 @@ fn exp_rotation1(x: &mut [f32], len: usize, stride: usize, c: f32, s: f32) {
     }
     #[cfg(target_arch = "aarch64")]
     if stride >= 4 && crate::cpu::neon() && top >= 0 {
-        top = neon_rot_backward(x, top as usize, stride, c, s);
+        top = neon_rot_backward::<F>(x, top as usize, stride, c, s);
     }
     if top < 0 {
         return;
     }
     for i in (0..=top as usize).rev() {
-        let x1 = x[i];
-        let x2 = x[i + stride];
-        x[i + stride] = c * x2 + s * x1;
-        x[i] = c * x1 + ms * x2;
+        let (y1, y2) = rot_pair::<F>(x[i], x[i + stride], c, s, ms);
+        x[i + stride] = y2;
+        x[i] = y1;
     }
 }
 
@@ -352,11 +382,29 @@ pub fn renormalise_vector(x: &mut [f32], gain: f32) {
     }
 }
 
+/// `rot_pair` on four lanes: `(c*a + ms*b, c*b + s*a)`, the second product of each fused with `F`.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn rot4<const F: bool>(
+    a: std::arch::aarch64::float32x4_t,
+    b: std::arch::aarch64::float32x4_t,
+    vc: std::arch::aarch64::float32x4_t,
+    vs: std::arch::aarch64::float32x4_t,
+    vms: std::arch::aarch64::float32x4_t,
+) -> (std::arch::aarch64::float32x4_t, std::arch::aarch64::float32x4_t) {
+    use std::arch::aarch64::*;
+    if F {
+        (vfmaq_f32(vmulq_f32(vms, b), vc, a), vfmaq_f32(vmulq_f32(vs, a), vc, b))
+    } else {
+        (vaddq_f32(vmulq_f32(vc, a), vmulq_f32(vms, b)), vaddq_f32(vmulq_f32(vc, b), vmulq_f32(vs, a)))
+    }
+}
+
 /// NEON forward pass of `exp_rotation1` for `stride >= 4`: 4 steps at a time
 /// (steps within one block never depend on each other), same float ops per
 /// element as the scalar loop (no FMLA). Returns the number of steps done.
 #[cfg(target_arch = "aarch64")]
-fn neon_rot_forward(x: &mut [f32], len: usize, stride: usize, c: f32, s: f32) -> usize {
+fn neon_rot_forward<const F: bool>(x: &mut [f32], len: usize, stride: usize, c: f32, s: f32) -> usize {
     use std::arch::aarch64::*;
     assert!(stride >= 4 && len <= x.len());
     // SAFETY: NEON is baseline; i + stride + 4 <= len.
@@ -367,8 +415,9 @@ fn neon_rot_forward(x: &mut [f32], len: usize, stride: usize, c: f32, s: f32) ->
         while i + 4 <= len - stride {
             let a = vld1q_f32(p.add(i));
             let b = vld1q_f32(p.add(i + stride));
-            vst1q_f32(p.add(i + stride), vaddq_f32(vmulq_f32(vc, b), vmulq_f32(vs, a)));
-            vst1q_f32(p.add(i), vaddq_f32(vmulq_f32(vc, a), vmulq_f32(vms, b)));
+            let (na, nb) = rot4::<F>(a, b, vc, vs, vms);
+            vst1q_f32(p.add(i + stride), nb);
+            vst1q_f32(p.add(i), na);
             i += 4;
         }
         i
@@ -377,7 +426,7 @@ fn neon_rot_forward(x: &mut [f32], len: usize, stride: usize, c: f32, s: f32) ->
 
 /// Backward pass counterpart; returns the next step still to do (or -1..-4).
 #[cfg(target_arch = "aarch64")]
-fn neon_rot_backward(x: &mut [f32], top: usize, stride: usize, c: f32, s: f32) -> isize {
+fn neon_rot_backward<const F: bool>(x: &mut [f32], top: usize, stride: usize, c: f32, s: f32) -> isize {
     use std::arch::aarch64::*;
     assert!(stride >= 4 && top + stride < x.len());
     // SAFETY: lo + stride + 4 <= top + stride + 1 <= x.len().
@@ -389,8 +438,9 @@ fn neon_rot_backward(x: &mut [f32], top: usize, stride: usize, c: f32, s: f32) -
             let lo = (hi - 3) as usize;
             let a = vld1q_f32(p.add(lo));
             let b = vld1q_f32(p.add(lo + stride));
-            vst1q_f32(p.add(lo + stride), vaddq_f32(vmulq_f32(vc, b), vmulq_f32(vs, a)));
-            vst1q_f32(p.add(lo), vaddq_f32(vmulq_f32(vc, a), vmulq_f32(vms, b)));
+            let (na, nb) = rot4::<F>(a, b, vc, vs, vms);
+            vst1q_f32(p.add(lo + stride), nb);
+            vst1q_f32(p.add(lo), na);
             hi -= 4;
         }
         hi
@@ -439,6 +489,64 @@ mod neon_tests {
                     b.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
                     "len {len} stride {stride}"
                 );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod rotation_tests {
+    use super::*;
+
+    /// The plain two-pass loops of libopus `exp_rotation1` (`F`: stock arm64's fused second product).
+    fn plain<const F: bool>(x: &mut [f32], len: usize, stride: usize, c: f32, s: f32) {
+        let ms = -s;
+        let step = |x: &mut [f32], i: usize| {
+            let (x1, x2) = (x[i], x[i + stride]);
+            if F {
+                x[i + stride] = c.mul_add(x2, s * x1);
+                x[i] = c.mul_add(x1, ms * x2);
+            } else {
+                x[i + stride] = c * x2 + s * x1;
+                x[i] = c * x1 + ms * x2;
+            }
+        };
+        for i in 0..len - stride {
+            step(x, i);
+        }
+        if len > 2 * stride {
+            for i in (0..=len - 2 * stride - 1).rev() {
+                step(x, i);
+            }
+        }
+    }
+
+    #[test]
+    fn exp_rotation1_matches_plain_loops() {
+        let mut seed = 11u32;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) as f32 / (1 << 24) as f32 - 0.5
+        };
+        for len in 2..=176usize {
+            for stride in 1..len.min(15) {
+                let x0: Vec<f32> = (0..len + 3).map(|_| rnd()).collect();
+                for (c, s) in [(0.83f32, 0.557f32), (0.2, -0.97), (-0.5, 0.31)] {
+                    let (mut a, mut b) = (x0.clone(), x0.clone());
+                    exp_rotation1_f::<false>(&mut a, len, stride, c, s);
+                    plain::<false>(&mut b, len, stride, c, s);
+                    assert!(
+                        a.iter().zip(&b).all(|(p, q)| p.to_bits() == q.to_bits()),
+                        "exact len {len} stride {stride}"
+                    );
+                    let (mut a, mut b) = (x0.clone(), x0.clone());
+                    exp_rotation1_f::<true>(&mut a, len, stride, c, s);
+                    plain::<true>(&mut b, len, stride, c, s);
+                    assert!(
+                        a.iter().zip(&b).all(|(p, q)| p.to_bits() == q.to_bits()),
+                        "fused len {len} stride {stride}"
+                    );
+                }
             }
         }
     }
