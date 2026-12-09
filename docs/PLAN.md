@@ -731,9 +731,25 @@ over the speech corpus:
        runner. Not worth doing if steps 3-6 leave exact mode level with opus1 on ARM.
     8. **Confirm on the phone** (`android-bench`: oxopus exact/fast, libopus plain C/NEON,
        FFmpeg; add opus1), update the Galaxy S10e table in BENCHMARKS.md.
-    - Out of scope: a "stock arm64" mode like `stock_x86.rs`. Android's libopus is built by clang,
-      which fuses multiply-adds unless told not to, so there is no single stock arm64 output to
-      reproduce.
+    - **What opus1 matches on arm64 (checked 2026-12-09).** Not plain-C libopus: on ARM it
+      reproduces the default, FMA-contracted builds (its FFT is `fused::fcma`), a looser and
+      cheaper target than oxopus's FMA-free exact mode. On x86-64 opus1 is not bit-exact at all.
+      opus1 is tuned ARM-first (Apple M4, Cortex-A55/A76 rounds); oxopus x86-first. Same 30 s
+      music clip, 128k c10, one pass: x86 oxopus 1.81G vs opus1 1.57G instructions, ARM 1.68G vs
+      1.18G. The ARM gap (thousands of 100k-instruction samples): band quantisation 6.98 vs 5.85,
+      MDCT+FFT 1.66 vs 0.73 (on x86 our MDCT is the cheaper one), tonality analysis ~1.46 vs ~0.75
+      (`downmix_and_resample` 0.75 vs 0.19), pitch pre-filter ~1.28 vs ~0.87, tone detection
+      0.55 vs 0.74. Both arches: zero-filled `Vec`s every frame and zeroed scratch arrays (~10% of
+      x86 instructions under callgrind, ~1% on ARM).
+    - [x] **Stock arm64 mode (#86)**: `set_stock_x86_kernels(true)` / `OXOPUS_STOCK=1` on aarch64
+      reproduces libopus as clang builds it by default (`-ffp-contract=on`, NEON intrinsics), the
+      build opus1 matches: every `a * b + c` clang contracts within one C expression is fused
+      (LHS product first; vectorized reductions unfused with a fused scalar tail), the NEON
+      kernels of `pitch_neon_intr.c` / `celt_neon_intr.c` ported (`stock_arm.rs`), FFT butterflies
+      on NEON with fused lanes. Reference `references/bin/enc_ref_arm` (`tools/setup_arm_refs.sh`),
+      check `enc_sweep.py <kind> --stock-arm` (under qemu: `OXOPUS_SWEEP_EMU`), and on real hardware
+      `arm-bench.yml` (clang 18, Neoverse-N2). Exact mode unchanged and not slowed (hot functions
+      take a `const F: bool` chosen once per call). A different clang major version may differ.
   - [ ] Remaining CELT items (each 1-4% of a c10 encode): `remove_doubling`'s `dots8` (8 dot
         products, a transpose would vectorise it), `downmix_and_resample` (serial IIR, as in libopus), `exp_rotation` strides 2-3.
   - [x] **Encoder round 5 (2026-12-05)**: `tone_detect` takes every retry delay from eight shared
