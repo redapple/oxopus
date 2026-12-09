@@ -154,6 +154,10 @@ fn warped_autocorrelation(corr: &mut [f32], input: &[f32], warping: f32, length:
         // SAFETY: AVX2 detected; `order` and `length` are within the kernel's fixed buffers.
         return unsafe { warped_autocorrelation_wave(corr, input, warping, length, order) };
     }
+    #[cfg(target_arch = "aarch64")]
+    if crate::cpu::neon() && order <= MAX_SHAPE_LPC_ORDER && length <= WAVE_MAX_LEN {
+        return warped_autocorrelation_wave_neon(corr, input, warping, length, order);
+    }
     // the shaping orders of the complexity table, as constants so that the
     // section loop unrolls; same operations either way
     match order {
@@ -167,7 +171,7 @@ fn warped_autocorrelation(corr: &mut [f32], input: &[f32], warping: f32, length:
 }
 
 /// Longest window the wavefront kernel takes on the stack (the encoder's is at most 240 samples).
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 const WAVE_MAX_LEN: usize = 448;
 
 #[cfg(target_arch = "x86_64")]
@@ -344,6 +348,98 @@ unsafe fn warped_autocorrelation_strided_avx2<const NV: usize>(
     }
     for k in 0..=order {
         corr[k] = out[k % NV][k / NV] as f32;
+    }
+}
+
+/// [`warped_autocorrelation_strided_neon`] with `NV` picked so that `order < 2 * NV`.
+#[cfg(target_arch = "aarch64")]
+fn warped_autocorrelation_wave_neon(corr: &mut [f32], input: &[f32], warping: f32, length: usize, order: usize) {
+    let f = match order / 2 + 1 {
+        1 => warped_autocorrelation_strided_neon::<1>,
+        2 => warped_autocorrelation_strided_neon::<2>,
+        3 => warped_autocorrelation_strided_neon::<3>,
+        4 => warped_autocorrelation_strided_neon::<4>,
+        5 => warped_autocorrelation_strided_neon::<5>,
+        6 => warped_autocorrelation_strided_neon::<6>,
+        7 => warped_autocorrelation_strided_neon::<7>,
+        8 => warped_autocorrelation_strided_neon::<8>,
+        9 => warped_autocorrelation_strided_neon::<9>,
+        10 => warped_autocorrelation_strided_neon::<10>,
+        11 => warped_autocorrelation_strided_neon::<11>,
+        12 => warped_autocorrelation_strided_neon::<12>,
+        _ => warped_autocorrelation_strided_neon::<13>,
+    };
+    f(corr, input, warping, length, order)
+}
+
+/// `warped_autocorrelation_strided_avx2` with 2 f64 lanes: lane `j` of vector `v` holds tap
+/// `k = j * NV + v`, so tap `k - 1` is the same lane of vector `v - 1` and only vector 0 takes
+/// a lane shift (of vector `NV - 1`) per anti-diagonal. Same unfused f64 mul / add / sub per lane
+/// as the scalar loop, `c[k]` summed in the order of `n`: equal bit for bit.
+#[cfg(target_arch = "aarch64")]
+fn warped_autocorrelation_strided_neon<const NV: usize>(
+    corr: &mut [f32],
+    input: &[f32],
+    warping: f32,
+    length: usize,
+    order: usize,
+) {
+    use core::arch::aarch64::*;
+    assert!(order < 2 * NV && order <= MAX_SHAPE_LPC_ORDER && length <= WAVE_MAX_LEN);
+    assert!(corr.len() > order && input.len() >= length);
+    const LEAD: usize = 13 + 14; // room for m - NV < 0 and m = t - v < 0
+    let mut xp = [0f64; LEAD + WAVE_MAX_LEN];
+    for n in 0..length {
+        xp[LEAD + n] = input[n] as f64;
+    }
+    let steps = length + order;
+    // SAFETY: NEON is baseline on aarch64; all indexing below is bounds-checked.
+    unsafe {
+        let zero = vdupq_n_f64(0.0);
+        // xs[i] = [x_m, x_{m - NV}] with m = i - NV (zero outside 0..length)
+        let mut xs = [zero; WAVE_MAX_LEN + MAX_SHAPE_LPC_ORDER + 14];
+        for (i, v) in xs[..steps + NV].iter_mut().enumerate() {
+            let at = |j: usize| {
+                let k = (LEAD + i) as isize - NV as isize - (j * NV) as isize;
+                if (k as usize) < xp.len() {
+                    xp[k as usize]
+                } else {
+                    0.0
+                }
+            };
+            let pair = [at(0), at(1)];
+            *v = vld1q_f64(pair.as_ptr());
+        }
+        let w = vdupq_n_f64(warping as f64);
+        let shift = |a: float64x2_t| vextq_f64::<1>(zero, a); // [0, a0]
+        let (mut w1, mut w2, mut c) = ([zero; NV], [zero; NV], [zero; NV]); // taps at t-1, t-2
+        let mut s2 = zero; // tap k-1 for vector 0 at t-2
+        for t in 0..steps {
+            let s1 = shift(w1[NV - 1]); // tap k-1 for vector 0 at t-1
+            let mut nw = [zero; NV];
+            for v in 0..NV {
+                let (a1, a2) = if v == 0 { (s1, s2) } else { (w1[v - 1], w2[v - 1]) };
+                // W2[k-1] + w * W1[k] - w * W1[k-1], unfused, left to right
+                let mut nv = vsubq_f64(vaddq_f64(a2, vmulq_f64(w, w1[v])), vmulq_f64(w, a1));
+                if v == 0 {
+                    // tap 0 is the input itself
+                    nv = vsetq_lane_f64::<0>(if t < length { xp[LEAD + t] } else { 0.0 }, nv);
+                }
+                // c[k] += x_{t-k} * a_k(t-k)
+                c[v] = vaddq_f64(c[v], vmulq_f64(xs[t + NV - v], nv));
+                nw[v] = nv;
+            }
+            s2 = s1;
+            w2 = w1;
+            w1 = nw;
+        }
+        let mut out = [[0f64; 2]; NV];
+        for v in 0..NV {
+            vst1q_f64(out[v].as_mut_ptr(), c[v]);
+        }
+        for k in 0..=order {
+            corr[k] = out[k % NV][k / NV] as f32;
+        }
     }
 }
 
@@ -589,7 +685,7 @@ mod wa_tests {
         }
     }
 
-    /// The dispatching entry point (AVX2 wavefront where available) against the scalar loop, over
+    /// The dispatching entry point (AVX2 / NEON wavefront where available) against the scalar loop, over
     /// every shaping order, several windows (incl. very short ones) and warping values.
     #[test]
     fn warped_autocorrelation_dispatch_matches_dyn() {

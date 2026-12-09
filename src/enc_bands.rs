@@ -259,6 +259,52 @@ unsafe fn argmax_avx2(xa: &[f32; PVQ_PAD], ya: &[f32; PVQ_PAD], n: usize, xy: f3
     }
 }
 
+/// [`argmax_avx2`] on NEON, same guard: the index libopus's serial loop picks when the largest
+/// ratio `rxy^2 / ryy` beats every other by more than `1 - 2^-20`, else `None` (the exact scan
+/// runs). `vdivq_f32` is IEEE division; `vmaxq_f32` propagates NaN, which then fails the guard.
+#[cfg(target_arch = "aarch64")]
+fn argmax_neon(xa: &[f32; PVQ_PAD], ya: &[f32; PVQ_PAD], n: usize, xy: f32, yy: f32) -> Option<usize> {
+    use std::arch::aarch64::*;
+    assert!(n + 3 <= PVQ_PAD);
+    // SAFETY: NEON is baseline; j + 4 <= n + 3 <= PVQ_PAD (j < n); lanes past n read the padding
+    // (x 0, y +inf: ratio 0).
+    unsafe {
+        let vxy = vdupq_n_f32(xy);
+        let vyy = vdupq_n_f32(yy);
+        let mut top1 = vdupq_n_f32(-1.0);
+        let mut top2 = vdupq_n_f32(-1.0);
+        let mut idx = vdupq_n_u32(0);
+        let lanes: [u32; 4] = [0, 1, 2, 3];
+        let mut cur = vld1q_u32(lanes.as_ptr());
+        let four = vdupq_n_u32(4);
+        let mut j = 0usize;
+        while j < n {
+            let rxy = vaddq_f32(vxy, vld1q_f32(xa.as_ptr().add(j)));
+            let ryy = vaddq_f32(vyy, vld1q_f32(ya.as_ptr().add(j)));
+            let r = vdivq_f32(vmulq_f32(rxy, rxy), ryy);
+            let gt = vcgtq_f32(r, top1);
+            top2 = vmaxq_f32(top2, vminq_f32(top1, r));
+            top1 = vmaxq_f32(top1, r);
+            idx = vbslq_u32(gt, cur, idx);
+            cur = vaddq_u32(cur, four);
+            j += 4;
+        }
+        let m = vmaxvq_f32(top1);
+        // first lane holding the max (none if NaN: the guard below then fails)
+        let w = ((lane_mask(vceqq_f32(top1, vdupq_n_f32(m))).trailing_zeros() / 16) as usize).min(3);
+        let one_lane = vceqq_u32(vld1q_u32(lanes.as_ptr()), vdupq_n_u32(w as u32));
+        let rest = vmaxq_f32(top2, vbslq_f32(one_lane, top2, top1));
+        let second = vmaxvq_f32(rest);
+        if second < m * (1.0 - 1.0 / (1 << 20) as f32) {
+            let mut id = [0u32; 4];
+            vst1q_u32(id.as_mut_ptr(), idx);
+            Some(id[w] as usize)
+        } else {
+            None
+        }
+    }
+}
+
 /// NEON counterpart of `scan_avx2` (4 lanes, same block/re-test scheme, no FMLA).
 #[cfg(target_arch = "aarch64")]
 #[allow(clippy::too_many_arguments)]
@@ -451,7 +497,10 @@ fn op_pvq_search_impl_f<const F: bool>(
                 }
             };
             #[cfg(target_arch = "aarch64")]
-            scan_neon(xa, y, n, xy, yy, &mut best_id, &mut best_den, &mut best_num);
+            match argmax_neon(xa, y, n, xy, yy) {
+                Some(b) => best_id = b,
+                None => scan_neon(xa, y, n, xy, yy, &mut best_id, &mut best_den, &mut best_num),
+            }
         } else {
             for j in 1..n {
                 let mut rxy = xy + x[j];
