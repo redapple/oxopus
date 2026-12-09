@@ -143,10 +143,18 @@ use crate::tables::{PRED_COEF, SMALL_ENERGY_ICDF, SPREAD_ICDF, TF_SELECT_TABLE, 
 /// `loss_distortion` (float build), `c` channels back to back.
 fn loss_distortion(e_bands: &[f32], old: &[f32], start: usize, end: usize, c: usize) -> f32 {
     let mut dist = 0.0f32;
+    // stock arm64: clang vectorizes each channel's loop 8 wide with the sum unfused, the scalar
+    // remainder fused
+    let n = end.saturating_sub(start);
+    let fused_from = match (crate::stock_x86::arm_fma(), n >= 8) {
+        (false, _) => n,
+        (true, true) => n & !7,
+        (true, false) => 0,
+    };
     for ch in 0..c {
         for i in start..end {
             let d = e_bands[i + ch * NB_EBANDS] - old[i + ch * NB_EBANDS];
-            dist += d * d;
+            dist = if i - start < fused_from { dist + d * d } else { d.mul_add(d, dist) };
         }
     }
     if dist < 200.0 {
@@ -182,7 +190,7 @@ fn quant_coarse_energy_impl(
             let k = i + ch * NB_EBANDS;
             let x = e_bands[k];
             let old_e = max32(-9.0f32, old[k]);
-            let f = x - coef * old_e - prev[ch];
+            let f = crate::mathops::madd(-coef, old_e, x, crate::stock_x86::arm_fma()) - prev[ch];
             let mut qi = floor_i32(0.5f32 + f);
             let decay_bound = max32(-28.0f32, old[k]) - max_decay;
             if qi < 0 && x < decay_bound {
@@ -1960,7 +1968,12 @@ impl OpusEncoder {
             if intra {
                 self.celt.delayed_intra = new_distortion;
             } else {
-                self.celt.delayed_intra = (PRED_COEF[LM] * PRED_COEF[LM]) * self.celt.delayed_intra + new_distortion;
+                self.celt.delayed_intra = crate::mathops::madd(
+                    PRED_COEF[LM] * PRED_COEF[LM],
+                    self.celt.delayed_intra,
+                    new_distortion,
+                    crate::stock_x86::arm_fma(),
+                );
             }
         }
         dbg.f("oldBandE", &self.celt.old_band_e[..ch * NB_EBANDS]);
