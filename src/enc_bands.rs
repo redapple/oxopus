@@ -290,15 +290,17 @@ fn argmax_neon(xa: &[f32; PVQ_PAD], ya: &[f32; PVQ_PAD], n: usize, xy: f32, yy: 
             j += 4;
         }
         let m = vmaxvq_f32(top1);
-        // first lane holding the max (none if NaN: the guard below then fails)
-        let w = ((lane_mask(vceqq_f32(top1, vdupq_n_f32(m))).trailing_zeros() / 16) as usize).min(3);
-        let one_lane = vceqq_u32(vld1q_u32(lanes.as_ptr()), vdupq_n_u32(w as u32));
-        let rest = vmaxq_f32(top2, vbslq_f32(one_lane, top2, top1));
-        let second = vmaxvq_f32(rest);
-        if second < m * (1.0 - 1.0 / (1 << 20) as f32) {
-            let mut id = [0u32; 4];
-            vst1q_u32(id.as_mut_ptr(), idx);
-            Some(id[w] as usize)
+        // Lanes holding the max (none if NaN: the guard below then fails). The index and the
+        // runner-up come from two independent reductions of the same mask, with no trip through
+        // memory: the lowest index among the max lanes, and the largest value left once the max
+        // lane's `top1` is replaced by its `top2` (a tie inside a lane fails the guard).
+        let is_max = vceqq_f32(top1, vdupq_n_f32(m));
+        let id = vminvq_u32(vbslq_u32(is_max, idx, vdupq_n_u32(u32::MAX)));
+        let second = vmaxvq_f32(vbslq_f32(is_max, top2, top1));
+        // two lanes at the max (equal ratios) are for the exact scan to order
+        let one_max = vaddvq_u32(vshrq_n_u32::<31>(is_max)) == 1;
+        if one_max && second < m * (1.0 - 1.0 / (1 << 20) as f32) {
+            Some(id as usize)
         } else {
             None
         }
