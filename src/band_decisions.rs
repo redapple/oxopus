@@ -3,7 +3,7 @@
 //! resolution per band) and `spreading_decision`. All float-build ports that keep the
 //! C operation order.
 
-use crate::bands::haar1_slice;
+use crate::bands::haar1_to;
 use crate::mathops::{floor_i32, max32, min32};
 use crate::tables::{EBANDS, EMEANS, NB_EBANDS, TF_SELECT_TABLE};
 
@@ -254,13 +254,32 @@ pub(crate) fn dynalloc_analysis(
     d
 }
 
-fn l1_metric(tmp: &[f32], lm: i32, bias: f32) -> f32 {
-    let mut l1 = 0.0f32;
-    for &v in tmp {
-        l1 += v.abs();
+/// `sum_i |a_k[i]|` of up to 6 equally long arrays, each one sequential sum in index order (as
+/// `l1_metric`'s loop); the `N` independent chains run in one loop so they overlap instead of
+/// each waiting for its own `fadd`.
+#[inline(always)]
+fn abs_sums_n<const N: usize>(a: &[&[f32]; 6], n: usize) -> [f32; 6] {
+    let a: [&[f32]; N] = std::array::from_fn(|k| &a[k][..n]);
+    let mut s = [0.0f32; N];
+    for i in 0..n {
+        for k in 0..N {
+            s[k] += a[k][i].abs();
+        }
     }
-    // When in doubt, prefer good freq resolution. (Fused in stock arm64 mode, as clang builds it.)
-    crate::mathops::madd(lm as f32 * bias, l1, l1, crate::stock_x86::arm_fma())
+    let mut out = [0.0f32; 6];
+    out[..N].copy_from_slice(&s);
+    out
+}
+
+fn abs_sums_levels(a: &[&[f32]; 6], cnt: usize, n: usize) -> [f32; 6] {
+    match cnt {
+        1 => abs_sums_n::<1>(a, n),
+        2 => abs_sums_n::<2>(a, n),
+        3 => abs_sums_n::<3>(a, n),
+        4 => abs_sums_n::<4>(a, n),
+        5 => abs_sums_n::<5>(a, n),
+        _ => abs_sums_n::<6>(a, n),
+    }
 }
 
 /// `tf_analysis` (mono, tf_chan = 0). Returns tf_select.
@@ -275,36 +294,56 @@ pub(crate) fn tf_analysis(
     tf_estimate: f32,
     importance: &[i32],
 ) -> i32 {
+    assert!(lm <= 3);
     let m1 = -0.25f32;
     let m2 = 0.5f32 - tf_estimate;
     let bias = 0.04f32 * if m1 > m2 { m1 } else { m2 };
     let lmi = lm as i32;
     let it = is_transient as usize;
+    let fma = crate::stock_x86::arm_fma();
+    // `l1_metric`: when in doubt, prefer good freq resolution (fused in stock arm64 mode, as clang builds it)
+    let l1_metric = |sum: f32, b: i32| crate::mathops::madd(b as f32 * bias, sum, sum, fma);
     let mut metric = [0i32; NB_EBANDS];
-    let mut tmp = [0.0f32; 176];
-    let mut tmp_1 = [0.0f32; 176];
+    // The levels of one band, as separate arrays so that their sums can run together: the band
+    // itself, then (transient, not narrow) its Haar step at level `lm`, then the successive Haar
+    // steps `k = 0..kmax` of the band. Each is written once, out of place.
+    let mut buf = [[0.0f32; 176]; 5];
     for i in 0..len {
         let bw = (EBANDS[i + 1] - EBANDS[i]) as usize;
         let n = bw << lm;
         let narrow = bw == 1;
-        tmp[..n].copy_from_slice(&x[(EBANDS[i] as usize) << lm..][..n]);
-        let mut l1 = l1_metric(&tmp[..n], if is_transient { lmi } else { 0 }, bias);
-        let mut best_l1 = l1;
+        let orig = &x[(EBANDS[i] as usize) << lm..][..n];
+        let extra = is_transient && !narrow;
+        let kmax = lmi + (!(is_transient || narrow)) as i32;
+        let mut nb = 0; // buffers filled
+        if extra {
+            haar1_to(orig, &mut buf[0][..n], n >> lm, 1 << lm);
+            nb = 1;
+        }
+        let chain = nb; // first buffer of the k = 0.. chain
+        for k in 0..kmax as usize {
+            let (done, rest) = buf.split_at_mut(chain + k);
+            let src: &[f32] = if k == 0 { orig } else { &done[chain + k - 1][..n] };
+            haar1_to(src, &mut rest[0][..n], n >> k, 1 << k);
+            nb += 1;
+        }
+        let mut arrs: [&[f32]; 6] = [orig; 6];
+        for (j, b) in buf[..nb].iter().enumerate() {
+            arrs[1 + j] = &b[..n];
+        }
+        let sums = abs_sums_levels(&arrs, 1 + nb, n);
+        let mut best_l1 = l1_metric(sums[0], if is_transient { lmi } else { 0 });
         let mut best_level = 0i32;
-        if is_transient && !narrow {
-            tmp_1[..n].copy_from_slice(&tmp[..n]);
-            haar1_slice(&mut tmp_1[..n], n >> lm, 1 << lm);
-            l1 = l1_metric(&tmp_1[..n], lmi + 1, bias);
+        if extra {
+            let l1 = l1_metric(sums[1], lmi + 1);
             if l1 < best_l1 {
                 best_l1 = l1;
                 best_level = -1;
             }
         }
-        let kmax = lmi + (!(is_transient || narrow)) as i32;
         for k in 0..kmax {
             let b = if is_transient { lmi - k - 1 } else { k + 1 };
-            haar1_slice(&mut tmp[..n], n >> k, 1 << k);
-            l1 = l1_metric(&tmp[..n], b, bias);
+            let l1 = l1_metric(sums[1 + chain + k as usize], b);
             if l1 < best_l1 {
                 best_l1 = l1;
                 best_level = k + 1;
