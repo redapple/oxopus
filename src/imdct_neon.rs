@@ -1,4 +1,4 @@
-//! NEON counterparts of the IMDCT and comb-filter kernels in `fft_avx2.rs`,
+//! NEON counterparts of the (I)MDCT and comb-filter kernels in `fft_avx2.rs`,
 //! bit-identical to the scalar code (separate multiply and add, no FMLA).
 //! Each returns how many iterations it did; the caller finishes in scalar code.
 
@@ -32,6 +32,61 @@ pub fn mdct_post_rotate(yp: &mut [f32], trig: &[f32], n2: usize, n4: usize) -> u
             let yi1 = vsubq_f32(vmulq_f32(re1, u0), vmulq_f32(im1, u1));
             vst2q_f32(f, float32x4x2_t(yr0, rev(yi1)));
             vst2q_f32(b, float32x4x2_t(yr1, rev(yi0)));
+            i += 4;
+        }
+        i
+    }
+}
+
+/// Forward MDCT pre-rotation of 4 complex values per step, scaled and scattered to the
+/// bit-reversed slots: `f2[bitrev[i]] = ((re*t0 - im*t1)*scale, (im*t0 + re*t1)*scale)`.
+pub fn mdct_fwd_pre_rotate(f: &[f32], trig: &[f32], bitrev: &[i16], f2: &mut [f32], n4: usize, scale: f32) -> usize {
+    assert!(f.len() >= 2 * n4 && trig.len() >= 2 * n4 && bitrev.len() >= n4 && f2.len() >= 2 * n4);
+    // SAFETY: NEON is baseline; reads 8 floats at 2i with i + 4 <= n4; every store goes to
+    // f2[2r .. 2r + 2] with r = bitrev[..] < n4 (asserted below).
+    unsafe {
+        let sc = vdupq_n_f32(scale);
+        let o = f2.as_mut_ptr();
+        let mut i = 0;
+        while i + 4 <= n4 {
+            let float32x4x2_t(re, im) = vld2q_f32(f.as_ptr().add(2 * i));
+            let float32x4x2_t(t1, t0) = vld2q_f32(trig.as_ptr().add(2 * i));
+            let yr = vmulq_f32(vsubq_f32(vmulq_f32(re, t0), vmulq_f32(im, t1)), sc);
+            let yi = vmulq_f32(vaddq_f32(vmulq_f32(im, t0), vmulq_f32(re, t1)), sc);
+            let z0 = vzip1q_f32(yr, yi);
+            let z1 = vzip2q_f32(yr, yi);
+            let r: [usize; 4] = std::array::from_fn(|k| bitrev[i + k] as usize);
+            assert!(r.iter().all(|&v| v < n4));
+            vst1_f32(o.add(2 * r[0]), vget_low_f32(z0));
+            vst1_f32(o.add(2 * r[1]), vget_high_f32(z0));
+            vst1_f32(o.add(2 * r[2]), vget_low_f32(z1));
+            vst1_f32(o.add(2 * r[3]), vget_high_f32(z1));
+            i += 4;
+        }
+        i
+    }
+}
+
+/// Forward MDCT post-rotation (stride 1) from both ends: `out[2i] = im*t1 - re*t0` and
+/// `out[n2 - 1 - 2i] = re*t1 + im*t0`; blocks of 4 at `i` and at `n4 - 4 - i`.
+pub fn mdct_fwd_post_rotate(f2: &[f32], trig: &[f32], out: &mut [f32], n2: usize, n4: usize) -> usize {
+    assert!(f2.len() >= n2 && trig.len() >= n2 && out.len() >= n2 && n2 == 2 * n4);
+    // SAFETY: NEON is baseline; the blocks of 8 floats at 2i and 2j = n2 - 8 - 2i are in bounds
+    // and disjoint while i + 4 <= n4 / 2.
+    unsafe {
+        let o = out.as_mut_ptr();
+        let rot = |i: usize| {
+            let float32x4x2_t(re, im) = vld2q_f32(f2.as_ptr().add(2 * i));
+            let float32x4x2_t(t1, t0) = vld2q_f32(trig.as_ptr().add(2 * i));
+            (vsubq_f32(vmulq_f32(im, t1), vmulq_f32(re, t0)), vaddq_f32(vmulq_f32(re, t1), vmulq_f32(im, t0)))
+        };
+        let mut i = 0;
+        while i + 4 <= n4 / 2 {
+            let j = n4 - 4 - i;
+            let (a1, a2) = rot(i);
+            let (b1, b2) = rot(j);
+            vst2q_f32(o.add(2 * i), float32x4x2_t(a1, rev(b2)));
+            vst2q_f32(o.add(2 * j), float32x4x2_t(b1, rev(a2)));
             i += 4;
         }
         i
@@ -120,5 +175,68 @@ pub fn comb_overlap(
             i += 4;
         }
         i
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    fn rnd(seed: &mut u32) -> f32 {
+        *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (*seed >> 8) as f32 / (1 << 24) as f32 - 0.5
+    }
+
+    /// The forward MDCT rotations against the scalar loops of `mdct::mdct_forward_n`, every CELT
+    /// size, a random bit-reversal permutation.
+    #[test]
+    fn mdct_fwd_rotations_match_scalar() {
+        let mut seed = 3u32;
+        for n4 in [60usize, 120, 240, 480] {
+            let n2 = 2 * n4;
+            let f: Vec<f32> = (0..n2).map(|_| rnd(&mut seed) * 1e4).collect();
+            let trig: Vec<f32> = (0..n2).map(|_| rnd(&mut seed)).collect();
+            let mut bitrev: Vec<i16> = (0..n4 as i16).collect();
+            for i in (1..n4).rev() {
+                let j = (rnd(&mut seed) + 0.5).clamp(0.0, 0.999) * (i + 1) as f32;
+                bitrev.swap(i, j as usize);
+            }
+            let scale = 0.0123f32;
+            let mut got = vec![9f32; n2];
+            let start = super::mdct_fwd_pre_rotate(&f, &trig, &bitrev, &mut got, n4, scale);
+            let mut want = got.clone();
+            for i in 0..start {
+                let (t0, t1) = (trig[2 * i + 1], trig[2 * i]);
+                let (re, im) = (f[2 * i], f[2 * i + 1]);
+                let r = bitrev[i] as usize;
+                want[2 * r] = (re * t0 - im * t1) * scale;
+                want[2 * r + 1] = (im * t0 + re * t1) * scale;
+            }
+            assert!(start + 4 > n4);
+            assert_eq!(
+                got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "pre n4 {n4}"
+            );
+
+            let mut out = vec![9f32; n2];
+            let start = super::mdct_fwd_post_rotate(&f, &trig, &mut out, n2, n4);
+            let mut want = vec![9f32; n2];
+            let (mut yp1, mut yp2) = (0usize, n2 - 1);
+            for i in 0..n4 {
+                let (t0, t1) = (trig[2 * i + 1], trig[2 * i]);
+                let (re, im) = (f[2 * i], f[2 * i + 1]);
+                if i < start || i >= n4 - start {
+                    want[yp1] = im * t1 - re * t0;
+                    want[yp2] = re * t1 + im * t0;
+                }
+                yp1 += 2;
+                yp2 = yp2.wrapping_sub(2);
+            }
+            assert!(start + 4 > n4 / 2);
+            assert_eq!(
+                out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "post n4 {n4}"
+            );
+        }
     }
 }

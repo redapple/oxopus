@@ -155,12 +155,56 @@ unsafe fn tone_sums_avx2(x: &[f32]) -> [(f32, f32, f32); 6] {
     std::array::from_fn(|k| (snap[k][0], snap[k][k + 1], snap[k][k + 2]))
 }
 
+/// [`tone_sums_avx2`] on NEON: the eight running sums in two vectors, offsets `{0, 1, 2, 4}` (a
+/// contiguous load with lane 3 replaced) and `{8, 16, 32, 64}`; same order, separate mul and add.
+#[cfg(target_arch = "aarch64")]
+fn tone_sums_neon(x: &[f32]) -> [(f32, f32, f32); 6] {
+    use std::arch::aarch64::*;
+    let len = x.len();
+    assert!(len > 64 + 2 && len <= 2048);
+    let mut xp = [0.0f32; 2048 + 68];
+    xp[..len].copy_from_slice(x);
+    let mut snap = [[0.0f32; 8]; 6];
+    // SAFETY: NEON is baseline; reads xp[i .. i + 65] with i < len - 2 <= 2046, inside 2116 floats.
+    unsafe {
+        let base = xp.as_ptr();
+        let (mut lo, mut hi) = (vdupq_n_f32(0.0), vdupq_n_f32(0.0));
+        let mut i = 0usize;
+        for k in (0..6).rev() {
+            let end = len - (2 << k);
+            while i < end {
+                let p = base.add(i);
+                let xi = vdupq_n_f32(*p);
+                let a = vsetq_lane_f32::<3>(*p.add(4), vld1q_f32(p));
+                let b = [*p.add(8), *p.add(16), *p.add(32), *p.add(64)];
+                lo = vaddq_f32(lo, vmulq_f32(xi, a));
+                hi = vaddq_f32(hi, vmulq_f32(xi, vld1q_f32(b.as_ptr())));
+                i += 1;
+            }
+            vst1q_f32(snap[k].as_mut_ptr(), lo);
+            vst1q_f32(snap[k].as_mut_ptr().add(4), hi);
+        }
+    }
+    std::array::from_fn(|k| (snap[k][0], snap[k][k + 1], snap[k][k + 2]))
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn simd() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    return crate::cpu::avx2();
+    #[cfg(target_arch = "aarch64")]
+    return crate::cpu::neon();
+}
+
 /// `tone_detect` (float build, mono). Returns (freq, toneishness).
 pub(crate) fn tone_detect(inb: &[f32]) -> (f32, f32) {
-    #[cfg(target_arch = "x86_64")]
-    if inb.len() > 66 && inb.len() <= 2048 && crate::cpu::avx2() {
-        // SAFETY: AVX2 detected; length checked.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    if inb.len() > 66 && inb.len() <= 2048 && simd() {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: AVX2 detected (`simd`); length checked.
         let sums = unsafe { tone_sums_avx2(inb) };
+        #[cfg(target_arch = "aarch64")]
+        let sums = tone_sums_neon(inb);
         let (a, b, c) = sums[0];
         let mut r = tone_lpc_finish(inb, 1, a, b, c);
         let mut delay = 1usize;
@@ -271,16 +315,16 @@ mod tone_tests {
 
 #[cfg(test)]
 mod tone_tests_avx2 {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     use super::*;
 
-    /// The shared-lane AVX2 sums equal `tone_lpc`'s per-delay scalar sums bit for bit,
+    /// The shared-lane AVX2 / NEON sums equal `tone_lpc`'s per-delay scalar sums bit for bit,
     /// and `tone_detect` gives the same result through either path.
     #[test]
     fn tone_sums_avx2_match_scalar() {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         {
-            if !crate::cpu::avx2() {
+            if !simd() {
                 return;
             }
             let mut seed = 21u32;
@@ -293,7 +337,10 @@ mod tone_tests_avx2 {
                         (f * i as f32).sin() * 1e4 + noise * 1e4
                     })
                     .collect();
+                #[cfg(target_arch = "x86_64")]
                 let sums = unsafe { tone_sums_avx2(&x) };
+                #[cfg(target_arch = "aarch64")]
+                let sums = tone_sums_neon(&x);
                 for (k, &(a, b, c)) in sums.iter().enumerate() {
                     let d = 1usize << k;
                     let (mut r00, mut r01, mut r02) = (0.0f32, 0.0f32, 0.0f32);
