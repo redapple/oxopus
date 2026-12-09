@@ -182,11 +182,6 @@ jobs:
           $PERF record -q -e cycles:u -c 100003 -o o1c.data /tmp/bin/opus1 enc opus1 music_30s_s.f32 2 128000 10 cvbr 1 >/dev/null 2>&1
           $PERF record -q -e cycles:u -c 100003 -o bxc.data /tmp/bin/B_enc music_30s_s.f32 2 128000 10 audio cvbr 1 >/dev/null 2>&1
           OXOPUS_STOCK=1 $PERF record -q -e cycles:u -c 100003 -o bsc.data /tmp/bin/B_enc music_30s_s.f32 2 128000 10 audio cvbr 1 >/dev/null 2>&1
-          # hottest instructions of the spreading rotation functions in the release build (cycles)
-          for f in rotate_stride1 exp_rotation1 vq12exp_rotation; do
-            echo "== annotate bxc: $f"
-            sym=$($PERF report -i bxc.data --no-children --sort symbol --stdio 2>/dev/null | grep -m1 "$f" | awk '{print $NF}'); $PERF annotate -i bxc.data --stdio -s "$sym" 2>/dev/null | grep -E '^ +[0-9]+\.[0-9]+' | sort -rn | head -24 || true
-          done
           for v in o1 bx bs o1c bxc bsc; do
             case $v in *c) echo "== $v (samples of 100003 cycles)";; *) echo "== $v (samples of 100003 instructions)";; esac
             $PERF report -i $v.data --no-children --sort symbol --stdio -F overhead,sample,symbol 2>/dev/null | grep '%' > $v.txt
@@ -205,13 +200,6 @@ jobs:
               echo "== B $([ $v = s ] && echo stock || echo exact): encode_core ($ev)"
               python3 -I $GITHUB_WORKSPACE/tools/perf_inline.py /tmp/bin/B_enc_lines l$v.txt encode_core --top 40
             done
-          done
-          # line-level cycles of single out-of-line functions of B (exact mode), e.g. the spreading rotation
-          $PERF record -q -e cycles:u -c 100003 -o lr.data /tmp/bin/B_enc_lines music_30s_s.f32 2 128000 10 audio cvbr 1 >/dev/null 2>&1
-          $PERF script -i lr.data -F ip,sym,symoff 2>/dev/null > lr.txt
-          for f in 'vq::exp_rotation$' 'vq::rotate_stride1$' 'vq::exp_rotation1$'; do
-            echo "== B exact, cycles: $f"
-            python3 -I $GITHUB_WORKSPACE/tools/perf_inline.py /tmp/bin/B_enc_lines lr.txt "$f" --top 25 || true
           done
           unset OXOPUS_STOCK
           for ev in instructions cycles; do
