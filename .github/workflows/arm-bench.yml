@@ -176,7 +176,9 @@ jobs:
           OXOPUS_STOCK=1 $PERF record -q -e instructions:u -c 100003 -o bs.data /tmp/bin/B_enc music_30s_s.f32 2 128000 10 audio cvbr 1 >/dev/null 2>&1
           for v in o1 bx bs; do
             echo "== $v (samples of 100003 instructions)"
-            $PERF report -i $v.data --no-children --sort symbol --stdio -F overhead,sample,symbol 2>/dev/null | grep -v '^#' | grep -v '^$' | head -40
+            $PERF report -i $v.data --no-children --sort symbol --stdio -F overhead,sample,symbol 2>/dev/null | grep '%' > $v.txt
+            awk '{s+=$2} END {print "total samples:", s}' $v.txt
+            sort -k2 -rn $v.txt | head -60 | awk '{printf "%7d  %s\n", $2, $4}'
           done
       - name: Profile of B in stock mode (speech_24k, music_128k)
         run: |
