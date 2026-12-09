@@ -801,12 +801,35 @@ over the speech corpus:
         on the ARM bench, sweeps pass in exact and stock arm64 mode, x86 not slower.
 
         **Steps** (music first; each a PR):
-    1. **Split `encode_core` on ARM.** It is 23% of the instructions and opaque (transient
-       analysis, pre-filter glue, band energies, normalisation, `alloc_trim`, dynalloc, TF
-       analysis, energy quantisation, stereo analysis are all inlined). Build `appbench` with line
-       tables in `arm-bench.yml` (`CARGO_PROFILE_RELEASE_DEBUG=line-tables-only` for B) and add
-       `perf report --sort srcline` (or `--sort sym,srcline`) for `bx`. Write the split into this
-       entry before changing code; pick the order of steps 2-7 from it.
+    1. [x] **Split `encode_core` on ARM** (`plan/p9-r8-split`: `tools/perf_inline.py` and an
+       `arm-bench` step that profile B and opus1 with line tables and attribute each sample to
+       its inline chain; run 48356341665, music 128k c10, samples of 100k instructions, B exact
+       15,123, opus1 11,785, gap 3,338). Inside `encode_core` (3,375): `Frontend::prepare` 1,047
+       (transient analysis 585, pre-emphasis / clip / `maxabs` glue ~440), `run_prefilter` 1,037
+       (`remove_doubling` 555, `pitch_downsample` 208, `abs_sums` 151, `pitch_search` 111),
+       `tf_analysis` 674 (`haar1_slice` 340, `l1_metric` 226), inlined `quant_all_bands` 208,
+       `compute_allocation` 113, the rest (dynalloc, spreading, stereo, fine energy, trim) under
+       100 each and level with opus1. opus1's `CeltEncoder::encode` (1,957): transient 934,
+       `run_prefilter` 327, `tf_analysis` 152, pre-emphasis + `max_abs` 106.
+
+       Gap by area, inline and out-of-line parts together (B exact / opus1):
+
+       | area | B | opus1 | gap |
+       |---|---:|---:|---:|
+       | pitch pre-filter: `remove_doubling` 555 + `inner_prod` 221, `pitch_xcorr` 832, `pitch_downsample` 208, `abs_sums` 151, `pitch_search` + `find_best_pitch` 296, `comb_filter_oop` 181 | ~2,460 | ~1,200 (`skew_steady`/`skew_change` 411, `pitch_search` 135, `comb_filter` 112, `pitch_downsample` 99, `sum_abs` 76, `inner_prod_many` 62, glue ~300) | ~1,260 |
+       | spreading rotation (`rotate_stride1`, `exp_rotation1`, `exp_rotation`) | 1,051 | 380 | ~670 |
+       | `tf_analysis` | 674 | 152 + part of `haar1` 130 | ~450 |
+       | pre-emphasis, clipping, `maxabs` in `prepare` | ~440 | ~106 | ~330 |
+       | forward MDCT | 542 | 269 | ~270 |
+       | band quantisation, `compute_theta`, rest | | | ~1,200 |
+       | transient analysis / tone detection / `dc_reject` (oxopus ahead) | 585 / 312 / 134 | 934 / 719 / 277 | -900 |
+
+       Allocation (`malloc`, `calloc`, `cfree`, `realloc`, `memcpy`) is about 70 samples (0.5%)
+       on ARM: step 2 drops to the end. opus1's NEON `l1_metric` adds `|x|` in four lane sums, a
+       reassociation clang does not make (its test checks its own lane order): exact mode keeps
+       the serial sum, only the Haar steps and the copies can go. New order: 5 (pre-filter), 3
+       (rotation), `tf_analysis` (NEON `haar1` for every stride, the copy, `|x|` and Haar step in
+       one pass, the serial sum kept), the `prepare` glue, 4 (MDCT), 6, 7, 8, 9, 2.
     2. **Per-frame allocations and zero-filling** (both arches). x86 callgrind: `calloc` from
        `encode_core` (7,314 calls per 30 s) and `Frontend::transform` (3,716), plus zeroed scratch
        arrays in `mdct_forward`, `find_best_pitch`, the tonality analysis and `tone_sums_*`. Move
