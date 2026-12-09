@@ -561,6 +561,60 @@ fn downmix_float(x: &[f32], y: &mut [f32], subframe: usize, offset: usize, c1: u
     }
 }
 
+/// `downmix_float` (channel 0 plus the others, scaled, limited, halved for stereo) fused into
+/// `silk_resampler_down2_hp`: each input sample is down-mixed where the resampler reads it, so
+/// there is no intermediate buffer. Same operations in the same order as the two-pass code, so
+/// the same bits. `src` holds `C` interleaved channels; returns the raw high-pass energy.
+#[inline]
+fn downmix_resample_f<const C: usize, const F: bool>(src: &[f32], out: &mut [f32], s: &mut [f32; 3]) -> f32 {
+    #[inline(always)]
+    fn dm<const C: usize>(v: &[f32]) -> f32 {
+        let mut y = v[0] * 32768.0f32;
+        for &x in &v[1..C] {
+            y += x * 32768.0f32;
+        }
+        if y < -65536.0f32 {
+            y = -65536.0f32;
+        }
+        if y > 65536.0f32 {
+            y = 65536.0f32;
+        }
+        if y != y {
+            y = 0.0;
+        }
+        if C == 2 {
+            y * 0.5f32
+        } else {
+            y
+        }
+    }
+    let [mut s0, mut s1, mut s2] = *s;
+    let mut hp_ener = 0.0f32;
+    for (o, q) in out.iter_mut().zip(src.chunks_exact(2 * C)) {
+        let in32 = dm::<C>(&q[..C]);
+        let y = in32 - s0;
+        let x = 0.6074371f32 * y;
+        let mut out32 = s0 + x;
+        s0 = in32 + x;
+        let mut out32_hp = out32;
+        let in32 = dm::<C>(&q[C..]);
+        let y = in32 - s1;
+        let x = 0.15063f32 * y;
+        out32 += s1;
+        out32 += x;
+        s1 = in32 + x;
+        let y = -in32 - s2;
+        let x = 0.15063f32 * y;
+        out32_hp += s2;
+        out32_hp += x;
+        s2 = -in32 + x;
+        hp_ener = crate::mathops::madd(out32_hp, out32_hp, hp_ener, F);
+        *o = 0.5f32 * out32;
+    }
+    *s = [s0, s1, s2];
+    hp_ener
+}
+
 /// `silk_resampler_down2_hp`: returns the high-pass energy.
 fn resampler_down2_hp(s: &mut [f32; 3], out: &mut [f32], input: &[f32], in_len: usize) -> f32 {
     if crate::stock_x86::arm_fma() {
@@ -650,6 +704,17 @@ fn downmix_and_resample(x: &[f32], y: &mut [f32], s: &mut [f32; 3], subframe: us
         return 0.0;
     }
     let (subframe, offset) = (subframe * 2, offset * 2);
+    if !crate::stock_x86::fast() && (c == 1 || c == 2) {
+        let src = &x[offset * c..(offset + subframe) * c];
+        let fma = crate::stock_x86::arm_fma();
+        let ret = match (c, fma) {
+            (1, false) => downmix_resample_f::<1, false>(src, y, s),
+            (1, true) => downmix_resample_f::<1, true>(src, y, s),
+            (_, false) => downmix_resample_f::<2, false>(src, y, s),
+            (_, true) => downmix_resample_f::<2, true>(src, y, s),
+        };
+        return ret * (1.0f32 / 32768.0f32 / 32768.0f32);
+    }
     let mut tmp = vec![0.0f32; subframe];
     downmix_float(x, &mut tmp, subframe, offset, 0, c);
     if c == 2 {
@@ -1351,6 +1416,69 @@ mod simd_tests {
             assert_eq!(bits(&n_a), bits(&n_b), "noisiness, frame {frame}");
             assert_eq!(bits(&t2_a), bits(&t2_b), "tonality2, frame {frame}");
             assert_eq!((bits(&st_a.0), bits(&st_a.1), bits(&st_a.2)), (bits(&st_b.0), bits(&st_b.1), bits(&st_b.2)));
+        }
+    }
+}
+
+#[cfg(test)]
+mod downmix_tests {
+    use super::*;
+
+    fn two_pass<const F: bool>(x: &[f32], y: &mut [f32], s: &mut [f32; 3], n: usize, off: usize, c: usize) -> f32 {
+        let mut tmp = vec![0.0f32; n];
+        downmix_float(x, &mut tmp, n, off, 0, c);
+        if c == 2 {
+            for v in tmp.iter_mut() {
+                *v *= 0.5f32;
+            }
+        }
+        resampler_down2_hp_f::<F>(s, y, &tmp, n)
+    }
+
+    /// The fused down-mix + down-sampler against the two passes it replaces.
+    #[test]
+    fn downmix_resample_matches_two_pass() {
+        let mut seed = 5u32;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) as f32 / (1 << 24) as f32 - 0.5
+        };
+        let specials = [f32::NAN, f32::INFINITY, -f32::INFINITY, 3.0, -3.0, 1e-30, -0.0];
+        let x: Vec<f32> = (0..2 * 1600)
+            .map(|i| {
+                if i % 97 == 5 {
+                    specials[(i / 97) % specials.len()]
+                } else {
+                    rnd() * if i % 13 == 0 { 2.5 } else { 0.8 }
+                }
+            })
+            .collect();
+        for c in [1usize, 2] {
+            for (n, off) in [(0usize, 0usize), (1, 3), (2, 0), (7, 11), (480, 0), (959, 17), (960, 100), (1440, 80)] {
+                let src = &x[off * c..(off + n) * c];
+                let mut s_a = [0.25f32, -1.5, 3.0];
+                let mut s_b = s_a;
+                let (mut ya, mut yb) = (vec![7f32; n / 2 + 1], vec![7f32; n / 2 + 1]);
+                let a = if c == 1 {
+                    downmix_resample_f::<1, false>(src, &mut ya, &mut s_a)
+                } else {
+                    downmix_resample_f::<2, false>(src, &mut ya, &mut s_a)
+                };
+                let b = two_pass::<false>(&x, &mut yb, &mut s_b, n, off, c);
+                let bits = |v: &[f32]| v.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+                assert_eq!((a.to_bits(), bits(&ya), bits(&s_a)), (b.to_bits(), bits(&yb), bits(&s_b)), "c {c} n {n}");
+                let a = if c == 1 {
+                    downmix_resample_f::<1, true>(src, &mut ya, &mut s_a)
+                } else {
+                    downmix_resample_f::<2, true>(src, &mut ya, &mut s_a)
+                };
+                let b = two_pass::<true>(&x, &mut yb, &mut s_b, n, off, c);
+                assert_eq!(
+                    (a.to_bits(), bits(&ya), bits(&s_a)),
+                    (b.to_bits(), bits(&yb), bits(&s_b)),
+                    "fma c {c} n {n}"
+                );
+            }
         }
     }
 }
