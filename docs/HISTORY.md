@@ -119,3 +119,9 @@ send redundancy, so this only shows up after packet loss).
   samples sit on the divide because it heads the reduction chain, not because its throughput limits.
   A profile line is where the core waits, not what it waits for; try shortening the chain per pulse
   (fewer reductions, two pulses per scan) before touching the divide again.
+- `remove_doubling` (exact, ARM): stopping the `yy_lookup` running sum at the largest index read (`t0` and
+  the candidates' periods) and walking its two windows as reversed slices (no index arithmetic or bounds
+  checks) cut instructions 0.5% but wall time only 0.1-0.2% (music 128k/64k B/A 0.999/0.998, speech
+  0.995/0.996, packets identical). The loop is bound by its two-add serial chain, so fewer instructions do not
+  shorten it; `dots8_neon` is bound by its 4x4 transposes (16 of 32 vector ops per block of 4 samples).
+  `run_prefilter` is 5% of music encode, 63% of it `remove_doubling`: not worth more rounds.
