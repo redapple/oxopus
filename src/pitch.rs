@@ -780,22 +780,6 @@ pub fn remove_doubling(
             }
         }
     }
-    yy_lookup[0] = xx;
-    let mut yy = xx;
-    for i in 1..=maxperiod as isize {
-        yy = if fma {
-            // clang (arm64): fma(-b, b, fma(a, a, yy))
-            (-at(n as isize - i)).mul_add(at(n as isize - i), at(-i).mul_add(at(-i), yy))
-        } else {
-            yy + at(-i) * at(-i) - at(n as isize - i) * at(n as isize - i)
-        };
-        yy_lookup[i as usize] = crate::mathops::max32(0.0, yy);
-    }
-    yy = yy_lookup[t0 as usize];
-    let mut best_xy = xy;
-    let mut best_yy = yy;
-    let g0 = compute_pitch_gain(xy, xx, yy);
-    let mut g = g0;
     // The dot products of all subharmonic candidates are independent of the
     // selection below; computing them together keeps several accumulation
     // chains in flight (each one is still a sequential sum).
@@ -818,6 +802,25 @@ pub fn remove_doubling(
         cands[ncand] = (k, t1, t1b);
         ncand += 1;
     }
+    // Only `t0` and the candidates' periods are ever read from the table, so the running sum
+    // stops at the largest of them (same values as the full-length loop, which is serial).
+    let need = cands[..ncand].iter().fold(t0, |m, &(_, t1, t1b)| m.max(t1).max(t1b));
+    yy_lookup[0] = xx;
+    let mut yy = xx;
+    for i in 1..=need as isize {
+        yy = if fma {
+            // clang (arm64): fma(-b, b, fma(a, a, yy))
+            (-at(n as isize - i)).mul_add(at(n as isize - i), at(-i).mul_add(at(-i), yy))
+        } else {
+            yy + at(-i) * at(-i) - at(n as isize - i) * at(n as isize - i)
+        };
+        yy_lookup[i as usize] = crate::mathops::max32(0.0, yy);
+    }
+    yy = yy_lookup[t0 as usize];
+    let mut best_xy = xy;
+    let mut best_yy = yy;
+    let g0 = compute_pitch_gain(xy, xx, yy);
+    let mut g = g0;
     let mut lags = [0usize; 32];
     for (c, &(_, t1, t1b)) in cands[..ncand].iter().enumerate() {
         lags[2 * c] = t1 as usize;
