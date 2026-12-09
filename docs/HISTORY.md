@@ -119,3 +119,8 @@ send redundancy, so this only shows up after packet loss).
   samples sit on the divide because it heads the reduction chain, not because its throughput limits.
   A profile line is where the core waits, not what it waits for; try shortening the chain per pulse
   (fewer reductions, two pulses per scan) before touching the divide again.
+- `op_pvq_search_impl_f`: `y[best_id] += 2.0` as a read-modify-write of the aligned 4-lane block (so the next
+  pulse's scan load could forward from it instead of waiting on a 4-byte store). No change on Neoverse-N2
+  (music 128k B/A 1.002, 64k 1.001, packets identical) and none on x86, so the store forwarding stall
+  was not what the loop head waits for; the per-pulse latency is the scan-to-index reduction, which the
+  `argmax_neon` tail rewrite already shortened.
