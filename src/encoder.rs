@@ -2357,7 +2357,8 @@ fn stereo_fade(buf: &mut [f32], g1: f32, g2: f32) {
         let g = if i < OVERLAP {
             let w = WINDOW[i];
             let w = w * w;
-            (w * g2) + (1.0f32 - w) * g1
+            // MAC16_16(MULT16_16(w, g2), 1 - w, g1): fused in stock arm64 mode
+            crate::mathops::madd(w, g2, (1.0f32 - w) * g1, crate::stock_x86::arm_fma())
         } else {
             g2
         };
@@ -2381,7 +2382,8 @@ fn gain_fade(buf: &mut [f32], g1: f32, g2: f32, channels: usize) {
         let g = if i < OVERLAP {
             let w = WINDOW[i];
             let w = w * w;
-            (w * g2) + (1.0f32 - w) * g1
+            // MAC16_16(MULT16_16(w, g2), 1 - w, g1): fused in stock arm64 mode
+            crate::mathops::madd(w, g2, (1.0f32 - w) * g1, crate::stock_x86::arm_fma())
         } else {
             g2
         };
