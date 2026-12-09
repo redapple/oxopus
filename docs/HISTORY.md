@@ -110,3 +110,12 @@ libopus conceals), and mode switches *without* a redundancy frame, which
 libopus handles by running PLC (returns `Unsupported`; libopus encoders always
 send redundancy, so this only shows up after packet loss).
 
+
+## ARM encoder, round 8 (tried and slower)
+
+- `argmax_neon` with `vrecpeq_f32` + two `vrecpsq_f32` steps instead of `vdivq_f32` (guard widened to
+  2^-19). The perf line table put 26% of the `quant_partition`/`compute_theta` cycles on the divide, but
+  on Neoverse-N2 the result was slower (music 128k B/A 1.018, 64k 1.011, packets identical): the
+  samples sit on the divide because it heads the reduction chain, not because its throughput limits.
+  A profile line is where the core waits, not what it waits for; try shortening the chain per pulse
+  (fewer reductions, two pulses per scan) before touching the divide again.
