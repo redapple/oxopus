@@ -36,6 +36,7 @@ impl AllocIo for RangeDecoder<'_> {
 }
 
 const ALLOC_STEPS: i32 = 6;
+#[cfg(test)]
 const LOG_MAX_PSEUDO: i32 = 6;
 
 pub fn init_caps(cap: &mut [i32; NB_EBANDS], lm: usize, c: usize) {
@@ -60,23 +61,29 @@ fn cache_for(band: usize, lm: i32) -> &'static [u8] {
     &CACHE_BITS[idx..]
 }
 
-pub fn bits2pulses(band: usize, lm: i32, mut bits: i32) -> i32 {
+/// The pulse count for `bits` of one band at `lm` (libopus `bits2pulses`): the cache row holds
+/// the cost of 1..=len pulses, increasing; libopus bisects it, keeping `lo`/`hi` around the first
+/// entry `>= bits - 1` and returning the nearer one. Here the same boundary comes from a 4-way
+/// search of three levels (three independent loads each, so the dependent chain is three loads
+/// instead of six), then the same final choice.
+pub fn bits2pulses(band: usize, lm: i32, bits: i32) -> i32 {
     let cache = cache_for(band, lm);
-    let mut lo = 0i32;
-    let mut hi = cache[0] as i32;
-    bits -= 1;
-    for _ in 0..LOG_MAX_PSEUDO {
-        let mid = (lo + hi + 1) >> 1;
-        // select, not branch: the outcome is data-dependent and unpredictable
-        let ge = cache[mid as usize] as i32 >= bits;
-        hi = if ge { mid } else { hi };
-        lo = if ge { lo } else { mid };
+    let len = cache[0] as i32;
+    let bits = bits - 1;
+    // `cnt` = number of entries 1..=len below `bits`: a prefix, as the row increases
+    let below = |i: i32| (i <= len && (cache[i.min(len) as usize] as i32) < bits) as i32;
+    debug_assert!(len < 64);
+    let mut cnt = 16 * (below(16) + below(32) + below(48));
+    cnt += 4 * (below(cnt + 4) + below(cnt + 8) + below(cnt + 12));
+    cnt += below(cnt + 1) + below(cnt + 2) + below(cnt + 3);
+    if cnt >= len {
+        return len;
     }
-    let lo_bits = if lo == 0 { -1 } else { cache[lo as usize] as i32 };
-    if bits - lo_bits <= cache[hi as usize] as i32 - bits {
-        lo
+    let lo_bits = if cnt == 0 { -1 } else { cache[cnt as usize] as i32 };
+    if bits - lo_bits <= cache[cnt as usize + 1] as i32 - bits {
+        cnt
     } else {
-        hi
+        cnt + 1
     }
 }
 
@@ -406,4 +413,46 @@ pub fn compute_allocation(
         &mut a,
     );
     a
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// libopus's bisection, as this file had it before the 4-way search.
+    fn bits2pulses_bisect(band: usize, lm: i32, mut bits: i32) -> i32 {
+        let cache = cache_for(band, lm);
+        let (mut lo, mut hi) = (0i32, cache[0] as i32);
+        bits -= 1;
+        for _ in 0..LOG_MAX_PSEUDO {
+            let mid = (lo + hi + 1) >> 1;
+            let ge = cache[mid as usize] as i32 >= bits;
+            hi = if ge { mid } else { hi };
+            lo = if ge { lo } else { mid };
+        }
+        let lo_bits = if lo == 0 { -1 } else { cache[lo as usize] as i32 };
+        if bits - lo_bits <= cache[hi as usize] as i32 - bits {
+            lo
+        } else {
+            hi
+        }
+    }
+
+    #[test]
+    fn bits2pulses_matches_bisection() {
+        for band in 0..NB_EBANDS {
+            for lm in -1..=3 {
+                if (CACHE_INDEX[((lm + 1) as usize) * NB_EBANDS + band] as i32) < 0 {
+                    continue; // no cache row for this band size
+                }
+                for bits in -4..=600 {
+                    assert_eq!(
+                        bits2pulses(band, lm, bits),
+                        bits2pulses_bisect(band, lm, bits),
+                        "band {band} lm {lm} bits {bits}"
+                    );
+                }
+            }
+        }
+    }
 }
