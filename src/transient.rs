@@ -10,6 +10,15 @@ use crate::mathops::max32;
 /// scalar operation order; running the channels (and the high-pass and energy
 /// stages) side by side only gives the CPU independent recurrences to overlap.
 fn transient_unmask<const C: usize>(chs: [&[f32]; C], forward_decay: f32) -> [i32; C] {
+    if crate::stock_x86::arm_fma() {
+        transient_unmask_f::<C, true>(chs, forward_decay)
+    } else {
+        transient_unmask_f::<C, false>(chs, forward_decay)
+    }
+}
+
+/// `transient_unmask` with stock arm64 mode (`F`) chosen once per call, so exact mode runs the plain loops.
+fn transient_unmask_f<const C: usize, const F: bool>(chs: [&[f32]; C], forward_decay: f32) -> [i32; C] {
     const INV_TABLE: [u8; 128] = [
         255, 255, 156, 110, 86, 70, 59, 51, 45, 40, 37, 33, 31, 28, 26, 25, 23, 22, 21, 20, 19, 18, 17, 16, 16, 15, 15,
         14, 13, 13, 12, 12, 12, 12, 11, 11, 11, 10, 10, 10, 9, 9, 9, 9, 9, 9, 8, 8, 8, 8, 8, 7, 7, 7, 7, 7, 7, 6, 6, 6,
@@ -31,7 +40,7 @@ fn transient_unmask<const C: usize>(chs: [&[f32]; C], forward_decay: f32) -> [i3
         return out;
     }
     // stock arm64: the four `a + b*c` of the C loops below are fused (clang)
-    let fma = crate::stock_x86::arm_fma();
+    let fma = F;
     let mad = |a: f32, b: f32, c: f32| crate::mathops::madd(a, b, c, fma);
     let (mut mem0, mut mem1) = ([0.0f32; C], [0.0f32; C]);
     let mut mean = [0.0f32; C];

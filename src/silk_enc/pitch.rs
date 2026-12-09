@@ -122,6 +122,43 @@ pub(crate) fn pitch_analysis_core(
     complexity: usize,
     nb_subfr: usize,
 ) -> PitchOut {
+    if crate::stock_x86::arm_fma() {
+        pitch_analysis_core_f::<true>(
+            frame,
+            ltp_corr,
+            prev_lag,
+            search_thres1,
+            search_thres2,
+            fs_khz,
+            complexity,
+            nb_subfr,
+        )
+    } else {
+        pitch_analysis_core_f::<false>(
+            frame,
+            ltp_corr,
+            prev_lag,
+            search_thres1,
+            search_thres2,
+            fs_khz,
+            complexity,
+            nb_subfr,
+        )
+    }
+}
+
+/// `pitch_analysis_core` with stock arm64 mode (`F`) chosen once per call, so exact mode runs the plain loops.
+#[allow(clippy::too_many_arguments)]
+fn pitch_analysis_core_f<const F: bool>(
+    frame: &[f32],
+    ltp_corr: &mut f32,
+    prev_lag: i32,
+    search_thres1: f32,
+    search_thres2: f32,
+    fs_khz: usize,
+    complexity: usize,
+    nb_subfr: usize,
+) -> PitchOut {
     let frame_length = (PE_LTP_MEM_LENGTH_MS + nb_subfr * PE_SUBFR_LENGTH_MS) * fs_khz;
     let frame_length_4khz = (PE_LTP_MEM_LENGTH_MS + nb_subfr * PE_SUBFR_LENGTH_MS) * 4;
     let frame_length_8khz = (PE_LTP_MEM_LENGTH_MS + nb_subfr * PE_SUBFR_LENGTH_MS) * 8;
@@ -198,7 +235,7 @@ pub(crate) fn pitch_analysis_core(
             let cross = xcorr[max_lag_4khz - d] as f64;
             let b0 = frame_4khz[bp] as f64;
             let bl = frame_4khz[bp + sf_length_8khz] as f64;
-            normalizer += super::flp::madd64(b0, b0, -(bl * bl), crate::stock_x86::arm_fma());
+            normalizer += super::flp::madd64(b0, b0, -(bl * bl), F);
             c[0][d] += (2.0 * cross / normalizer) as f32;
         }
         tp += sf_length_8khz;
@@ -318,12 +355,7 @@ pub(crate) fn pitch_analysis_core(
             }
         }
         let lag_log2 = flp::log2(d as f32 as f64);
-        let mut ccmax_new_b = crate::mathops::madd(
-            -(PE_SHORTLAG_BIAS * nb_subfr as f32),
-            lag_log2,
-            ccmax_new,
-            crate::stock_x86::arm_fma(),
-        );
+        let mut ccmax_new_b = crate::mathops::madd(-(PE_SHORTLAG_BIAS * nb_subfr as f32), lag_log2, ccmax_new, F);
         if prev_lag > 0 {
             let mut dl = lag_log2 - prev_lag_log2;
             dl *= dl;
@@ -375,7 +407,7 @@ pub(crate) fn pitch_analysis_core(
             let bp = (tp as i32 - (start_lag as i32 + lo)) as usize;
             let mut energy = flp::energy(&frame[bp..], sf_length) + 1e-3;
             let mut escr = [0f32; SCRATCH_SIZE];
-            let fma = crate::stock_x86::arm_fma();
+            let fma = F;
             escr[0] = energy as f32;
             for i in 1..(hi - lo + 1) as usize {
                 let a = frame[bp + sf_length - i] as f64;
@@ -404,7 +436,7 @@ pub(crate) fn pitch_analysis_core(
                 }
                 let ccmax_new = if cross > 0.0 {
                     let v = (2.0 * cross / energy) as f32;
-                    v * crate::mathops::madd(-contour_bias, j as f32, 1.0f32, crate::stock_x86::arm_fma())
+                    v * crate::mathops::madd(-contour_bias, j as f32, 1.0f32, F)
                 } else {
                     0.0
                 };

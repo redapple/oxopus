@@ -59,6 +59,9 @@ ENC_REF = os.path.join(BIN, "enc_ref")
 ENCPKTS = os.environ.get("OXOPUS_ENCPKTS") or os.path.join(ROOT, "target", "release", "encpkts")
 # command prefix for both encoders, e.g. "qemu-aarch64 -L /usr/aarch64-linux-gnu"
 EMU = os.environ.get("OXOPUS_SWEEP_EMU", "").split()
+# libopus's own prefix if different (e.g. "" to run x86 enc_ref natively against an emulated
+# aarch64 oxopus in exact mode: plain-C float gives the same packets on both)
+EMU_REF = os.environ.get("OXOPUS_SWEEP_EMU_REF", os.environ.get("OXOPUS_SWEEP_EMU", "")).split()
 FAILDIR = os.path.join(ROOT, "target", "sweep-fail")
 MODES = ("cbr", "vbr", "cvbr")
 STOCK = False
@@ -134,7 +137,7 @@ def ref_packets(c, use_cache):
     p = os.path.join(d, key + ".pkts")
     if use_cache and os.path.exists(p):
         return p, True
-    r = subprocess.run(EMU + [ENC_REF, c.inp, p + ".tmp"] + c.args(), capture_output=True, timeout=1800)
+    r = subprocess.run(EMU_REF + [ENC_REF, c.inp, p + ".tmp"] + c.args(), capture_output=True, timeout=1800)
     if r.returncode != 0:
         return None, False
     os.replace(p + ".tmp", p)

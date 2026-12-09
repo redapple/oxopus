@@ -141,11 +141,20 @@ pub(crate) const PI: f32 = 3.1415926536;
 
 /// `silk_apply_sine_window_FLP` (win_type 1: rising, 2: falling).
 pub(crate) fn apply_sine_window(out: &mut [f32], x: &[f32], win_type: i32, length: usize) {
+    if crate::stock_x86::arm_fma() {
+        apply_sine_window_f::<true>(out, x, win_type, length)
+    } else {
+        apply_sine_window_f::<false>(out, x, win_type, length)
+    }
+}
+
+/// `apply_sine_window` with stock arm64 mode (`F`) chosen once per call, so exact mode runs the plain loops.
+fn apply_sine_window_f<const F: bool>(out: &mut [f32], x: &[f32], win_type: i32, length: usize) {
     let freq = PI / (length as f32 + 1.0);
     let c = 2.0f32 - freq * freq;
     let (mut s0, mut s1) = if win_type < 2 { (0.0f32, freq) } else { (1.0f32, 0.5f32 * c) };
     // stock arm64: `c * S - S'` fused (clang)
-    let fma = crate::stock_x86::arm_fma();
+    let fma = F;
     let mut k = 0;
     while k < length {
         out[k] = x[k] * 0.5f32 * (s0 + s1);

@@ -20,8 +20,17 @@ fn corr_vector(x: &[f32], t: &[f32], l: usize, order: usize, xt: &mut [f32]) {
 
 /// `silk_corrMatrix_FLP`: `X' * X` (order x order).
 fn corr_matrix(x: &[f32], l: usize, order: usize, xx: &mut [f32]) {
+    if crate::stock_x86::arm_fma() {
+        corr_matrix_f::<true>(x, l, order, xx)
+    } else {
+        corr_matrix_f::<false>(x, l, order, xx)
+    }
+}
+
+/// `corr_matrix` with stock arm64 mode (`F`) chosen once per call, so exact mode runs the plain loops.
+fn corr_matrix_f<const F: bool>(x: &[f32], l: usize, order: usize, xx: &mut [f32]) {
     let p1 = order - 1; // ptr1 = &x[order - 1]
-    let fma = crate::stock_x86::arm_fma(); // stock arm64: clang fuses `a*b - c*d` into fma(a, b, -(c*d))
+    let fma = F; // stock arm64: clang fuses `a*b - c*d` into fma(a, b, -(c*d))
     let mut energy = flp::energy(&x[p1..], l);
     xx[0] = energy as f32;
     for j in 1..order {
@@ -245,7 +254,27 @@ pub(crate) fn ltp_analysis_filter(
     nb_subfr: usize,
     pre_length: usize,
 ) {
-    let fma = crate::stock_x86::arm_fma();
+    if crate::stock_x86::arm_fma() {
+        ltp_analysis_filter_f::<true>(res, x, x_off, b, pitch_l, inv_gains, subfr_length, nb_subfr, pre_length)
+    } else {
+        ltp_analysis_filter_f::<false>(res, x, x_off, b, pitch_l, inv_gains, subfr_length, nb_subfr, pre_length)
+    }
+}
+
+/// `ltp_analysis_filter` with stock arm64 mode (`F`) chosen once per call, so exact mode runs the plain loops.
+#[allow(clippy::too_many_arguments)]
+fn ltp_analysis_filter_f<const F: bool>(
+    res: &mut [f32],
+    x: &[f32],
+    x_off: usize,
+    b: &[f32],
+    pitch_l: &[i32],
+    inv_gains: &[f32],
+    subfr_length: usize,
+    nb_subfr: usize,
+    pre_length: usize,
+) {
+    let fma = F;
     let mut xp = x_off;
     let mut rp = 0;
     for k in 0..nb_subfr {

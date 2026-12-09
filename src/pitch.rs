@@ -305,8 +305,11 @@ fn pitch_downsample_fma(x: &[&[f32]], x_lp: &mut [f32], len: usize) {
         let m = len - (k + fast_n);
         let fused_from = if m >= 8 { m & !7 } else { 0 };
         let mut d = 0.0f32;
-        for (t, i) in (k + fast_n..len).enumerate() {
-            d = if t < fused_from { d + x_lp[i] * x_lp[i - k] } else { x_lp[i].mul_add(x_lp[i - k], d) };
+        for i in k + fast_n..k + fast_n + fused_from {
+            d += x_lp[i] * x_lp[i - k];
+        }
+        for i in k + fast_n + fused_from..len {
+            d = x_lp[i].mul_add(x_lp[i - k], d);
         }
         ac[k] += d;
     }
@@ -435,10 +438,20 @@ pub fn pitch_downsample(x: &[&[f32]], x_lp: &mut [f32], len: usize) {
 }
 
 fn find_best_pitch(xcorr: &[f32], y: &[f32], len: usize, max_pitch: usize) -> [usize; 2] {
+    if crate::stock_x86::arm_fma() {
+        find_best_pitch_f::<true>(xcorr, y, len, max_pitch)
+    } else {
+        find_best_pitch_f::<false>(xcorr, y, len, max_pitch)
+    }
+}
+
+/// `find_best_pitch` with stock arm64 mode (`F`) chosen once per call, so exact mode runs the plain loops.
+
+fn find_best_pitch_f<const F: bool>(xcorr: &[f32], y: &[f32], len: usize, max_pitch: usize) -> [usize; 2] {
     let mut syy = 1.0f32;
     // stock arm64: clang vectorizes this sum 8 wide unfused with a fused remainder, and fuses
     // the update's `y2*y2 - y1*y1` as `fma(y2, y2, -(y1*y1))`
-    let fma = crate::stock_x86::arm_fma();
+    let fma = F;
     let fused_from = if !fma {
         len
     } else if len >= 8 {
@@ -446,8 +459,11 @@ fn find_best_pitch(xcorr: &[f32], y: &[f32], len: usize, max_pitch: usize) -> [u
     } else {
         0
     };
-    for j in 0..len {
-        syy = if j < fused_from { syy + y[j] * y[j] } else { y[j].mul_add(y[j], syy) };
+    for &v in &y[..fused_from] {
+        syy += v * v;
+    }
+    for &v in &y[fused_from..len] {
+        syy = v.mul_add(v, syy);
     }
     let upd = |a: f32, b: f32| crate::mathops::madd(a, a, -(b * b), fma);
     // Lags past the last positive xcorr never change the result (their only effect is on

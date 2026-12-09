@@ -152,9 +152,13 @@ fn loss_distortion(e_bands: &[f32], old: &[f32], start: usize, end: usize, c: us
         (true, false) => 0,
     };
     for ch in 0..c {
-        for i in start..end {
+        for i in start..start + fused_from {
             let d = e_bands[i + ch * NB_EBANDS] - old[i + ch * NB_EBANDS];
-            dist = if i - start < fused_from { dist + d * d } else { d.mul_add(d, dist) };
+            dist += d * d;
+        }
+        for i in start + fused_from..end {
+            let d = e_bands[i + ch * NB_EBANDS] - old[i + ch * NB_EBANDS];
+            dist = d.mul_add(d, dist);
         }
     }
     if dist < 200.0 {
@@ -2494,9 +2498,13 @@ fn alloc_trim_analysis(
         0
     };
     for ch in 0..c {
-        for i in 0..nb {
+        for i in 0..fused_from {
             let (v, k) = (band_log_e[i + ch * NB_EBANDS], (2 + 2 * i as i32 - end as i32) as f32);
-            diff = if i < fused_from { diff + v * k } else { v.mul_add(k, diff) };
+            diff += v * k;
+        }
+        for i in fused_from..nb {
+            let (v, k) = (band_log_e[i + ch * NB_EBANDS], (2 + 2 * i as i32 - end as i32) as f32);
+            diff = v.mul_add(k, diff);
         }
     }
     diff /= (c * (end - 1)) as f32;

@@ -396,6 +396,27 @@ fn comb_filter_oop(
     tapset0: usize,
     tapset1: usize,
 ) {
+    if crate::stock_x86::arm_fma() {
+        comb_filter_oop_f::<true>(y, x, xoff, t0, t1, n, g0, g1, tapset0, tapset1)
+    } else {
+        comb_filter_oop_f::<false>(y, x, xoff, t0, t1, n, g0, g1, tapset0, tapset1)
+    }
+}
+
+/// `comb_filter_oop` with stock arm64 mode (`F`) chosen once per call, so exact mode runs the plain loops.
+#[allow(clippy::too_many_arguments)]
+fn comb_filter_oop_f<const F: bool>(
+    y: &mut [f32],
+    x: &[f32],
+    xoff: usize,
+    t0: i32,
+    t1: i32,
+    n: usize,
+    g0: f32,
+    g1: f32,
+    tapset0: usize,
+    tapset1: usize,
+) {
     use crate::tables::COMB_GAINS as GAINS;
     let mut overlap = OVERLAP.min(n);
     if g0 == 0.0 && g1 == 0.0 {
@@ -419,7 +440,7 @@ fn comb_filter_oop(
         overlap = 0;
     }
     // stock arm64: each `+ g * x` of the C expression is one FMA onto the running sum
-    let fma = crate::stock_x86::arm_fma();
+    let fma = F;
     let mad = |a: f32, b: f32, c: f32| crate::mathops::madd(a, b, c, fma);
     let mut i = 0usize;
     while fma && i < overlap {

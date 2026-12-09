@@ -19,11 +19,20 @@ pub struct StereoWidth {
 impl StereoWidth {
     /// `compute_stereo_width` for an interleaved stereo frame at 48 kHz.
     pub fn update(&mut self, pcm: &[f32], frame_size: usize) -> f32 {
+        if crate::stock_x86::arm_fma() {
+            self.update_f::<true>(pcm, frame_size)
+        } else {
+            self.update_f::<false>(pcm, frame_size)
+        }
+    }
+
+    /// `update` with stock arm64 mode (`F`) chosen once per call, so exact mode runs the plain loops.
+    fn update_f<const F: bool>(&mut self, pcm: &[f32], frame_size: usize) -> f32 {
         let frame_rate = (48000 / frame_size) as i32;
         let short_alpha = 25.0f32 / frame_rate.max(50) as f32;
         let (mut xx, mut xy, mut yy) = (0.0f32, 0.0f32, 0.0f32);
         // stock arm64: clang fuses every `+= a*b` / `a*b + c` below (one C expression each)
-        let fma = crate::stock_x86::arm_fma();
+        let fma = F;
         let mad = |a: f32, b: f32, c: f32| crate::mathops::madd(a, b, c, fma);
         let mut i = 0;
         while i + 3 < frame_size {

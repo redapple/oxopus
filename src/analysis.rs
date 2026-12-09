@@ -95,8 +95,16 @@ fn sigmoid_approx(x: f32, fma: bool) -> f32 {
     crate::mathops::madd(0.5f32, tansig_f(0.5f32 * x, fma), 0.5f32, fma)
 }
 
-fn gemm_accum(out: &mut [f32], weights: &[i8], rows: usize, cols: usize, col_stride: usize, x: &[f32]) {
-    let fma = crate::stock_x86::arm_fma();
+/// `gemm_accum`; `F`: stock arm64 mode (each `out += w*x` fused).
+fn gemm_accum_f<const F: bool>(
+    out: &mut [f32],
+    weights: &[i8],
+    rows: usize,
+    cols: usize,
+    col_stride: usize,
+    x: &[f32],
+) {
+    let fma = F;
     for i in 0..rows {
         for j in 0..cols {
             out[i] = crate::mathops::madd(weights[j * col_stride + i] as f32, x[j], out[i], fma);
@@ -107,11 +115,29 @@ fn gemm_accum(out: &mut [f32], weights: &[i8], rows: usize, cols: usize, col_str
 const WEIGHTS_SCALE: f32 = 1.0 / 128.0;
 
 fn compute_dense(bias: &[i8], w: &[i8], m: usize, n: usize, sigmoid: bool, output: &mut [f32], input: &[f32]) {
-    let fma = crate::stock_x86::arm_fma();
+    if crate::stock_x86::arm_fma() {
+        compute_dense_f::<true>(bias, w, m, n, sigmoid, output, input)
+    } else {
+        compute_dense_f::<false>(bias, w, m, n, sigmoid, output, input)
+    }
+}
+
+/// `compute_dense` with stock arm64 mode (`F`) chosen once per call, so exact mode runs the plain loops.
+
+fn compute_dense_f<const F: bool>(
+    bias: &[i8],
+    w: &[i8],
+    m: usize,
+    n: usize,
+    sigmoid: bool,
+    output: &mut [f32],
+    input: &[f32],
+) {
+    let fma = F;
     for i in 0..n {
         output[i] = bias[i] as f32;
     }
-    gemm_accum(output, w, n, m, n, input);
+    gemm_accum_f::<F>(output, w, n, m, n, input);
     for i in 0..n {
         output[i] *= WEIGHTS_SCALE;
     }
@@ -121,7 +147,17 @@ fn compute_dense(bias: &[i8], w: &[i8], m: usize, n: usize, sigmoid: bool, outpu
 }
 
 fn compute_gru(state: &mut [f32], input: &[f32]) {
-    let fma = crate::stock_x86::arm_fma();
+    if crate::stock_x86::arm_fma() {
+        compute_gru_f::<true>(state, input)
+    } else {
+        compute_gru_f::<false>(state, input)
+    }
+}
+
+/// `compute_gru` with stock arm64 mode (`F`) chosen once per call, so exact mode runs the plain loops.
+
+fn compute_gru_f<const F: bool>(state: &mut [f32], input: &[f32]) {
+    let fma = F;
     let (m, n) = (32usize, 24usize);
     let stride = 3 * n;
     let (bias, w, rw) = (&LAYER1_BIAS[..], &LAYER1_WEIGHTS[..], &LAYER1_RECUR_WEIGHTS[..]);
@@ -130,16 +166,16 @@ fn compute_gru(state: &mut [f32], input: &[f32]) {
     for i in 0..n {
         z[i] = bias[i] as f32;
     }
-    gemm_accum(&mut z, w, n, m, stride, input);
-    gemm_accum(&mut z, rw, n, n, stride, state);
+    gemm_accum_f::<F>(&mut z, w, n, m, stride, input);
+    gemm_accum_f::<F>(&mut z, rw, n, n, stride, state);
     for i in 0..n {
         z[i] = sigmoid_approx(WEIGHTS_SCALE * z[i], fma);
     }
     for i in 0..n {
         r[i] = bias[n + i] as f32;
     }
-    gemm_accum(&mut r, &w[n..], n, m, stride, input);
-    gemm_accum(&mut r, &rw[n..], n, n, stride, state);
+    gemm_accum_f::<F>(&mut r, &w[n..], n, m, stride, input);
+    gemm_accum_f::<F>(&mut r, &rw[n..], n, n, stride, state);
     for i in 0..n {
         r[i] = sigmoid_approx(WEIGHTS_SCALE * r[i], fma);
     }
@@ -149,8 +185,8 @@ fn compute_gru(state: &mut [f32], input: &[f32]) {
     for i in 0..n {
         tmp[i] = state[i] * r[i];
     }
-    gemm_accum(&mut h, &w[2 * n..], n, m, stride, input);
-    gemm_accum(&mut h, &rw[2 * n..], n, n, stride, &tmp);
+    gemm_accum_f::<F>(&mut h, &w[2 * n..], n, m, stride, input);
+    gemm_accum_f::<F>(&mut h, &rw[2 * n..], n, n, stride, &tmp);
     for i in 0..n {
         h[i] = crate::mathops::madd(z[i], state[i], (1.0f32 - z[i]) * tansig_f(WEIGHTS_SCALE * h[i], fma), fma);
     }
@@ -529,13 +565,22 @@ fn downmix_float(x: &[f32], y: &mut [f32], subframe: usize, offset: usize, c1: u
 
 /// `silk_resampler_down2_hp`: returns the high-pass energy.
 fn resampler_down2_hp(s: &mut [f32; 3], out: &mut [f32], input: &[f32], in_len: usize) -> f32 {
+    if crate::stock_x86::arm_fma() {
+        resampler_down2_hp_f::<true>(s, out, input, in_len)
+    } else {
+        resampler_down2_hp_f::<false>(s, out, input, in_len)
+    }
+}
+
+/// `resampler_down2_hp` with stock arm64 mode (`F`) chosen once per call, so exact mode runs the plain loops.
+fn resampler_down2_hp_f<const F: bool>(s: &mut [f32; 3], out: &mut [f32], input: &[f32], in_len: usize) -> f32 {
     let len2 = in_len / 2;
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     if crate::stock_x86::fast() && (16..=1024).contains(&len2) {
         return resampler_down2_hp_fast(s, out, input, len2);
     }
     let mut hp_ener = 0.0f32;
-    let fma = crate::stock_x86::arm_fma();
+    let fma = F;
     for k in 0..len2 {
         let in32 = input[2 * k];
         let y = in32 - s[0];
@@ -696,6 +741,16 @@ impl TonalityAnalysis {
     }
 
     fn tonality_analysis(&mut self, x: &[f32], len: usize, offset: usize, c: usize, lsb_depth: i32) {
+        if crate::stock_x86::arm_fma() {
+            self.tonality_analysis_f::<true>(x, len, offset, c, lsb_depth)
+        } else {
+            self.tonality_analysis_f::<false>(x, len, offset, c, lsb_depth)
+        }
+    }
+
+    /// `tonality_analysis` with stock arm64 mode (`F`) chosen once per call, so exact mode runs the plain loops.
+
+    fn tonality_analysis_f<const F: bool>(&mut self, x: &[f32], len: usize, offset: usize, c: usize, lsb_depth: i32) {
         const N: usize = 480;
         const N2: usize = 240;
         let pi4 = (M_PI * M_PI * M_PI * M_PI) as f32;
@@ -774,7 +829,7 @@ impl TonalityAnalysis {
             };
         }
         #[cfg(target_arch = "aarch64")]
-        if crate::cpu::neon() && !crate::stock_x86::arm_fma() {
+        if crate::cpu::neon() && !F {
             first = tonality_bins_neon(
                 &out,
                 &mut self.angle,
@@ -821,7 +876,7 @@ impl TonalityAnalysis {
         let mut band_log2 = [0.0f32; NB_TBANDS + 1];
         let scale_ener = |e: f32| (1.0f32 / 32768.0f32 / 32768.0f32) * e;
         // stock arm64: clang fuses `a*a + b*b + c*c + d*d` as fma(d, d, fma(c, c, fma(a, a, b*b)))
-        let fma = crate::stock_x86::arm_fma();
+        let fma = F;
         let mad = |a: f32, b: f32, c: f32| crate::mathops::madd(a, b, c, fma);
         let bin_e = |out: &[Cpx], i: usize| {
             let (a, b, c, d) = (out[i].r, out[N - i].r, out[i].i, out[N - i].i);
@@ -851,16 +906,18 @@ impl TonalityAnalysis {
             } else {
                 0
             };
-            for (t, i) in (TBANDS[b]..TBANDS[b + 1]).enumerate() {
+            let split = TBANDS[b] + fused_from;
+            for i in TBANDS[b]..split {
                 let be = scale_ener(bin_e(&out, i));
                 e += be;
-                if t < fused_from {
-                    t_e += be * max32(0.0, tonality[i]);
-                    n_e += be * 2.0f32 * (0.5f32 - noisiness[i]);
-                } else {
-                    t_e = be.mul_add(max32(0.0, tonality[i]), t_e);
-                    n_e = (be * 2.0f32).mul_add(0.5f32 - noisiness[i], n_e);
-                }
+                t_e += be * max32(0.0, tonality[i]);
+                n_e += be * 2.0f32 * (0.5f32 - noisiness[i]);
+            }
+            for i in split..TBANDS[b + 1] {
+                let be = scale_ener(bin_e(&out, i));
+                e += be;
+                t_e = be.mul_add(max32(0.0, tonality[i]), t_e);
+                n_e = (be * 2.0f32).mul_add(0.5f32 - noisiness[i], n_e);
             }
             if !(e < 1e9f32) || e != e {
                 self.info[wp].valid = false;

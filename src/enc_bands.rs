@@ -69,16 +69,18 @@ fn stereo_itheta(x: &[f32], y: &[f32]) -> i32 {
         (true, true) => n & !7,
         (true, false) => 0,
     };
-    for (j, (&a, &b)) in x.iter().zip(y).enumerate() {
+    // two loops, so exact mode (fused_from == n) runs the plain one alone
+    for (&a, &b) in x[..fused_from].iter().zip(&y[..fused_from]) {
         let m = a + b;
         let s = a - b;
-        if j < fused_from {
-            emid += m * m;
-            eside += s * s;
-        } else {
-            emid = m.mul_add(m, emid);
-            eside = s.mul_add(s, eside);
-        }
+        emid += m * m;
+        eside += s * s;
+    }
+    for (&a, &b) in x[fused_from..n].iter().zip(&y[fused_from..n]) {
+        let m = a + b;
+        let s = a - b;
+        emid = m.mul_add(m, emid);
+        eside = s.mul_add(s, eside);
     }
     let mid = celt_sqrt(emid);
     let side = celt_sqrt(eside);
@@ -354,16 +356,19 @@ fn op_pvq_search_impl(
         } else {
             n
         };
-        for j in 0..n {
+        for j in 0..fused_from {
             iy[j] = floor_i32(rcp * x[j]);
             y[j] = iy[j] as f32;
-            if j < fused_from {
-                yy += y[j] * y[j];
-                xy += x[j] * y[j];
-            } else {
-                yy = y[j].mul_add(y[j], yy);
-                xy = x[j].mul_add(y[j], xy);
-            }
+            yy += y[j] * y[j];
+            xy += x[j] * y[j];
+            y[j] *= 2.0;
+            pulses_left -= iy[j];
+        }
+        for j in fused_from..n {
+            iy[j] = floor_i32(rcp * x[j]);
+            y[j] = iy[j] as f32;
+            yy = y[j].mul_add(y[j], yy);
+            xy = x[j].mul_add(y[j], xy);
             y[j] *= 2.0;
             pulses_left -= iy[j];
         }
