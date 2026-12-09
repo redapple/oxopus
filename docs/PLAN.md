@@ -731,9 +731,19 @@ over the speech corpus:
        runner. Not worth doing if steps 3-6 leave exact mode level with opus1 on ARM.
     8. **Confirm on the phone** (`android-bench`: oxopus exact/fast, libopus plain C/NEON,
        FFmpeg; add opus1), update the Galaxy S10e table in BENCHMARKS.md.
-    - Out of scope: a "stock arm64" mode like `stock_x86.rs`. Android's libopus is built by clang,
-      which fuses multiply-adds unless told not to, so there is no single stock arm64 output to
-      reproduce.
+    - **What opus1 matches on arm64 (checked 2026-12-09, `exp/arm-annot` run 48194929570).** Not
+      plain-C libopus: its packets differ from the `-ffp-contract=off` build at 128k (same at 64k by
+      chance). They are identical to the four *default* builds, gcc and clang, with and without
+      libopus's NEON intrinsics, which all fuse multiply-adds and agree with one another on the
+      test input. So on ARM opus1 reproduces FMA-contracted libopus (its FFT is `fused4fcma`), a
+      looser target than oxopus's FMA-free exact mode; part of its lead comes from that.
+      Per-function cycles, music 128k c10: band coding oxopus ~870M vs ~760M, frame analysis
+      415M vs ~280M, pitch xcorr 99M vs 43M, tonality 155M vs small, FFT 82M vs 56M.
+    - Open question (decision for Paul): a "stock arm64" mode, like `stock_x86.rs`, reproducing the
+      default (contracted) libopus build: every `a * b + c` the compilers fuse as an FMA. Earlier
+      ruled out on the assumption that compilers disagree; on this input gcc and clang agree.
+      Large audit (every float expression of the encoder and decoder), needs a reference built in
+      CI (`app_bench` against the default build) and the sweep in that mode.
   - [ ] Remaining CELT items (each 1-4% of a c10 encode): `remove_doubling`'s `dots8` (8 dot
         products, a transpose would vectorise it), `downmix_and_resample` (serial IIR, as in libopus), `exp_rotation` strides 2-3.
   - [x] **Encoder round 5 (2026-12-05)**: `tone_detect` takes every retry delay from eight shared
