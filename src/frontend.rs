@@ -352,6 +352,18 @@ fn abs_sums(pre: &[Vec<f32>], outs: &[Vec<f32>], max_period: usize, n: usize, ch
     if ch == 2 {
         let (b0, b1) = (&pre[0][max_period..max_period + n], &pre[1][max_period..max_period + n]);
         let (a0, a1) = (&outs[0][OVERLAP..OVERLAP + n], &outs[1][OVERLAP..OVERLAP + n]);
+        #[cfg(target_arch = "aarch64")]
+        if crate::cpu::neon() {
+            let (s, done) = abs_sums4_neon([b0, a0, b1, a1]);
+            (before, after) = ([s[0], s[2]], [s[1], s[3]]);
+            for i in done..n {
+                before[0] += b0[i].abs();
+                after[0] += a0[i].abs();
+                before[1] += b1[i].abs();
+                after[1] += a1[i].abs();
+            }
+            return (before, after);
+        }
         for i in 0..n {
             before[0] += b0[i].abs();
             after[0] += a0[i].abs();
@@ -366,6 +378,104 @@ fn abs_sums(pre: &[Vec<f32>], outs: &[Vec<f32>], max_period: usize, n: usize, ch
         }
     }
     (before, after)
+}
+
+/// Constant-gain part of `comb_filter_oop` from output `i`, 4 outputs per step:
+/// `y[k] = x[k] + g10 * x[k - t] + g11 * (x[k - t + 1] + x[k - t - 1]) + g12 * (x[k - t + 2] + x[k - t - 2])`
+/// (x relative to `xoff`), added left to right as in the scalar loop; with `F` (stock arm64)
+/// the three products are fused onto the running sum as clang does. Returns the first output left.
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+fn comb_const_neon<const F: bool>(
+    y: &mut [f32],
+    x: &[f32],
+    xoff: usize,
+    t: usize,
+    i: usize,
+    n: usize,
+    g: [f32; 3],
+) -> usize {
+    use std::arch::aarch64::*;
+    assert!(n <= y.len() && xoff + n <= x.len() && xoff >= t + 2);
+    let mut k = i;
+    // SAFETY: NEON is baseline; for k + 4 <= n every load reads x[xoff + k - t - 2 .. xoff + k + 4]
+    // (in bounds by the assert, t >= 15) and the store writes y[k..k + 4].
+    unsafe {
+        let (g0, g1, g2) = (vdupq_n_f32(g[0]), vdupq_n_f32(g[1]), vdupq_n_f32(g[2]));
+        let px = x.as_ptr().add(xoff);
+        let pt = x.as_ptr().add(xoff - t);
+        while k + 4 <= n {
+            let xk = vld1q_f32(px.add(k));
+            let q = pt.add(k);
+            let s13 = vaddq_f32(vld1q_f32(q.add(1)), vld1q_f32(q.sub(1)));
+            let s04 = vaddq_f32(vld1q_f32(q.add(2)), vld1q_f32(q.sub(2)));
+            let z = vld1q_f32(q);
+            let v = if F {
+                vfmaq_f32(vfmaq_f32(vfmaq_f32(xk, g0, z), g1, s13), g2, s04)
+            } else {
+                vaddq_f32(vaddq_f32(vaddq_f32(xk, vmulq_f32(g0, z)), vmulq_f32(g1, s13)), vmulq_f32(g2, s04))
+            };
+            vst1q_f32(y.as_mut_ptr().add(k), v);
+            k += 4;
+        }
+    }
+    k
+}
+
+/// AVX2 form of [`comb_const_neon`] for exact mode (separate multiply and add), 8 outputs per step.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn comb_const_avx2(y: &mut [f32], x: &[f32], xoff: usize, t: usize, i: usize, n: usize, g: [f32; 3]) -> usize {
+    use std::arch::x86_64::*;
+    assert!(n <= y.len() && xoff + n <= x.len() && xoff >= t + 2);
+    let mut k = i;
+    let (g0, g1, g2) = (_mm256_set1_ps(g[0]), _mm256_set1_ps(g[1]), _mm256_set1_ps(g[2]));
+    let px = x.as_ptr().add(xoff);
+    let pt = x.as_ptr().add(xoff - t);
+    while k + 8 <= n {
+        let xk = _mm256_loadu_ps(px.add(k));
+        let q = pt.add(k);
+        let s13 = _mm256_add_ps(_mm256_loadu_ps(q.add(1)), _mm256_loadu_ps(q.sub(1)));
+        let s04 = _mm256_add_ps(_mm256_loadu_ps(q.add(2)), _mm256_loadu_ps(q.sub(2)));
+        let a = _mm256_add_ps(xk, _mm256_mul_ps(g0, _mm256_loadu_ps(q)));
+        let v = _mm256_add_ps(_mm256_add_ps(a, _mm256_mul_ps(g1, s13)), _mm256_mul_ps(g2, s04));
+        _mm256_storeu_ps(y.as_mut_ptr().add(k), v);
+        k += 8;
+    }
+    k
+}
+
+/// The four sequential `|x|` sums of [`abs_sums`] (stereo) in the four lanes of one vector:
+/// 4x4 blocks are transposed so each lane still adds its stream in index order.
+/// Returns the sums and the first index left to the scalar tail.
+#[cfg(target_arch = "aarch64")]
+fn abs_sums4_neon(s: [&[f32]; 4]) -> ([f32; 4], usize) {
+    use std::arch::aarch64::*;
+    let n = s[0].len();
+    assert!(s.iter().all(|v| v.len() == n));
+    let mut out = [0.0f32; 4];
+    let mut i = 0;
+    // SAFETY: NEON is baseline; each load reads s[m][i..i + 4] with i + 4 <= n.
+    unsafe {
+        let mut acc = vdupq_n_f32(0.0);
+        while i + 4 <= n {
+            let v: [float32x4_t; 4] = std::array::from_fn(|m| vabsq_f32(vld1q_f32(s[m].as_ptr().add(i))));
+            let (t0, t1) = (vtrn1q_f32(v[0], v[1]), vtrn2q_f32(v[0], v[1]));
+            let (t2, t3) = (vtrn1q_f32(v[2], v[3]), vtrn2q_f32(v[2], v[3]));
+            let z = |p: float32x4_t, q: float32x4_t, hi: bool| {
+                let (p, q) = (vreinterpretq_f64_f32(p), vreinterpretq_f64_f32(q));
+                vreinterpretq_f32_f64(if hi { vzip2q_f64(p, q) } else { vzip1q_f64(p, q) })
+            };
+            acc = vaddq_f32(acc, z(t0, t2, false));
+            acc = vaddq_f32(acc, z(t1, t3, false));
+            acc = vaddq_f32(acc, z(t0, t2, true));
+            acc = vaddq_f32(acc, z(t1, t3, true));
+            i += 4;
+        }
+        vst1q_f32(out.as_mut_ptr(), acc);
+    }
+    (out, i)
 }
 
 /// Prefilter state carried between frames.
@@ -486,6 +596,16 @@ fn comb_filter_oop_f<const F: bool>(
         crate::stock_x86::comb_filter_const(&mut y[i..], x, xoff + i, t1 as usize, n - i, g10, g11, g12);
         return;
     }
+    // the constant-gain part has no recurrence: vector lanes run the scalar expression as is
+    #[cfg(target_arch = "aarch64")]
+    if crate::cpu::neon() {
+        i = comb_const_neon::<F>(y, x, xoff, t1 as usize, i, n, [g10, g11, g12]);
+    }
+    #[cfg(target_arch = "x86_64")]
+    if !F && crate::cpu::avx2() {
+        // SAFETY: AVX2 detected
+        i = unsafe { comb_const_avx2(y, x, xoff, t1 as usize, i, n, [g10, g11, g12]) };
+    }
     let mut x4 = xi(i as isize - t1 - 2);
     let mut x3 = xi(i as isize - t1 - 1);
     let mut x2 = xi(i as isize - t1);
@@ -502,5 +622,28 @@ fn comb_filter_oop_f<const F: bool>(
         x3 = x2;
         x2 = x1;
         x1 = x0;
+    }
+}
+
+#[cfg(all(test, target_arch = "aarch64"))]
+mod neon_tests {
+    #[test]
+    fn abs_sums4_neon_matches_scalar() {
+        let mut seed = 0x1234_5678u32;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5) * 1e4
+        };
+        for n in [0usize, 1, 3, 4, 7, 120, 959, 960] {
+            let v: Vec<Vec<f32>> = (0..4).map(|_| (0..n).map(|_| rnd()).collect()).collect();
+            let (s, done) = super::abs_sums4_neon([&v[0], &v[1], &v[2], &v[3]]);
+            for m in 0..4 {
+                let mut want = 0.0f32;
+                for &x in &v[m][..done] {
+                    want += x.abs();
+                }
+                assert_eq!(want.to_bits(), s[m].to_bits(), "n={n} m={m}");
+            }
+        }
     }
 }
