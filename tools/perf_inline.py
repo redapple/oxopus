@@ -46,17 +46,23 @@ def main():
     binary, script = args[0], args[1]
     pat = re.compile(args[2] if len(args) > 2 else r"encode_core")
 
-    # file addresses of all text symbols, by mangled and demangled name, to turn runtime IPs into
-    # file addresses (PIE bias); perf prints either form depending on its demangler
-    addr = {}
+    # file addresses of all text symbols by (mangled or demangled) name, to turn runtime IPs into
+    # file addresses (PIE bias); perf prints either form depending on its demangler. A pattern
+    # matches perf's name or the demangled name of the same address.
+    addr, demangled = {}, {}
     for flags in ([], ["-C"]):
         nm = subprocess.run(["nm", *flags, binary], capture_output=True, text=True, check=True).stdout
         for l in nm.splitlines():
             c = l.split(None, 2)
             if len(c) == 3 and c[1] in "tTwW":
                 addr.setdefault(c[2], int(c[0], 16))
-    if not any(pat.search(n) for n in addr):
+                if flags:
+                    demangled.setdefault(int(c[0], 16), c[2])
+    if not any(pat.search(n) or pat.search(demangled.get(a, "")) for n, a in addr.items()):
         sys.exit(f"no symbol matching {pat.pattern} in {binary}")
+
+    def wanted(sym):
+        return bool(pat.search(sym) or (sym in addr and pat.search(demangled.get(addr[sym], ""))))
 
     line_re = re.compile(r"^\s*([0-9a-f]+)\s+(.+)\+0x([0-9a-f]+)\s*$")
     ips = collections.Counter()
@@ -68,7 +74,7 @@ def main():
             continue
         total += 1
         ip, sym, off = int(m.group(1), 16), m.group(2), int(m.group(3), 16)
-        if not pat.search(sym):
+        if not wanted(sym):
             continue
         if bias is None and sym in addr:
             bias = ip - off - addr[sym]

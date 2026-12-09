@@ -204,7 +204,7 @@ jobs:
           # line-level cycles of single out-of-line functions of B (exact mode), e.g. the spreading rotation
           $PERF record -q -e cycles:u -c 100003 -o lr.data /tmp/bin/B_enc_lines music_30s_s.f32 2 128000 10 audio cvbr 1 >/dev/null 2>&1
           $PERF script -i lr.data -F ip,sym,symoff 2>/dev/null > lr.txt
-          for f in 'vq::exp_rotation$' 'vq::rotate_stride1$' 'vq::exp_rotation1$' 'vq::neon_rot_forward$'; do
+          for f in 'vq::exp_rotation$' 'vq::rotate_stride1$' 'vq::exp_rotation1$'; do
             echo "== B exact, cycles: $f"
             python3 -I $GITHUB_WORKSPACE/tools/perf_inline.py /tmp/bin/B_enc_lines lr.txt "$f" --top 25 || true
           done
