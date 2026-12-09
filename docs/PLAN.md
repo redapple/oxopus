@@ -837,12 +837,18 @@ over the speech corpus:
        and drop zero-fills of buffers that are overwritten before they are read. The 2026-12-05
        handoff notes a thread-local scratch for `mdct_forward` was not faster on x86: measure on ARM
        too, where the trade-off differs.
-    3. **Spreading rotation.** 3.6x opus1 on ARM, 4.6x on x86 (116M vs 25M callgrind, same call
-       counts: 125,744 vs 125,716). Compare `vq.rs` `exp_rotation1_stride1` / `rotate_stride1`
-       instruction by instruction with opus1's `exp_rotation1_carry::<S>` (`pvq.rs` around line
-       2196); add carried-value versions for strides 2 and 3; check `rotation_coefs`'s thread-local
-       `RefCell` cache cost per call. Stock mode: give `exp_rotation1_fma` the same carry loops and
-       the NEON stride >= 4 kernel with `vfmaq` (fused lanes as in `fft_neon::cmul::<true>`).
+    3. [x] (#95) **Spreading rotation.** Register-carried loops for strides 1-3 and NEON lanes for
+       stride >= 4 in stock arm64 mode (`rotate_carry::<S, F>`, `rot4::<F>`): stock music 128k
+       185.2 -> 180.0 ms (-2.8%), 64k -2%, exact unchanged. In exact mode the rotation is bound by
+       the dependent mul + add chain of one band (about 5 cycles per element and pass; opus1's
+       fused chain is 4), and the stride-1 loop already carried its value in registers; what is left
+       (`rotate_stride1` 243 + `exp_rotation1` 96 + `exp_rotation` 71 cycle samples vs opus1's 132)
+       needs independent chains: B > 1 blocks in lock-step (transient frames only), or the next
+       band's rotation overlapped with this band's `op_pvq_search` (the out-of-order window is too
+       small for that today). The `rotation_coefs` cache (TLS `RefCell`) is about 20 samples.
+       Caveat for profiling: the `B_enc_lines` build inlines the rotation into other functions
+       (79 samples against 410 in the release build), so take per-function numbers from the release
+       build and use `perf_inline.py` only for `encode_core`.
     4. **Forward MDCT fold.** NEON for the windowing/folding loops of `mdct_forward_n` (exact:
        `vmulq` + `vaddq` per lane; stock: `vfmaq` in the places `mad::<F>` marks), and the
        pre/post rotations with `F` (today `!F` skips NEON in stock mode).
