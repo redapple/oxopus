@@ -760,7 +760,6 @@ pub fn remove_doubling(
     let n = n / 2;
     let base = maxperiod as isize;
     let (base, nn) = (base as usize, n as usize);
-    let at = |i: isize| x[(base as isize + i) as usize];
     if *t0_ >= maxperiod {
         *t0_ = maxperiod - 1;
     }
@@ -807,14 +806,26 @@ pub fn remove_doubling(
     let need = cands[..ncand].iter().fold(t0, |m, &(_, t1, t1b)| m.max(t1).max(t1b));
     yy_lookup[0] = xx;
     let mut yy = xx;
-    for i in 1..=need as isize {
-        yy = if fma {
-            // clang (arm64): fma(-b, b, fma(a, a, yy))
-            (-at(n as isize - i)).mul_add(at(n as isize - i), at(-i).mul_add(at(-i), yy))
+    {
+        // i = 1..=need: yy_i = yy_{i-1} + x[-i]^2 - x[n-i]^2 (`at` is relative to `base`); the two
+        // windows are walked backwards as slices, so the loop has no index arithmetic or bounds
+        // checks beside the serial sum itself
+        let need = need as usize;
+        let lead = x[base - need..base].iter().rev();
+        let trail = x[base + nn - need..base + nn].iter().rev();
+        let out = &mut yy_lookup[1..=need];
+        if fma {
+            for ((&a, &b), o) in lead.zip(trail).zip(out) {
+                // clang (arm64): fma(-b, b, fma(a, a, yy))
+                yy = (-b).mul_add(b, a.mul_add(a, yy));
+                *o = crate::mathops::max32(0.0, yy);
+            }
         } else {
-            yy + at(-i) * at(-i) - at(n as isize - i) * at(n as isize - i)
-        };
-        yy_lookup[i as usize] = crate::mathops::max32(0.0, yy);
+            for ((&a, &b), o) in lead.zip(trail).zip(out) {
+                yy = yy + a * a - b * b;
+                *o = crate::mathops::max32(0.0, yy);
+            }
+        }
     }
     yy = yy_lookup[t0 as usize];
     let mut best_xy = xy;
