@@ -641,7 +641,7 @@ over the speech corpus:
           lands, and update the README speed claim if the encoder ordering changes.
     - Not worth retrying (reasons above): the wavefront through memory; porting opus1's fixed-point SILK
       front end (not bit-exact with libopus's float analysis); ropus (fixed-point, 2x slower on x86).
-  - [ ] **Round 7: aarch64 (planned 2026-12-09).** Bring rounds 5-6 to ARM. On aarch64 every AVX2
+  - [x] **Round 7: aarch64 (planned 2026-12-09; steps 1-5 done 2026-12-09: #79-#84, #89, #90; 6-8 move to round 8).** Bring rounds 5-6 to ARM. On aarch64 every AVX2
         kernel without a NEON twin falls back to the scalar code, so the speech encoder (NSQ lanes,
         warped autocorrelation, `down_fir`) and parts of music (forward MDCT, PVQ argmax) run scalar
         there. opus1 is bit-exact *on arm64* and tuned there, so it is the bar; libopus plain C (built
@@ -711,16 +711,16 @@ over the speech corpus:
        x86: no NEON argmax), `encode_core` 20%, `compute_theta` 5%, `pitch_xcorr` 4.7%, FFT 4.2%,
        tonality 3.7%, `downmix_and_resample` 3.6%, `mdct_forward` 2.8%. Order stands: speech
        (steps 3-4, plus `lpc_analysis_filter`) first, then music (step 5).
-    3. **SILK encoder (speech), integer NSQ lanes.** Port the five `nsq.rs` kernels together (they
+    3. [x] (#80) **SILK encoder (speech), integer NSQ lanes.** Port the five `nsq.rs` kernels together (they
        share the lane layout). `SMULWB(a, b)` is one exact `vqdmulhq_s32(a, b16 << 15)`: doubling
        high half = floor(a*b16 / 2^16), and it can't saturate since |b16 << 15| <= 2^30 (x86 needs
        `mul_epi32` + shifts). `SMULWW`/`SMLAWT` build on that per libopus's macros; the test covers
        extreme values. Then `fir_interpol`. Expected: the largest gain of the round (on x86 these
        kernels were most of the speech work of round 6).
-    4. **Warped autocorrelation, f64 x 2.** The strided layout of #73 with NV vectors of 2 lanes;
+    4. [x] (#81, plus `lpc_analysis_filter` #82) **Warped autocorrelation, f64 x 2.** The strided layout of #73 with NV vectors of 2 lanes;
        the kernel was throughput-bound on x86, so check the S10e/Neoverse f64 add throughput before
        picking NV. Replaces round 6 item 6.
-    5. **CELT encoder (music).** `argmax` (#77) with the same 2^-20 guard and fallback to
+    5. [x] (#83 argmax, #84 MDCT rotations / tone sums / `dots8`, #89 FFT first stages and per-stage twiddles, #90 down-mix) **CELT encoder (music).** `argmax` (#77) with the same 2^-20 guard and fallback to
        `scan_neon` (NaN: `vmaxq_f32` propagates NaN where `maxps` does not; the guard's compare is
        false on NaN either way, keep the test with NaN inputs); forward MDCT rotations; FFT first
        stage; then `sumsq`/`tone_sums`/`lpc_analysis_filter` if the profile still shows them.
@@ -750,8 +750,141 @@ over the speech corpus:
       check `enc_sweep.py <kind> --stock-arm` (under qemu: `OXOPUS_SWEEP_EMU`), and on real hardware
       `arm-bench.yml` (clang 18, Neoverse-N2). Exact mode unchanged and not slowed (hot functions
       take a `const F: bool` chosen once per call). A different clang major version may differ.
-  - [ ] Remaining CELT items (each 1-4% of a c10 encode): `remove_doubling`'s `dots8` (8 dot
-        products, a transpose would vectorise it), `downmix_and_resample` (serial IIR, as in libopus), `exp_rotation` strides 2-3.
+  - [ ] **Round 8: the ARM gap to opus1, music first (planned 2026-12-09).** Supersedes the old
+        "remaining CELT items" list (`dots8` done in #84, `downmix_and_resample` in #90).
+
+        **Where things stand** (main after #90; `arm-bench.yml` run 48347495160, Neoverse-N2, median
+        of 7 rounds). Exact mode / opus1: music 128k 1.36x, 64k 1.42x, speech 24k 1.50x, 12k 1.48x;
+        decode 1.10-1.32x (round 7 numbers, decoder untouched since). Stock arm64 mode / clang
+        libopus: music 0.82-0.85x, speech 0.94-0.98x. All packets identical to their references.
+
+        **Why the gap is ARM-sized** (details in the round 7 bullet "What opus1 matches"): opus1 is
+        tuned ARM-first and matches the FMA-contracted build there (one `fmla`/`fcmla` where exact
+        mode needs two or three instructions); oxopus was tuned on AVX2. Same clip, one pass:
+        oxopus runs about the same instruction count on both architectures, opus1 25% fewer on ARM.
+        Read `~/.cargo/git/checkouts/opus1-*/8ff38d5/docs/guide/08-performance.md` ("What made
+        the code fast", "What was tried and did not help") before starting an item: it names the
+        technique and the measured gain for most of the rows below.
+
+        **The gap by area** (music 128k c10, 30 s, one pass; `perf record -e instructions:u`,
+        samples of 100k instructions; oxopus exact 15,123 total, opus1 11,761):
+
+        | area | oxopus | opus1 | what opus1 does |
+        |---|---:|---:|---|
+        | `encode_core` self (everything inlined into it) | 3,424 | ~2,800 (`CeltEncoder::encode` 1,907 + `encode_frame` 332 + `encode_impl` 546, the last incl. the analysis) | not split yet: step 1 |
+        | band quantisation: `quant_partition` 3,379, `compute_theta` 962, `quant_band(_stereo)` 755, hadamard 190, `RangeEncoder::uint` 155 | ~5,440 | ~5,300 (`alg_quant_with` 1,639, `pvq_place_pulses` 1,614, `quant_partition` 992+274, `quant_band_stereo_rdo` 435, haar/hadamard 360) | pulse check and next-pulse search in one loop, 5 instructions per pulse; theta RDO without the decode of the bands back to audio |
+        | spreading rotation: `rotate_stride1` 579, `exp_rotation1` 264, `exp_rotation` 197, `neon_rot_backward` 79 | 1,119 | 307 (`exp_rotation1`) | strides 1-3 with the carried values in locals (`exp_rotation1_carry::<S>`), NEON for strides >= 4, cosines cached |
+        | pitch pre-filter: `pitch_xcorr` 814, `inner_prod` 221, `pitch_search`/`find_best_pitch` 183, `comb_filter_oop` 180 | ~1,400 | ~920 (`coarse_xcorr` 357 + `skew_change` 51, `pitch_search` 118, `pitch_downsample` 79, `inner_prod_many` 74, `comb_filter` 116) | 64 lags per pass sharing each window load, steady loop in `asm!` |
+        | forward MDCT (`mdct_forward`, fold and rotations) | 552 | 263 | NEON fold; FFT `fcma` |
+        | FFT (`fft_impl`) | 435 | 488 | level since #89 |
+        | tonality analysis (`tonality_analysis` 525, `compute_dense` 124, GRU) | ~700 | inside `encode_impl` 546 | NEON window, bins, activations |
+        | down-mix (`downmix_and_resample`) | 226 | 190 | level since #90 |
+        | tone detection | 288 | 701 | oxopus ahead |
+        | `dc_reject` | 133 | in `encode_frame` | |
+
+        Stock arm64 mode has its own scalar leftovers (B stock, same run, 15,922 total):
+        `exp_rotation1_fma` 1,314 (the generic loop: no carry, no NEON), `tone_lpc_fma` 1,155 (exact
+        mode's `tone_detect` is 288), `mdct_forward` 749 (exact 552: the fused fold and rotations
+        are scalar).
+
+        **Method.** Timing and packets: `gh workflow run arm-bench.yml --ref main -f a=main -f
+        b=<branch> -f rounds=7` (about 10 min; results in the job log: "Same packets", "Timing",
+        "Instructions per function, opus1 and B" with lists `o1`, `bx` = B exact, `bs` = B stock,
+        and "Instructions per function, A vs B"). x86 instruction counts per function: `cargo build
+        --profile profiling --features devtools --bin appbench` then `valgrind --tool=callgrind
+        target/profiling/appbench <clip> 2 128000 10 audio cvbr 1` and `callgrind_annotate`
+        (valgrind counts `rep stosb` per byte, so memset looks bigger than it is). The CI clip is
+        the draft release "bench corpus (CI only)": `gh api repos/redapple/oxopus/releases`, asset
+        `music_30s_s.f32.zst` (decompress with python `zstandard`, no `zstd` here). Correctness
+        under qemu as in round 7 (`OXOPUS_ENCPKTS`, `OXOPUS_SWEEP_EMU`, `OXOPUS_SWEEP_EMU_REF=""`
+        for exact against the x86 `enc_ref`, `--stock-arm` for stock). Keep rule (c): >= 0.5% wall
+        on the ARM bench, sweeps pass in exact and stock arm64 mode, x86 not slower.
+
+        **Steps** (music first; each a PR):
+    1. [x] **Split `encode_core` on ARM** (`plan/p9-r8-split`: `tools/perf_inline.py` and an
+       `arm-bench` step that profile B and opus1 with line tables and attribute each sample to
+       its inline chain; run 48356341665, music 128k c10, samples of 100k instructions, B exact
+       15,123, opus1 11,785, gap 3,338). Inside `encode_core` (3,375): `Frontend::prepare` 1,047
+       (transient analysis 585, pre-emphasis / clip / `maxabs` glue ~440), `run_prefilter` 1,037
+       (`remove_doubling` 555, `pitch_downsample` 208, `abs_sums` 151, `pitch_search` 111),
+       `tf_analysis` 674 (`haar1_slice` 340, `l1_metric` 226), inlined `quant_all_bands` 208,
+       `compute_allocation` 113, the rest (dynalloc, spreading, stereo, fine energy, trim) under
+       100 each and level with opus1. opus1's `CeltEncoder::encode` (1,957): transient 934,
+       `run_prefilter` 327, `tf_analysis` 152, pre-emphasis + `max_abs` 106.
+
+       Gap by area, inline and out-of-line parts together (B exact / opus1):
+
+       | area | B | opus1 | gap |
+       |---|---:|---:|---:|
+       | pitch pre-filter: `remove_doubling` 555 + `inner_prod` 221, `pitch_xcorr` 832, `pitch_downsample` 208, `abs_sums` 151, `pitch_search` + `find_best_pitch` 296, `comb_filter_oop` 181 | ~2,460 | ~1,200 (`skew_steady`/`skew_change` 411, `pitch_search` 135, `comb_filter` 112, `pitch_downsample` 99, `sum_abs` 76, `inner_prod_many` 62, glue ~300) | ~1,260 |
+       | spreading rotation (`rotate_stride1`, `exp_rotation1`, `exp_rotation`) | 1,051 | 380 | ~670 |
+       | `tf_analysis` | 674 | 152 + part of `haar1` 130 | ~450 |
+       | pre-emphasis, clipping, `maxabs` in `prepare` | ~440 | ~106 | ~330 |
+       | forward MDCT | 542 | 269 | ~270 |
+       | band quantisation, `compute_theta`, rest | | | ~1,200 |
+       | transient analysis / tone detection / `dc_reject` (oxopus ahead) | 585 / 312 / 134 | 934 / 719 / 277 | -900 |
+
+       Allocation (`malloc`, `calloc`, `cfree`, `realloc`, `memcpy`) is about 70 samples (0.5%)
+       on ARM: step 2 drops to the end. opus1's NEON `l1_metric` adds `|x|` in four lane sums, a
+       reassociation clang does not make (its test checks its own lane order): exact mode keeps
+       the serial sum, only the Haar steps and the copies can go. New order: 5 (pre-filter), 3
+       (rotation), `tf_analysis` (NEON `haar1` for every stride, the copy, `|x|` and Haar step in
+       one pass, the serial sum kept), the `prepare` glue, 4 (MDCT), 6, 7, 8, 9, 2.
+    2. **Per-frame allocations and zero-filling** (both arches). x86 callgrind: `calloc` from
+       `encode_core` (7,314 calls per 30 s) and `Frontend::transform` (3,716), plus zeroed scratch
+       arrays in `mdct_forward`, `find_best_pitch`, the tonality analysis and `tone_sums_*`. Move
+       the `vec![0.0; ..]` buffers into the encoder state (allocated once, sized for 20 ms stereo),
+       and drop zero-fills of buffers that are overwritten before they are read. The 2026-12-05
+       handoff notes a thread-local scratch for `mdct_forward` was not faster on x86: measure on ARM
+       too, where the trade-off differs.
+    3. [x] (#95) **Spreading rotation.** Register-carried loops for strides 1-3 and NEON lanes for
+       stride >= 4 in stock arm64 mode (`rotate_carry::<S, F>`, `rot4::<F>`): stock music 128k
+       185.2 -> 180.0 ms (-2.8%), 64k -2%, exact unchanged. In exact mode the rotation is bound by
+       the dependent mul + add chain of one band (about 5 cycles per element and pass; opus1's
+       fused chain is 4), and the stride-1 loop already carried its value in registers; what is left
+       (`rotate_stride1` 243 + `exp_rotation1` 96 + `exp_rotation` 71 cycle samples vs opus1's 132)
+       needs independent chains: B > 1 blocks in lock-step (transient frames only), or the next
+       band's rotation overlapped with this band's `op_pvq_search` (the out-of-order window is too
+       small for that today). The `rotation_coefs` cache (TLS `RefCell`) is about 20 samples.
+       Caveat for profiling: the `B_enc_lines` build inlines the rotation into other functions
+       (79 samples against 410 in the release build), so take per-function numbers from the release
+       build and use `perf_inline.py` only for `encode_core`.
+    4. **Forward MDCT fold.** NEON for the windowing/folding loops of `mdct_forward_n` (exact:
+       `vmulq` + `vaddq` per lane; stock: `vfmaq` in the places `mad::<F>` marks), and the
+       pre/post rotations with `F` (today `!F` skips NEON in stock mode).
+    5. **Pitch cross-correlation.** opus1's ARM kernel holds 64 lags in 16 sums and lets groups
+       of lags share each window load (1,319 ns vs 7,921 ns for 240 x 244 on Apple M4). Exact
+       mode needs each lag's sum in serial order: a kernel that computes many lags at once with
+       one serial chain per lag is still exact. Stock mode must keep `celt_pitch_xcorr_float_neon`'s
+       lane scheme (`stock_arm.rs`).
+
+       **Pre-filter, done so far** (cycle profiles, run 48364106466: B exact 6,363 cycle samples,
+       opus1 4,683; pre-filter about 580 of the 1,680 gap): #93 fine pass of `pitch_search` as lag
+       blocks of `pitch_xcorr` (`pitch::inner_prod` was 136 cycle samples; B/A 0.982 / 0.977 music
+       128k / 64k), #94 NEON/AVX2 constant part of `comb_filter_oop` and NEON `abs_sums` (0.991 /
+       0.989). What is left is mostly structural in exact mode: `pitch_xcorr` (285) runs two
+       FP-pipe operations per 4 lag-terms (mul + add), against one `fmla` in opus1, and is near
+       that floor; the `remove_doubling` dot products (`dots8`, ~110) need a 4x4 transpose per
+       16 terms to keep each lag's sum serial, where clang libopus and opus1 use
+       `dual_inner_prod_neon`'s lane-reassociated sums. Open: run `remove_doubling`'s 512-step `yy`
+       chain inside the `dots8` loop (opus1 does this, round 7 of its guide; <= 0.5%), and the
+       stock arm64 `pitch_xcorr` (260 cycle samples, same as exact: one lag per two `fmla` chains,
+       where opus1's ~136 shares window loads across lags).
+    6. **Band quantisation.** Study opus1's `pvq_place_pulses` (the per-pulse check in 5
+       instructions, the next pulse placed in advance) and `quant_band_stereo_rdo` /
+       `compute_theta`; port what keeps the bits. `compute_theta` alone is 962 vs opus1's theta
+       work inside `quant_band_stereo_rdo` (435).
+    7. **Stock arm64 leftovers.** `tone_lpc_fma` on NEON (fused lanes; exact mode's
+       `tone_sums_neon` shows the layout), plus whatever steps 3-4 leave.
+    8. **Speech (part B).** Exact speech is 1.48-1.50x opus1 after #80-#82; `nsq_del_dec_lanes`
+       is 35% of speech 24k. opus1 keeps the shaping filter of all states in NEON registers with
+       no data-dependent branches in the sample loop (and pins the 6 packed vectors with an empty
+       `asm!`, round 8 of its guide). Profile first (`arm-bench`, speech configs).
+    9. **Round 7 leftovers.** Decoder (`lpc_synth`/`fir_batch` for SILK 12k, IMDCT
+       pre-rotation), then confirm on the phone (`android-bench`) and update BENCHMARKS.md.
+
+        Out of scope here: FCMA (`fcmla`) in exact mode (it fuses; stock mode only, and its
+        intrinsics need `asm!` on stable Rust), and anything that changes exact-mode bits.
   - [x] **Encoder round 5 (2026-12-05)**: `tone_detect` takes every retry delay from eight shared
         AVX2 lanes (PR #26, both modes, test `tone_tests_avx2`). Stock mode now level with the AVX2
         libopus on a 12-track, 4291 s music set (c10: 64/80/128/160/192 kb/s = 15083/17182/21227/23862/25229 ms
@@ -964,6 +1097,6 @@ About 3-4 days of work plus the long sweeps, which run in the background.
 | 6 AUDIO application | done 2026-12-03 (PR #7; SILK/hybrid frames return `Unsupported`, see `docs/MODE_REPORT.md`) |
 | 7 opusenc parity | done 2026-12-03 (`opusenc_sweep.sh full`: 1800 files, 0 differences, 12 SILK/hybrid; oxenc 1.08x opusenc wall time) |
 | 8 SILK/hybrid encoder | S1–S8a done (SILK-only, hybrid, automatic mode/bandwidth, mode switches, byte-identical on both sweeps); open: hybrid 40/60 ms |
-| 9 speed | in progress (encoder at libopus+AVX2 parity in stock mode; round 6, the gap to opus1 on speech, planned 2026-12-07: NSQ quantizer first; round 7, aarch64 NEON ports, planned 2026-12-09; open: decoder high-bitrate band decoding, PGO) |
+| 9 speed | in progress (encoder at libopus+AVX2 parity in stock mode; round 6, the gap to opus1 on speech, planned 2026-12-07: NSQ quantizer first; round 7, aarch64 NEON ports, done 2026-12-09 (#79-#84, #89, #90); stock arm64 mode done (#86-#88); round 8, the ARM gap to opus1, planned 2026-12-09; open: decoder high-bitrate band decoding, PGO) |
 | 10 band-coder merge | not started |
 | 11 release | planned (audit 2026-12-05: no LICENSE file, package pulls untracked build dirs, all modules public, 13 bins installed by `cargo install`, README is a dev log) |
