@@ -352,6 +352,18 @@ fn abs_sums(pre: &[Vec<f32>], outs: &[Vec<f32>], max_period: usize, n: usize, ch
     if ch == 2 {
         let (b0, b1) = (&pre[0][max_period..max_period + n], &pre[1][max_period..max_period + n]);
         let (a0, a1) = (&outs[0][OVERLAP..OVERLAP + n], &outs[1][OVERLAP..OVERLAP + n]);
+        #[cfg(target_arch = "aarch64")]
+        if crate::cpu::neon() {
+            let (s, done) = abs_sums4_neon([b0, a0, b1, a1]);
+            (before, after) = ([s[0], s[2]], [s[1], s[3]]);
+            for i in done..n {
+                before[0] += b0[i].abs();
+                after[0] += a0[i].abs();
+                before[1] += b1[i].abs();
+                after[1] += a1[i].abs();
+            }
+            return (before, after);
+        }
         for i in 0..n {
             before[0] += b0[i].abs();
             after[0] += a0[i].abs();
@@ -432,6 +444,38 @@ unsafe fn comb_const_avx2(y: &mut [f32], x: &[f32], xoff: usize, t: usize, i: us
         k += 8;
     }
     k
+}
+
+/// The four sequential `|x|` sums of [`abs_sums`] (stereo) in the four lanes of one vector:
+/// 4x4 blocks are transposed so each lane still adds its stream in index order.
+/// Returns the sums and the first index left to the scalar tail.
+#[cfg(target_arch = "aarch64")]
+fn abs_sums4_neon(s: [&[f32]; 4]) -> ([f32; 4], usize) {
+    use std::arch::aarch64::*;
+    let n = s[0].len();
+    assert!(s.iter().all(|v| v.len() == n));
+    let mut out = [0.0f32; 4];
+    let mut i = 0;
+    // SAFETY: NEON is baseline; each load reads s[m][i..i + 4] with i + 4 <= n.
+    unsafe {
+        let mut acc = vdupq_n_f32(0.0);
+        while i + 4 <= n {
+            let v: [float32x4_t; 4] = std::array::from_fn(|m| vabsq_f32(vld1q_f32(s[m].as_ptr().add(i))));
+            let (t0, t1) = (vtrn1q_f32(v[0], v[1]), vtrn2q_f32(v[0], v[1]));
+            let (t2, t3) = (vtrn1q_f32(v[2], v[3]), vtrn2q_f32(v[2], v[3]));
+            let z = |p: float32x4_t, q: float32x4_t, hi: bool| {
+                let (p, q) = (vreinterpretq_f64_f32(p), vreinterpretq_f64_f32(q));
+                vreinterpretq_f32_f64(if hi { vzip2q_f64(p, q) } else { vzip1q_f64(p, q) })
+            };
+            acc = vaddq_f32(acc, z(t0, t2, false));
+            acc = vaddq_f32(acc, z(t1, t3, false));
+            acc = vaddq_f32(acc, z(t0, t2, true));
+            acc = vaddq_f32(acc, z(t1, t3, true));
+            i += 4;
+        }
+        vst1q_f32(out.as_mut_ptr(), acc);
+    }
+    (out, i)
 }
 
 /// Prefilter state carried between frames.
@@ -578,5 +622,28 @@ fn comb_filter_oop_f<const F: bool>(
         x3 = x2;
         x2 = x1;
         x1 = x0;
+    }
+}
+
+#[cfg(all(test, target_arch = "aarch64"))]
+mod neon_tests {
+    #[test]
+    fn abs_sums4_neon_matches_scalar() {
+        let mut seed = 0x1234_5678u32;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5) * 1e4
+        };
+        for n in [0usize, 1, 3, 4, 7, 120, 959, 960] {
+            let v: Vec<Vec<f32>> = (0..4).map(|_| (0..n).map(|_| rnd()).collect()).collect();
+            let (s, done) = super::abs_sums4_neon([&v[0], &v[1], &v[2], &v[3]]);
+            for m in 0..4 {
+                let mut want = 0.0f32;
+                for &x in &v[m][..done] {
+                    want += x.abs();
+                }
+                assert_eq!(want.to_bits(), s[m].to_bits(), "n={n} m={m}");
+            }
+        }
     }
 }
