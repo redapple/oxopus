@@ -167,6 +167,15 @@ jobs:
           for k in rows[:30]:
               print(f"  {b.get(k,0)-a.get(k,0):+7d}  A {a.get(k,0):6d}  B {b.get(k,0):6d}  {k[:110]}")
           PY
+      - name: Profile of B in stock mode (speech_24k, music_128k)
+        run: |
+          PERF=$(ls /usr/lib/linux-tools*/*/perf /usr/lib/linux-tools/*/perf 2>/dev/null | head -1)
+          cd /tmp/c
+          grep -E '^(speech_24k|music_128k) ' configs.txt | while read -r tag in ch br cx mode; do
+            echo "== $tag (OXOPUS_STOCK=1)"
+            OXOPUS_STOCK=1 $PERF record -q -o ps.data -F 4999 /tmp/bin/B_enc "$in" "$ch" "$br" "$cx" audio "$mode" 3 >/dev/null 2>&1
+            $PERF report -i ps.data --no-children --percent-limit 1 --stdio 2>/dev/null | grep -v '^#' | grep -v '^$' | head -25
+          done
       - name: Profile of B (perf record, top 25 per config)
         run: |
           PERF=$(ls /usr/lib/linux-tools*/*/perf /usr/lib/linux-tools/*/perf 2>/dev/null | head -1)
