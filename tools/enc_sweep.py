@@ -33,7 +33,8 @@ Use through tools/enc_sweep.sh (it builds first). Modes:
 Options: --part K/N (every Nth config from K), --scalar (OXOPUS_NO_SIMD=1), --both (SIMD then scalar), --sample N
 (deterministic random subset of the matrix), --secs S (input cap, 0 = whole),
 --jobs N, --no-cache (recompute libopus packets), --seed K,
---stock (the encoder's stock x86 mode, OXOPUS_STOCK=1, against enc_ref_stock: libopus
+--stock-arm (stock arm64 mode, OXOPUS_STOCK=1 on aarch64, against enc_ref_arm: clang-default libopus
+for arm64, which fuses multiply-adds), --stock (the encoder's stock x86 mode, OXOPUS_STOCK=1, against enc_ref_stock: libopus
 with its x86 SIMD; needs an AVX2+FMA CPU).
 
 Reference packets are cached in corpus/refcache keyed by input, arguments and
@@ -55,7 +56,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CORPUS = os.path.join(ROOT, "corpus")
 BIN = os.path.join(ROOT, "references", "bin")
 ENC_REF = os.path.join(BIN, "enc_ref")
-ENCPKTS = os.path.join(ROOT, "target", "release", "encpkts")
+ENCPKTS = os.environ.get("OXOPUS_ENCPKTS") or os.path.join(ROOT, "target", "release", "encpkts")
+# command prefix for both encoders, e.g. "qemu-aarch64 -L /usr/aarch64-linux-gnu"
+EMU = os.environ.get("OXOPUS_SWEEP_EMU", "").split()
 FAILDIR = os.path.join(ROOT, "target", "sweep-fail")
 MODES = ("cbr", "vbr", "cvbr")
 STOCK = False
@@ -131,7 +134,7 @@ def ref_packets(c, use_cache):
     p = os.path.join(d, key + ".pkts")
     if use_cache and os.path.exists(p):
         return p, True
-    r = subprocess.run([ENC_REF, c.inp, p + ".tmp"] + c.args(), capture_output=True, timeout=1800)
+    r = subprocess.run(EMU + [ENC_REF, c.inp, p + ".tmp"] + c.args(), capture_output=True, timeout=1800)
     if r.returncode != 0:
         return None, False
     os.replace(p + ".tmp", p)
@@ -179,7 +182,7 @@ def run_one(c, scalar, use_cache):
     tag = c.name() + ("_scalar" if scalar else "")
     ours = os.path.join(FAILDIR, tag + ".ours.pkts")
     os.makedirs(FAILDIR, exist_ok=True)
-    r = subprocess.run([ENCPKTS, c.inp, ours] + c.args(), capture_output=True, env=env, timeout=1800)
+    r = subprocess.run(EMU + [ENCPKTS, c.inp, ours] + c.args(), capture_output=True, env=env, timeout=1800)
     if r.returncode == 3 and ("app=audio" in c.extra or any(e.startswith("brsw=") for e in c.extra)):
         # SILK may switch its internal rate mid-stream (not ported yet): the
         # packets before that frame must still be identical
@@ -512,6 +515,11 @@ def main():
     global ENC_REF, STOCK
     if flag("--stock"):
         STOCK, ENC_REF = True, os.path.join(BIN, "enc_ref_stock")
+    if flag("--stock-arm"):
+        # stock arm64 mode against clang-default libopus (references/bin/enc_ref_arm, see
+        # tools/setup_arm_refs.sh); on x86 run both under qemu with OXOPUS_SWEEP_EMU and
+        # OXOPUS_ENCPKTS pointing at an aarch64 encpkts
+        STOCK, ENC_REF = True, os.path.join(BIN, "enc_ref_arm")
     sample, seed = opt("--sample", 0, int), opt("--seed", 1, int)
     secs, jobs = opt("--secs", None, int), opt("--jobs", os.cpu_count(), int)
     long_run = flag("--long")

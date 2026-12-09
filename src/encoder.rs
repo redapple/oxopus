@@ -65,6 +65,22 @@ pub fn dc_reject(input: &[f32], out: &mut [f32], hp_mem: &mut [f32; 2], ch: usiz
     let coef: f32 = 6.3f32 * 3.0f32 / 48000.0f32;
     let coef2: f32 = 1.0f32 - coef;
     const VERY_SMALL: f32 = 1e-30;
+    // stock arm64: clang fuses `(coef*x + VERY_SMALL) + coef2*m` into two FMAs
+    if crate::stock_x86::arm_fma() {
+        use crate::mathops::madd;
+        for c in 0..ch {
+            let mut m0 = hp_mem[c];
+            let mut k = c;
+            while k < input.len() {
+                let x = input[k];
+                out[k] = x - m0;
+                m0 = madd(coef2, m0, madd(coef, x, VERY_SMALL, true), true);
+                k += ch;
+            }
+            hp_mem[c] = m0;
+        }
+        return;
+    }
     if ch == 2 {
         // both channels in lock-step: two independent recurrences, same per-channel order
         let (mut m0, mut m1) = (hp_mem[0], hp_mem[1]);

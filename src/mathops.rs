@@ -46,6 +46,17 @@ pub fn ilog(x: u32) -> i32 {
     32 - x.leading_zeros() as i32
 }
 
+/// `a * b + c`, fused (one rounding) when `fma` is set: the stock arm64 mode's form of a C
+/// expression that clang contracts (`crate::stock_x86::arm_fma`), else the plain two roundings.
+#[inline(always)]
+pub fn madd(a: f32, b: f32, c: f32, fma: bool) -> f32 {
+    if fma {
+        a.mul_add(b, c)
+    } else {
+        a * b + c
+    }
+}
+
 /// `celt_inner_prod` (float build): one sequential sum, `min(len)` terms.
 #[inline]
 pub fn inner_prod(x: &[f32], y: &[f32]) -> f32 {

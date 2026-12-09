@@ -64,13 +64,34 @@ impl Drop for ModeGuard {
     }
 }
 
-/// Whether this CPU runs the AVX2+FMA dispatch of stock libopus.
+/// Whether stock mode can run here: on x86-64 a CPU with the AVX2+FMA dispatch of stock libopus;
+/// on aarch64 always (stock arm64 mode: FMA and NEON are baseline).
 pub fn supported() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
         std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    {
+        true
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        false
+    }
+}
+
+/// Whether the current thread is inside an encode call in **stock arm64** mode: libopus as
+/// clang builds it for arm64 by default (`-ffp-contract=on`), where every `a * b + c` written
+/// within one C expression is one fused multiply-add. Call sites mirror those expressions with
+/// [`crate::mathops::madd`]; read this once per function, not per sample.
+#[inline(always)]
+pub fn arm_fma() -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        MODE.with(|m| m.get()) == KernelMode::Stock
+    }
+    #[cfg(not(target_arch = "aarch64"))]
     {
         false
     }
