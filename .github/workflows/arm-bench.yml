@@ -182,6 +182,11 @@ jobs:
           $PERF record -q -e cycles:u -c 100003 -o o1c.data /tmp/bin/opus1 enc opus1 music_30s_s.f32 2 128000 10 cvbr 1 >/dev/null 2>&1
           $PERF record -q -e cycles:u -c 100003 -o bxc.data /tmp/bin/B_enc music_30s_s.f32 2 128000 10 audio cvbr 1 >/dev/null 2>&1
           OXOPUS_STOCK=1 $PERF record -q -e cycles:u -c 100003 -o bsc.data /tmp/bin/B_enc music_30s_s.f32 2 128000 10 audio cvbr 1 >/dev/null 2>&1
+          # hottest instructions of the spreading rotation functions in the release build (cycles)
+          for f in rotate_stride1 exp_rotation1 vq12exp_rotation; do
+            echo "== annotate bxc: $f"
+            sym=$($PERF report -i bxc.data --no-children --sort symbol --stdio 2>/dev/null | grep -m1 "$f" | awk '{print $NF}'); $PERF annotate -i bxc.data --stdio -s "$sym" 2>/dev/null | grep -E '^ +[0-9]+\.[0-9]+' | sort -rn | head -24 || true
+          done
           for v in o1 bx bs o1c bxc bsc; do
             case $v in *c) echo "== $v (samples of 100003 cycles)";; *) echo "== $v (samples of 100003 instructions)";; esac
             $PERF report -i $v.data --no-children --sort symbol --stdio -F overhead,sample,symbol 2>/dev/null | grep '%' > $v.txt
