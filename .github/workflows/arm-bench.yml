@@ -50,6 +50,13 @@ jobs:
           mkdir -p /tmp/bin
           gcc -O2 -I/tmp/opus/include tools/app_bench.c /tmp/opus-c/libopus.a -lm -o /tmp/bin/libopus_enc
           gcc -O2 -I/tmp/opus/include tools/bench_libopus.c /tmp/opus-c/libopus.a -lm -o /tmp/bin/libopus_dec
+      - name: libopus stock arm64 (clang, CMake defaults; what oxopus's stock mode and opus1 match)
+        run: |
+          sudo apt-get install -y -q clang >/dev/null; clang --version | head -1
+          cmake -S /tmp/opus -B /tmp/opus-stock -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang \
+            -DBUILD_SHARED_LIBS=OFF -DOPUS_BUILD_PROGRAMS=OFF -DOPUS_BUILD_TESTING=OFF >/dev/null
+          cmake --build /tmp/opus-stock --target opus -j"$(nproc)" >/dev/null
+          clang -O2 -I/tmp/opus/include tools/app_bench.c /tmp/opus-stock/libopus.a -lm -o /tmp/bin/libopus_stock_enc
       - name: Build oxopus (A, B) and opus1
         run: |
           for r in "$A" "$B"; do
@@ -73,6 +80,10 @@ jobs:
               /tmp/bin/${v}_enc "$in" "$ch" "$br" "$cx" audio "$mode" 1 "$v.pkts" >/dev/null
               if cmp -s "ref_$tag.pkts" "$v.pkts"; then echo "same: $v $tag"; else echo "DIFFERENT: $v $tag"; bad=1; fi
             done
+            # stock mode against the clang build (a ref without stock arm64 mode just prints DIFFERENT)
+            /tmp/bin/libopus_stock_enc "$in" "$ch" "$br" "$cx" audio "$mode" 1 "stock_$tag.pkts" >/dev/null
+            OXOPUS_STOCK=1 /tmp/bin/B_enc "$in" "$ch" "$br" "$cx" audio "$mode" 1 B_stock.pkts >/dev/null 2>&1
+            if cmp -s "stock_$tag.pkts" B_stock.pkts; then echo "same: B_stock $tag (vs clang libopus)"; else echo "DIFFERENT: B_stock $tag (vs clang libopus)"; fi
           done < <(printf '%s\n' "music_128k music_30s_s.f32 2 128000 10 cvbr" "music_64k music_30s_s.f32 2 64000 10 vbr" \
                      "speech_24k speech_60s_m.f32 1 24000 10 vbr" "speech_12k speech_60s_m.f32 1 12000 10 vbr" | tee /tmp/c/configs.txt)
           exit $bad
@@ -101,6 +112,8 @@ jobs:
               o A "$(/tmp/bin/A_enc "$in" "$ch" "$br" "$cx" audio "$mode" 3)"
               o B "$(/tmp/bin/B_enc "$in" "$ch" "$br" "$cx" audio "$mode" 3)"
               o B_fast "$(OXOPUS_FAST=1 /tmp/bin/B_enc "$in" "$ch" "$br" "$cx" audio "$mode" 3)"
+              o B_stock "$(OXOPUS_STOCK=1 /tmp/bin/B_enc "$in" "$ch" "$br" "$cx" audio "$mode" 3 2>/dev/null)"
+              o libopus_stock "$(/tmp/bin/libopus_stock_enc "$in" "$ch" "$br" "$cx" audio "$mode" 3)"
               o opus1 "$(/tmp/bin/opus1 enc opus1 "$in" "$ch" "$br" "$cx" "$mode" 3)"
               d() { echo "dec $tag $1 $(grep -oE '[0-9.]+ ms' <<<"$2" | head -1)" >> t.log; }
               d libopus "$(/tmp/bin/libopus_dec "ref_$tag.pkts" 5)"
@@ -115,10 +128,17 @@ jobs:
           import collections, statistics as st
           s = collections.defaultdict(list)
           for l in open("t.log"):
+              if len(l.split()) != 5: continue  # a run that printed no time (e.g. a ref without stock arm64 mode)
               op, tag, codec, ms, _ = l.split()
               s[(op, tag, codec)].append(float(ms))
           for op in ("enc", "dec"):
               print(f"\n{op} (ms, median of rounds; ratios of medians)")
+              if op == "enc":
+                  for tag in dict.fromkeys(k[1] for k in s if k[0] == op):
+                      if s.get((op, tag, "B_stock")):
+                          m = {c: st.median(s[(op, tag, c)]) for c in ("libopus_stock", "B_stock", "opus1")}
+                          print(f"  {tag:11} stock: libopus_stock {m['libopus_stock']:7.1f}  B_stock {m['B_stock']:7.1f}"
+                                f"   B_stock/opus1 {m['B_stock']/m['opus1']:.3f}  B_stock/libopus_stock {m['B_stock']/m['libopus_stock']:.3f}")
               for tag in dict.fromkeys(k[1] for k in s if k[0] == op):
                   m = {c: st.median(s[(op, tag, c)]) for c in ("libopus", "A", "B", "B_fast", "opus1")}
                   print(f"  {tag:11} libopus {m['libopus']:7.1f}  A {m['A']:7.1f}  B {m['B']:7.1f}  B_fast {m['B_fast']:7.1f}  opus1 {m['opus1']:7.1f}"
