@@ -57,13 +57,36 @@ unsafe fn cmul<const F: bool>(a: V, b: V) -> V {
         }
     }
 }
-/// Twiddles `j, j+1, j+2, j+3` times `step`.
+/// Twiddles of one stage, contiguous in `j` (the gather `TWIDDLE[j * k * fstride]` done once):
+/// for power `k` (1 ..= radix - 1), `re[k - 1][j]` and `im[k - 1][j]`.
+struct Stage {
+    key: (usize, usize, usize),
+    re: Vec<Vec<f32>>,
+    im: Vec<Vec<f32>>,
+}
+
+fn stage(p: usize, fstride: usize, m: usize) -> &'static Stage {
+    static S: std::sync::OnceLock<Vec<Stage>> = std::sync::OnceLock::new();
+    let all = S.get_or_init(|| {
+        crate::mdct::FFT_STAGES
+            .iter()
+            .map(|&(p, fs, m)| {
+                let idx = |k: usize| (0..m).map(move |j| j * k * fs);
+                Stage {
+                    key: (p, fs, m),
+                    re: (1..p).map(|k| idx(k).map(|i| TWIDDLE_RE[i]).collect()).collect(),
+                    im: (1..p).map(|k| idx(k).map(|i| TWIDDLE_IM[i]).collect()).collect(),
+                }
+            })
+            .collect()
+    });
+    all.iter().find(|s| s.key == (p, fstride, m)).expect("fft stage")
+}
+
+/// Twiddles `j .. j + 4` of power `k` of a stage.
 #[inline(always)]
-unsafe fn tw(j: usize, step: usize) -> V {
-    let k = [j * step, (j + 1) * step, (j + 2) * step, (j + 3) * step];
-    let r = k.map(|k| TWIDDLE_RE[k]);
-    let i = k.map(|k| TWIDDLE_IM[k]);
-    V { r: vld1q_f32(r.as_ptr()), i: vld1q_f32(i.as_ptr()) }
+unsafe fn tw(s: &Stage, k: usize, j: usize) -> V {
+    V { r: vld1q_f32(s.re[k - 1].as_ptr().add(j)), i: vld1q_f32(s.im[k - 1].as_ptr().add(j)) }
 }
 /// `(a.r + b.i, a.i - b.r)`.
 #[inline(always)]
@@ -82,11 +105,12 @@ fn check(f: &[Cpx], m: usize, n: usize, mm: usize, p: usize) {
 
 pub fn bfly4<const F: bool>(f: &mut [Cpx], fstride: usize, m: usize, n: usize, mm: usize) {
     check(f, m, n, mm, 4);
+    let sg = stage(4, fstride, m);
     // SAFETY: NEON is baseline on aarch64; `check` bounds every access.
     unsafe {
         let p = f.as_mut_ptr();
         for j in (0..m).step_by(4) {
-            let (t1, t2, t3) = (tw(j, fstride), tw(j, 2 * fstride), tw(j, 3 * fstride));
+            let (t1, t2, t3) = (tw(sg, 1, j), tw(sg, 2, j), tw(sg, 3, j));
             for i in 0..n {
                 let o = p.add(i * mm + j);
                 let s0 = cmul::<F>(ld(o.add(m)), t1);
@@ -108,13 +132,14 @@ pub fn bfly4<const F: bool>(f: &mut [Cpx], fstride: usize, m: usize, n: usize, m
 
 pub fn bfly3<const F: bool>(f: &mut [Cpx], fstride: usize, m: usize, n: usize, mm: usize) {
     check(f, m, n, mm, 3);
+    let sg = stage(3, fstride, m);
     // SAFETY: as in `bfly4`.
     unsafe {
         let p = f.as_mut_ptr();
         let epi3 = vdupq_n_f32(TWIDDLE_IM[fstride * m]);
         let half = vdupq_n_f32(0.5);
         for j in (0..m).step_by(4) {
-            let (t1, t2) = (tw(j, fstride), tw(j, 2 * fstride));
+            let (t1, t2) = (tw(sg, 1, j), tw(sg, 2, j));
             for i in 0..n {
                 let o = p.add(i * mm + j);
                 let s1 = cmul::<F>(ld(o.add(m)), t1);
@@ -139,6 +164,7 @@ pub fn bfly3<const F: bool>(f: &mut [Cpx], fstride: usize, m: usize, n: usize, m
 
 pub fn bfly5<const F: bool>(f: &mut [Cpx], fstride: usize, m: usize, n: usize, mm: usize) {
     check(f, m, n, mm, 5);
+    let sg = stage(5, fstride, m);
     // SAFETY: as in `bfly4`.
     unsafe {
         let p = f.as_mut_ptr();
@@ -152,10 +178,7 @@ pub fn bfly5<const F: bool>(f: &mut [Cpx], fstride: usize, m: usize, n: usize, m
             i: vaddq_f32(s0.i, mad::<F>(s7.i, a, vmulq_f32(s8.i, b))),
         };
         for u in (0..m).step_by(4) {
-            let t1 = tw(u, fstride);
-            let t2 = tw(u, 2 * fstride);
-            let t3 = tw(u, 3 * fstride);
-            let t4 = tw(u, 4 * fstride);
+            let (t1, t2, t3, t4) = (tw(sg, 1, u), tw(sg, 2, u), tw(sg, 3, u), tw(sg, 4, u));
             for i in 0..n {
                 let o = p.add(i * mm + u);
                 let s0 = ld(o);
@@ -190,6 +213,82 @@ pub fn bfly5<const F: bool>(f: &mut [Cpx], fstride: usize, m: usize, n: usize, m
                 st(o.add(2 * m), add(s11, s12));
                 st(o.add(3 * m), sub(s11, s12));
             }
+        }
+    }
+}
+
+/// Radix-4 with `m == 1` (no twiddles, no multiply: the same in exact and stock arm64 mode), two
+/// groups of four per step: `vld4q_u64` puts position `k` of both groups, as interleaved complex
+/// values, in vector `k`. Returns the groups done (`n` rounded down to even).
+pub fn bfly4_m1(f: &mut [Cpx], n: usize) -> usize {
+    assert!(4 * n <= f.len());
+    // SAFETY: NEON is baseline; group g covers f[4g .. 4g + 4], g + 2 <= n.
+    unsafe {
+        let p = f.as_mut_ptr() as *mut u64;
+        let neg_odd = vreinterpretq_u32_f32(vld1q_f32([0.0f32, -0.0, 0.0, -0.0].as_ptr()));
+        let neg_even = vreinterpretq_u32_f32(vld1q_f32([-0.0f32, 0.0, -0.0, 0.0].as_ptr()));
+        let flip = |v: float32x4_t, m: uint32x4_t| vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(v), m));
+        let mut g = 0;
+        while g + 2 <= n {
+            let q = p.add(4 * g);
+            let v = vld4q_u64(q);
+            let (f0, f1, f2, f3) = (
+                vreinterpretq_f32_u64(v.0),
+                vreinterpretq_f32_u64(v.1),
+                vreinterpretq_f32_u64(v.2),
+                vreinterpretq_f32_u64(v.3),
+            );
+            let s0 = vsubq_f32(f0, f2);
+            let f0 = vaddq_f32(f0, f2);
+            let s1 = vaddq_f32(f1, f3);
+            let o2 = vsubq_f32(f0, s1);
+            let o0 = vaddq_f32(f0, s1);
+            // (s0.r + s1.i, s0.i - s1.r) and (s0.r - s1.i, s0.i + s1.r); a - b is a + (-b)
+            let sw = vrev64q_f32(vsubq_f32(f1, f3));
+            let o1 = vaddq_f32(s0, flip(sw, neg_odd));
+            let o3 = vaddq_f32(s0, flip(sw, neg_even));
+            vst4q_u64(
+                q,
+                uint64x2x4_t(
+                    vreinterpretq_u64_f32(o0),
+                    vreinterpretq_u64_f32(o1),
+                    vreinterpretq_u64_f32(o2),
+                    vreinterpretq_u64_f32(o3),
+                ),
+            );
+            g += 2;
+        }
+        g
+    }
+}
+
+/// Radix-2 with `m == 4` (`bfly2` of `mdct.rs`; no multiply-add, so exact and stock arm64 mode
+/// alike): `a = F[0..4]`, `b = F[4..8]` as real and imaginary vectors; lane `k` of `t` is the
+/// scalar `t` of position `k`.
+pub fn bfly2(f: &mut [Cpx], n: usize) {
+    assert!(8 * n <= f.len());
+    // SAFETY: NEON is baseline; group g covers f[8g .. 8g + 8], g < n.
+    unsafe {
+        let p = f.as_mut_ptr();
+        let tw = vdupq_n_f32(0.7071067812f32);
+        let lane = |k: usize| {
+            let mut m = [0u32; 4];
+            m[k] = u32::MAX;
+            vld1q_u32(m.as_ptr())
+        };
+        let (l0, l1) = (lane(0), lane(1));
+        let even = vorrq_u32(l0, lane(2));
+        for g in 0..n {
+            let a = ld(p.add(8 * g));
+            let b = ld(p.add(8 * g + 4));
+            let sum = vmulq_f32(vaddq_f32(b.r, b.i), tw); // (b.r + b.i) * tw
+            let dif = vmulq_f32(vsubq_f32(b.i, b.r), tw); // (b.i - b.r) * tw
+                                                          // re: [b0.r, sum1, b2.i, dif3]; im: [b0.i, dif1, -b2.r, -(b3.i + b3.r) * tw]
+            let tr = vbslq_f32(even, vbslq_f32(l0, b.r, b.i), vbslq_f32(l1, sum, dif));
+            let ti = vbslq_f32(even, vbslq_f32(l0, b.i, vnegq_f32(b.r)), vbslq_f32(l1, dif, vnegq_f32(sum)));
+            let t = V { r: tr, i: ti };
+            st(p.add(8 * g + 4), sub(a, t));
+            st(p.add(8 * g), add(a, t));
         }
     }
 }
