@@ -198,7 +198,7 @@ pub(crate) fn pitch_analysis_core(
             let cross = xcorr[max_lag_4khz - d] as f64;
             let b0 = frame_4khz[bp] as f64;
             let bl = frame_4khz[bp + sf_length_8khz] as f64;
-            normalizer += b0 * b0 - bl * bl;
+            normalizer += super::flp::madd64(b0, b0, -(bl * bl), crate::stock_x86::arm_fma());
             c[0][d] += (2.0 * cross / normalizer) as f32;
         }
         tp += sf_length_8khz;
@@ -318,7 +318,12 @@ pub(crate) fn pitch_analysis_core(
             }
         }
         let lag_log2 = flp::log2(d as f32 as f64);
-        let mut ccmax_new_b = ccmax_new - PE_SHORTLAG_BIAS * nb_subfr as f32 * lag_log2;
+        let mut ccmax_new_b = crate::mathops::madd(
+            -(PE_SHORTLAG_BIAS * nb_subfr as f32),
+            lag_log2,
+            ccmax_new,
+            crate::stock_x86::arm_fma(),
+        );
         if prev_lag > 0 {
             let mut dl = lag_log2 - prev_lag_log2;
             dl *= dl;
@@ -370,12 +375,13 @@ pub(crate) fn pitch_analysis_core(
             let bp = (tp as i32 - (start_lag as i32 + lo)) as usize;
             let mut energy = flp::energy(&frame[bp..], sf_length) + 1e-3;
             let mut escr = [0f32; SCRATCH_SIZE];
+            let fma = crate::stock_x86::arm_fma();
             escr[0] = energy as f32;
             for i in 1..(hi - lo + 1) as usize {
                 let a = frame[bp + sf_length - i] as f64;
-                energy -= a * a;
+                energy = super::flp::madd64(-a, a, energy, fma);
                 let b = frame[bp - i] as f64;
-                energy += b * b;
+                energy = super::flp::madd64(b, b, energy, fma);
                 escr[i] = energy as f32;
             }
             for i in 0..nb_cbk_search {
@@ -398,7 +404,7 @@ pub(crate) fn pitch_analysis_core(
                 }
                 let ccmax_new = if cross > 0.0 {
                     let v = (2.0 * cross / energy) as f32;
-                    v * (1.0f32 - contour_bias * j as f32)
+                    v * crate::mathops::madd(-contour_bias, j as f32, 1.0f32, crate::stock_x86::arm_fma())
                 } else {
                     0.0
                 };
@@ -453,7 +459,8 @@ pub(crate) fn find_pitch_lags(
     flp::apply_sine_window(&mut wsig[la + mid..], &x[xp..], 2, la);
     let mut ac = [0f32; MAX_ORDER + 1];
     flp::autocorrelation(&mut ac, &wsig, win, order + 1);
-    ac[0] += ac[0] * 1e-3f32 + 1.0;
+    let fma = crate::stock_x86::arm_fma(); // stock arm64: clang fuses these `a + b*c`
+    ac[0] += crate::mathops::madd(ac[0], 1e-3f32, 1.0, fma);
     let mut refl = [0f32; MAX_ORDER];
     let res_nrg = flp::schur(&mut refl, &ac, order);
     ctrl.pred_gain = ac[0] / if (res_nrg as f64) > 1.0 { res_nrg } else { 1.0f32 };
@@ -463,10 +470,11 @@ pub(crate) fn find_pitch_lags(
     flp::lpc_analysis_filter(res, &a, &x[xb..], buf_len, order);
     if st.indices.signal_type != 0 && !st.first_frame_after_reset {
         let mut thr = 0.6f32;
-        thr -= 0.004f32 * order as f32;
-        thr -= 0.1f32 * st.speech_activity_q8 as f32 * (1.0f32 / 256.0);
-        thr -= 0.15f32 * (st.prev_signal_type >> 1) as f32;
-        thr -= 0.1f32 * st.input_tilt_q15 as f32 * (1.0f32 / 32768.0);
+        let mad = |a: f32, b: f32, c: f32| crate::mathops::madd(a, b, c, fma);
+        thr = mad(-0.004f32, order as f32, thr);
+        thr = mad(-0.1f32 * st.speech_activity_q8 as f32, 1.0f32 / 256.0, thr);
+        thr = mad(-0.15f32, (st.prev_signal_type >> 1) as f32, thr);
+        thr = mad(-0.1f32 * st.input_tilt_q15 as f32, 1.0f32 / 32768.0, thr);
         let o = pitch_analysis_core(
             &res[..buf_len],
             &mut st.ltp_corr,

@@ -64,17 +64,20 @@ pub(crate) fn gains_quant(
 /// `silk_process_gains_FLP`.
 pub(crate) fn process_gains(st: &mut EncState, ctrl: &mut EncCtrl, cond_coding: i32) {
     let nb = st.nb_subfr;
+    // stock arm64: the `a + b*c` of these C expressions are fused as clang builds them
+    let fma = crate::stock_x86::arm_fma();
+    let mad = |a: f32, b: f32, c: f32| crate::mathops::madd(a, b, c, fma);
     if st.indices.signal_type == 2 {
-        let s = 1.0f32 - 0.5f32 * sigmoid(0.25f32 * (ctrl.ltp_red_cod_gain - 12.0f32));
+        let s = mad(-0.5f32, sigmoid(0.25f32 * (ctrl.ltp_red_cod_gain - 12.0f32)), 1.0f32);
         for g in &mut ctrl.gains[..nb] {
             *g *= s;
         }
     }
-    let e = 0.33f32 * (21.0f32 - st.snr_db_q7 as f32 * (1.0f32 / 128.0));
+    let e = 0.33f32 * mad(-(st.snr_db_q7 as f32), 1.0f32 / 128.0, 21.0f32);
     let inv_max_sqr_val = (2.0f64.powf(e as f64) / st.subfr_length as f64) as f32;
     for k in 0..nb {
         let g = ctrl.gains[k];
-        let g = ((g * g + ctrl.res_nrg[k] * inv_max_sqr_val) as f64).sqrt() as f32;
+        let g = (mad(g, g, ctrl.res_nrg[k] * inv_max_sqr_val) as f64).sqrt() as f32;
         ctrl.gains[k] = if g < 32767.0f32 { g } else { 32767.0f32 };
     }
     let mut g_q16 = [0i32; MAX_NB_SUBFR];
@@ -89,16 +92,15 @@ pub(crate) fn process_gains(st: &mut EncState, ctrl: &mut EncCtrl, cond_coding: 
     }
     if st.indices.signal_type == 2 {
         st.indices.quant_offset_type =
-            if ctrl.ltp_red_cod_gain + st.input_tilt_q15 as f32 * (1.0f32 / 32768.0) > 1.0f32 { 0 } else { 1 };
+            if mad(st.input_tilt_q15 as f32, 1.0f32 / 32768.0, ctrl.ltp_red_cod_gain) > 1.0f32 { 0 } else { 1 };
     }
     let quant_offset = QUANTIZATION_OFFSETS_Q10
         [(st.indices.signal_type as usize >> 1) * 2 + st.indices.quant_offset_type as usize]
         as f32
         / 1024.0f32;
-    ctrl.lambda = 1.2f32
-        + -0.05f32 * st.n_states_delayed_decision as f32
-        + -0.2f32 * st.speech_activity_q8 as f32 * (1.0f32 / 256.0)
-        + -0.1f32 * ctrl.input_quality
-        + -0.2f32 * ctrl.coding_quality
-        + 0.8f32 * quant_offset;
+    let l = mad(-0.05f32, st.n_states_delayed_decision as f32, 1.2f32);
+    let l = mad(-0.2f32 * st.speech_activity_q8 as f32, 1.0f32 / 256.0, l);
+    let l = mad(-0.1f32, ctrl.input_quality, l);
+    let l = mad(-0.2f32, ctrl.coding_quality, l);
+    ctrl.lambda = mad(0.8f32, quant_offset, l);
 }
