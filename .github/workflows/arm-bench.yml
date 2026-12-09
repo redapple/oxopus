@@ -144,6 +144,29 @@ jobs:
                   print(f"  {tag:11} libopus {m['libopus']:7.1f}  A {m['A']:7.1f}  B {m['B']:7.1f}  B_fast {m['B_fast']:7.1f}  opus1 {m['opus1']:7.1f}"
                         f"   B/A {m['B']/m['A']:.3f}  B/opus1 {m['B']/m['opus1']:.3f}  B_fast/opus1 {m['B_fast']/m['opus1']:.3f}  B/libopus {m['B']/m['libopus']:.3f}")
           PY
+      - name: Instructions per function, A vs B (music_128k, user space)
+        run: |
+          PERF=$(ls /usr/lib/linux-tools*/*/perf /usr/lib/linux-tools/*/perf 2>/dev/null | head -1)
+          cd /tmp/c
+          for v in A B; do
+            $PERF record -q -e instructions:u -c 100003 -o $v.data /tmp/bin/${v}_enc music_30s_s.f32 2 128000 10 audio cvbr 3 >/dev/null 2>&1
+            $PERF report -i $v.data --no-children --sort symbol --stdio -F overhead,sample,symbol 2>/dev/null | grep -v '^#' | grep -v '^$' > $v.sym
+          done
+          python3 - <<'PY'
+          import re
+          def load(f):
+              d = {}
+              for l in open(f):
+                  m = re.match(r'\s*([\d.]+)%\s+(\d+)\s+\[\.\]\s+(\S+)', l)
+                  if m: d[m.group(3)] = d.get(m.group(3), 0) + int(m.group(2))
+              return d
+          a, b = load("A.sym"), load("B.sym")
+          ta, tb = sum(a.values()), sum(b.values())
+          print(f"samples (x100003 instructions): A {ta}  B {tb}  B/A {tb/ta:.4f}")
+          rows = sorted(set(a) | set(b), key=lambda k: -abs(b.get(k, 0) - a.get(k, 0)))
+          for k in rows[:30]:
+              print(f"  {b.get(k,0)-a.get(k,0):+7d}  A {a.get(k,0):6d}  B {b.get(k,0):6d}  {k[:110]}")
+          PY
       - name: Profile of B (perf record, top 25 per config)
         run: |
           PERF=$(ls /usr/lib/linux-tools*/*/perf /usr/lib/linux-tools/*/perf 2>/dev/null | head -1)
