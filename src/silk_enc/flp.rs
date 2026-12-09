@@ -9,6 +9,9 @@ pub(crate) fn inner_product(a: &[f32], b: &[f32], n: usize) -> f64 {
         return crate::stock_x86::silk_inner_product(a, b, n);
     }
     let (a, b) = (&a[..n], &b[..n]);
+    if crate::stock_x86::arm_fma() {
+        return dot4_fma(a, b);
+    }
     let mut r = 0.0f64;
     let mut i = 0;
     while i + 3 < n {
@@ -25,9 +28,33 @@ pub(crate) fn inner_product(a: &[f32], b: &[f32], n: usize) -> f64 {
     r
 }
 
+/// `silk_inner_product_FLP` / `silk_energy_FLP` as clang builds them for arm64 (stock arm64
+/// mode): each group of four `a*b + c*d + e*f + g*h` (in double) is the fused chain
+/// `fma(g, h, fma(e, f, fma(a, b, c*d)))`, added to the sum unfused; the tail is fused.
+fn dot4_fma(a: &[f32], b: &[f32]) -> f64 {
+    let n = a.len().min(b.len());
+    let d = |k: usize| (a[k] as f64, b[k] as f64);
+    let mut r = 0.0f64;
+    let mut i = 0;
+    while i + 3 < n {
+        let ((a0, b0), (a1, b1), (a2, b2), (a3, b3)) = (d(i), d(i + 1), d(i + 2), d(i + 3));
+        r += a3.mul_add(b3, a2.mul_add(b2, a0.mul_add(b0, a1 * b1)));
+        i += 4;
+    }
+    while i < n {
+        let (x, y) = d(i);
+        r = x.mul_add(y, r);
+        i += 1;
+    }
+    r
+}
+
 /// `silk_energy_FLP`.
 pub(crate) fn energy(a: &[f32], n: usize) -> f64 {
     let a = &a[..n];
+    if crate::stock_x86::arm_fma() {
+        return dot4_fma(a, a);
+    }
     let mut r = 0.0f64;
     let mut i = 0;
     while i + 3 < n {
@@ -54,6 +81,7 @@ pub(crate) fn autocorrelation(out: &mut [f32], x: &[f32], n: usize, count: usize
 
 /// `silk_schur_FLP`: reflection coefficients, returns the residual energy.
 pub(crate) fn schur(refl: &mut [f32], ac: &[f32], order: usize) -> f32 {
+    let fma = crate::stock_x86::arm_fma();
     let mut c = [[0f64; 2]; 25];
     for k in 0..=order {
         c[k] = [ac[k] as f64; 2];
@@ -66,8 +94,8 @@ pub(crate) fn schur(refl: &mut [f32], ac: &[f32], order: usize) -> f32 {
         for n in 0..order - k {
             let t1 = c[n + k + 1][0];
             let t2 = c[n][1];
-            c[n + k + 1][0] = t1 + t2 * rc;
-            c[n][1] = t2 + t1 * rc;
+            c[n + k + 1][0] = madd64(t2, rc, t1, fma);
+            c[n][1] = madd64(t1, rc, t2, fma);
         }
     }
     c[0][1] as f32
@@ -75,13 +103,14 @@ pub(crate) fn schur(refl: &mut [f32], ac: &[f32], order: usize) -> f32 {
 
 /// `silk_k2a_FLP`.
 pub(crate) fn k2a(a: &mut [f32], rc: &[f32], order: usize) {
+    let fma = crate::stock_x86::arm_fma();
     for k in 0..order {
         let rck = rc[k];
         for n in 0..(k + 1) >> 1 {
             let t1 = a[n];
             let t2 = a[k - n - 1];
-            a[n] = t1 + t2 * rck;
-            a[k - n - 1] = t2 + t1 * rck;
+            a[n] = crate::mathops::madd(t2, rck, t1, fma);
+            a[k - n - 1] = crate::mathops::madd(t1, rck, t2, fma);
         }
         a[k] = -rck;
     }
@@ -97,22 +126,43 @@ pub(crate) fn bwexpander(ar: &mut [f32], d: usize, chirp: f32) {
     ar[d - 1] *= cfac;
 }
 
+/// `a * b + c` in double, fused when `fma` (stock arm64 mode).
+#[inline(always)]
+pub(crate) fn madd64(a: f64, b: f64, c: f64, fma: bool) -> f64 {
+    if fma {
+        a.mul_add(b, c)
+    } else {
+        a * b + c
+    }
+}
+
 /// `PI` of SigProc_FLP.h.
 pub(crate) const PI: f32 = 3.1415926536;
 
 /// `silk_apply_sine_window_FLP` (win_type 1: rising, 2: falling).
 pub(crate) fn apply_sine_window(out: &mut [f32], x: &[f32], win_type: i32, length: usize) {
+    if crate::stock_x86::arm_fma() {
+        apply_sine_window_f::<true>(out, x, win_type, length)
+    } else {
+        apply_sine_window_f::<false>(out, x, win_type, length)
+    }
+}
+
+/// `apply_sine_window` with stock arm64 mode (`F`) chosen once per call, so exact mode runs the plain loops.
+fn apply_sine_window_f<const F: bool>(out: &mut [f32], x: &[f32], win_type: i32, length: usize) {
     let freq = PI / (length as f32 + 1.0);
     let c = 2.0f32 - freq * freq;
     let (mut s0, mut s1) = if win_type < 2 { (0.0f32, freq) } else { (1.0f32, 0.5f32 * c) };
+    // stock arm64: `c * S - S'` fused (clang)
+    let fma = F;
     let mut k = 0;
     while k < length {
         out[k] = x[k] * 0.5f32 * (s0 + s1);
         out[k + 1] = x[k + 1] * s1;
-        s0 = c * s1 - s0;
+        s0 = crate::mathops::madd(c, s1, -s0, fma);
         out[k + 2] = x[k + 2] * 0.5f32 * (s1 + s0);
         out[k + 3] = x[k + 3] * s0;
-        s1 = c * s0 - s1;
+        s1 = crate::mathops::madd(c, s0, -s1, fma);
         k += 4;
     }
 }
@@ -121,6 +171,20 @@ pub(crate) fn apply_sine_window(out: &mut [f32], x: &[f32], win_type: i32, lengt
 /// s[ix] - sum_j s[ix-1-j] * a[j], summed left to right in float; the first
 /// `order` outputs are zero.
 pub(crate) fn lpc_analysis_filter(r: &mut [f32], a: &[f32], s: &[f32], length: usize, order: usize) {
+    if crate::stock_x86::arm_fma() {
+        // clang (arm64): the unrolled `s[-1]*a0 + s[-2]*a1 + ...` is fma(..., fma(s[-3], a2, fma(s[-1], a0, s[-2]*a1)))
+        for ix in order..length {
+            let mut pred = s[ix - 1].mul_add(a[0], s[ix - 2] * a[1]);
+            for j in 2..order {
+                pred = s[ix - 1 - j].mul_add(a[j], pred);
+            }
+            r[ix] = s[ix] - pred;
+        }
+        for v in &mut r[..order] {
+            *v = 0.0;
+        }
+        return;
+    }
     #[allow(unused_mut)]
     let mut start = order;
     #[cfg(target_arch = "x86_64")]

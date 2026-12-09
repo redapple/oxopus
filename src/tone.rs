@@ -198,6 +198,9 @@ fn simd() -> bool {
 
 /// `tone_detect` (float build, mono). Returns (freq, toneishness).
 pub(crate) fn tone_detect(inb: &[f32]) -> (f32, f32) {
+    if crate::stock_x86::arm_fma() {
+        return tone_detect_fma(inb);
+    }
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     if inb.len() > 66 && inb.len() <= 2048 && simd() {
         #[cfg(target_arch = "x86_64")]
@@ -245,6 +248,93 @@ pub(crate) fn tone_detect(inb: &[f32]) -> (f32, f32) {
         r = tone_lpc_finish(inb, delay, a, b, c);
     }
     tone_freq(r, delay)
+}
+
+/// `tone_lpc` as clang builds it for arm64 (stock arm64 mode): the sums `r += x * y` as clang
+/// shapes the loop (see below), `edges += a*a - b*b` is `edges + fma(a, a, -(b*b))`, and the 2x2 solve's `a*b - c*d` are
+/// `fma(a, b, -(c*d))`.
+fn tone_lpc_fma(x: &[f32], delay: usize) -> Option<[f32; 2]> {
+    let len = x.len();
+    let (mut r00, mut r01, mut r02) = (0.0f32, 0.0f32, 0.0f32);
+    // clang 18 interleaves this reduction by two and splits `r += x*y` into a multiply and an
+    // add there; only the scalar remainder (an odd last element) keeps the fused form
+    let n = len - 2 * delay;
+    let pairs = if n >= 2 { n & !1 } else { 0 };
+    for i in 0..pairs {
+        r00 += x[i] * x[i];
+        r01 += x[i] * x[i + delay];
+        r02 += x[i] * x[i + 2 * delay];
+    }
+    for i in pairs..n {
+        r00 = x[i].mul_add(x[i], r00);
+        r01 = x[i].mul_add(x[i + delay], r01);
+        r02 = x[i].mul_add(x[i + 2 * delay], r02);
+    }
+    let edge = |a: f32, b: f32, c: f32, d: f32| a.mul_add(b, -(c * d));
+    let mut edges = 0.0f32;
+    for i in 0..delay {
+        let (p, q) = (x[len + i - 2 * delay], x[i]);
+        edges += edge(p, p, q, q);
+    }
+    let r11 = r00 + edges;
+    let mut edges = 0.0f32;
+    for i in 0..delay {
+        let (p, q) = (x[len + i - delay], x[i + delay]);
+        edges += edge(p, p, q, q);
+    }
+    let r22 = r11 + edges;
+    let mut edges = 0.0f32;
+    for i in 0..delay {
+        edges += edge(x[len + i - 2 * delay], x[len + i - delay], x[i], x[i + delay]);
+    }
+    let r12 = r01 + edges;
+    let (r00, r01, r11, r02, r12) = (r00 + r22, r01 + r12, 2.0f32 * r11, 2.0f32 * r02, r12 + r01);
+    let den = r00.mul_add(r11, -(r01 * r01));
+    if den < 0.001f32 * (r00 * r11) {
+        return None;
+    }
+    let num1 = r02.mul_add(r11, -(r01 * r12));
+    let l1 = if num1 >= den {
+        1.0f32
+    } else if num1 <= -den {
+        -1.0f32
+    } else {
+        num1 / den
+    };
+    let num0 = r00.mul_add(r12, -(r02 * r01));
+    let l0 = if 0.5f32 * num0 >= den {
+        1.999999f32
+    } else if 0.5f32 * num0 <= -den {
+        -1.999999f32
+    } else {
+        num0 / den
+    };
+    Some([l0, l1])
+}
+
+/// `tone_detect` for stock arm64 mode: one `tone_lpc_fma` per delay, and the complex-root test
+/// `lpc0*lpc0 + 3.999999*lpc1 < 0` fused as `fma(lpc0, lpc0, 3.999999*lpc1)`.
+fn tone_detect_fma(inb: &[f32]) -> (f32, f32) {
+    let mut delay = 1usize;
+    let mut r = tone_lpc_fma(inb, delay);
+    while delay <= 16 {
+        let again = match r {
+            None => true,
+            Some(l) => l[0] > 1.0f32 && l[1] < 0.0,
+        };
+        if !again {
+            break;
+        }
+        delay *= 2;
+        r = tone_lpc_fma(inb, delay);
+    }
+    if let Some(l) = r {
+        if l[0].mul_add(l[0], 3.999999f32 * l[1]) < 0.0 {
+            let freq = ((0.5f32 * l[0]) as f64).acos() / delay as f64;
+            return (freq as f32, -l[1]);
+        }
+    }
+    (-1.0, 0.0)
 }
 
 fn tone_freq(r: Option<[f32; 2]>, delay: usize) -> (f32, f32) {

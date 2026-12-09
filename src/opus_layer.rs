@@ -19,9 +19,21 @@ pub struct StereoWidth {
 impl StereoWidth {
     /// `compute_stereo_width` for an interleaved stereo frame at 48 kHz.
     pub fn update(&mut self, pcm: &[f32], frame_size: usize) -> f32 {
+        if crate::stock_x86::arm_fma() {
+            self.update_f::<true>(pcm, frame_size)
+        } else {
+            self.update_f::<false>(pcm, frame_size)
+        }
+    }
+
+    /// `update` with stock arm64 mode (`F`) chosen once per call, so exact mode runs the plain loops.
+    fn update_f<const F: bool>(&mut self, pcm: &[f32], frame_size: usize) -> f32 {
         let frame_rate = (48000 / frame_size) as i32;
         let short_alpha = 25.0f32 / frame_rate.max(50) as f32;
         let (mut xx, mut xy, mut yy) = (0.0f32, 0.0f32, 0.0f32);
+        // stock arm64: clang fuses every `+= a*b` / `a*b + c` below (one C expression each)
+        let fma = F;
+        let mad = |a: f32, b: f32, c: f32| crate::mathops::madd(a, b, c, fma);
         let mut i = 0;
         while i + 3 < frame_size {
             let p = &pcm[2 * i..2 * i + 8];
@@ -30,9 +42,9 @@ impl StereoWidth {
             let mut pyy = p[1] * p[1];
             for k in 1..4 {
                 let (x, y) = (p[2 * k], p[2 * k + 1]);
-                pxx += x * x;
-                pxy += x * y;
-                pyy += y * y;
+                pxx = mad(x, x, pxx);
+                pxy = mad(x, y, pxy);
+                pyy = mad(y, y, pyy);
             }
             xx += pxx;
             xy += pxy;
@@ -44,9 +56,9 @@ impl StereoWidth {
             xy = 0.0;
             yy = 0.0;
         }
-        self.xx += short_alpha * (xx - self.xx);
-        self.xy = (1.0f32 - short_alpha) * self.xy + short_alpha * xy;
-        self.yy += short_alpha * (yy - self.yy);
+        self.xx = mad(short_alpha, xx - self.xx, self.xx);
+        self.xy = mad(1.0f32 - short_alpha, self.xy, short_alpha * xy);
+        self.yy = mad(short_alpha, yy - self.yy, self.yy);
         let max0 = |v: f32| if v > 0.0 { v } else { 0.0 };
         self.xx = max0(self.xx);
         self.xy = max0(self.xy);
@@ -59,9 +71,9 @@ impl StereoWidth {
             let qrrt_yy = sqrt_yy.sqrt();
             let prod = sqrt_xx * sqrt_yy;
             self.xy = if self.xy < prod { self.xy } else { prod };
-            let corr = self.xy / (1e-15f32 + prod);
+            let corr = self.xy / mad(sqrt_xx, sqrt_yy, 1e-15f32);
             let ldiff = 1.0f32 * (qrrt_xx - qrrt_yy).abs() / (1e-15f32 + qrrt_xx + qrrt_yy);
-            let s = (1.0f32 - corr * corr).sqrt();
+            let s = mad(-corr, corr, 1.0f32).sqrt();
             let width = (if 1.0f32 < s { 1.0f32 } else { s }) * ldiff;
             self.smoothed_width += (width - self.smoothed_width) / frame_rate as f32;
             let dec = self.max_follower - 0.02f32 / frame_rate as f32;
@@ -158,8 +170,11 @@ pub fn mode_is_celt(
     frame_size: i32,
 ) -> bool {
     let w = stereo_width;
-    let mode_voice = ((1.0f32 - w) * MODE_THRESHOLDS[0][0] as f32 + w * MODE_THRESHOLDS[1][0] as f32) as i32;
-    let mode_music = ((1.0f32 - w) * MODE_THRESHOLDS[1][1] as f32 + w * MODE_THRESHOLDS[1][1] as f32) as i32;
+    let fma = crate::stock_x86::arm_fma();
+    let mode_voice =
+        crate::mathops::madd(1.0f32 - w, MODE_THRESHOLDS[0][0] as f32, w * MODE_THRESHOLDS[1][0] as f32, fma) as i32;
+    let mode_music =
+        crate::mathops::madd(1.0f32 - w, MODE_THRESHOLDS[1][1] as f32, w * MODE_THRESHOLDS[1][1] as f32, fma) as i32;
     let mut threshold = mode_music + ((voice_est * voice_est * (mode_voice - mode_music)) >> 14);
     match prev_celt {
         Some(true) => threshold -= 4000,

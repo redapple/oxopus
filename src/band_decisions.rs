@@ -82,8 +82,13 @@ pub(crate) fn dynalloc_analysis(
     let mut noise_floor = [0.0f32; NB];
     for i in 0..end {
         let ii = (i + 5) as f32;
-        noise_floor[i] =
-            0.0625f32 * (LOGN[i] as f32) + 0.5f32 + ((9 - lsb_depth) as f32) - EMEANS[i] + 0.0062f32 * ii * ii;
+        noise_floor[i] = if crate::stock_x86::arm_fma() {
+            // clang (arm64): the first and last products fused onto the running sum
+            (0.0062f32 * ii)
+                .mul_add(ii, 0.0625f32.mul_add(LOGN[i] as f32, 0.5f32) + ((9 - lsb_depth) as f32) - EMEANS[i])
+        } else {
+            0.0625f32 * (LOGN[i] as f32) + 0.5f32 + ((9 - lsb_depth) as f32) - EMEANS[i] + 0.0062f32 * ii * ii
+        };
     }
     for c in 0..ch {
         for i in 0..end {
@@ -167,7 +172,12 @@ pub(crate) fn dynalloc_analysis(
         let f = &mut follower[..NB];
         // surround_dynalloc is all zero: max(follower, 0) is a no-op here.
         for i in start..end {
-            d.importance[i] = floor_i32(0.5f32 + 13.0f32 * crate::mathops::celt_exp2(min32(f[i], 4.0f32)));
+            d.importance[i] = floor_i32(crate::mathops::madd(
+                13.0f32,
+                crate::mathops::celt_exp2(min32(f[i], 4.0f32)),
+                0.5f32,
+                crate::stock_x86::arm_fma(),
+            ));
         }
         // Non-transient CBR/CVBR frames: halve the dynalloc contribution.
         if (vbr.is_none() || vbr == Some(true)) && !is_transient {
@@ -207,7 +217,7 @@ pub(crate) fn dynalloc_analysis(
         }
         if let Some(lb) = leak_boost {
             for i in start..end.min(19) {
-                f[i] += (1.0f32 / 64.0f32) * lb[i] as f32;
+                f[i] = crate::mathops::madd(1.0f32 / 64.0f32, lb[i] as f32, f[i], crate::stock_x86::arm_fma());
             }
         }
         let mut tot_boost = 0i32;
@@ -249,8 +259,8 @@ fn l1_metric(tmp: &[f32], lm: i32, bias: f32) -> f32 {
     for &v in tmp {
         l1 += v.abs();
     }
-    // When in doubt, prefer good freq resolution.
-    l1 + (lm as f32 * bias) * l1
+    // When in doubt, prefer good freq resolution. (Fused in stock arm64 mode, as clang builds it.)
+    crate::mathops::madd(lm as f32 * bias, l1, l1, crate::stock_x86::arm_fma())
 }
 
 /// `tf_analysis` (mono, tf_chan = 0). Returns tf_select.

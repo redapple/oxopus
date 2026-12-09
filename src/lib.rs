@@ -78,6 +78,7 @@ pub mod silk_enc;
 pub(crate) mod silk_enc;
 #[rustfmt::skip]
 pub(crate) mod silk_tables;
+pub(crate) mod stock_arm;
 pub(crate) mod stock_x86;
 #[rustfmt::skip]
 #[cfg(feature = "devtools")]

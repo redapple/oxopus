@@ -19,15 +19,22 @@ pub(crate) fn coarse_params(lm: usize, intra: bool) -> (&'static [u8; 42], f32, 
 /// -9 dB), the running inter-band predictor `prev` and the coded delta `q`.
 #[inline]
 pub(crate) fn coarse_update(old_e: f32, prev: &mut f32, q: f32, coef: f32, beta: f32) -> f32 {
-    let tmp = coef * old_e + *prev + q;
-    *prev = *prev + q - beta * q;
+    // stock arm64 (encoder only): `coef*oldE + prev` and `(prev + q) - beta*q` fused
+    let fma = crate::stock_x86::arm_fma();
+    let tmp = crate::mathops::madd(coef, old_e, *prev, fma) + q;
+    *prev = crate::mathops::madd(-beta, q, *prev + q, fma);
     tmp
 }
 
 /// Energy offset of fine quantisation index `q2` with `bits` fine bits.
 #[inline]
 pub(crate) fn fine_offset(q2: i32, bits: i32) -> f32 {
-    let offset = (q2 as f32 + 0.5f32) * (1i32 << (14 - bits)) as f32 * (1.0f32 / 16384.0f32) - 0.5f32;
+    let offset = crate::mathops::madd(
+        (q2 as f32 + 0.5f32) * (1i32 << (14 - bits)) as f32,
+        1.0f32 / 16384.0f32,
+        -0.5f32,
+        crate::stock_x86::arm_fma(),
+    );
     offset * ((1i32 << 14) as f32 * (1.0f32 / 16384.0f32))
 }
 

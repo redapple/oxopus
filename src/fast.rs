@@ -107,7 +107,7 @@ pub(crate) fn rot1(x: &mut [f32], len: usize, c: f32, s: f32, scan: bool) {
 // ---------------------------------------------------------------------------
 // Reassociated sums. Both the encoder's stock x86 mode and its fast mode sum in a different
 // order than plain C: on x86-64 with the kernels a stock libopus build runs (`stock_x86`),
-// on aarch64 (fast mode only) with NEON FMA lanes. These forwarders give the call sites one
+// on aarch64 with the NEON kernels of stock arm64 libopus (`stock_arm`) or, in fast mode, NEON FMA lanes. These forwarders give the call sites one
 // name for both; they are safe functions whose callers are gated by `reassociated`.
 
 /// Whether the current encode call uses the reassociated sums: stock or fast mode on x86-64,
@@ -120,7 +120,7 @@ pub(crate) fn reassociated() -> bool {
     }
     #[cfg(target_arch = "aarch64")]
     {
-        crate::stock_x86::fast()
+        crate::stock_x86::not_exact()
     }
 }
 
@@ -133,6 +133,9 @@ pub(crate) fn inner_prod(x: &[f32], y: &[f32]) -> f32 {
     }
     #[cfg(target_arch = "aarch64")]
     {
+        if crate::stock_x86::arm_fma() {
+            return crate::stock_arm::inner_prod(x, y);
+        }
         crate::fast_neon::inner_prod(x, y)
     }
 }
@@ -146,6 +149,9 @@ pub(crate) fn dual_inner_prod(x: &[f32], y01: &[f32], y02: &[f32]) -> (f32, f32)
     }
     #[cfg(target_arch = "aarch64")]
     {
+        if crate::stock_x86::arm_fma() {
+            return crate::stock_arm::dual_inner_prod(x, y01, y02);
+        }
         crate::fast_neon::dual_inner_prod(x, y01, y02)
     }
 }
@@ -156,5 +162,9 @@ pub(crate) fn pitch_xcorr(x: &[f32], y: &[f32], xcorr: &mut [f32], len: usize, m
     #[cfg(target_arch = "x86_64")]
     crate::stock_x86::pitch_xcorr(x, y, xcorr, len, max_pitch);
     #[cfg(target_arch = "aarch64")]
-    crate::fast_neon::pitch_xcorr(x, y, xcorr, len, max_pitch);
+    if crate::stock_x86::arm_fma() {
+        crate::stock_arm::pitch_xcorr(x, y, xcorr, len, max_pitch);
+    } else {
+        crate::fast_neon::pitch_xcorr(x, y, xcorr, len, max_pitch);
+    }
 }

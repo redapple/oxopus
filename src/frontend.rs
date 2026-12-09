@@ -264,8 +264,9 @@ impl Frontend {
         let (before, after) = abs_sums(&pre, &outs, max_period, n, ch);
         let cancel_pitch = if ch == 2 {
             let g = 0.25f32 * gain1;
-            let thresh0 = g * before[0] + 0.01f32 * before[1];
-            let thresh1 = g * before[1] + 0.01f32 * before[0];
+            let fma = crate::stock_x86::arm_fma();
+            let thresh0 = crate::mathops::madd(g, before[0], 0.01f32 * before[1], fma);
+            let thresh1 = crate::mathops::madd(g, before[1], 0.01f32 * before[0], fma);
             let mut cancel = false;
             if after[0] - before[0] > thresh0 || after[1] - before[1] > thresh1 {
                 cancel = true;
@@ -329,7 +330,7 @@ impl Frontend {
         if ch == 2 && stream_ch == 1 {
             // compute_mdcts: the mono stream codes the average of both channels
             for i in 0..n {
-                freq[i] = 0.5f32 * freq[i] + 0.5f32 * freq[n + i];
+                freq[i] = crate::mathops::madd(0.5f32, freq[i], 0.5f32 * freq[n + i], crate::stock_x86::arm_fma());
             }
         }
         for c in 0..stream_ch {
@@ -395,6 +396,27 @@ fn comb_filter_oop(
     tapset0: usize,
     tapset1: usize,
 ) {
+    if crate::stock_x86::arm_fma() {
+        comb_filter_oop_f::<true>(y, x, xoff, t0, t1, n, g0, g1, tapset0, tapset1)
+    } else {
+        comb_filter_oop_f::<false>(y, x, xoff, t0, t1, n, g0, g1, tapset0, tapset1)
+    }
+}
+
+/// `comb_filter_oop` with stock arm64 mode (`F`) chosen once per call, so exact mode runs the plain loops.
+#[allow(clippy::too_many_arguments)]
+fn comb_filter_oop_f<const F: bool>(
+    y: &mut [f32],
+    x: &[f32],
+    xoff: usize,
+    t0: i32,
+    t1: i32,
+    n: usize,
+    g0: f32,
+    g1: f32,
+    tapset0: usize,
+    tapset1: usize,
+) {
     use crate::tables::COMB_GAINS as GAINS;
     let mut overlap = OVERLAP.min(n);
     if g0 == 0.0 && g1 == 0.0 {
@@ -417,7 +439,26 @@ fn comb_filter_oop(
     if g0 == g1 && t0 == t1 && tapset0 == tapset1 {
         overlap = 0;
     }
+    // stock arm64: each `+ g * x` of the C expression is one FMA onto the running sum
+    let fma = F;
+    let mad = |a: f32, b: f32, c: f32| crate::mathops::madd(a, b, c, fma);
     let mut i = 0usize;
+    while fma && i < overlap {
+        let ii = i as isize;
+        let x0 = xi(ii - t1 + 2);
+        let f = WINDOW[i] * WINDOW[i];
+        let mut s = mad((1.0f32 - f) * g00, xi(ii - t0), xi(ii));
+        s = mad((1.0f32 - f) * g01, xi(ii - t0 + 1) + xi(ii - t0 - 1), s);
+        s = mad((1.0f32 - f) * g02, xi(ii - t0 + 2) + xi(ii - t0 - 2), s);
+        s = mad(f * g10, x2, s);
+        s = mad(f * g11, x1 + x3, s);
+        y[i] = mad(f * g12, x0 + x4, s);
+        x4 = x3;
+        x3 = x2;
+        x2 = x1;
+        x1 = x0;
+        i += 1;
+    }
     while i < overlap {
         let ii = i as isize;
         let x0 = xi(ii - t1 + 2);
@@ -452,7 +493,11 @@ fn comb_filter_oop(
     for k in i..n {
         let kk = k as isize;
         let x0 = xi(kk - t1 + 2);
-        y[k] = xi(kk) + g10 * x2 + g11 * (x1 + x3) + g12 * (x0 + x4);
+        y[k] = if fma {
+            mad(g12, x0 + x4, mad(g11, x1 + x3, mad(g10, x2, xi(kk))))
+        } else {
+            xi(kk) + g10 * x2 + g11 * (x1 + x3) + g12 * (x0 + x4)
+        };
         x4 = x3;
         x3 = x2;
         x2 = x1;

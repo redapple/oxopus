@@ -281,8 +281,102 @@ unsafe fn downsample2_avx2(x: &[f32], x_lp: &mut [f32], len: usize, accumulate: 
     i
 }
 
+/// `pitch_downsample` as clang builds it for arm64 (stock arm64 mode): `.25a + .25b + .5c` as
+/// `fma(.5, c, fma(.25, a, .25*b))`, the lag window `ac -= (ac*w)*w` as `fma(-(ac*w), w, ac)`,
+/// `_celt_autocorr`'s tail sums 8-wide unfused with a fused remainder, `_celt_lpc` (order 4, so
+/// always scalar) and `celt_fir5` fused.
+fn pitch_downsample_fma(x: &[&[f32]], x_lp: &mut [f32], len: usize) {
+    let x0 = x[0];
+    for i in 1..len {
+        x_lp[i] = 0.5f32.mul_add(x0[2 * i], 0.25f32.mul_add(x0[2 * i - 1], 0.25f32 * x0[2 * i + 1]));
+    }
+    x_lp[0] = 0.25f32.mul_add(x0[1], 0.5f32 * x0[0]);
+    if let Some(x1) = x.get(1) {
+        for i in 1..len {
+            x_lp[i] += 0.5f32.mul_add(x1[2 * i], 0.25f32.mul_add(x1[2 * i - 1], 0.25f32 * x1[2 * i + 1]));
+        }
+        x_lp[0] += 0.25f32.mul_add(x1[1], 0.5f32 * x1[0]);
+    }
+    // _celt_autocorr, lag 4: the NEON xcorr (stock_arm) then the tails
+    let mut ac = [0.0f32; 5];
+    let fast_n = len - 4;
+    pitch_xcorr(x_lp, x_lp, &mut ac, fast_n, 5);
+    for k in 0..=4 {
+        let m = len - (k + fast_n);
+        let fused_from = if m >= 8 { m & !7 } else { 0 };
+        let mut d = 0.0f32;
+        for i in k + fast_n..k + fast_n + fused_from {
+            d += x_lp[i] * x_lp[i - k];
+        }
+        for i in k + fast_n + fused_from..len {
+            d = x_lp[i].mul_add(x_lp[i - k], d);
+        }
+        ac[k] += d;
+    }
+    ac[0] *= 1.0001f32;
+    for i in 1..=4 {
+        let w = 0.008f32 * i as f32;
+        ac[i] = (-(ac[i] * w)).mul_add(w, ac[i]);
+    }
+    // _celt_lpc, order 4
+    let mut lpc = [0.0f32; 4];
+    let mut error = ac[0];
+    if ac[0] > 1e-10f32 {
+        for i in 0..4 {
+            let mut rr = 0.0f32;
+            for j in 0..i {
+                rr = lpc[j].mul_add(ac[i - j], rr);
+            }
+            rr += ac[i + 1];
+            let r = -(rr / error);
+            lpc[i] = r;
+            for j in 0..(i + 1) >> 1 {
+                let (tmp1, tmp2) = (lpc[j], lpc[i - 1 - j]);
+                lpc[j] = r.mul_add(tmp2, tmp1);
+                lpc[i - 1 - j] = r.mul_add(tmp1, tmp2);
+            }
+            error = (-(r * r)).mul_add(error, error);
+            if error <= 0.001f32 * ac[0] {
+                break;
+            }
+        }
+    }
+    let mut tmp = 1.0f32;
+    for l in lpc.iter_mut() {
+        tmp *= 0.9f32;
+        *l *= tmp;
+    }
+    let c1 = 0.8f32;
+    let num = [
+        lpc[0] + 0.8f32,
+        c1.mul_add(lpc[0], lpc[1]),
+        c1.mul_add(lpc[1], lpc[2]),
+        c1.mul_add(lpc[2], lpc[3]),
+        c1 * lpc[3],
+    ];
+    // celt_fir5, fused chain
+    let (mut m0, mut m1, mut m2, mut m3, mut m4) = (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    for v in x_lp[..len].iter_mut() {
+        let xi = *v;
+        let mut sum = num[0].mul_add(m0, xi);
+        sum = num[1].mul_add(m1, sum);
+        sum = num[2].mul_add(m2, sum);
+        sum = num[3].mul_add(m3, sum);
+        sum = num[4].mul_add(m4, sum);
+        m4 = m3;
+        m3 = m2;
+        m2 = m1;
+        m1 = m0;
+        m0 = xi;
+        *v = sum;
+    }
+}
+
 /// `pitch_downsample` with factor 2: `x` holds one slice per channel.
 pub fn pitch_downsample(x: &[&[f32]], x_lp: &mut [f32], len: usize) {
+    if crate::stock_x86::arm_fma() {
+        return pitch_downsample_fma(x, x_lp, len);
+    }
     let c = x.len();
     let factor = 2;
     let offset = factor / 2;
@@ -344,10 +438,33 @@ pub fn pitch_downsample(x: &[&[f32]], x_lp: &mut [f32], len: usize) {
 }
 
 fn find_best_pitch(xcorr: &[f32], y: &[f32], len: usize, max_pitch: usize) -> [usize; 2] {
-    let mut syy = 1.0f32;
-    for j in 0..len {
-        syy += y[j] * y[j];
+    if crate::stock_x86::arm_fma() {
+        find_best_pitch_f::<true>(xcorr, y, len, max_pitch)
+    } else {
+        find_best_pitch_f::<false>(xcorr, y, len, max_pitch)
     }
+}
+
+/// `find_best_pitch` with stock arm64 mode (`F`) chosen once per call, so exact mode runs the plain loops.
+fn find_best_pitch_f<const F: bool>(xcorr: &[f32], y: &[f32], len: usize, max_pitch: usize) -> [usize; 2] {
+    let mut syy = 1.0f32;
+    // stock arm64: clang vectorizes this sum 8 wide unfused with a fused remainder, and fuses
+    // the update's `y2*y2 - y1*y1` as `fma(y2, y2, -(y1*y1))`
+    let fma = F;
+    let fused_from = if !fma {
+        len
+    } else if len >= 8 {
+        len & !7
+    } else {
+        0
+    };
+    for &v in &y[..fused_from] {
+        syy += v * v;
+    }
+    for &v in &y[fused_from..len] {
+        syy = v.mul_add(v, syy);
+    }
+    let upd = |a: f32, b: f32| crate::mathops::madd(a, a, -(b * b), fma);
     // Lags past the last positive xcorr never change the result (their only effect is on
     // `syy`, which nothing reads afterwards), so stop there. The second `pitch_search` call
     // has nonzero xcorr only around twice the coarse picks.
@@ -364,7 +481,7 @@ fn find_best_pitch(xcorr: &[f32], y: &[f32], len: usize, max_pitch: usize) -> [u
         // clamp if any step went below 1.0 (NaN compares false, as max32 keeps it too).
         let mut d = [0.0f32; SYY_MAX];
         for i in 0..end {
-            d[i] = y[i + len] * y[i + len] - y[i] * y[i];
+            d[i] = upd(y[i + len], y[i]);
         }
         let s0 = syy;
         let mut low = false;
@@ -389,7 +506,7 @@ fn find_best_pitch(xcorr: &[f32], y: &[f32], len: usize, max_pitch: usize) -> [u
     let mut st = BestPitch::new();
     for i in 0..end {
         st.step(xcorr[i], syy, i);
-        syy += y[i + len] * y[i + len] - y[i] * y[i];
+        syy += upd(y[i + len], y[i]);
         syy = crate::mathops::max32(1.0, syy);
     }
     st.best_pitch
@@ -502,7 +619,7 @@ pub fn pitch_search(x_lp: &[f32], y: &[f32], len: usize, max_pitch: usize) -> i3
 }
 
 fn compute_pitch_gain(xy: f32, xx: f32, yy: f32) -> f32 {
-    xy / crate::mathops::celt_sqrt(1.0f32 + xx * yy)
+    xy / crate::mathops::celt_sqrt(crate::mathops::madd(xx, yy, 1.0f32, crate::stock_x86::arm_fma()))
 }
 
 const SECOND_CHECK: [i32; 16] = [0, 0, 3, 2, 3, 2, 5, 2, 3, 2, 3, 2, 5, 2, 3, 2];
@@ -585,6 +702,7 @@ pub fn remove_doubling(
     prev_period: i32,
     prev_gain: f32,
 ) -> f32 {
+    let fma = crate::stock_x86::arm_fma();
     let minperiod0 = minperiod;
     let maxperiod = maxperiod / 2;
     let minperiod = minperiod / 2;
@@ -616,7 +734,12 @@ pub fn remove_doubling(
     yy_lookup[0] = xx;
     let mut yy = xx;
     for i in 1..=maxperiod as isize {
-        yy = yy + at(-i) * at(-i) - at(n as isize - i) * at(n as isize - i);
+        yy = if fma {
+            // clang (arm64): fma(-b, b, fma(a, a, yy))
+            (-at(n as isize - i)).mul_add(at(n as isize - i), at(-i).mul_add(at(-i), yy))
+        } else {
+            yy + at(-i) * at(-i) - at(n as isize - i) * at(n as isize - i)
+        };
         yy_lookup[i as usize] = crate::mathops::max32(0.0, yy);
     }
     yy = yy_lookup[t0 as usize];
@@ -684,9 +807,9 @@ pub fn remove_doubling(
         } else {
             0.0
         };
-        let mut thresh = crate::mathops::max32(0.3f32, 0.7f32 * g0 - cont);
+        let mut thresh = crate::mathops::max32(0.3f32, crate::mathops::madd(0.7f32, g0, -cont, fma));
         if t1 < 3 * minperiod {
-            thresh = crate::mathops::max32(0.4f32, 0.85f32 * g0 - cont);
+            thresh = crate::mathops::max32(0.4f32, crate::mathops::madd(0.85f32, g0, -cont, fma));
         } else if t1 < 2 * minperiod {
             thresh = crate::mathops::max32(0.5f32, 0.9f32 * g0 - cont);
         }

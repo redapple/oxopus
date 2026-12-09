@@ -31,7 +31,7 @@ fn main() {
         let mut enc = OpusEncoder::new(cfg).unwrap();
         enc.set_application(app);
         if std::env::var("OXOPUS_STOCK").is_ok_and(|v| !v.is_empty() && v != "0") && !enc.set_stock_x86_kernels(true) {
-            eprintln!("OXOPUS_STOCK: this CPU lacks AVX2+FMA");
+            eprintln!("OXOPUS_STOCK: stock mode is not available on this CPU (x86-64 needs AVX2+FMA)");
             std::process::exit(2);
         }
         if std::env::var("OXOPUS_FAST").is_ok_and(|v| !v.is_empty() && v != "0") && !enc.set_fast(true) {

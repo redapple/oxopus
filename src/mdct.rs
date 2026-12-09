@@ -31,9 +31,15 @@ fn tw(i: usize) -> Cpx {
     Cpx { r: TWIDDLE_RE[i], i: TWIDDLE_IM[i] }
 }
 
+/// `a * b + c`, fused when `F` (stock arm64 mode: clang contracts these C expressions).
 #[inline(always)]
-fn cmul(a: Cpx, b: Cpx) -> Cpx {
-    Cpx { r: a.r * b.r - a.i * b.i, i: a.r * b.i + a.i * b.r }
+fn mad<const F: bool>(a: f32, b: f32, c: f32) -> f32 {
+    crate::mathops::madd(a, b, c, F)
+}
+/// `C_MUL`; with `F` as clang builds it for arm64: `fma(a.r, b.r, -(a.i*b.i))`, `fma(a.r, b.i, a.i*b.r)`.
+#[inline(always)]
+fn cmul_f<const F: bool>(a: Cpx, b: Cpx) -> Cpx {
+    Cpx { r: mad::<F>(a.r, b.r, -(a.i * b.i)), i: mad::<F>(a.r, b.i, a.i * b.r) }
 }
 #[inline(always)]
 fn cadd(a: Cpx, b: Cpx) -> Cpx {
@@ -65,7 +71,7 @@ fn bfly2(f: &mut [Cpx], n: usize) {
     }
 }
 
-fn bfly4(f: &mut [Cpx], fstride: usize, m: usize, n: usize, mm: usize) {
+fn bfly4<const F: bool>(f: &mut [Cpx], fstride: usize, m: usize, n: usize, mm: usize) {
     if m == 1 {
         let mut o = 0;
         for _ in 0..n {
@@ -85,9 +91,9 @@ fn bfly4(f: &mut [Cpx], fstride: usize, m: usize, n: usize, mm: usize) {
             let base = i * mm;
             for j in 0..m {
                 let o = base + j;
-                let s0 = cmul(f[o + m], tw(j * fstride));
-                let s1 = cmul(f[o + m2], tw(j * fstride * 2));
-                let s2 = cmul(f[o + m3], tw(j * fstride * 3));
+                let s0 = cmul_f::<F>(f[o + m], tw(j * fstride));
+                let s1 = cmul_f::<F>(f[o + m2], tw(j * fstride * 2));
+                let s2 = cmul_f::<F>(f[o + m3], tw(j * fstride * 3));
                 let s5 = csub(f[o], s1);
                 f[o] = cadd(f[o], s1);
                 let s3 = cadd(s0, s2);
@@ -101,18 +107,19 @@ fn bfly4(f: &mut [Cpx], fstride: usize, m: usize, n: usize, mm: usize) {
     }
 }
 
-fn bfly3(f: &mut [Cpx], fstride: usize, m: usize, n: usize, mm: usize) {
+fn bfly3<const F: bool>(f: &mut [Cpx], fstride: usize, m: usize, n: usize, mm: usize) {
     let m2 = 2 * m;
     let epi3 = tw(fstride * m);
     for i in 0..n {
         let base = i * mm;
         for j in 0..m {
             let o = base + j;
-            let s1 = cmul(f[o + m], tw(j * fstride));
-            let s2 = cmul(f[o + m2], tw(j * fstride * 2));
+            let s1 = cmul_f::<F>(f[o + m], tw(j * fstride));
+            let s2 = cmul_f::<F>(f[o + m2], tw(j * fstride * 2));
             let s3 = cadd(s1, s2);
             let mut s0 = csub(s1, s2);
-            f[o + m] = Cpx { r: f[o].r - s3.r * 0.5f32, i: f[o].i - s3.i * 0.5f32 };
+            // Fout->r - HALF_OF(s3.r): fused with F
+            f[o + m] = Cpx { r: mad::<F>(-s3.r, 0.5f32, f[o].r), i: mad::<F>(-s3.i, 0.5f32, f[o].i) };
             s0.r *= epi3.i;
             s0.i *= epi3.i;
             f[o] = cadd(f[o], s3);
@@ -122,7 +129,7 @@ fn bfly3(f: &mut [Cpx], fstride: usize, m: usize, n: usize, mm: usize) {
     }
 }
 
-fn bfly5(f: &mut [Cpx], fstride: usize, m: usize, n: usize, mm: usize) {
+fn bfly5<const F: bool>(f: &mut [Cpx], fstride: usize, m: usize, n: usize, mm: usize) {
     let ya = tw(fstride * m);
     let yb = tw(fstride * 2 * m);
     for i in 0..n {
@@ -130,22 +137,23 @@ fn bfly5(f: &mut [Cpx], fstride: usize, m: usize, n: usize, mm: usize) {
         for u in 0..m {
             let (o0, o1, o2, o3, o4) = (base + u, base + u + m, base + u + 2 * m, base + u + 3 * m, base + u + 4 * m);
             let s0 = f[o0];
-            let s1 = cmul(f[o1], tw(u * fstride));
-            let s2 = cmul(f[o2], tw(2 * u * fstride));
-            let s3 = cmul(f[o3], tw(3 * u * fstride));
-            let s4 = cmul(f[o4], tw(4 * u * fstride));
+            let s1 = cmul_f::<F>(f[o1], tw(u * fstride));
+            let s2 = cmul_f::<F>(f[o2], tw(2 * u * fstride));
+            let s3 = cmul_f::<F>(f[o3], tw(3 * u * fstride));
+            let s4 = cmul_f::<F>(f[o4], tw(4 * u * fstride));
             let s7 = cadd(s1, s4);
             let s10 = csub(s1, s4);
             let s8 = cadd(s2, s3);
             let s9 = csub(s2, s3);
             f[o0].r += s7.r + s8.r;
             f[o0].i += s7.i + s8.i;
-            let s5 = Cpx { r: s0.r + (s7.r * ya.r + s8.r * yb.r), i: s0.i + (s7.i * ya.r + s8.i * yb.r) };
-            let s6 = Cpx { r: s10.i * ya.i + s9.i * yb.i, i: -(s10.r * ya.i + s9.r * yb.i) };
+            // `s0 + (p*q + r*t)`: only the inner sum is fused (its left product) with F
+            let s5 = Cpx { r: s0.r + mad::<F>(s7.r, ya.r, s8.r * yb.r), i: s0.i + mad::<F>(s7.i, ya.r, s8.i * yb.r) };
+            let s6 = Cpx { r: mad::<F>(s10.i, ya.i, s9.i * yb.i), i: -mad::<F>(s10.r, ya.i, s9.r * yb.i) };
             f[o1] = csub(s5, s6);
             f[o4] = cadd(s5, s6);
-            let s11 = Cpx { r: s0.r + (s7.r * yb.r + s8.r * ya.r), i: s0.i + (s7.i * yb.r + s8.i * ya.r) };
-            let s12 = Cpx { r: s9.i * ya.i - s10.i * yb.i, i: s10.r * yb.i - s9.r * ya.i };
+            let s11 = Cpx { r: s0.r + mad::<F>(s7.r, yb.r, s8.r * ya.r), i: s0.i + mad::<F>(s7.i, yb.r, s8.i * ya.r) };
+            let s12 = Cpx { r: mad::<F>(s9.i, ya.i, -(s10.i * yb.i)), i: mad::<F>(s10.r, yb.i, -(s9.r * ya.i)) };
             f[o2] = cadd(s11, s12);
             f[o3] = csub(s11, s12);
         }
@@ -174,6 +182,34 @@ fn fft_impl(st: &FftState, fout: &mut [Cpx]) {
     let simd = false;
     #[cfg(target_arch = "aarch64")]
     let neon = crate::cpu::neon();
+    if crate::stock_x86::arm_fma() {
+        // stock arm64: libopus's C butterflies as clang contracts them (no NEON FFT in that build)
+        for i in (0..l).rev() {
+            let m2 = if i != 0 { st.factors[2 * i - 1] as usize } else { 1 };
+            let fs = fstride[i] << shift;
+            #[cfg(target_arch = "aarch64")]
+            if neon && m != 1 && st.factors[2 * i] != 2 {
+                use crate::fft_neon as v;
+                match st.factors[2 * i] {
+                    4 => v::bfly4::<true>(fout, fs, m, fstride[i], m2),
+                    3 => v::bfly3::<true>(fout, fs, m, fstride[i], m2),
+                    5 => v::bfly5::<true>(fout, fs, m, fstride[i], m2),
+                    _ => unreachable!(),
+                }
+                m = m2;
+                continue;
+            }
+            match st.factors[2 * i] {
+                2 => bfly2(fout, fstride[i]),
+                4 => bfly4::<true>(fout, fs, m, fstride[i], m2),
+                3 => bfly3::<true>(fout, fs, m, fstride[i], m2),
+                5 => bfly5::<true>(fout, fs, m, fstride[i], m2),
+                _ => unreachable!(),
+            }
+            m = m2;
+        }
+        return;
+    }
     for i in (0..l).rev() {
         let m2 = if i != 0 { st.factors[2 * i - 1] as usize } else { 1 };
         let fs = fstride[i] << shift;
@@ -186,7 +222,7 @@ fn fft_impl(st: &FftState, fout: &mut [Cpx]) {
                     4 if m == 1 => {
                         let done = v::bfly4_m1(fout, fstride[i]);
                         if done < fstride[i] {
-                            bfly4(&mut fout[4 * done..], fs, 1, fstride[i] - done, m2);
+                            bfly4::<false>(&mut fout[4 * done..], fs, 1, fstride[i] - done, m2);
                         }
                     }
                     4 => v::bfly4(fout, fs, m, fstride[i], m2),
@@ -200,9 +236,9 @@ fn fft_impl(st: &FftState, fout: &mut [Cpx]) {
             if neon && m != 1 && st.factors[2 * i] != 2 {
                 use crate::fft_neon as v;
                 match st.factors[2 * i] {
-                    4 => v::bfly4(fout, fs, m, fstride[i], m2),
-                    3 => v::bfly3(fout, fs, m, fstride[i], m2),
-                    5 => v::bfly5(fout, fs, m, fstride[i], m2),
+                    4 => v::bfly4::<false>(fout, fs, m, fstride[i], m2),
+                    3 => v::bfly3::<false>(fout, fs, m, fstride[i], m2),
+                    5 => v::bfly5::<false>(fout, fs, m, fstride[i], m2),
                     _ => unreachable!(),
                 }
                 m = m2;
@@ -210,9 +246,9 @@ fn fft_impl(st: &FftState, fout: &mut [Cpx]) {
             }
             match st.factors[2 * i] {
                 2 => bfly2(fout, fstride[i]),
-                4 => bfly4(fout, fs, m, fstride[i], m2),
-                3 => bfly3(fout, fs, m, fstride[i], m2),
-                5 => bfly5(fout, fs, m, fstride[i], m2),
+                4 => bfly4::<false>(fout, fs, m, fstride[i], m2),
+                3 => bfly3::<false>(fout, fs, m, fstride[i], m2),
+                5 => bfly5::<false>(fout, fs, m, fstride[i], m2),
                 _ => unreachable!(),
             }
         }
@@ -331,15 +367,30 @@ pub fn mdct_backward(input: &[f32], in_off: usize, out: &mut [f32], shift: usize
 pub fn mdct_forward(input: &[f32], out: &mut [f32], shift: usize, stride: usize) {
     // Scratch is sized to the transform (n2 floats, n4 complex values): the
     // short-block transforms would otherwise zero 7.5 KB per call.
+    if crate::stock_x86::arm_fma() {
+        return match shift {
+            0 => mdct_forward_n::<960, 480, true>(input, out, shift, stride),
+            1 => mdct_forward_n::<480, 240, true>(input, out, shift, stride),
+            2 => mdct_forward_n::<240, 120, true>(input, out, shift, stride),
+            _ => mdct_forward_n::<120, 60, true>(input, out, shift, stride),
+        };
+    }
     match shift {
-        0 => mdct_forward_n::<960, 480>(input, out, shift, stride),
-        1 => mdct_forward_n::<480, 240>(input, out, shift, stride),
-        2 => mdct_forward_n::<240, 120>(input, out, shift, stride),
-        _ => mdct_forward_n::<120, 60>(input, out, shift, stride),
+        0 => mdct_forward_n::<960, 480, false>(input, out, shift, stride),
+        1 => mdct_forward_n::<480, 240, false>(input, out, shift, stride),
+        2 => mdct_forward_n::<240, 120, false>(input, out, shift, stride),
+        _ => mdct_forward_n::<120, 60, false>(input, out, shift, stride),
     }
 }
 
-fn mdct_forward_n<const N2: usize, const N4: usize>(input: &[f32], out: &mut [f32], shift: usize, stride: usize) {
+/// `F`: stock arm64 mode, the `a*b +- c*d` of the C source fused as clang contracts them
+/// (`fma(a, b, +-(c*d))`; line 187's `-a*b + c*d` as `fma(-a, b, c*d)`), scalar loops only.
+fn mdct_forward_n<const N2: usize, const N4: usize, const F: bool>(
+    input: &[f32],
+    out: &mut [f32],
+    shift: usize,
+    stride: usize,
+) {
     let overlap = WINDOW.len();
     let mut n = 1920usize;
     let mut trig_off = 0usize;
@@ -367,8 +418,8 @@ fn mdct_forward_n<const N2: usize, const N4: usize>(input: &[f32], out: &mut [f3
         let mut wp2 = half - 1;
         let mut i = 0usize;
         while i < (overlap + 3) >> 2 {
-            f[yp] = x(xp1 + n2i) * WINDOW[wp2] + x(xp2) * WINDOW[wp1];
-            f[yp + 1] = x(xp1) * WINDOW[wp1] - x(xp2 - n2i) * WINDOW[wp2];
+            f[yp] = mad::<F>(x(xp1 + n2i), WINDOW[wp2], x(xp2) * WINDOW[wp1]);
+            f[yp + 1] = mad::<F>(x(xp1), WINDOW[wp1], -(x(xp2 - n2i) * WINDOW[wp2]));
             yp += 2;
             xp1 += 2;
             xp2 -= 2;
@@ -387,8 +438,8 @@ fn mdct_forward_n<const N2: usize, const N4: usize>(input: &[f32], out: &mut [f3
             i += 1;
         }
         while i < n4 {
-            f[yp] = -(x(xp1 - n2i) * WINDOW[wp1]) + x(xp2) * WINDOW[wp2];
-            f[yp + 1] = x(xp1) * WINDOW[wp2] + x(xp2 + n2i) * WINDOW[wp1];
+            f[yp] = mad::<F>(-x(xp1 - n2i), WINDOW[wp1], x(xp2) * WINDOW[wp2]);
+            f[yp + 1] = mad::<F>(x(xp1), WINDOW[wp2], x(xp2 + n2i) * WINDOW[wp1]);
             yp += 2;
             xp1 += 2;
             xp2 -= 2;
@@ -401,14 +452,14 @@ fn mdct_forward_n<const N2: usize, const N4: usize>(input: &[f32], out: &mut [f3
     #[allow(unused_mut)]
     let mut pre_start = 0usize;
     #[cfg(target_arch = "x86_64")]
-    if crate::cpu::avx2() {
+    if !F && crate::cpu::avx2() {
         // SAFETY: f2 is repr(C) Cpx (2 f32 each); bit-reversed indices are < n4.
         pre_start = unsafe {
             crate::fft_avx2::mdct_fwd_pre_rotate(&f, trig, st.bitrev, f2.as_mut_ptr() as *mut f32, n4, scale)
         };
     }
     #[cfg(target_arch = "aarch64")]
-    if crate::cpu::neon() {
+    if !F && crate::cpu::neon() {
         // SAFETY: Cpx is repr(C) of two f32, so f2[..n4] is 2 * n4 floats.
         let f2f = unsafe { std::slice::from_raw_parts_mut(f2.as_mut_ptr() as *mut f32, 2 * n4) };
         pre_start = crate::imdct_neon::mdct_fwd_pre_rotate(&f, trig, st.bitrev, f2f, n4, scale);
@@ -416,8 +467,8 @@ fn mdct_forward_n<const N2: usize, const N4: usize>(input: &[f32], out: &mut [f3
     for i in pre_start..n4 {
         let (t0, t1) = (trig[2 * i + 1], trig[2 * i]);
         let (re, im) = (f[2 * i], f[2 * i + 1]);
-        let yr = re * t0 - im * t1;
-        let yi = im * t0 + re * t1;
+        let yr = mad::<F>(re, t0, -(im * t1));
+        let yi = mad::<F>(im, t0, re * t1);
         f2[st.bitrev[i] as usize] = Cpx { r: yr * scale, i: yi * scale };
     }
     fft_impl(&st, &mut f2[..n4]);
@@ -425,13 +476,13 @@ fn mdct_forward_n<const N2: usize, const N4: usize>(input: &[f32], out: &mut [f3
     #[allow(unused_mut)]
     let mut post_start = 0usize;
     #[cfg(target_arch = "x86_64")]
-    if stride == 1 && crate::cpu::avx2() {
+    if !F && stride == 1 && crate::cpu::avx2() {
         // SAFETY: Cpx is repr(C) of two f32; `out` holds at least n2 floats.
         let f2f = unsafe { std::slice::from_raw_parts(f2.as_ptr() as *const f32, 2 * n4) };
         post_start = unsafe { crate::fft_avx2::mdct_fwd_post_rotate(f2f, trig, out, n2, n4) };
     }
     #[cfg(target_arch = "aarch64")]
-    if stride == 1 && crate::cpu::neon() {
+    if !F && stride == 1 && crate::cpu::neon() {
         // SAFETY: Cpx is repr(C) of two f32.
         let f2f = unsafe { std::slice::from_raw_parts(f2.as_ptr() as *const f32, 2 * n4) };
         post_start = crate::imdct_neon::mdct_fwd_post_rotate(f2f, trig, out, n2, n4);
@@ -441,8 +492,8 @@ fn mdct_forward_n<const N2: usize, const N4: usize>(input: &[f32], out: &mut [f3
     for i in post_start..n4 - post_start {
         let (t0, t1) = (trig[2 * i + 1], trig[2 * i]);
         let fp = f2[i];
-        out[yp1] = fp.i * t1 - fp.r * t0;
-        out[yp2] = fp.r * t1 + fp.i * t0;
+        out[yp1] = mad::<F>(fp.i, t1, -(fp.r * t0));
+        out[yp2] = mad::<F>(fp.r, t1, fp.i * t0);
         yp1 += 2 * stride;
         yp2 = yp2.wrapping_sub(2 * stride);
     }

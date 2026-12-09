@@ -29,6 +29,10 @@ fn main() {
     if let Some(fc) = std::env::var("FC").ok().and_then(|s| s.parse().ok()) {
         enc.set_force_channels(Some(fc)).unwrap();
     }
+    if std::env::var("OXOPUS_STOCK").is_ok_and(|v| !v.is_empty() && v != "0") && !enc.set_stock_x86_kernels(true) {
+        eprintln!("OXOPUS_STOCK: stock mode is not available on this CPU");
+        std::process::exit(2);
+    }
     enc.set_trace(std::env::var_os("OXOPUS_DBG").is_some());
     let mut buf = vec![0u8; 4000];
     for f in 0..frames {

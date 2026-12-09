@@ -75,7 +75,8 @@ impl Default for TonalityAnalysis {
 
 // ---- MLP (`mlp.c`) ----
 
-fn tansig_approx(x: f32) -> f32 {
+/// `tansig_approx`; `fma`: stock arm64 mode (its `fmadd` macro is a fused multiply-add there).
+fn tansig_f(x: f32, fma: bool) -> f32 {
     const N0: f32 = 952.52801514;
     const N1: f32 = 96.39235687;
     const N2: f32 = 0.60863042;
@@ -83,20 +84,30 @@ fn tansig_approx(x: f32) -> f32 {
     const D1: f32 = 413.36801147;
     const D2: f32 = 11.88600922;
     let x2 = x * x;
-    let num = (N2 * x2 + N1) * x2 + N0;
-    let den = (D2 * x2 + D1) * x2 + D0;
+    let mad = |a: f32, b: f32, c: f32| crate::mathops::madd(a, b, c, fma);
+    let num = mad(mad(N2, x2, N1), x2, N0);
+    let den = mad(mad(D2, x2, D1), x2, D0);
     let num = num * x / den;
     max32(-1.0, min32(1.0, num))
 }
 
-fn sigmoid_approx(x: f32) -> f32 {
-    0.5f32 + 0.5f32 * tansig_approx(0.5f32 * x)
+fn sigmoid_approx(x: f32, fma: bool) -> f32 {
+    crate::mathops::madd(0.5f32, tansig_f(0.5f32 * x, fma), 0.5f32, fma)
 }
 
-fn gemm_accum(out: &mut [f32], weights: &[i8], rows: usize, cols: usize, col_stride: usize, x: &[f32]) {
+/// `gemm_accum`; `F`: stock arm64 mode (each `out += w*x` fused).
+fn gemm_accum_f<const F: bool>(
+    out: &mut [f32],
+    weights: &[i8],
+    rows: usize,
+    cols: usize,
+    col_stride: usize,
+    x: &[f32],
+) {
+    let fma = F;
     for i in 0..rows {
         for j in 0..cols {
-            out[i] += weights[j * col_stride + i] as f32 * x[j];
+            out[i] = crate::mathops::madd(weights[j * col_stride + i] as f32, x[j], out[i], fma);
         }
     }
 }
@@ -104,19 +115,47 @@ fn gemm_accum(out: &mut [f32], weights: &[i8], rows: usize, cols: usize, col_str
 const WEIGHTS_SCALE: f32 = 1.0 / 128.0;
 
 fn compute_dense(bias: &[i8], w: &[i8], m: usize, n: usize, sigmoid: bool, output: &mut [f32], input: &[f32]) {
+    if crate::stock_x86::arm_fma() {
+        compute_dense_f::<true>(bias, w, m, n, sigmoid, output, input)
+    } else {
+        compute_dense_f::<false>(bias, w, m, n, sigmoid, output, input)
+    }
+}
+
+/// `compute_dense` with stock arm64 mode (`F`) chosen once per call, so exact mode runs the plain loops.
+fn compute_dense_f<const F: bool>(
+    bias: &[i8],
+    w: &[i8],
+    m: usize,
+    n: usize,
+    sigmoid: bool,
+    output: &mut [f32],
+    input: &[f32],
+) {
+    let fma = F;
     for i in 0..n {
         output[i] = bias[i] as f32;
     }
-    gemm_accum(output, w, n, m, n, input);
+    gemm_accum_f::<F>(output, w, n, m, n, input);
     for i in 0..n {
         output[i] *= WEIGHTS_SCALE;
     }
     for i in 0..n {
-        output[i] = if sigmoid { sigmoid_approx(output[i]) } else { tansig_approx(output[i]) };
+        output[i] = if sigmoid { sigmoid_approx(output[i], fma) } else { tansig_f(output[i], fma) };
     }
 }
 
 fn compute_gru(state: &mut [f32], input: &[f32]) {
+    if crate::stock_x86::arm_fma() {
+        compute_gru_f::<true>(state, input)
+    } else {
+        compute_gru_f::<false>(state, input)
+    }
+}
+
+/// `compute_gru` with stock arm64 mode (`F`) chosen once per call, so exact mode runs the plain loops.
+fn compute_gru_f<const F: bool>(state: &mut [f32], input: &[f32]) {
+    let fma = F;
     let (m, n) = (32usize, 24usize);
     let stride = 3 * n;
     let (bias, w, rw) = (&LAYER1_BIAS[..], &LAYER1_WEIGHTS[..], &LAYER1_RECUR_WEIGHTS[..]);
@@ -125,18 +164,18 @@ fn compute_gru(state: &mut [f32], input: &[f32]) {
     for i in 0..n {
         z[i] = bias[i] as f32;
     }
-    gemm_accum(&mut z, w, n, m, stride, input);
-    gemm_accum(&mut z, rw, n, n, stride, state);
+    gemm_accum_f::<F>(&mut z, w, n, m, stride, input);
+    gemm_accum_f::<F>(&mut z, rw, n, n, stride, state);
     for i in 0..n {
-        z[i] = sigmoid_approx(WEIGHTS_SCALE * z[i]);
+        z[i] = sigmoid_approx(WEIGHTS_SCALE * z[i], fma);
     }
     for i in 0..n {
         r[i] = bias[n + i] as f32;
     }
-    gemm_accum(&mut r, &w[n..], n, m, stride, input);
-    gemm_accum(&mut r, &rw[n..], n, n, stride, state);
+    gemm_accum_f::<F>(&mut r, &w[n..], n, m, stride, input);
+    gemm_accum_f::<F>(&mut r, &rw[n..], n, n, stride, state);
     for i in 0..n {
-        r[i] = sigmoid_approx(WEIGHTS_SCALE * r[i]);
+        r[i] = sigmoid_approx(WEIGHTS_SCALE * r[i], fma);
     }
     for i in 0..n {
         h[i] = bias[2 * n + i] as f32;
@@ -144,20 +183,23 @@ fn compute_gru(state: &mut [f32], input: &[f32]) {
     for i in 0..n {
         tmp[i] = state[i] * r[i];
     }
-    gemm_accum(&mut h, &w[2 * n..], n, m, stride, input);
-    gemm_accum(&mut h, &rw[2 * n..], n, n, stride, &tmp);
+    gemm_accum_f::<F>(&mut h, &w[2 * n..], n, m, stride, input);
+    gemm_accum_f::<F>(&mut h, &rw[2 * n..], n, n, stride, &tmp);
     for i in 0..n {
-        h[i] = z[i] * state[i] + (1.0f32 - z[i]) * tansig_approx(WEIGHTS_SCALE * h[i]);
+        h[i] = crate::mathops::madd(z[i], state[i], (1.0f32 - z[i]) * tansig_f(WEIGHTS_SCALE * h[i], fma), fma);
     }
     state[..n].copy_from_slice(&h[..n]);
 }
 
 // ---- helpers ----
 
-fn fast_atan2f(y: f32, x: f32) -> f32 {
+/// `fast_atan2f`; with `F` as clang builds it for arm64 (`y2 + c*x2` fused).
+#[inline(always)]
+fn fast_atan2f_f<const F: bool>(y: f32, x: f32) -> f32 {
     const CA: f32 = 0.43157974;
     const CB: f32 = 0.67848403;
     const CC: f32 = 0.08595542;
+    let mad = |a: f32, b: f32, c: f32| crate::mathops::madd(a, b, c, F);
     let ce: f32 = (3.1415926535897931f64 as f32) / 2.0;
     let x2 = x * x;
     let y2 = y * y;
@@ -165,11 +207,11 @@ fn fast_atan2f(y: f32, x: f32) -> f32 {
         return 0.0;
     }
     if x2 < y2 {
-        let den = (y2 + CB * x2) * (y2 + CC * x2);
-        -x * y * (y2 + CA * x2) / den + (if y < 0.0 { -ce } else { ce })
+        let den = mad(CB, x2, y2) * mad(CC, x2, y2);
+        -x * y * mad(CA, x2, y2) / den + (if y < 0.0 { -ce } else { ce })
     } else {
-        let den = (x2 + CB * y2) * (x2 + CC * y2);
-        x * y * (x2 + CA * y2) / den + (if y < 0.0 { -ce } else { ce }) - (if x * y < 0.0 { -ce } else { ce })
+        let den = mad(CB, y2, x2) * mad(CC, y2, x2);
+        x * y * mad(CA, y2, x2) / den + (if y < 0.0 { -ce } else { ce }) - (if x * y < 0.0 { -ce } else { ce })
     }
 }
 
@@ -187,16 +229,61 @@ fn tonality_bins(
     half_over_pi: f32,
     first: usize,
 ) {
+    if crate::stock_x86::arm_fma() {
+        tonality_bins_f::<true>(
+            out,
+            angle_st,
+            d_angle_st,
+            d2_angle_st,
+            tonality,
+            noisiness,
+            tonality2,
+            pi4,
+            half_over_pi,
+            first,
+        )
+    } else {
+        tonality_bins_f::<false>(
+            out,
+            angle_st,
+            d_angle_st,
+            d2_angle_st,
+            tonality,
+            noisiness,
+            tonality2,
+            pi4,
+            half_over_pi,
+            first,
+        )
+    }
+}
+
+/// `F`: stock arm64 mode (clang fuses `1 + k*avg_mod` and the atan2 denominators; the loop is
+/// scalar there).
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn tonality_bins_f<const F: bool>(
+    out: &[Cpx; 480],
+    angle_st: &mut [f32; 240],
+    d_angle_st: &mut [f32; 240],
+    d2_angle_st: &mut [f32; 240],
+    tonality: &mut [f32; 240],
+    noisiness: &mut [f32; 240],
+    tonality2: &mut [f32; 240],
+    pi4: f32,
+    half_over_pi: f32,
+    first: usize,
+) {
     const N: usize = 480;
     for i in first..240 {
         let x1r = out[i].r + out[N - i].r;
         let x1i = out[i].i - out[N - i].i;
         let x2r = out[i].i + out[N - i].i;
         let x2i = out[N - i].r - out[i].r;
-        let angle = half_over_pi * fast_atan2f(x1i, x1r);
+        let angle = half_over_pi * fast_atan2f_f::<F>(x1i, x1r);
         let d_angle = angle - angle_st[i];
         let d2_angle = d_angle - d_angle_st[i];
-        let angle2 = half_over_pi * fast_atan2f(x2i, x2r);
+        let angle2 = half_over_pi * fast_atan2f_f::<F>(x2i, x2r);
         let d_angle2 = angle2 - angle;
         let d2_angle2 = d_angle2 - d_angle;
         let mut mod1 = d2_angle - float2int(d2_angle) as f32;
@@ -207,9 +294,11 @@ fn tonality_bins(
         noisiness[i] += mod2.abs();
         mod2 *= mod2;
         mod2 *= mod2;
+        // `+ 2*mod2` is exact either way
         let avg_mod = 0.25f32 * (d2_angle_st[i] + mod1 + 2.0f32 * mod2);
-        tonality[i] = 1.0f32 / (1.0f32 + 40.0f32 * 16.0f32 * pi4 * avg_mod) - 0.015f32;
-        tonality2[i] = 1.0f32 / (1.0f32 + 40.0f32 * 16.0f32 * pi4 * mod2) - 0.015f32;
+        let k = 40.0f32 * 16.0f32 * pi4;
+        tonality[i] = 1.0f32 / crate::mathops::madd(k, avg_mod, 1.0f32, F) - 0.015f32;
+        tonality2[i] = 1.0f32 / crate::mathops::madd(k, mod2, 1.0f32, F) - 0.015f32;
         angle_st[i] = angle2;
         d_angle_st[i] = d_angle2;
         d2_angle_st[i] = mod2;
@@ -474,12 +563,22 @@ fn downmix_float(x: &[f32], y: &mut [f32], subframe: usize, offset: usize, c1: u
 
 /// `silk_resampler_down2_hp`: returns the high-pass energy.
 fn resampler_down2_hp(s: &mut [f32; 3], out: &mut [f32], input: &[f32], in_len: usize) -> f32 {
+    if crate::stock_x86::arm_fma() {
+        resampler_down2_hp_f::<true>(s, out, input, in_len)
+    } else {
+        resampler_down2_hp_f::<false>(s, out, input, in_len)
+    }
+}
+
+/// `resampler_down2_hp` with stock arm64 mode (`F`) chosen once per call, so exact mode runs the plain loops.
+fn resampler_down2_hp_f<const F: bool>(s: &mut [f32; 3], out: &mut [f32], input: &[f32], in_len: usize) -> f32 {
     let len2 = in_len / 2;
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     if crate::stock_x86::fast() && (16..=1024).contains(&len2) {
         return resampler_down2_hp_fast(s, out, input, len2);
     }
     let mut hp_ener = 0.0f32;
+    let fma = F;
     for k in 0..len2 {
         let in32 = input[2 * k];
         let y = in32 - s[0];
@@ -498,7 +597,7 @@ fn resampler_down2_hp(s: &mut [f32; 3], out: &mut [f32], input: &[f32], in_len: 
         out32_hp += s[2];
         out32_hp += x;
         s[2] = -in32 + x;
-        hp_ener += out32_hp * out32_hp;
+        hp_ener = crate::mathops::madd(out32_hp, out32_hp, hp_ener, fma);
         out[k] = 0.5f32 * out32;
     }
     hp_ener
@@ -640,6 +739,15 @@ impl TonalityAnalysis {
     }
 
     fn tonality_analysis(&mut self, x: &[f32], len: usize, offset: usize, c: usize, lsb_depth: i32) {
+        if crate::stock_x86::arm_fma() {
+            self.tonality_analysis_f::<true>(x, len, offset, c, lsb_depth)
+        } else {
+            self.tonality_analysis_f::<false>(x, len, offset, c, lsb_depth)
+        }
+    }
+
+    /// `tonality_analysis` with stock arm64 mode (`F`) chosen once per call, so exact mode runs the plain loops.
+    fn tonality_analysis_f<const F: bool>(&mut self, x: &[f32], len: usize, offset: usize, c: usize, lsb_depth: i32) {
         const N: usize = 480;
         const N2: usize = 240;
         let pi4 = (M_PI * M_PI * M_PI * M_PI) as f32;
@@ -718,7 +826,7 @@ impl TonalityAnalysis {
             };
         }
         #[cfg(target_arch = "aarch64")]
-        if crate::cpu::neon() {
+        if crate::cpu::neon() && !F {
             first = tonality_bins_neon(
                 &out,
                 &mut self.angle,
@@ -764,13 +872,17 @@ impl TonalityAnalysis {
         let mut frame_loudness = 0.0f32;
         let mut band_log2 = [0.0f32; NB_TBANDS + 1];
         let scale_ener = |e: f32| (1.0f32 / 32768.0f32 / 32768.0f32) * e;
+        // stock arm64: clang fuses `a*a + b*b + c*c + d*d` as fma(d, d, fma(c, c, fma(a, a, b*b)))
+        let fma = F;
+        let mad = |a: f32, b: f32, c: f32| crate::mathops::madd(a, b, c, fma);
         let bin_e = |out: &[Cpx], i: usize| {
-            out[i].r * out[i].r + out[N - i].r * out[N - i].r + out[i].i * out[i].i + out[N - i].i * out[N - i].i
+            let (a, b, c, d) = (out[i].r, out[N - i].r, out[i].i, out[N - i].i);
+            mad(d, d, mad(c, c, mad(a, a, b * b)))
         };
         {
             let x1r = 2.0f32 * out[0].r;
             let x2r = 2.0f32 * out[0].i;
-            let mut e = x1r * x1r + x2r * x2r;
+            let mut e = mad(x1r, x1r, x2r * x2r);
             for i in 1..4 {
                 e += bin_e(&out, i);
             }
@@ -781,11 +893,28 @@ impl TonalityAnalysis {
         let mut band_tonality = [0.0f32; NB_TBANDS];
         for b in 0..NB_TBANDS {
             let (mut e, mut t_e, mut n_e) = (0.0f32, 0.0f32, 0.0f32);
-            for i in TBANDS[b]..TBANDS[b + 1] {
+            // stock arm64: clang vectorizes this loop 8 wide (bands of 8+ bins) with the tE / nE
+            // sums unfused; the scalar remainder fuses them
+            let len = TBANDS[b + 1] - TBANDS[b];
+            let fused_from = if !fma {
+                len
+            } else if len >= 8 {
+                len & !7
+            } else {
+                0
+            };
+            let split = TBANDS[b] + fused_from;
+            for i in TBANDS[b]..split {
                 let be = scale_ener(bin_e(&out, i));
                 e += be;
                 t_e += be * max32(0.0, tonality[i]);
                 n_e += be * 2.0f32 * (0.5f32 - noisiness[i]);
+            }
+            for i in split..TBANDS[b + 1] {
+                let be = scale_ener(bin_e(&out, i));
+                e += be;
+                t_e = be.mul_add(max32(0.0, tonality[i]), t_e);
+                n_e = (be * 2.0f32).mul_add(0.5f32 - noisiness[i], n_e);
             }
             if !(e < 1e9f32) || e != e {
                 self.info[wp].valid = false;
@@ -830,9 +959,11 @@ impl TonalityAnalysis {
             if b >= NB_TBANDS - NB_TONAL_SKIP_BANDS {
                 frame_tonality -= band_tonality[b + NB_TONAL_SKIP_BANDS - NB_TBANDS];
             }
-            max_frame_tonality =
-                max32(max_frame_tonality, (1.0f32 + 0.03f32 * (b as i32 - NB_TBANDS as i32) as f32) * frame_tonality);
-            slope += band_tonality[b] * (b as i32 - 8) as f32;
+            max_frame_tonality = max32(
+                max_frame_tonality,
+                crate::mathops::madd(0.03f32, (b as i32 - NB_TBANDS as i32) as f32, 1.0f32, fma) * frame_tonality,
+            );
+            slope = crate::mathops::madd(band_tonality[b], (b as i32 - 8) as f32, slope, fma);
             self.prev_band_tonality[b] = band_tonality[b];
         }
         let mut leakage_from = [0.0f32; NB_TBANDS + 1];
@@ -866,7 +997,7 @@ impl TonalityAnalysis {
                 let mut dist = 0.0f32;
                 for k in 0..NB_TBANDS {
                     let tmp = self.log_e[i][k] - self.log_e[j][k];
-                    dist += tmp * tmp;
+                    dist = crate::mathops::madd(tmp, tmp, dist, fma);
                 }
                 if j != i {
                     mindist = min32(mindist, dist);
@@ -936,14 +1067,14 @@ impl TonalityAnalysis {
         for i in 0..8 {
             let mut sum = 0.0f32;
             for b in 0..16 {
-                sum += DCT_TABLE[i * 16 + b] * log_e[b];
+                sum = crate::mathops::madd(DCT_TABLE[i * 16 + b], log_e[b], sum, fma);
             }
             bfcc[i] = sum;
         }
         for i in 0..8 {
             let mut sum = 0.0f32;
             for b in 0..16 {
-                sum += DCT_TABLE[i * 16 + b] * 0.5f32 * (self.high_e[b] + self.low_e[b]);
+                sum = crate::mathops::madd(DCT_TABLE[i * 16 + b] * 0.5f32, self.high_e[b] + self.low_e[b], sum, fma);
             }
             mid_e[i] = sum;
         }
@@ -953,7 +1084,7 @@ impl TonalityAnalysis {
             relative_e = 0.5;
         }
         frame_noisiness /= NB_TBANDS as f32;
-        info.activity = frame_noisiness + (1.0f32 - frame_noisiness) * relative_e;
+        info.activity = crate::mathops::madd(1.0f32 - frame_noisiness, relative_e, frame_noisiness, fma);
         frame_tonality = max_frame_tonality / (NB_TBANDS - NB_TONAL_SKIP_BANDS) as f32;
         frame_tonality = max32(frame_tonality, self.prev_tonality * 0.8f32);
         self.prev_tonality = frame_tonality;
@@ -965,22 +1096,35 @@ impl TonalityAnalysis {
         let mut features = [0.0f32; 25];
         let m = &mut self.mem;
         for i in 0..4 {
-            features[i] = -0.12299f32 * (bfcc[i] + m[i + 24]) + 0.49195f32 * (m[i] + m[i + 16]) + 0.69693f32 * m[i + 8]
-                - 1.4349f32 * self.cmean[i];
+            features[i] = if fma {
+                (-1.4349f32).mul_add(
+                    self.cmean[i],
+                    0.69693f32
+                        .mul_add(m[i + 8], (-0.12299f32).mul_add(bfcc[i] + m[i + 24], 0.49195f32 * (m[i] + m[i + 16]))),
+                )
+            } else {
+                -0.12299f32 * (bfcc[i] + m[i + 24]) + 0.49195f32 * (m[i] + m[i + 16]) + 0.69693f32 * m[i + 8]
+                    - 1.4349f32 * self.cmean[i]
+            };
         }
         for i in 0..4 {
-            self.cmean[i] = (1.0f32 - alpha) * self.cmean[i] + alpha * bfcc[i];
+            self.cmean[i] = crate::mathops::madd(1.0f32 - alpha, self.cmean[i], alpha * bfcc[i], fma);
         }
         for i in 0..4 {
-            features[4 + i] = 0.63246f32 * (bfcc[i] - m[i + 24]) + 0.31623f32 * (m[i] - m[i + 16]);
+            features[4 + i] =
+                crate::mathops::madd(0.63246f32, bfcc[i] - m[i + 24], 0.31623f32 * (m[i] - m[i + 16]), fma);
         }
         for i in 0..3 {
-            features[8 + i] =
-                0.53452f32 * (bfcc[i] + m[i + 24]) - 0.26726f32 * (m[i] + m[i + 16]) - 0.53452f32 * m[i + 8];
+            features[8 + i] = if fma {
+                (-0.53452f32)
+                    .mul_add(m[i + 8], 0.53452f32.mul_add(bfcc[i] + m[i + 24], -(0.26726f32 * (m[i] + m[i + 16]))))
+            } else {
+                0.53452f32 * (bfcc[i] + m[i + 24]) - 0.26726f32 * (m[i] + m[i + 16]) - 0.53452f32 * m[i + 8]
+            };
         }
         if self.count > 5 {
             for i in 0..9 {
-                self.std[i] = (1.0f32 - alpha) * self.std[i] + alpha * features[i] * features[i];
+                self.std[i] = crate::mathops::madd(1.0f32 - alpha, self.std[i], alpha * features[i] * features[i], fma);
             }
         }
         for i in 0..4 {
@@ -1017,6 +1161,7 @@ impl TonalityAnalysis {
     }
 
     fn get_info(&mut self, len: usize) -> AnalysisInfo {
+        let fma = crate::stock_x86::arm_fma();
         let mut pos = self.read_pos as i32;
         let dsz = DETECT_SIZE as i32;
         let write_pos = self.write_pos as i32;
@@ -1112,10 +1257,11 @@ impl TonalityAnalysis {
                 break;
             }
             let pos_vad = self.info[vpos as usize].activity_probability;
-            prob_min = min32((prob_avg - TRANSITION_PENALTY * (vad_prob - pos_vad)) / prob_count, prob_min);
-            prob_max = max32((prob_avg + TRANSITION_PENALTY * (vad_prob - pos_vad)) / prob_count, prob_max);
+            let mad = |a: f32, b: f32, c: f32| crate::mathops::madd(a, b, c, fma);
+            prob_min = min32(mad(-TRANSITION_PENALTY, vad_prob - pos_vad, prob_avg) / prob_count, prob_min);
+            prob_max = max32(mad(TRANSITION_PENALTY, vad_prob - pos_vad, prob_avg) / prob_count, prob_max);
             prob_count += max32(0.1f32, pos_vad);
-            prob_avg += max32(0.1f32, pos_vad) * self.info[mpos as usize].music_prob;
+            prob_avg = mad(max32(0.1f32, pos_vad), self.info[mpos as usize].music_prob, prob_avg);
         }
         out.music_prob = prob_avg / prob_count;
         prob_min = min32(prob_avg / prob_count, prob_min);
@@ -1133,10 +1279,12 @@ impl TonalityAnalysis {
                 pmin = min32(pmin, self.info[pos as usize].music_prob);
                 pmax = max32(pmax, self.info[pos as usize].music_prob);
             }
-            pmin = max32(0.0, pmin - 0.1f32 * vad_prob);
-            pmax = min32(1.0, pmax + 0.1f32 * vad_prob);
-            prob_min += (1.0f32 - 0.1f32 * curr_lookahead as f32) * (pmin - prob_min);
-            prob_max += (1.0f32 - 0.1f32 * curr_lookahead as f32) * (pmax - prob_max);
+            let mad = |a: f32, b: f32, c: f32| crate::mathops::madd(a, b, c, fma);
+            pmin = max32(0.0, mad(-0.1f32, vad_prob, pmin));
+            pmax = min32(1.0, mad(0.1f32, vad_prob, pmax));
+            let w = mad(-0.1f32, curr_lookahead as f32, 1.0f32);
+            prob_min = mad(w, pmin - prob_min, prob_min);
+            prob_max = mad(w, pmax - prob_max, prob_max);
         }
         out.music_prob_min = prob_min;
         out.music_prob_max = prob_max;
