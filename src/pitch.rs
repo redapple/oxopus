@@ -626,6 +626,14 @@ const SECOND_CHECK: [i32; 16] = [0, 0, 3, 2, 3, 2, 5, 2, 3, 2, 3, 2, 5, 2, 3, 2]
 
 /// Eight independent sequential dot products `sum_i x[base+i] * x[base+i-lag]`.
 fn dots8(x: &[f32], base: usize, n: usize, lags: [usize; 8]) -> [f32; 8] {
+    #[cfg(target_arch = "aarch64")]
+    if crate::cpu::neon() {
+        return dots8_neon(x, base, n, lags);
+    }
+    dots8_scalar(x, base, n, lags)
+}
+
+fn dots8_scalar(x: &[f32], base: usize, n: usize, lags: [usize; 8]) -> [f32; 8] {
     let xs = &x[base..base + n];
     let ys: [&[f32]; 8] = std::array::from_fn(|m| &x[base - lags[m]..base - lags[m] + n]);
     let mut acc = [0.0f32; 8];
@@ -633,6 +641,52 @@ fn dots8(x: &[f32], base: usize, n: usize, lags: [usize; 8]) -> [f32; 8] {
         let xi = xs[i];
         for m in 0..8 {
             acc[m] += xi * ys[m][i];
+        }
+    }
+    acc
+}
+
+/// [`dots8_scalar`] on NEON: per block of 4 samples, one contiguous load per lag, the products
+/// `x[i] * y_m[i]` (as in the scalar loop), then a 4x4 transpose so that one vector add per sample
+/// adds to the 4 sums of lags 0..3 (and one to lags 4..7), samples in order: the same operations
+/// in the same order as the scalar loop, so the sums are equal bit for bit.
+#[cfg(target_arch = "aarch64")]
+fn dots8_neon(x: &[f32], base: usize, n: usize, lags: [usize; 8]) -> [f32; 8] {
+    use std::arch::aarch64::*;
+    let xs = &x[base..base + n];
+    let ys: [&[f32]; 8] = std::array::from_fn(|m| &x[base - lags[m]..base - lags[m] + n]);
+    let mut acc = [0.0f32; 8];
+    // SAFETY: NEON is baseline; every load reads 4 floats at i with i + 4 <= n of a slice of length n.
+    unsafe {
+        let tr = |a: float32x4_t, b: float32x4_t, c: float32x4_t, d: float32x4_t| {
+            let (t0, t1) = (vtrn1q_f32(a, b), vtrn2q_f32(a, b)); // [a0 b0 a2 b2], [a1 b1 a3 b3]
+            let (t2, t3) = (vtrn1q_f32(c, d), vtrn2q_f32(c, d));
+            let z = |p: float32x4_t, q: float32x4_t, hi: bool| {
+                let (p, q) = (vreinterpretq_f64_f32(p), vreinterpretq_f64_f32(q));
+                vreinterpretq_f32_f64(if hi { vzip2q_f64(p, q) } else { vzip1q_f64(p, q) })
+            };
+            [z(t0, t2, false), z(t1, t3, false), z(t0, t2, true), z(t1, t3, true)]
+        };
+        let (mut lo, mut hi) = (vdupq_n_f32(0.0), vdupq_n_f32(0.0));
+        let mut i = 0;
+        while i + 4 <= n {
+            let xv = vld1q_f32(xs.as_ptr().add(i));
+            let p: [float32x4_t; 8] = std::array::from_fn(|m| vmulq_f32(xv, vld1q_f32(ys[m].as_ptr().add(i))));
+            for t in tr(p[0], p[1], p[2], p[3]) {
+                lo = vaddq_f32(lo, t);
+            }
+            for t in tr(p[4], p[5], p[6], p[7]) {
+                hi = vaddq_f32(hi, t);
+            }
+            i += 4;
+        }
+        vst1q_f32(acc.as_mut_ptr(), lo);
+        vst1q_f32(acc.as_mut_ptr().add(4), hi);
+        for i in i..n {
+            let xi = xs[i];
+            for m in 0..8 {
+                acc[m] += xi * ys[m][i];
+            }
         }
     }
     acc
@@ -1066,6 +1120,28 @@ mod simd_tests {
                     "len {len} c {c}"
                 );
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod dots8_tests {
+    /// `dots8` (NEON where available) against the scalar loop, lengths around the 4-sample blocks.
+    #[test]
+    fn dots8_matches_scalar() {
+        let mut seed = 5u32;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed
+        };
+        let x: Vec<f32> = (0..2000).map(|_| (rnd() >> 8) as f32 / (1 << 24) as f32 * 2e4 - 1e4).collect();
+        for trial in 0..400 {
+            let n = [1usize, 3, 4, 5, 7, 8, 9, 63, 64, 65, 240, 477][trial % 12];
+            let lags: [usize; 8] = std::array::from_fn(|_| 1 + (rnd() as usize) % 700);
+            let base = 720 + (rnd() as usize) % 500;
+            let a = super::dots8(&x, base, n, lags);
+            let b = super::dots8_scalar(&x, base, n, lags);
+            assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits), "n {n} lags {lags:?}");
         }
     }
 }

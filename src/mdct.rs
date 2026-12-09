@@ -458,6 +458,12 @@ fn mdct_forward_n<const N2: usize, const N4: usize, const F: bool>(
             crate::fft_avx2::mdct_fwd_pre_rotate(&f, trig, st.bitrev, f2.as_mut_ptr() as *mut f32, n4, scale)
         };
     }
+    #[cfg(target_arch = "aarch64")]
+    if !F && crate::cpu::neon() {
+        // SAFETY: Cpx is repr(C) of two f32, so f2[..n4] is 2 * n4 floats.
+        let f2f = unsafe { std::slice::from_raw_parts_mut(f2.as_mut_ptr() as *mut f32, 2 * n4) };
+        pre_start = crate::imdct_neon::mdct_fwd_pre_rotate(&f, trig, st.bitrev, f2f, n4, scale);
+    }
     for i in pre_start..n4 {
         let (t0, t1) = (trig[2 * i + 1], trig[2 * i]);
         let (re, im) = (f[2 * i], f[2 * i + 1]);
@@ -474,6 +480,12 @@ fn mdct_forward_n<const N2: usize, const N4: usize, const F: bool>(
         // SAFETY: Cpx is repr(C) of two f32; `out` holds at least n2 floats.
         let f2f = unsafe { std::slice::from_raw_parts(f2.as_ptr() as *const f32, 2 * n4) };
         post_start = unsafe { crate::fft_avx2::mdct_fwd_post_rotate(f2f, trig, out, n2, n4) };
+    }
+    #[cfg(target_arch = "aarch64")]
+    if !F && stride == 1 && crate::cpu::neon() {
+        // SAFETY: Cpx is repr(C) of two f32.
+        let f2f = unsafe { std::slice::from_raw_parts(f2.as_ptr() as *const f32, 2 * n4) };
+        post_start = crate::imdct_neon::mdct_fwd_post_rotate(f2f, trig, out, n2, n4);
     }
     let mut yp1 = 2 * stride * post_start;
     let mut yp2 = stride * (n2 - 1) - 2 * stride * post_start;
