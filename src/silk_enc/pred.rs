@@ -23,6 +23,9 @@ pub(crate) fn burg_modified(
         // SAFETY: AVX2 and FMA detected.
         return unsafe { burg_modified_fast(a, x, min_inv_gain, subfr_length, nb_subfr, d) };
     }
+    if crate::stock_x86::arm_fma() {
+        return burg_modified_arm(a, x, min_inv_gain, subfr_length, nb_subfr, d);
+    }
     let mut c0 = flp::energy(x, nb_subfr * subfr_length);
     let mut c_first = [0f64; 24];
     for s in 0..nb_subfr {
@@ -128,6 +131,140 @@ pub(crate) fn burg_modified(
         }
         nf -= FIND_LPC_COND_FAC as f64 * c0 * t1;
         nf
+    };
+    nrg_f as f32
+}
+
+/// `silk_burg_modified_FLP` as clang builds it for arm64 (stock arm64 mode). Double products
+/// fused onto their sums, except where clang vectorizes a reduction: the `tmp1`/`tmp2` sums of the
+/// update loop and the final `nrg_f`/`tmp1` loop run 8 at a time unfused when there are at least
+/// 8 terms, the remainder fused. Float products widened before a double add (`C_first_row -=
+/// x*x`) cannot be fused and are not.
+fn burg_modified_arm(
+    a: &mut [f32],
+    x: &[f32],
+    min_inv_gain: f32,
+    subfr_length: usize,
+    nb_subfr: usize,
+    d: usize,
+) -> f32 {
+    let split = |n: usize| if n >= 8 { n & !7 } else { 0 };
+    let mut c0 = flp::energy(x, nb_subfr * subfr_length);
+    let mut c_first = [0f64; 24];
+    for s in 0..nb_subfr {
+        let xp = &x[s * subfr_length..];
+        for n in 1..=d {
+            c_first[n - 1] += flp::inner_product(xp, &xp[n..], subfr_length - n);
+        }
+    }
+    let mut c_last = c_first;
+    let mut caf = [0f64; 25];
+    let mut cab = [0f64; 25];
+    let mut af = [0f64; 24];
+    let init = (FIND_LPC_COND_FAC as f64).mul_add(c0, c0) + 1e-9f32 as f64;
+    caf[0] = init;
+    cab[0] = init;
+    let mut inv_gain = 1.0f64;
+    let mut reached_max_gain = false;
+    let min_inv = min_inv_gain as f64;
+    for n in 0..d {
+        let fused_from = split(n);
+        for s in 0..nb_subfr {
+            let xp = &x[s * subfr_length..];
+            let l = subfr_length;
+            let mut tmp1 = xp[n] as f64;
+            let mut tmp2 = xp[l - n - 1] as f64;
+            for k in 0..n {
+                c_first[k] -= (xp[n] * xp[n - k - 1]) as f64;
+                c_last[k] -= (xp[l - n - 1] * xp[l - n + k]) as f64;
+                let at = af[k];
+                let (p, q) = (xp[n - k - 1] as f64, xp[l - n + k] as f64);
+                if k < fused_from {
+                    tmp1 += p * at;
+                    tmp2 += q * at;
+                } else {
+                    tmp1 = p.mul_add(at, tmp1);
+                    tmp2 = q.mul_add(at, tmp2);
+                }
+            }
+            for k in 0..=n {
+                caf[k] = (-tmp1).mul_add(xp[n - k] as f64, caf[k]);
+                cab[k] = (-tmp2).mul_add(xp[l - n + k - 1] as f64, cab[k]);
+            }
+        }
+        let mut tmp1 = c_first[n];
+        let mut tmp2 = c_last[n];
+        for k in 0..n {
+            let at = af[k];
+            tmp1 = c_last[n - k - 1].mul_add(at, tmp1);
+            tmp2 = c_first[n - k - 1].mul_add(at, tmp2);
+        }
+        caf[n + 1] = tmp1;
+        cab[n + 1] = tmp2;
+        let mut num = cab[n + 1];
+        let mut nrg_b = cab[0];
+        let mut nrg_f = caf[0];
+        for k in 0..n {
+            let at = af[k];
+            num = cab[n - k].mul_add(at, num);
+            nrg_b = cab[k + 1].mul_add(at, nrg_b);
+            nrg_f = caf[k + 1].mul_add(at, nrg_f);
+        }
+        let mut rc = -2.0 * num / (nrg_f + nrg_b);
+        let t = inv_gain * (-rc).mul_add(rc, 1.0);
+        if t <= min_inv {
+            rc = (1.0 - min_inv / inv_gain).sqrt();
+            if num > 0.0 {
+                rc = -rc;
+            }
+            inv_gain = min_inv;
+            reached_max_gain = true;
+        } else {
+            inv_gain = t;
+        }
+        for k in 0..(n + 1) >> 1 {
+            let t1 = af[k];
+            let t2 = af[n - k - 1];
+            af[k] = rc.mul_add(t2, t1);
+            af[n - k - 1] = rc.mul_add(t1, t2);
+        }
+        af[n] = rc;
+        if reached_max_gain {
+            for v in &mut af[n + 1..d] {
+                *v = 0.0;
+            }
+            break;
+        }
+        for k in 0..=n + 1 {
+            let t1 = caf[k];
+            caf[k] = rc.mul_add(cab[n + 1 - k], caf[k]);
+            cab[n + 1 - k] = rc.mul_add(t1, cab[n + 1 - k]);
+        }
+    }
+    let nrg_f = if reached_max_gain {
+        for k in 0..d {
+            a[k] = (-af[k]) as f32;
+        }
+        for s in 0..nb_subfr {
+            c0 -= flp::energy(&x[s * subfr_length..], d);
+        }
+        c0 * inv_gain
+    } else {
+        let fused_from = split(d);
+        let mut nf = caf[0];
+        let mut t1 = 1.0f64;
+        for k in 0..d {
+            let at = af[k];
+            if k < fused_from {
+                nf += caf[k + 1] * at;
+                t1 += at * at;
+            } else {
+                nf = caf[k + 1].mul_add(at, nf);
+                t1 = at.mul_add(at, t1);
+            }
+            a[k] = (-at) as f32;
+        }
+        (-(FIND_LPC_COND_FAC as f64 * c0)).mul_add(t1, nf)
     };
     nrg_f as f32
 }
