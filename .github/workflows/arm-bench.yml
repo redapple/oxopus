@@ -179,8 +179,11 @@ jobs:
           $PERF record -q -e instructions:u -c 100003 -o o1.data /tmp/bin/opus1 enc opus1 music_30s_s.f32 2 128000 10 cvbr 1 >/dev/null 2>&1
           $PERF record -q -e instructions:u -c 100003 -o bx.data /tmp/bin/B_enc music_30s_s.f32 2 128000 10 audio cvbr 1 >/dev/null 2>&1
           OXOPUS_STOCK=1 $PERF record -q -e instructions:u -c 100003 -o bs.data /tmp/bin/B_enc music_30s_s.f32 2 128000 10 audio cvbr 1 >/dev/null 2>&1
-          for v in o1 bx bs; do
-            echo "== $v (samples of 100003 instructions)"
+          $PERF record -q -e cycles:u -c 100003 -o o1c.data /tmp/bin/opus1 enc opus1 music_30s_s.f32 2 128000 10 cvbr 1 >/dev/null 2>&1
+          $PERF record -q -e cycles:u -c 100003 -o bxc.data /tmp/bin/B_enc music_30s_s.f32 2 128000 10 audio cvbr 1 >/dev/null 2>&1
+          OXOPUS_STOCK=1 $PERF record -q -e cycles:u -c 100003 -o bsc.data /tmp/bin/B_enc music_30s_s.f32 2 128000 10 audio cvbr 1 >/dev/null 2>&1
+          for v in o1 bx bs o1c bxc bsc; do
+            case $v in *c) echo "== $v (samples of 100003 cycles)";; *) echo "== $v (samples of 100003 instructions)";; esac
             $PERF report -i $v.data --no-children --sort symbol --stdio -F overhead,sample,symbol 2>/dev/null | grep '%' > $v.txt
             awk '{s+=$2} END {print "total samples:", s}' $v.txt
             sort -k2 -rn $v.txt | head -60 | awk '{printf "%7d  %s\n", $2, $4}'
@@ -191,17 +194,21 @@ jobs:
           cd /tmp/c
           for v in x s; do
             [ $v = s ] && export OXOPUS_STOCK=1 || unset OXOPUS_STOCK
-            $PERF record -q -e instructions:u -c 100003 -o l$v.data /tmp/bin/B_enc_lines music_30s_s.f32 2 128000 10 audio cvbr 1 >/dev/null 2>&1
-            $PERF script -i l$v.data -F ip,sym,symoff 2>/dev/null > l$v.txt
-            echo "== B $([ $v = s ] && echo stock || echo exact): encode_core"
-            python3 -I $GITHUB_WORKSPACE/tools/perf_inline.py /tmp/bin/B_enc_lines l$v.txt encode_core --top 40
+            for ev in instructions cycles; do
+              $PERF record -q -e $ev:u -c 100003 -o l$v.data /tmp/bin/B_enc_lines music_30s_s.f32 2 128000 10 audio cvbr 1 >/dev/null 2>&1
+              $PERF script -i l$v.data -F ip,sym,symoff 2>/dev/null > l$v.txt
+              echo "== B $([ $v = s ] && echo stock || echo exact): encode_core ($ev)"
+              python3 -I $GITHUB_WORKSPACE/tools/perf_inline.py /tmp/bin/B_enc_lines l$v.txt encode_core --top 40
+            done
           done
           unset OXOPUS_STOCK
-          $PERF record -q -e instructions:u -c 100003 -o lo.data /tmp/bin/opus1_lines enc opus1 music_30s_s.f32 2 128000 10 cvbr 1 >/dev/null 2>&1
-          $PERF script -i lo.data -F ip,sym,symoff 2>/dev/null > lo.txt
-          for f in 'CeltEncoder(>::|6)encode$' 'encode_frame$' 'encode_impl$'; do
-            echo "== opus1: $f"
-            python3 -I $GITHUB_WORKSPACE/tools/perf_inline.py /tmp/bin/opus1_lines lo.txt "$f" --top 40
+          for ev in instructions cycles; do
+            $PERF record -q -e $ev:u -c 100003 -o lo.data /tmp/bin/opus1_lines enc opus1 music_30s_s.f32 2 128000 10 cvbr 1 >/dev/null 2>&1
+            $PERF script -i lo.data -F ip,sym,symoff 2>/dev/null > lo.txt
+            for f in 'CeltEncoder(>::|6)encode$' 'encode_frame$' 'encode_impl$'; do
+              echo "== opus1: $f ($ev)"
+              python3 -I $GITHUB_WORKSPACE/tools/perf_inline.py /tmp/bin/opus1_lines lo.txt "$f" --top 40
+            done
           done
       - name: Profile of B in stock mode (speech_24k, music_128k)
         run: |
