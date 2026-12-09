@@ -41,6 +41,13 @@ pub fn fast() -> bool {
     MODE.with(|m| m.get()) == KernelMode::Fast
 }
 
+/// Fast or stock mode (one read of the mode).
+#[inline(always)]
+#[cfg(target_arch = "aarch64")]
+pub fn not_exact() -> bool {
+    MODE.with(|m| m.get()) != KernelMode::Exact
+}
+
 /// Whether the current thread is inside an encode call that runs the stock x86 kernels
 /// (stock mode, or fast mode which builds on them).
 #[inline(always)]

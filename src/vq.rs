@@ -148,6 +148,7 @@ fn exp_rotation1_stride1(x: &mut [f32], c: f32, s: f32) {
 
 /// `exp_rotation1` as clang builds it for arm64 (stock arm64 mode): `MAC16_16(MULT16_16(c, x2), s, x1)`
 /// is `fma(c, x2, s*x1)`, both passes, every stride.
+#[inline(never)]
 fn exp_rotation1_fma(x: &mut [f32], len: usize, stride: usize, c: f32, s: f32) {
     let ms = -s;
     for i in 0..len - stride {

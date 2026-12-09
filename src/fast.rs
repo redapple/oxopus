@@ -120,7 +120,7 @@ pub(crate) fn reassociated() -> bool {
     }
     #[cfg(target_arch = "aarch64")]
     {
-        crate::stock_x86::fast() || crate::stock_x86::arm_fma()
+        crate::stock_x86::not_exact()
     }
 }
 

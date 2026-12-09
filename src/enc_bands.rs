@@ -24,21 +24,41 @@ fn celt_atan_norm(x: f32) -> f32 {
     const A11: f32 = -5.7773590087890625000000000000e-02f32;
     const A13: f32 = 2.30401363223791122436523437500e-02f32;
     const A15: f32 = -4.3554059229791164398193359375e-03f32;
-    let x_sq = x * x;
     if crate::stock_x86::arm_fma() {
-        // clang (arm64): Horner steps fused from the inside out, then `x + (x*x_sq)*poly` fused
-        let mut p = x_sq.mul_add(A15, A13);
-        for a in [A11, A09, A07, A05, A03] {
-            p = x_sq.mul_add(p, a);
-        }
-        return TWO_OVER_PI * (x * x_sq).mul_add(p, x);
+        return celt_atan_norm_fma(x);
     }
+    let x_sq = x * x;
     TWO_OVER_PI
         * (x + x * x_sq * (A03 + x_sq * (A05 + x_sq * (A07 + x_sq * (A09 + x_sq * (A11 + x_sq * (A13 + x_sq * A15)))))))
 }
 
+/// `celt_atan_norm` as clang builds it for arm64 (stock arm64 mode), out of line so the plain
+/// one stays as small as before: Horner steps fused from the inside out, then
+/// `x + (x*x_sq)*poly` fused.
+#[inline(never)]
+fn celt_atan_norm_fma(x: f32) -> f32 {
+    const TWO_OVER_PI: f32 = 0.636619772367581f32;
+    const A: [f32; 7] = [
+        -3.3331659436225891113281250000e-01f32,
+        1.99627041816711425781250000000e-01f32,
+        -1.3976582884788513183593750000e-01f32,
+        9.79423448443412780761718750000e-02f32,
+        -5.7773590087890625000000000000e-02f32,
+        2.30401363223791122436523437500e-02f32,
+        -4.3554059229791164398193359375e-03f32,
+    ];
+    let x_sq = x * x;
+    let mut p = x_sq.mul_add(A[6], A[5]);
+    for a in [A[4], A[3], A[2], A[1], A[0]] {
+        p = x_sq.mul_add(p, a);
+    }
+    TWO_OVER_PI * (x * x_sq).mul_add(p, x)
+}
+
+#[inline]
 fn celt_atan2p_norm(y: f32, x: f32) -> f32 {
-    if crate::mathops::madd(x, x, y * y, crate::stock_x86::arm_fma()) < 1e-18f32 {
+    let r2 = if crate::stock_x86::arm_fma() { x.mul_add(x, y * y) } else { x * x + y * y };
+    if r2 < 1e-18f32 {
         return 0.0;
     }
     if y < x {
@@ -323,9 +343,27 @@ fn op_pvq_search_impl(
     xa: &mut [f32; PVQ_PAD],
     allow_simd: bool,
 ) -> f32 {
+    if crate::stock_x86::arm_fma() {
+        op_pvq_search_impl_f::<true>(x, iy, k, pvq_y, signx, xa, allow_simd)
+    } else {
+        op_pvq_search_impl_f::<false>(x, iy, k, pvq_y, signx, xa, allow_simd)
+    }
+}
+
+/// `op_pvq_search_impl` with stock arm64 mode (`F`) chosen once per call, so exact mode runs the plain loops.
+
+fn op_pvq_search_impl_f<const F: bool>(
+    x: &mut [f32],
+    iy: &mut [i32],
+    k: i32,
+    pvq_y: &mut [f32; PVQ_PAD],
+    signx: &mut [bool; 176],
+    xa: &mut [f32; PVQ_PAD],
+    allow_simd: bool,
+) -> f32 {
     let n = x.len();
     let y = pvq_y;
-    let fma = crate::stock_x86::arm_fma();
+    let fma = F;
     for j in 0..n {
         signx[j] = x[j] < 0.0;
         x[j] = x[j].abs();
