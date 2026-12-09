@@ -382,6 +382,27 @@ fn op_pvq_search(
     op_pvq_search_impl(x, iy, k, pvq_y, signx, xa, true)
 }
 
+/// `y[i] += 2.0` as a read-modify-write of the whole 4-lane block of `i` that the next scan loads: a 4-byte store feeding a block load cannot be forwarded and
+/// stalls the next pulse until it commits, a block store of the same size and address can. The
+/// other lanes add `+0.0` (unchanged, `y >= 0`). `i < n`, so the block lies inside the padding.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn bump_y(y: &mut [f32; PVQ_PAD], i: usize) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::*;
+        const TWO: [[f32; 4]; 4] =
+            [[2.0, 0.0, 0.0, 0.0], [0.0, 2.0, 0.0, 0.0], [0.0, 0.0, 2.0, 0.0], [0.0, 0.0, 0.0, 2.0]];
+        let blk = i & !3;
+        assert!(blk + 4 <= PVQ_PAD);
+        // SAFETY: NEON is baseline; the block is inside `y` (asserted); `TWO[i & 3]` is 4 floats.
+        unsafe {
+            let p = y.as_mut_ptr().add(blk);
+            vst1q_f32(p, vaddq_f32(vld1q_f32(p), vld1q_f32(TWO[i & 3].as_ptr())));
+        }
+    }
+}
+
 fn op_pvq_search_impl(
     x: &mut [f32],
     iy: &mut [i32],
@@ -517,7 +538,16 @@ fn op_pvq_search_impl_f<const F: bool>(
         }
         xy += x[best_id];
         yy += y[best_id];
-        y[best_id] += 2.0;
+        #[cfg(target_arch = "aarch64")]
+        if use_simd {
+            bump_y(y, best_id);
+        } else {
+            y[best_id] += 2.0;
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            y[best_id] += 2.0;
+        }
         iy[best_id] += 1;
     }
     for j in 0..n {
