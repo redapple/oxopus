@@ -368,6 +368,72 @@ fn abs_sums(pre: &[Vec<f32>], outs: &[Vec<f32>], max_period: usize, n: usize, ch
     (before, after)
 }
 
+/// Constant-gain part of `comb_filter_oop` from output `i`, 4 outputs per step:
+/// `y[k] = x[k] + g10 * x[k - t] + g11 * (x[k - t + 1] + x[k - t - 1]) + g12 * (x[k - t + 2] + x[k - t - 2])`
+/// (x relative to `xoff`), added left to right as in the scalar loop; with `F` (stock arm64)
+/// the three products are fused onto the running sum as clang does. Returns the first output left.
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+fn comb_const_neon<const F: bool>(
+    y: &mut [f32],
+    x: &[f32],
+    xoff: usize,
+    t: usize,
+    i: usize,
+    n: usize,
+    g: [f32; 3],
+) -> usize {
+    use std::arch::aarch64::*;
+    assert!(n <= y.len() && xoff + n <= x.len() && xoff >= t + 2);
+    let mut k = i;
+    // SAFETY: NEON is baseline; for k + 4 <= n every load reads x[xoff + k - t - 2 .. xoff + k + 4]
+    // (in bounds by the assert, t >= 15) and the store writes y[k..k + 4].
+    unsafe {
+        let (g0, g1, g2) = (vdupq_n_f32(g[0]), vdupq_n_f32(g[1]), vdupq_n_f32(g[2]));
+        let px = x.as_ptr().add(xoff);
+        let pt = x.as_ptr().add(xoff - t);
+        while k + 4 <= n {
+            let xk = vld1q_f32(px.add(k));
+            let q = pt.add(k);
+            let s13 = vaddq_f32(vld1q_f32(q.add(1)), vld1q_f32(q.sub(1)));
+            let s04 = vaddq_f32(vld1q_f32(q.add(2)), vld1q_f32(q.sub(2)));
+            let z = vld1q_f32(q);
+            let v = if F {
+                vfmaq_f32(vfmaq_f32(vfmaq_f32(xk, g0, z), g1, s13), g2, s04)
+            } else {
+                vaddq_f32(vaddq_f32(vaddq_f32(xk, vmulq_f32(g0, z)), vmulq_f32(g1, s13)), vmulq_f32(g2, s04))
+            };
+            vst1q_f32(y.as_mut_ptr().add(k), v);
+            k += 4;
+        }
+    }
+    k
+}
+
+/// AVX2 form of [`comb_const_neon`] for exact mode (separate multiply and add), 8 outputs per step.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn comb_const_avx2(y: &mut [f32], x: &[f32], xoff: usize, t: usize, i: usize, n: usize, g: [f32; 3]) -> usize {
+    use std::arch::x86_64::*;
+    assert!(n <= y.len() && xoff + n <= x.len() && xoff >= t + 2);
+    let mut k = i;
+    let (g0, g1, g2) = (_mm256_set1_ps(g[0]), _mm256_set1_ps(g[1]), _mm256_set1_ps(g[2]));
+    let px = x.as_ptr().add(xoff);
+    let pt = x.as_ptr().add(xoff - t);
+    while k + 8 <= n {
+        let xk = _mm256_loadu_ps(px.add(k));
+        let q = pt.add(k);
+        let s13 = _mm256_add_ps(_mm256_loadu_ps(q.add(1)), _mm256_loadu_ps(q.sub(1)));
+        let s04 = _mm256_add_ps(_mm256_loadu_ps(q.add(2)), _mm256_loadu_ps(q.sub(2)));
+        let a = _mm256_add_ps(xk, _mm256_mul_ps(g0, _mm256_loadu_ps(q)));
+        let v = _mm256_add_ps(_mm256_add_ps(a, _mm256_mul_ps(g1, s13)), _mm256_mul_ps(g2, s04));
+        _mm256_storeu_ps(y.as_mut_ptr().add(k), v);
+        k += 8;
+    }
+    k
+}
+
 /// Prefilter state carried between frames.
 pub struct PfState {
     pub period: i32,
@@ -485,6 +551,16 @@ fn comb_filter_oop_f<const F: bool>(
     if crate::stock_x86::active() {
         crate::stock_x86::comb_filter_const(&mut y[i..], x, xoff + i, t1 as usize, n - i, g10, g11, g12);
         return;
+    }
+    // the constant-gain part has no recurrence: vector lanes run the scalar expression as is
+    #[cfg(target_arch = "aarch64")]
+    if crate::cpu::neon() {
+        i = comb_const_neon::<F>(y, x, xoff, t1 as usize, i, n, [g10, g11, g12]);
+    }
+    #[cfg(target_arch = "x86_64")]
+    if !F && crate::cpu::avx2() {
+        // SAFETY: AVX2 detected
+        i = unsafe { comb_const_avx2(y, x, xoff, t1 as usize, i, n, [g10, g11, g12]) };
     }
     let mut x4 = xi(i as isize - t1 - 2);
     let mut x3 = xi(i as isize - t1 - 1);
