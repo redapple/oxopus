@@ -841,9 +841,41 @@ fn downmix_and_resample(x: &[f32], y: &mut [f32], s: &mut [f32; 3], subframe: us
     ret
 }
 
+/// Largest and smallest of the leading multiple of 16 values of `pcm` (both start at 0.0, as the
+/// scalar scan's), and how many values that was. Max and min are exact and order-independent, and
+/// `vmaxnmq`/`vminnmq` skip a NaN like the scalar `>` / `<` do, so the result is the scalar one.
+#[cfg(target_arch = "aarch64")]
+unsafe fn max_min_neon(pcm: &[f32]) -> (f32, f32, usize) {
+    use std::arch::aarch64::*;
+    let n = pcm.len() & !15;
+    let p = pcm.as_ptr();
+    let z = vdupq_n_f32(0.0);
+    let (mut mx, mut mn) = ([z; 4], [z; 4]);
+    let mut i = 0;
+    while i < n {
+        for k in 0..4 {
+            let v = vld1q_f32(p.add(i + 4 * k));
+            mx[k] = vmaxnmq_f32(mx[k], v);
+            mn[k] = vminnmq_f32(mn[k], v);
+        }
+        i += 16;
+    }
+    let mx = vmaxnmq_f32(vmaxnmq_f32(mx[0], mx[1]), vmaxnmq_f32(mx[2], mx[3]));
+    let mn = vminnmq_f32(vminnmq_f32(mn[0], mn[1]), vminnmq_f32(mn[2], mn[3]));
+    (vmaxnmvq_f32(mx), vminnmvq_f32(mn), n)
+}
+
 fn is_digital_silence32(pcm: &[f32], lsb_depth: i32) -> bool {
-    let mut maxv = 0.0f32;
-    let mut minv = 0.0f32;
+    #[cfg(target_arch = "aarch64")]
+    let (mut maxv, mut minv, pcm) = if crate::cpu::neon() {
+        // SAFETY: NEON is baseline; the loads stay inside `pcm`.
+        let (mx, mn, done) = unsafe { max_min_neon(pcm) };
+        (mx, mn, &pcm[done..])
+    } else {
+        (0.0f32, 0.0f32, pcm)
+    };
+    #[cfg(not(target_arch = "aarch64"))]
+    let (mut maxv, mut minv) = (0.0f32, 0.0f32);
     for &v in pcm {
         if v > maxv {
             maxv = v;
@@ -1634,6 +1666,55 @@ mod downmix_neon_tests {
                 check::<2, false>(nin, seed);
                 check::<1, true>(nin, seed);
                 check::<2, true>(nin, seed);
+            }
+        }
+    }
+}
+
+#[cfg(all(test, target_arch = "aarch64"))]
+mod silence_neon_tests {
+    use super::*;
+
+    fn reference(pcm: &[f32], lsb_depth: i32) -> bool {
+        let (mut maxv, mut minv) = (0.0f32, 0.0f32);
+        for &v in pcm {
+            if v > maxv {
+                maxv = v;
+            }
+            if v < minv {
+                minv = v;
+            }
+        }
+        let m = if maxv > -minv { maxv } else { -minv };
+        m <= 1.0f32 / (1i32 << lsb_depth) as f32
+    }
+
+    #[test]
+    fn digital_silence_matches_scalar() {
+        let mut r = 12345u32;
+        let mut next = || {
+            r = r.wrapping_mul(1664525).wrapping_add(1013904223);
+            r >> 8
+        };
+        let special =
+            [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.0, 0.0, 1.0 / 65536.0, -1.0 / 65536.0, 1.0 / 32768.0];
+        for len in [0usize, 1, 15, 16, 17, 31, 32, 33, 240, 719, 720, 721] {
+            for case in 0..40 {
+                let mut v = vec![0.0f32; len];
+                // mostly silence, a few values placed anywhere (tail, lane edges, NaN)
+                for _ in 0..(case % 4) {
+                    if len > 0 {
+                        let at = next() as usize % len;
+                        v[at] = if next() % 2 == 0 {
+                            special[next() as usize % special.len()]
+                        } else {
+                            ((next() % 2000) as f32 - 1000.0) / 1.0e6
+                        };
+                    }
+                }
+                for lsb in [8, 16, 24] {
+                    assert_eq!(is_digital_silence32(&v, lsb), reference(&v, lsb), "len {len} case {case} lsb {lsb}");
+                }
             }
         }
     }
