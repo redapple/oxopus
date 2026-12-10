@@ -119,3 +119,5 @@ send redundancy, so this only shows up after packet loss).
   samples sit on the divide because it heads the reduction chain, not because its throughput limits.
   A profile line is where the core waits, not what it waits for; try shortening the chain per pulse
   (fewer reductions, two pulses per scan) before touching the divide again.
+
+- NSQ `copy_lane` as one `TBL` per row on aarch64 (whole-row load/store instead of 4-byte scalar copies; packets identical): speech 24k/12k 0.999/0.999, music 1.001/1.001. No gain: the 19.5% of NSQ cycles attributed to `copy_lane` is not a store-forwarding stall (likely skid from the preceding per-state loop or the data-dependent branch). Kept anyway (it makes the shorter copy after the column-table change cheap).
