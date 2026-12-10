@@ -885,6 +885,33 @@ over the speech corpus:
 
         Out of scope here: FCMA (`fcmla`) in exact mode (it fuses; stock mode only, and its
         intrinsics need `asm!` on stable Rust), and anything that changes exact-mode bits.
+
+        **Round 8 results so far (2026-12-10; ARM runner, median of 7, B/A against the main before
+        each PR, packets identical to libopus and to clang libopus every time):**
+
+        | PR | change | music 128k / 64k | speech 24k / 12k | decode |
+        |---|---|---|---|---|
+        | #96 | `tf_analysis`: NEON `haar1` (strides 1, 2, 4k), per-level L1 sums run side by side | 0.977 / 0.974 | n/a | |
+        | #97 | `argmax_neon` tail: index and runner-up from parallel reductions (no store/load) | 0.972 / 0.982 | unchanged | |
+        | #98 | `rate::bits2pulses`: 3-level 4-way search (shared with the decoder) | 0.997 / 0.998 | unchanged | 0.982 / 0.984 |
+        | #99 | analysis: NEON down-mix ahead of the 24 kHz allpass resampler | 0.991 / 0.989 | 0.995 / 0.993 | |
+        | #100 | analysis: NEON max/min scan for `is_digital_silence32` | 0.993 / 0.990 | 0.995 / 0.995 | |
+
+        Music encode is now 1.24x (128k) and 1.28x (64k) opus1 in exact mode, from 1.36x / 1.42x;
+        speech is still about 1.48x. Tried and not kept (numbers in `HISTORY.md`): reciprocal
+        estimate instead of `vdivq_f32` in the pulse search (slower), block-store update of `y` in
+        the pulse search (no change), and the two `remove_doubling` `yy` changes (instructions
+        -0.5%, wall time -0.1%). Per-frame allocations were measured and not attempted: 28 calls and
+        87 KB per music frame, `malloc` + `calloc` + `free` about 0.7% of cycles on ARM, so a
+        scratch-buffer pass over ten call sites has a ceiling under 1% and is not worth the
+        plumbing.
+
+        **What is left, with measured shares of music encode cycles:** `pitch_downsample` about
+        1.2%; `alloc_trim_analysis` closure 0.7%; `compute_gru` and `unmask_metric` about 0.5% of
+        instructions each; the rest of `tonality_analysis_f` about 1%; `pitch_xcorr`, the rotation
+        and `remove_doubling` are bound by serial sums in exact mode (see above). Steps 4 (forward
+        MDCT fold), 7 and 9 are unmeasured. **The largest remaining gap is speech (1.48x opus1):
+        step 8 (`nsq_del_dec_lanes`, 35% of speech 24k) is next.**
   - [x] **Encoder round 5 (2026-12-05)**: `tone_detect` takes every retry delay from eight shared
         AVX2 lanes (PR #26, both modes, test `tone_tests_avx2`). Stock mode now level with the AVX2
         libopus on a 12-track, 4291 s music set (c10: 64/80/128/160/192 kb/s = 15083/17182/21227/23862/25229 ms
@@ -1097,6 +1124,6 @@ About 3-4 days of work plus the long sweeps, which run in the background.
 | 6 AUDIO application | done 2026-12-03 (PR #7; SILK/hybrid frames return `Unsupported`, see `docs/MODE_REPORT.md`) |
 | 7 opusenc parity | done 2026-12-03 (`opusenc_sweep.sh full`: 1800 files, 0 differences, 12 SILK/hybrid; oxenc 1.08x opusenc wall time) |
 | 8 SILK/hybrid encoder | S1–S8a done (SILK-only, hybrid, automatic mode/bandwidth, mode switches, byte-identical on both sweeps); open: hybrid 40/60 ms |
-| 9 speed | in progress (encoder at libopus+AVX2 parity in stock mode; round 6, the gap to opus1 on speech, planned 2026-12-07: NSQ quantizer first; round 7, aarch64 NEON ports, done 2026-12-09 (#79-#84, #89, #90); stock arm64 mode done (#86-#88); round 8, the ARM gap to opus1, planned 2026-12-09; open: decoder high-bitrate band decoding, PGO) |
+| 9 speed | in progress (encoder at libopus+AVX2 parity in stock mode; round 6, the gap to opus1 on speech, planned 2026-12-07: NSQ quantizer first; round 7, aarch64 NEON ports, done 2026-12-09 (#79-#84, #89, #90); stock arm64 mode done (#86-#88); round 8, the ARM gap to opus1, planned 2026-12-09, music steps done 2026-12-10 (#96-#100), speech NSQ next; open: decoder high-bitrate band decoding, PGO) |
 | 10 band-coder merge | not started |
 | 11 release | planned (audit 2026-12-05: no LICENSE file, package pulls untracked build dirs, all modules public, 13 bins installed by `cargo install`, README is a dev log) |
