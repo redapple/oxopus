@@ -567,6 +567,120 @@ fn downmix_float(x: &[f32], y: &mut [f32], subframe: usize, offset: usize, c1: u
 /// the same bits. `src` holds `C` interleaved channels; returns the raw high-pass energy.
 #[inline]
 fn downmix_resample_f<const C: usize, const F: bool>(src: &[f32], out: &mut [f32], s: &mut [f32; 3]) -> f32 {
+    #[cfg(target_arch = "aarch64")]
+    if crate::cpu::neon() {
+        return downmix_resample_neon::<C, F>(src, out, s);
+    }
+    downmix_resample_scalar::<C, F>(src, out, s)
+}
+
+/// `downmix_float` for 4 samples at a time on NEON (`C` interleaved channels at `src`, which holds
+/// `4 * C` values): the scalar `dm`'s operations in the same order (channel products added in
+/// channel order, the +/-65536 clamp and NaN -> 0 by compare and select, so -0.0, infinities and
+/// NaN behave alike), then the halving for stereo.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn dm4_neon<const C: usize>(src: *const f32) -> std::arch::aarch64::float32x4_t {
+    use std::arch::aarch64::*;
+    let k = vdupq_n_f32(32768.0);
+    let mut y = if C == 2 {
+        let float32x4x2_t(l, r) = vld2q_f32(src);
+        vaddq_f32(vmulq_f32(l, k), vmulq_f32(r, k))
+    } else {
+        vmulq_f32(vld1q_f32(src), k)
+    };
+    let (lo, hi) = (vdupq_n_f32(-65536.0), vdupq_n_f32(65536.0));
+    y = vbslq_f32(vcltq_f32(y, lo), lo, y);
+    y = vbslq_f32(vcgtq_f32(y, hi), hi, y);
+    y = vbslq_f32(vceqq_f32(y, y), y, vdupq_n_f32(0.0));
+    if C == 2 {
+        vmulq_f32(y, vdupq_n_f32(0.5))
+    } else {
+        y
+    }
+}
+
+/// [`downmix_resample_scalar`] with the down-mix done 4 samples at a time into a small buffer; the
+/// allpass chains then run on it unchanged (they are serial, the down-mix is not).
+#[cfg(target_arch = "aarch64")]
+fn downmix_resample_neon<const C: usize, const F: bool>(src: &[f32], out: &mut [f32], s: &mut [f32; 3]) -> f32 {
+    use std::arch::aarch64::*;
+    const BLK: usize = 128; // input samples per block (64 outputs)
+    let nin = src.len() / C;
+    let nout = (nin / 2).min(out.len());
+    let [mut s0, mut s1, mut s2] = *s;
+    let mut hp_ener = 0.0f32;
+    let mut tmp = [0.0f32; BLK];
+    let mut k0 = 0;
+    while k0 < nout {
+        let nk = (nout - k0).min(BLK / 2);
+        let n = 2 * nk;
+        let blk = &src[2 * k0 * C..(2 * k0 + n) * C];
+        let mut j = 0;
+        // SAFETY: NEON is baseline; each step reads 4 * C values at j * C + 4 * C <= n * C and
+        // writes 4 values at j + 4 <= n <= BLK.
+        unsafe {
+            while j + 4 <= n {
+                vst1q_f32(tmp.as_mut_ptr().add(j), dm4_neon::<C>(blk.as_ptr().add(j * C)));
+                j += 4;
+            }
+        }
+        for j in j..n {
+            tmp[j] = dm_one::<C>(&blk[j * C..(j + 1) * C]);
+        }
+        for (o, q) in out[k0..k0 + nk].iter_mut().zip(tmp[..n].chunks_exact(2)) {
+            let in32 = q[0];
+            let y = in32 - s0;
+            let x = 0.6074371f32 * y;
+            let mut out32 = s0 + x;
+            s0 = in32 + x;
+            let mut out32_hp = out32;
+            let in32 = q[1];
+            let y = in32 - s1;
+            let x = 0.15063f32 * y;
+            out32 += s1;
+            out32 += x;
+            s1 = in32 + x;
+            let y = -in32 - s2;
+            let x = 0.15063f32 * y;
+            out32_hp += s2;
+            out32_hp += x;
+            s2 = -in32 + x;
+            hp_ener = crate::mathops::madd(out32_hp, out32_hp, hp_ener, F);
+            *o = 0.5f32 * out32;
+        }
+        k0 += nk;
+    }
+    *s = [s0, s1, s2];
+    hp_ener
+}
+
+/// One down-mixed sample from `C` interleaved channels (the scalar reference of `dm4_neon`).
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn dm_one<const C: usize>(v: &[f32]) -> f32 {
+    let mut y = v[0] * 32768.0f32;
+    for &x in &v[1..C] {
+        y += x * 32768.0f32;
+    }
+    if y < -65536.0f32 {
+        y = -65536.0f32;
+    }
+    if y > 65536.0f32 {
+        y = 65536.0f32;
+    }
+    if y != y {
+        y = 0.0;
+    }
+    if C == 2 {
+        y * 0.5f32
+    } else {
+        y
+    }
+}
+
+#[inline]
+fn downmix_resample_scalar<const C: usize, const F: bool>(src: &[f32], out: &mut [f32], s: &mut [f32; 3]) -> f32 {
     #[inline(always)]
     fn dm<const C: usize>(v: &[f32]) -> f32 {
         let mut y = v[0] * 32768.0f32;
@@ -1478,6 +1592,48 @@ mod downmix_tests {
                     (b.to_bits(), bits(&yb), bits(&s_b)),
                     "fma c {c} n {n}"
                 );
+            }
+        }
+    }
+}
+
+#[cfg(all(test, target_arch = "aarch64"))]
+mod downmix_neon_tests {
+    use super::*;
+
+    fn check<const C: usize, const F: bool>(nin: usize, seed: u32) {
+        let mut r = seed;
+        let mut next = || {
+            r = r.wrapping_mul(1664525).wrapping_add(1013904223);
+            r >> 8
+        };
+        let special =
+            [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.0, 0.0, 3.0, -3.0, 1.0e30, -1.0e30, 1.9999, -2.0001];
+        let src: Vec<f32> = (0..nin * C)
+            .map(|_| match next() % 8 {
+                0 => special[(next() as usize) % special.len()],
+                1 => ((next() % 200000) as f32 - 100000.0) / 30000.0,
+                _ => ((next() % 40000) as f32 - 20000.0) / 32768.0,
+            })
+            .collect();
+        let nout = nin / 2;
+        let (mut a, mut b) = (vec![0.0f32; nout], vec![0.0f32; nout]);
+        let (mut sa, mut sb) = ([0.1f32, -0.2, 0.3], [0.1f32, -0.2, 0.3]);
+        let ha = downmix_resample_scalar::<C, F>(&src, &mut a, &mut sa);
+        let hb = downmix_resample_neon::<C, F>(&src, &mut b, &mut sb);
+        assert_eq!(ha.to_bits(), hb.to_bits(), "hp energy C={C} F={F} nin={nin}");
+        assert!(a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()), "out C={C} F={F} nin={nin}");
+        assert!(sa.iter().zip(&sb).all(|(x, y)| x.to_bits() == y.to_bits()), "state C={C} F={F} nin={nin}");
+    }
+
+    #[test]
+    fn downmix_neon_matches_scalar() {
+        for nin in [2usize, 4, 6, 8, 10, 14, 126, 128, 130, 254, 256, 258, 480, 481, 962] {
+            for seed in 0..6 {
+                check::<1, false>(nin, seed);
+                check::<2, false>(nin, seed);
+                check::<1, true>(nin, seed);
+                check::<2, true>(nin, seed);
             }
         }
     }
