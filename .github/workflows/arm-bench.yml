@@ -206,6 +206,17 @@ jobs:
             done
           done
           unset OXOPUS_STOCK
+          # speech 24k (PLAN.md round 8 step 8): the NSQ, ours and opus1's, inline-aware
+          for ev in instructions cycles; do
+            $PERF record -q -e $ev:u -c 100003 -o sb.data /tmp/bin/B_enc_lines speech_60s_m.f32 1 24000 10 audio vbr 1 >/dev/null 2>&1
+            $PERF script -i sb.data -F ip,sym,symoff 2>/dev/null > sb.txt
+            echo "== B exact: speech_24k nsq ($ev)"
+            python3 -I $GITHUB_WORKSPACE/tools/perf_inline.py /tmp/bin/B_enc_lines sb.txt 'nsq|quantizer_lanes' --top 40
+            $PERF record -q -e $ev:u -c 100003 -o so.data /tmp/bin/opus1_lines enc opus1 speech_60s_m.f32 1 24000 10 vbr 1 >/dev/null 2>&1
+            $PERF script -i so.data -F ip,sym,symoff 2>/dev/null > so.txt
+            echo "== opus1: speech_24k nsq ($ev)"
+            python3 -I $GITHUB_WORKSPACE/tools/perf_inline.py /tmp/bin/opus1_lines so.txt 'nsq_del_dec|quantize_subframe|silk_nsq' --top 40
+          done
           for ev in instructions cycles; do
             $PERF record -q -e $ev:u -c 100003 -o lo.data /tmp/bin/opus1_lines enc opus1 music_30s_s.f32 2 128000 10 cvbr 1 >/dev/null 2>&1
             $PERF script -i lo.data -F ip,sym,symoff 2>/dev/null > lo.txt
