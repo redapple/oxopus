@@ -1429,15 +1429,20 @@ mod x4 {
     pub(super) fn coef_vectors<const N: usize>(c: &[i16]) -> [[i32; 8]; N] {
         let mut out = [[0i32; 8]; N];
         for (o, &v) in out.iter_mut().zip(c) {
-            *o = [(v as i32) << 16; 8];
+            // aarch64: the `SQDMULH` multiplier of `smulw4` (`c << 15`), loaded as a scalar per tap
+            #[cfg(target_arch = "aarch64")]
+            let sh = 15;
+            #[cfg(not(target_arch = "aarch64"))]
+            let sh = 16;
+            *o = [(v as i32) << sh; 8];
         }
         out
     }
 
     pub(super) fn short_prediction(rows: &[[i32; 4]], coef: &[i16], cv: &[[i32; 8]], order: usize) -> [i32; 4] {
         debug_assert!(rows.len() == order && coef.len() >= order);
-        #[cfg(not(target_arch = "x86_64"))]
-        let _ = cv; // the AVX2 form of `coef`
+        #[cfg(target_arch = "aarch64")]
+        let _ = coef;
         #[cfg(target_arch = "x86_64")]
         if super::lanes_available() {
             // SAFETY: AVX2 detected; rows/coef bounds as asserted.
@@ -1445,7 +1450,7 @@ mod x4 {
         }
         #[cfg(target_arch = "aarch64")]
         if super::lanes_available() {
-            return short_prediction_neon(rows, coef, order);
+            return short_prediction_neon(rows, cv, order);
         }
         let mut out = [(order >> 1) as i32; 4];
         for j in 0..order {
@@ -1474,14 +1479,14 @@ mod x4 {
     /// integers, but one chain of `SQDMULH` + add per tap is already short; kept in tap order.
     #[cfg(target_arch = "aarch64")]
     #[inline(always)]
-    fn short_prediction_neon(rows: &[[i32; 4]], coef: &[i16], order: usize) -> [i32; 4] {
+    fn short_prediction_neon(rows: &[[i32; 4]], cv: &[[i32; 8]], order: usize) -> [i32; 4] {
         // SAFETY: NEON is baseline; rows.len() == order and coef.len() >= order (asserted by the caller).
         unsafe {
             let mut acc = vdupq_n_s32((order >> 1) as i32);
             let top = rows.as_ptr().add(order - 1);
             for j in 0..order {
                 let v = vld1q_s32(top.sub(j) as *const i32);
-                acc = vaddq_s32(acc, smulw4(v, c15(*coef.get_unchecked(j) as i32)));
+                acc = vaddq_s32(acc, vqdmulhq_n_s32(v, cv.get_unchecked(j)[0]));
             }
             let mut out = [0i32; 4];
             vst1q_s32(out.as_mut_ptr(), acc);
@@ -1965,15 +1970,13 @@ mod x4 {
                 }
             };
         }
-        #[cfg(not(target_arch = "x86_64"))]
-        let _ = arv; // the AVX2 form of `ar`
         #[cfg(target_arch = "aarch64")]
         if super::lanes_available() {
             return match order {
-                24 => warped_ar_neon::<24>(s_ar2, diff, ar, order, w),
-                20 => warped_ar_neon::<20>(s_ar2, diff, ar, order, w),
-                16 => warped_ar_neon::<16>(s_ar2, diff, ar, order, w),
-                _ => warped_ar_neon::<0>(s_ar2, diff, ar, order, w),
+                24 => warped_ar_neon::<24>(s_ar2, diff, arv, order, w),
+                20 => warped_ar_neon::<20>(s_ar2, diff, arv, order, w),
+                16 => warped_ar_neon::<16>(s_ar2, diff, arv, order, w),
+                _ => warped_ar_neon::<0>(s_ar2, diff, arv, order, w),
             };
         }
         let mut tmp2 = [0i32; 4];
@@ -2067,12 +2070,12 @@ mod x4 {
     fn warped_ar_neon<const O: usize>(
         s_ar2: &mut [[i32; 4]],
         diff: [i32; 4],
-        ar: &[i16],
+        arv: &[[i32; 8]],
         order: usize,
         w: i32,
     ) -> ([i32; 4], [i32; 4]) {
         let order = if O > 0 { O } else { order };
-        assert!(order >= 2 && order <= s_ar2.len() && ar.len() >= order);
+        assert!(order >= 2 && order <= s_ar2.len() && arv.len() >= order);
         // SAFETY: NEON is baseline; rows 0..=order of s_ar2 and taps 0..order of ar exist (asserted).
         unsafe {
             let p = s_ar2.as_mut_ptr() as *mut i32;
@@ -2081,7 +2084,7 @@ mod x4 {
             let wv = c15(w);
             let smlaw = |a: int32x4_t, b: int32x4_t| vaddq_s32(a, smulw4(b, wv));
             let mac =
-                |acc: int32x4_t, x: int32x4_t, k: usize| vaddq_s32(acc, smulw4(x, c15(*ar.get_unchecked(k) as i32)));
+                |acc: int32x4_t, x: int32x4_t, k: usize| vaddq_s32(acc, vqdmulhq_n_s32(x, arv.get_unchecked(k)[0]));
             let s0 = ld(0);
             let mut tmp2 = smlaw(vld1q_s32(diff.as_ptr()), s0);
             let mut tmp1 = smlaw(s0, vsubq_s32(ld(1), tmp2));
