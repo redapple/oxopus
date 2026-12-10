@@ -1868,9 +1868,32 @@ mod x4 {
             // SAFETY: AVX2 detected; dst and src are lane indices below 4.
             return unsafe { copy_lane_avx2(arrays, dst & 3, src & 3) };
         }
+        #[cfg(target_arch = "aarch64")]
+        if super::lanes_available() {
+            // SAFETY: NEON is baseline; dst and src are lane indices below 4.
+            return unsafe { copy_lane_neon(arrays, dst & 3, src & 3) };
+        }
         for rows in arrays {
             for row in rows {
                 row[dst] = row[src];
+            }
+        }
+    }
+
+    /// One `TBL` per row: a byte permutation that keeps every lane but `dst`, which takes `src`.
+    /// A whole-row load and store, so the next whole-row load (the state kernels') forwards from it,
+    /// where the scalar copy's 4-byte stores would stall it.
+    #[cfg(target_arch = "aarch64")]
+    unsafe fn copy_lane_neon(arrays: [&mut [[i32; 4]]; 7], dst: usize, src: usize) {
+        let mut idx: [u8; 16] = std::array::from_fn(|b| b as u8);
+        for b in 0..4 {
+            idx[4 * dst + b] = (4 * src + b) as u8;
+        }
+        let tbl = vld1q_u8(idx.as_ptr());
+        for rows in arrays {
+            for row in rows {
+                let p = row.as_mut_ptr();
+                vst1q_s32(p, vreinterpretq_s32_u8(vqtbl1q_u8(vreinterpretq_u8_s32(vld1q_s32(p)), tbl)));
             }
         }
     }
