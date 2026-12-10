@@ -944,29 +944,31 @@ struct DdLanes {
     seed: [i32; 4],
     seed_init: [i32; 4],
     rd: [i32; 4],
+    /// `column[k][slot]`: the lane of the delay-line rows (`rand_state`, `q_q10`, `xq_q14`,
+    /// `pred_q15`, `shape_q14`) that holds the history of state `k` in `slot`. A state that
+    /// continues as a copy of another takes over that state's row of 40 bytes instead of
+    /// copying five delay lines (libopus copies them all, for about every second sample). The
+    /// newest slot always has `column[k][slot] == k`: every sample writes lane `k` for state `k`.
+    column: [[u8; DECISION_DELAY]; 4],
 }
 
 impl DdLanes {
-    /// `dd[dst].copy_from(&dd[src], i)`: the whole state except `s_lpc[..i]`.
+    /// The lane of the delay-line row `slot` that holds the history of `state`.
+    #[inline(always)]
+    fn col(&self, state: usize, slot: usize) -> usize {
+        (self.column[state][slot] & 3) as usize
+    }
+
+    /// `dd[dst].copy_from(&dd[src], i)`: the whole state except `s_lpc[..i]`; the delay lines
+    /// move by `column`, not by copying.
     /// `lf_ar`, `diff` and `rd` are copied too, as the scalar struct copy does,
     /// although the caller overwrites them right after. Of `s_lpc` only the 16 rows
     /// `i..i + NSQ_LPC_BUF_LENGTH` are copied: rows below `i` are not read again, and every row
     /// from `i + NSQ_LPC_BUF_LENGTH` on is written (by each state) before it is read. A fixed
     /// count also keeps the copy loop's exit predictable.
     fn copy_lane(&mut self, dst: usize, src: usize, i: usize) {
-        x4::copy_lane(
-            [
-                &mut self.s_lpc[i..i + NSQ_LPC_BUF_LENGTH],
-                &mut self.s_ar2,
-                &mut self.rand_state,
-                &mut self.q_q10,
-                &mut self.xq_q14,
-                &mut self.pred_q15,
-                &mut self.shape_q14,
-            ],
-            dst,
-            src,
-        );
+        x4::copy_lane([&mut self.s_lpc[i..i + NSQ_LPC_BUF_LENGTH], &mut self.s_ar2], dst, src);
+        self.column[dst] = self.column[src];
         self.lf_ar[dst] = self.lf_ar[src];
         self.diff[dst] = self.diff[src];
         self.seed[dst] = self.seed[src];
@@ -1033,6 +1035,7 @@ fn nsq_del_dec_lanes(st: &mut EncState, nsq: &mut NsqState, x16: &[i16], pulses:
         seed: [0; 4],
         seed_init: [0; 4],
         rd: [0; 4],
+        column: std::array::from_fn(|k| [k as u8; DECISION_DELAY]),
     });
     for k in 0..4 {
         dd.seed[k] = (k as i32 + st.indices.seed as i32) & 3;
@@ -1088,10 +1091,11 @@ fn nsq_del_dec_lanes(st: &mut EncState, nsq: &mut NsqState, x16: &[i16], pulses:
                     let base = k * sub;
                     for i in 0..delay {
                         last = (last + DECISION_DELAY - 1) % DECISION_DELAY;
-                        pulses[base + i - delay] = round_q10(dd.q_q10[last][winner], stock) as i8;
-                        nsq.xq[lm + base + i - delay] = xq_out(dd.xq_q14[last][winner], p.gains_q16[1], 14, stock);
+                        let c = dd.col(winner, last);
+                        pulses[base + i - delay] = round_q10(dd.q_q10[last][c], stock) as i8;
+                        nsq.xq[lm + base + i - delay] = xq_out(dd.xq_q14[last][c], p.gains_q16[1], 14, stock);
                         let si = nsq.s_ltp_shp_buf_idx as usize;
-                        nsq.s_ltp_shp_q14[si - delay + i] = dd.shape_q14[last][winner];
+                        nsq.s_ltp_shp_q14[si - delay + i] = dd.shape_q14[last][c];
                     }
                     subfr = 0;
                 }
@@ -1176,10 +1180,11 @@ fn nsq_del_dec_lanes(st: &mut EncState, nsq: &mut NsqState, x16: &[i16], pulses:
     let end = st.frame_length;
     for i in 0..delay {
         last = (last + DECISION_DELAY - 1) % DECISION_DELAY;
-        pulses[end + i - delay] = round_q10(dd.q_q10[last][winner], stock) as i8;
-        nsq.xq[lm + end + i - delay] = xq_out(dd.xq_q14[last][winner], gain_q10, 8, stock);
+        let c = dd.col(winner, last);
+        pulses[end + i - delay] = round_q10(dd.q_q10[last][c], stock) as i8;
+        nsq.xq[lm + end + i - delay] = xq_out(dd.xq_q14[last][c], gain_q10, 8, stock);
         let si = nsq.s_ltp_shp_buf_idx as usize;
-        nsq.s_ltp_shp_q14[si - delay + i] = dd.shape_q14[last][winner];
+        nsq.s_ltp_shp_q14[si - delay + i] = dd.shape_q14[last][c];
     }
     for j in 0..NSQ_LPC_BUF_LENGTH {
         nsq.s_lpc_q14[j] = dd.s_lpc[sub + j][winner];
@@ -1323,9 +1328,9 @@ fn quantizer_lanes(
         *smpl_buf_idx = (*smpl_buf_idx + DECISION_DELAY - 1) % DECISION_DELAY;
         let last = (*smpl_buf_idx + delay) % DECISION_DELAY;
         let winner = lane_argmin(&ss_rd[0], n_states);
-        let winner_rand = dd.rand_state[last][winner];
+        let winner_rand = dd.rand_state[last][dd.col(winner, last)];
         for l in 0..n_states {
-            if dd.rand_state[last][l] != winner_rand {
+            if dd.rand_state[last][dd.col(l, last)] != winner_rand {
                 ss_rd[0][l] = ss_rd[0][l].wrapping_add(i32::MAX >> 4);
                 ss_rd[1][l] = ss_rd[1][l].wrapping_add(i32::MAX >> 4);
             }
@@ -1344,11 +1349,12 @@ fn quantizer_lanes(
             ss_exc[0][d] = ss_exc[1][s];
         }
         if q.subfr > 0 || i >= delay {
-            pulses[q.p_off + i - delay] = round_q10(dd.q_q10[last][winner], q.stock) as i8;
-            nsq.xq[q.xq_off + i - delay] = xq_out(dd.xq_q14[last][winner], delayed_gain_q10[last], 8, q.stock);
+            let c = dd.col(winner, last);
+            pulses[q.p_off + i - delay] = round_q10(dd.q_q10[last][c], q.stock) as i8;
+            nsq.xq[q.xq_off + i - delay] = xq_out(dd.xq_q14[last][c], delayed_gain_q10[last], 8, q.stock);
             let si = nsq.s_ltp_shp_buf_idx as usize;
-            nsq.s_ltp_shp_q14[si - delay] = dd.shape_q14[last][winner];
-            s_ltp_q15[nsq.s_ltp_buf_idx as usize - delay] = dd.pred_q15[last][winner];
+            nsq.s_ltp_shp_q14[si - delay] = dd.shape_q14[last][c];
+            s_ltp_q15[nsq.s_ltp_buf_idx as usize - delay] = dd.pred_q15[last][c];
         }
         nsq.s_ltp_shp_buf_idx += 1;
         nsq.s_ltp_buf_idx += 1;
@@ -1372,6 +1378,9 @@ fn quantizer_lanes(
         dd.seed = seed;
         dd.shape_q14[sb] = ss_shp[0];
         dd.rand_state[sb] = seed;
+        for k in 0..4 {
+            dd.column[k][sb] = k as u8;
+        }
         dd.rd = ss_rd[0];
         delayed_gain_q10[sb] = gain_q10;
     }
@@ -1861,7 +1870,7 @@ mod x4 {
 
     /// `row[dst] = row[src]` in every row of every array (lane `dst` takes lane `src`).
     #[inline(always)]
-    pub(super) fn copy_lane(arrays: [&mut [[i32; 4]]; 7], dst: usize, src: usize) {
+    pub(super) fn copy_lane<const N: usize>(arrays: [&mut [[i32; 4]]; N], dst: usize, src: usize) {
         debug_assert!(dst < 4 && src < 4);
         #[cfg(target_arch = "x86_64")]
         if super::lanes_available() {
@@ -1884,7 +1893,7 @@ mod x4 {
     /// A whole-row load and store, so the next whole-row load (the state kernels') forwards from it,
     /// where the scalar copy's 4-byte stores would stall it.
     #[cfg(target_arch = "aarch64")]
-    unsafe fn copy_lane_neon(arrays: [&mut [[i32; 4]]; 7], dst: usize, src: usize) {
+    unsafe fn copy_lane_neon<const N: usize>(arrays: [&mut [[i32; 4]]; N], dst: usize, src: usize) {
         let mut idx: [u8; 16] = std::array::from_fn(|b| b as u8);
         for b in 0..4 {
             idx[4 * dst + b] = (4 * src + b) as u8;
@@ -1901,7 +1910,7 @@ mod x4 {
     /// Two rows (8 dwords) per step: one permute puts `src` into `dst` and keeps the other lanes.
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
-    unsafe fn copy_lane_avx2(arrays: [&mut [[i32; 4]]; 7], dst: usize, src: usize) {
+    unsafe fn copy_lane_avx2<const N: usize>(arrays: [&mut [[i32; 4]]; N], dst: usize, src: usize) {
         let mut idx = [0, 1, 2, 3, 4, 5, 6, 7];
         idx[dst] = src as i32;
         idx[dst + 4] = src as i32 + 4;
@@ -2126,7 +2135,7 @@ mod lane_tests {
             let make = |seed: &mut u64, n: usize| -> Vec<[i32; 4]> {
                 (0..n).map(|_| std::array::from_fn(|_| rng(seed))).collect()
             };
-            let mut a: Vec<Vec<[i32; 4]>> = (0..7).map(|k| make(&mut seed, lens[(trial + k) % lens.len()])).collect();
+            let mut a: Vec<Vec<[i32; 4]>> = (0..2).map(|k| make(&mut seed, lens[(trial + k) % lens.len()])).collect();
             let mut want = a.clone();
             for rows in &mut want {
                 for row in rows {
@@ -2134,7 +2143,7 @@ mod lane_tests {
                 }
             }
             let mut it = a.iter_mut().map(|v| v.as_mut_slice());
-            let arrays: [&mut [[i32; 4]]; 7] = std::array::from_fn(|_| it.next().unwrap());
+            let arrays: [&mut [[i32; 4]]; 2] = std::array::from_fn(|_| it.next().unwrap());
             x4::copy_lane(arrays, dst, src);
             assert_eq!(a, want, "trial {trial}");
         }
