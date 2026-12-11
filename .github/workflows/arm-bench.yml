@@ -149,6 +149,24 @@ jobs:
                   print(f"  {tag:11} libopus {m['libopus']:7.1f}  A {m['A']:7.1f}  B {m['B']:7.1f}  B_fast {m['B_fast']:7.1f}  opus1 {m['opus1']:7.1f}"
                         f"   B/A {m['B']/m['A']:.3f}  B/opus1 {m['B']/m['opus1']:.3f}  B_fast/opus1 {m['B_fast']/m['opus1']:.3f}  B/libopus {m['B']/m['libopus']:.3f}")
           PY
+      - name: Decoder profile, B and opus1 (speech_12k, speech_24k, music_128k; PLAN.md round 9)
+        continue-on-error: true
+        run: |
+          PERF=$(ls /usr/lib/linux-tools*/*/perf /usr/lib/linux-tools/*/perf 2>/dev/null | head -1)
+          sb=$(git rev-parse --short "origin/$B" 2>/dev/null || git rev-parse --short "$B")
+          (cd /tmp/w/$sb && CARGO_PROFILE_PROFILING_DEBUG=line-tables-only cargo build -q --profile profiling --features devtools --bin bench)
+          cp /tmp/w/$sb/target/profiling/bench /tmp/bin/B_dec_lines
+          cd /tmp/c
+          for tag in speech_12k speech_24k music_128k; do
+            for ev in instructions cycles; do
+              $PERF record -q -e $ev:u -c 100003 -o db.data /tmp/bin/B_dec_lines ref_$tag.pkts 20 >/dev/null 2>&1
+              $PERF report -i db.data --no-children --sort symbol --stdio -F overhead,sample,symbol 2>/dev/null | grep '%' | head -25 | cut -c1-140 > db.txt
+              echo "== B decode $tag ($ev)"; cat db.txt
+              $PERF record -q -e $ev:u -c 100003 -o do.data /tmp/bin/opus1_lines dec opus1 ref_$tag.pkts 20 >/dev/null 2>&1
+              $PERF report -i do.data --no-children --sort symbol --stdio -F overhead,sample,symbol 2>/dev/null | grep '%' | head -25 | cut -c1-140 > do.txt
+              echo "== opus1 decode $tag ($ev)"; cat do.txt
+            done
+          done
       - name: Instructions per function, A vs B (music_128k, user space)
         run: |
           PERF=$(ls /usr/lib/linux-tools*/*/perf /usr/lib/linux-tools/*/perf 2>/dev/null | head -1)
