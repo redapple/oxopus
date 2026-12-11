@@ -165,6 +165,14 @@ jobs:
               $PERF record -q -e $ev:u -c 100003 -o do.data /tmp/bin/opus1_lines dec opus1 ref_$tag.pkts 20 >/dev/null 2>&1
               $PERF report -i do.data --no-children --sort symbol --stdio -F overhead,sample,symbol 2>/dev/null | grep '%' | head -25 | cut -c1-140 > do.txt
               echo "== opus1 decode $tag ($ev)"; cat do.txt
+              if [ $tag = speech_12k ]; then
+                $PERF script -i db.data -F ip,sym,symoff 2>/dev/null > dbs.txt
+                echo "== B decode_frames inline-aware $tag ($ev)"
+                python3 -I $GITHUB_WORKSPACE/tools/perf_inline.py /tmp/bin/B_dec_lines dbs.txt 'decode_frames' --top 40
+                $PERF script -i do.data -F ip,sym,symoff 2>/dev/null > dos.txt
+                echo "== opus1 silk decode inline-aware $tag ($ev)"
+                python3 -I $GITHUB_WORKSPACE/tools/perf_inline.py /tmp/bin/opus1_lines dos.txt 'decode_frame|decode_silk' --top 40
+              fi
             done
           done
       - name: Instructions per function, A vs B (music_128k, user space)
