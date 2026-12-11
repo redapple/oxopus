@@ -27,10 +27,21 @@ pub(crate) enum KernelMode {
     /// Experimental fast mode (`OpusEncoder::set_fast`): the stock kernels on x86, NEON FMA sums
     /// on aarch64, plus FMA / blocked scans on the serial recurrences. Matches no libopus build.
     Fast,
+    /// Decoder fast mode on aarch64 (`OpusDecoder::set_fast`): the fused (FMA) float paths, not
+    /// bit-exact with plain-C libopus. Never set by the encoder.
+    #[allow(dead_code)]
+    DecFast,
 }
 
 thread_local! {
     static MODE: Cell<KernelMode> = const { Cell::new(KernelMode::Exact) };
+}
+
+/// Whether the current thread is inside a decode call in the aarch64 decoder fast mode.
+#[inline(always)]
+#[cfg(target_arch = "aarch64")]
+pub fn dec_fast() -> bool {
+    MODE.with(|m| m.get()) == KernelMode::DecFast
 }
 
 /// Whether the current thread is inside an encode call in the experimental fast mode
@@ -96,7 +107,7 @@ pub fn supported() -> bool {
 pub fn arm_fma() -> bool {
     #[cfg(target_arch = "aarch64")]
     {
-        MODE.with(|m| m.get()) == KernelMode::Stock
+        matches!(MODE.with(|m| m.get()), KernelMode::Stock | KernelMode::DecFast)
     }
     #[cfg(not(target_arch = "aarch64"))]
     {

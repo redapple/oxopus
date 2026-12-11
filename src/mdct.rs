@@ -311,7 +311,11 @@ pub fn mdct_backward(input: &[f32], in_off: usize, out: &mut [f32], shift: usize
         }
         #[cfg(target_arch = "aarch64")]
         if crate::cpu::neon() {
-            start = crate::imdct_neon::mdct_pre_rotate(input, in_off, stride, trig, st.bitrev, yp, n2, n4);
+            start = if crate::stock_x86::dec_fast() {
+                crate::imdct_neon::mdct_pre_rotate::<true>(input, in_off, stride, trig, st.bitrev, yp, n2, n4)
+            } else {
+                crate::imdct_neon::mdct_pre_rotate::<false>(input, in_off, stride, trig, st.bitrev, yp, n2, n4)
+            };
         }
         let mut xp1 = in_off + 2 * stride * start;
         // Wraps (unused) when the SIMD path did every iteration.
@@ -344,7 +348,11 @@ pub fn mdct_backward(input: &[f32], in_off: usize, out: &mut [f32], shift: usize
         }
         #[cfg(target_arch = "aarch64")]
         if crate::cpu::neon() {
-            start = crate::imdct_neon::mdct_post_rotate(yp, trig, n2, n4);
+            start = if crate::stock_x86::dec_fast() {
+                crate::imdct_neon::mdct_post_rotate::<true>(yp, trig, n2, n4)
+            } else {
+                crate::imdct_neon::mdct_post_rotate::<false>(yp, trig, n2, n4)
+            };
         }
         let mut p0 = 2 * start;
         let mut p1 = n2 - 2 - 2 * start;
@@ -378,7 +386,11 @@ pub fn mdct_backward(input: &[f32], in_off: usize, out: &mut [f32], shift: usize
         }
         #[cfg(target_arch = "aarch64")]
         if crate::cpu::neon() {
-            start = crate::imdct_neon::mdct_mirror(out, &WINDOW, overlap);
+            start = if crate::stock_x86::dec_fast() {
+                crate::imdct_neon::mdct_mirror::<true>(out, &WINDOW, overlap)
+            } else {
+                crate::imdct_neon::mdct_mirror::<false>(out, &WINDOW, overlap)
+            };
         }
         let mut xp1 = overlap - 1 - start;
         let mut yp1 = start;
@@ -608,7 +620,8 @@ mod fft_tests {
                     want[2 * rev] = x1 * trig[2 * i + 1] - x2 * trig[2 * i];
                 }
                 let mut got = vec![0f32; n2];
-                let start = crate::imdct_neon::mdct_pre_rotate(&input, in_off, 1, trig, st.bitrev, &mut got, n2, n4);
+                let start =
+                    crate::imdct_neon::mdct_pre_rotate::<false>(&input, in_off, 1, trig, st.bitrev, &mut got, n2, n4);
                 assert!(start > 0 || n4 < 4);
                 for i in start..n4 {
                     let rev = st.bitrev[i] as usize;

@@ -100,6 +100,7 @@ fn fast_mode_close_to_exact() {
         err += (*a as f64 - *b as f64).powi(2);
     }
     let snr = 10.0 * (sig / err.max(1e-300)).log10();
+    eprintln!("fast mode SNR {snr:.1} dB");
     assert!(snr > 120.0, "fast mode SNR {snr:.1} dB");
 }
 

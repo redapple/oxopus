@@ -10,8 +10,28 @@ unsafe fn rev(v: float32x4_t) -> float32x4_t {
     vextq_f32::<2>(v, v)
 }
 
-/// MDCT post-rotation from both ends.
-pub fn mdct_post_rotate(yp: &mut [f32], trig: &[f32], n2: usize, n4: usize) -> usize {
+/// `acc + a * b`: separate multiply and add, or with `F` (decoder fast mode) one fused `fmla`.
+#[inline(always)]
+unsafe fn fmadd<const F: bool>(acc: float32x4_t, a: float32x4_t, b: float32x4_t) -> float32x4_t {
+    if F {
+        vfmaq_f32(acc, a, b)
+    } else {
+        vaddq_f32(acc, vmulq_f32(a, b))
+    }
+}
+
+/// `acc - a * b`, fused with `F`.
+#[inline(always)]
+unsafe fn fmsub<const F: bool>(acc: float32x4_t, a: float32x4_t, b: float32x4_t) -> float32x4_t {
+    if F {
+        vfmsq_f32(acc, a, b)
+    } else {
+        vsubq_f32(acc, vmulq_f32(a, b))
+    }
+}
+
+/// MDCT post-rotation from both ends (`F`: decoder fast mode, the sums fused).
+pub fn mdct_post_rotate<const F: bool>(yp: &mut [f32], trig: &[f32], n2: usize, n4: usize) -> usize {
     assert!(yp.len() >= n2 && trig.len() >= n2 && n2 == 2 * n4);
     // SAFETY: NEON is baseline; blocks of 8 floats at 2i and n2-8-2i are in
     // bounds and disjoint while i + 4 <= n4 / 2.
@@ -26,10 +46,10 @@ pub fn mdct_post_rotate(yp: &mut [f32], trig: &[f32], n2: usize, n4: usize) -> u
             let float32x4x2_t(t0, t1) = vld2q_f32(t.add(2 * i));
             let float32x4x2_t(im1, re1) = vld2q_f32(b);
             let float32x4x2_t(u0, u1) = vld2q_f32(t.add(n2 - 8 - 2 * i));
-            let yr0 = vaddq_f32(vmulq_f32(re0, t1), vmulq_f32(im0, t0));
-            let yi0 = vsubq_f32(vmulq_f32(re0, t0), vmulq_f32(im0, t1));
-            let yr1 = vaddq_f32(vmulq_f32(re1, u1), vmulq_f32(im1, u0));
-            let yi1 = vsubq_f32(vmulq_f32(re1, u0), vmulq_f32(im1, u1));
+            let yr0 = fmadd::<F>(vmulq_f32(re0, t1), im0, t0);
+            let yi0 = fmsub::<F>(vmulq_f32(re0, t0), im0, t1);
+            let yr1 = fmadd::<F>(vmulq_f32(re1, u1), im1, u0);
+            let yi1 = fmsub::<F>(vmulq_f32(re1, u0), im1, u1);
             vst2q_f32(f, float32x4x2_t(yr0, rev(yi1)));
             vst2q_f32(b, float32x4x2_t(yr1, rev(yi0)));
             i += 4;
@@ -42,7 +62,7 @@ pub fn mdct_post_rotate(yp: &mut [f32], trig: &[f32], n2: usize, n4: usize) -> u
 /// slots: with `x1 = input[in_off + 2i]`, `x2 = input[in_off + n2 - 1 - 2i]`,
 /// `yp[2r + 1] = x2*t1 + x1*t0` and `yp[2r] = x1*t1 - x2*t0` (`r = bitrev[i]`). Returns 0 for
 /// `stride != 1` (short blocks), which the scalar loop does.
-pub fn mdct_pre_rotate(
+pub fn mdct_pre_rotate<const F: bool>(
     input: &[f32],
     in_off: usize,
     stride: usize,
@@ -67,8 +87,8 @@ pub fn mdct_pre_rotate(
             let float32x4x2_t(_, xo) = vld2q_f32(input.as_ptr().add(in_off + n2 - 8 - 2 * i));
             let x2 = rev(xo);
             let float32x4x2_t(t0, t1) = vld2q_f32(trig.as_ptr().add(2 * i));
-            let yr = vaddq_f32(vmulq_f32(x2, t1), vmulq_f32(x1, t0));
-            let yi = vsubq_f32(vmulq_f32(x1, t1), vmulq_f32(x2, t0));
+            let yr = fmadd::<F>(vmulq_f32(x2, t1), x1, t0);
+            let yi = fmsub::<F>(vmulq_f32(x1, t1), x2, t0);
             let z0 = vzip1q_f32(yi, yr);
             let z1 = vzip2q_f32(yi, yr);
             let r: [usize; 4] = std::array::from_fn(|k| bitrev[i + k] as usize);
@@ -139,7 +159,7 @@ pub fn mdct_fwd_post_rotate(f2: &[f32], trig: &[f32], out: &mut [f32], n2: usize
 }
 
 /// TDAC mirror over the first `overlap` samples.
-pub fn mdct_mirror(out: &mut [f32], window: &[f32], overlap: usize) -> usize {
+pub fn mdct_mirror<const F: bool>(out: &mut [f32], window: &[f32], overlap: usize) -> usize {
     assert!(out.len() >= overlap && window.len() >= overlap);
     // SAFETY: both blocks stay inside [0, overlap) and are disjoint.
     unsafe {
@@ -151,8 +171,8 @@ pub fn mdct_mirror(out: &mut [f32], window: &[f32], overlap: usize) -> usize {
             let x1 = rev(vld1q_f32(o.add(overlap - 4 - i)));
             let wp1 = vld1q_f32(w.add(i));
             let wp2 = rev(vld1q_f32(w.add(overlap - 4 - i)));
-            let a = vsubq_f32(vmulq_f32(x2, wp2), vmulq_f32(x1, wp1));
-            let b = vaddq_f32(vmulq_f32(x2, wp1), vmulq_f32(x1, wp2));
+            let a = fmsub::<F>(vmulq_f32(x2, wp2), x1, wp1);
+            let b = fmadd::<F>(vmulq_f32(x2, wp1), x1, wp2);
             vst1q_f32(o.add(i), a);
             vst1q_f32(o.add(overlap - 4 - i), rev(b));
             i += 4;
@@ -163,7 +183,7 @@ pub fn mdct_mirror(out: &mut [f32], window: &[f32], overlap: usize) -> usize {
 
 /// `comb_filter_const` over `buf[o..o + n]` in place; period `t >= 15`, so a
 /// block of 4 only reads samples that are already final.
-pub fn comb_const(buf: &mut [f32], o: usize, n: usize, t: usize, g10: f32, g11: f32, g12: f32) -> usize {
+pub fn comb_const<const F: bool>(buf: &mut [f32], o: usize, n: usize, t: usize, g10: f32, g11: f32, g12: f32) -> usize {
     assert!(t >= 6 && o >= t + 2 && o + n <= buf.len());
     // SAFETY: reads span o+k-t-2 .. o+k-t+6 < o+k, all inside `buf`.
     unsafe {
@@ -177,9 +197,9 @@ pub fn comb_const(buf: &mut [f32], o: usize, n: usize, t: usize, g10: f32, g11: 
             let x2 = vld1q_f32(q);
             let x3 = vld1q_f32(q.sub(1));
             let x4 = vld1q_f32(q.sub(2));
-            let mut y = vaddq_f32(vld1q_f32(p.add(o + k)), vmulq_f32(a0, x2));
-            y = vaddq_f32(y, vmulq_f32(a1, vaddq_f32(x1, x3)));
-            y = vaddq_f32(y, vmulq_f32(a2, vaddq_f32(x0, x4)));
+            let mut y = fmadd::<F>(vld1q_f32(p.add(o + k)), a0, x2);
+            y = fmadd::<F>(y, a1, vaddq_f32(x1, x3));
+            y = fmadd::<F>(y, a2, vaddq_f32(x0, x4));
             vst1q_f32(p.add(o + k), y);
             k += 4;
         }
@@ -188,7 +208,7 @@ pub fn comb_const(buf: &mut [f32], o: usize, n: usize, t: usize, g10: f32, g11: 
 }
 
 /// Cross-faded part of `comb_filter` (first `overlap` samples).
-pub fn comb_overlap(
+pub fn comb_overlap<const F: bool>(
     buf: &mut [f32],
     off: usize,
     overlap: usize,
@@ -212,14 +232,36 @@ pub fn comb_overlap(
             let (q0, q1) = (b.sub(t0), b.sub(t1));
             let mut y = vld1q_f32(b);
             for (q, s, g0, g1, g2) in [(q0, nf, g00, g01, g02), (q1, f, g10, g11, g12)] {
-                y = vaddq_f32(y, vmulq_f32(vmulq_f32(s, g0), vld1q_f32(q)));
-                y = vaddq_f32(y, vmulq_f32(vmulq_f32(s, g1), vaddq_f32(vld1q_f32(q.add(1)), vld1q_f32(q.sub(1)))));
-                y = vaddq_f32(y, vmulq_f32(vmulq_f32(s, g2), vaddq_f32(vld1q_f32(q.add(2)), vld1q_f32(q.sub(2)))));
+                y = fmadd::<F>(y, vmulq_f32(s, g0), vld1q_f32(q));
+                y = fmadd::<F>(y, vmulq_f32(s, g1), vaddq_f32(vld1q_f32(q.add(1)), vld1q_f32(q.sub(1))));
+                y = fmadd::<F>(y, vmulq_f32(s, g2), vaddq_f32(vld1q_f32(q.add(2)), vld1q_f32(q.sub(2))));
             }
             vst1q_f32(b, y);
             i += 4;
         }
         i
+    }
+}
+
+/// Decoder fast mode de-emphasis: `t = fma(coef, t, x + 1e-30)` for both channels at once (one
+/// two-lane chain), `pcm = t / 32768`; `mem` holds `coef * t` as in the plain loop.
+pub fn deemph_fma(x0: &[f32], x1: &[f32], pcm: &mut [f32], coef: f32, mem: [f32; 2]) -> [f32; 2] {
+    let n = x0.len();
+    assert!(x1.len() >= n && pcm.len() >= 2 * n);
+    // SAFETY: NEON is baseline; every access is inside the asserted lengths.
+    unsafe {
+        let c = vdup_n_f32(coef);
+        let eps = vdup_n_f32(1e-30);
+        let scale = vdup_n_f32(1.0f32 / 32768.0);
+        // mem = coef * t_prev: recover t_prev for the fused form.
+        let mut t = vdiv_f32(vld1_f32(mem.as_ptr()), c);
+        for j in 0..n {
+            let x = vadd_f32(vset_lane_f32::<1>(*x1.get_unchecked(j), vdup_n_f32(*x0.get_unchecked(j))), eps);
+            t = vfma_f32(x, c, t);
+            vst1_f32(pcm.as_mut_ptr().add(2 * j), vmul_f32(scale, t));
+        }
+        let m = vmul_f32(c, t);
+        [vget_lane_f32::<0>(m), vget_lane_f32::<1>(m)]
     }
 }
 

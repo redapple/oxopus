@@ -100,7 +100,8 @@ impl OpusDecoder {
 
     /// Fast mode: fused multiply-add on the two serial recurrences (spreading
     /// rotation and de-emphasis), like FFmpeg. Output is no longer bit-exact
-    /// with libopus. Needs AVX2 + FMA; ignored otherwise.
+    /// with libopus. Needs AVX2 + FMA on x86-64; on aarch64 (NEON FMA is baseline) it also fuses
+    /// the FFT butterflies, the IMDCT rotations and the comb filter, like a clang-built libopus.
     pub fn set_fast(&mut self, on: bool) {
         self.fast = on;
     }
@@ -144,6 +145,9 @@ impl OpusDecoder {
 
     fn decode_frames(&mut self, toc: &packet::Toc, frames: &[&[u8]], out: &mut [f32]) -> Result<usize, DecodeError> {
         let n = toc.frame_size;
+        // aarch64 fast mode: the fused (FMA) float paths of stock arm64 mode, for this call only.
+        let _guard = (cfg!(target_arch = "aarch64") && self.fast)
+            .then(|| crate::stock_x86::ModeGuard::new(crate::stock_x86::KernelMode::DecFast));
         for (i, fr) in frames.iter().enumerate() {
             self.decode_opus_frame(fr, toc, &mut out[2 * n * i..2 * n * (i + 1)])?;
         }
@@ -587,6 +591,14 @@ impl OpusDecoder {
             }
             return Ok(());
         }
+        #[cfg(target_arch = "aarch64")]
+        if crate::stock_x86::dec_fast() {
+            self.preemph_mem = crate::imdct_neon::deemph_fma(x0, x1, &mut pcm[..2 * n], coef0, self.preemph_mem);
+            if dec.tell() > 8 * len {
+                return Err(DecodeError::Corrupt);
+            }
+            return Ok(());
+        }
         let (mut m0, mut m1) = (self.preemph_mem[0], self.preemph_mem[1]);
         for j in 0..n {
             let t0 = x0[j] + 1e-30f32 + m0;
@@ -655,7 +667,12 @@ fn comb_filter(
     }
     #[cfg(target_arch = "aarch64")]
     if overlap > 0 && crate::cpu::neon() {
-        i = crate::imdct_neon::comb_overlap(buf, off, overlap, t0, t1, [g00, g01, g02, g10, g11, g12], &WINDOW);
+        let g = [g00, g01, g02, g10, g11, g12];
+        i = if crate::stock_x86::dec_fast() {
+            crate::imdct_neon::comb_overlap::<true>(buf, off, overlap, t0, t1, g, &WINDOW)
+        } else {
+            crate::imdct_neon::comb_overlap::<false>(buf, off, overlap, t0, t1, g, &WINDOW)
+        };
         x1 = x(buf, i as isize - t1i + 1);
         x2 = x(buf, i as isize - t1i);
         x3 = x(buf, i as isize - t1i - 1);
@@ -701,7 +718,11 @@ fn comb_filter(
     }
     #[cfg(target_arch = "aarch64")]
     if crate::cpu::neon() {
-        k0 = crate::imdct_neon::comb_const(buf, o, n - i, t, g10, g11, g12);
+        k0 = if crate::stock_x86::dec_fast() {
+            crate::imdct_neon::comb_const::<true>(buf, o, n - i, t, g10, g11, g12)
+        } else {
+            crate::imdct_neon::comb_const::<false>(buf, o, n - i, t, g10, g11, g12)
+        };
         x4 = buf[o + k0 - t - 2];
         x3 = buf[o + k0 - t - 1];
         x2 = buf[o + k0 - t];
