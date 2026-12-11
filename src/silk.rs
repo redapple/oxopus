@@ -1193,7 +1193,13 @@ pub(crate) fn decode_pulses(
 // ---------------------------------------------------------------------
 
 pub(crate) fn lpc_analysis_filter(out: &mut [i16], inp: &[i16], b: &[i16], len: usize, d: usize) {
-    for ix in d..len {
+    #[allow(unused_mut)]
+    let mut start = d;
+    #[cfg(target_arch = "aarch64")]
+    if crate::cpu::neon() && d >= 1 && d <= b.len() && len <= inp.len() && len <= out.len() {
+        start = lpc_analysis_filter_neon(out, inp, b, len, d);
+    }
+    for ix in start..len {
         let mut acc = smulbb(inp[ix - 1] as i32, b[0] as i32);
         for j in 1..d {
             acc = acc.wrapping_add(smulbb(inp[ix - 1 - j] as i32, b[j] as i32));
@@ -1202,6 +1208,40 @@ pub(crate) fn lpc_analysis_filter(out: &mut [i16], inp: &[i16], b: &[i16], len: 
         out[ix] = sat16(rshift_round(o, 12)) as i16;
     }
     out[..d].fill(0);
+}
+
+/// NEON `lpc_analysis_filter` for eight outputs at a time: tap `j` is one widening multiply-
+/// accumulate of the eight samples `inp[ix - 1 - j + lane]` by `b[j]`; the 32-bit sums wrap as
+/// the scalar ones. Returns the first output index it did not write (`d` plus a multiple of 8).
+#[cfg(target_arch = "aarch64")]
+fn lpc_analysis_filter_neon(out: &mut [i16], inp: &[i16], b: &[i16], len: usize, d: usize) -> usize {
+    use std::arch::aarch64::*;
+    let mut ix = d;
+    // SAFETY: NEON is baseline. For ix + 8 <= len the loads read inp[ix - d .. ix + 8) (ix >= d,
+    // len <= inp.len()) and the store writes out[ix .. ix + 8) (len <= out.len()); b[..d] exists.
+    unsafe {
+        let ip = inp.as_ptr();
+        while ix + 8 <= len {
+            let mut lo = vdupq_n_s32(0);
+            let mut hi = vdupq_n_s32(0);
+            for j in 0..d {
+                let x = vld1q_s16(ip.add(ix - 1 - j));
+                let bj = *b.get_unchecked(j);
+                lo = vmlal_n_s16(lo, vget_low_s16(x), bj);
+                hi = vmlal_high_n_s16(hi, x, bj);
+            }
+            let cur = vld1q_s16(ip.add(ix));
+            let o_lo = vsubq_s32(vshll_n_s16::<12>(vget_low_s16(cur)), lo);
+            let o_hi = vsubq_s32(vshll_n_s16::<12>(vget_high_s16(cur)), hi);
+            // rshift_round(o, 12) = ((o >> 11) + 1) >> 1, then saturate to i16
+            let one = vdupq_n_s32(1);
+            let r_lo = vshrq_n_s32::<1>(vaddq_s32(vshrq_n_s32::<11>(o_lo), one));
+            let r_hi = vshrq_n_s32::<1>(vaddq_s32(vshrq_n_s32::<11>(o_hi), one));
+            vst1q_s16(out.as_mut_ptr().add(ix), vcombine_s16(vqmovn_s32(r_lo), vqmovn_s32(r_hi)));
+            ix += 8;
+        }
+    }
+    ix
 }
 
 /// Short-term (LPC) synthesis of one subframe: sLPC[16 + i] = res[i] + pred,
@@ -1991,6 +2031,39 @@ mod fir_neon_tests {
                     "state, trial {trial} order {order}"
                 );
             }
+        }
+    }
+
+    /// `lpc_analysis_filter` (NEON path) equals the scalar loop.
+    #[test]
+    fn lpc_analysis_filter_matches_scalar() {
+        let mut seed = 0x2545F4914F6CDD1Du64;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let v = (seed >> 33) as i32;
+            match seed & 3 {
+                0 => v as i16,
+                1 => (v >> 6) as i16,
+                2 => [i16::MIN, i16::MAX][(v & 1) as usize],
+                _ => (v >> 10) as i16,
+            }
+        };
+        for trial in 0..300 {
+            let len = [17usize, 20, 40, 64, 80, 160, 321][trial % 7];
+            let d = [6usize, 10, 12, 16][trial % 4];
+            let inp: Vec<i16> = (0..len).map(|_| rnd()).collect();
+            let b: Vec<i16> = (0..16).map(|_| rnd()).collect();
+            let mut got = vec![7i16; len];
+            lpc_analysis_filter(&mut got, &inp, &b, len, d);
+            let mut want = vec![0i16; len];
+            for ix in d..len {
+                let mut acc = 0i32;
+                for j in 0..d {
+                    acc = acc.wrapping_add(smulbb(inp[ix - 1 - j] as i32, b[j] as i32));
+                }
+                want[ix] = sat16(rshift_round(((inp[ix] as i32).wrapping_shl(12)).wrapping_sub(acc), 12)) as i16;
+            }
+            assert_eq!(got, want, "trial {trial} len {len} d {d}");
         }
     }
 }
