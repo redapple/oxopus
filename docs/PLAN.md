@@ -921,8 +921,35 @@ over the speech corpus:
         instruction count in the per-sample arithmetic, not the survivor bookkeeping. opus1 gets
         it from sample loops specialised per state count and shaping order; porting that is one
         large change worth an estimated 2-4% of speech, not attempted. Round 7 decoder leftovers
-        and the stock `tone_lpc_fma` NEON are unmeasured. **Round 8 is closed unless one of those
-        is picked up.**
+        and the stock `tone_lpc_fma` NEON are unmeasured (the decoder part was done in round 9,
+        below). **Round 8 is closed unless one of those is picked up.**
+
+        **Round 9: the ARM decoder (2026-12-11; ARM runner, median of 7, B/A against the main
+        before each PR, decoded output checked by the bit-exact tests under qemu aarch64):**
+
+        | PR | change | decode speech 12k / 24k | decode music 128k / 64k |
+        |---|---|---|---|
+        | #106 | SILK resampler: NEON polyphase FIR batch (the AVX2 batch had no aarch64 version) | 0.936 / 0.967 | 0.997 / 0.997 |
+        | #109 | SILK: NEON `lpc_synth` (taps 2.. off the recurrence chain) and `lpc_analysis_filter` (eight outputs per step) | 0.929 / 0.966 (0.990 / 0.995 for `lpc_synth` alone) | 1.002 / 1.004 |
+        | #110 | IMDCT: NEON pre-rotation with the bit-reversed scatter (stride 1) | 0.998 / 0.989 | 0.986 / 0.982 |
+
+        Decode / opus1 (exact mode): speech 12k 1.24x -> 1.02x, speech 24k 1.10x -> 0.99x, music
+        128k 1.07x -> 1.04x, 64k 1.11x -> 1.07x. (#107 was stacked on #106's branch and merged
+        into it, so it re-landed as #108/#109.)
+
+        **What is left in the decoder is arithmetic, not layout.** Inline-aware, opus1's inverse
+        MDCT is 5.3% of music decode against our 16.8% (about 12% after #110), with 3x fewer
+        instructions, but its FFT on aarch64 is the fused one (`kiss_fft.rs` `Fused`, `fmla`): it
+        matches the clang libopus, as our stock arm64 mode does, not the plain-C float build the
+        exact-mode decoder must equal. The same holds for de-emphasis (`m = c * (x + m)` is one
+        `fmla` in the chain for opus1, a dependent add and multiply for us; the two stereo
+        channels already run side by side) and the comb filter. A 4-wide FFT layout would still
+        have to keep every butterfly's separate multiply and add, so it would save loads and
+        stores, not the instruction count that opus1 saves by fusing; not attempted. Remaining
+        shares of music decode: FFT stages about 9%, de-emphasis about 6.6%, `quant_partition`
+        and PVQ about 40% (already close to opus1's `alg_unquant` + `quant_partition`).
+        **Round 9 is closed.** A decoder fast mode (FMA, like the encoder's) would be the way to
+        close the rest; it is out of scope for the bit-exact contract.
   - [x] **Encoder round 5 (2026-12-05)**: `tone_detect` takes every retry delay from eight shared
         AVX2 lanes (PR #26, both modes, test `tone_tests_avx2`). Stock mode now level with the AVX2
         libopus on a 12-track, 4291 s music set (c10: 64/80/128/160/192 kb/s = 15083/17182/21227/23862/25229 ms
