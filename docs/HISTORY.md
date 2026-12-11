@@ -121,3 +121,5 @@ send redundancy, so this only shows up after packet loss).
   (fewer reductions, two pulses per scan) before touching the divide again.
 
 - NSQ `copy_lane` as one `TBL` per row on aarch64 (whole-row load/store instead of 4-byte scalar copies; packets identical): speech 24k/12k 0.999/0.999, music 1.001/1.001. No gain: the 19.5% of NSQ cycles attributed to `copy_lane` is not a store-forwarding stall (likely skid from the preceding per-state loop or the data-dependent branch). Kept anyway (it makes the shorter copy after the column-table change cheap).
+
+- NSQ lanes, branch-free survivor replacement (always `copy_lane`, lane 0 onto itself when nothing is replaced; every replaced value through a select), aarch64: speech 24k/12k 1.023/1.029 (slower), music 1.000/0.998, packets identical. The copy of ~40 rows every sample costs more than the mispredicted branch it removes. opus1 can afford it because it copies only 16 `s_lpc` rows and a 40-byte column row (its shaping state moves by a `source[k]` index); to retry, first give `s_ar2` the same indirection.
