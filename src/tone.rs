@@ -270,6 +270,12 @@ fn tone_lpc_fma(x: &[f32], delay: usize) -> Option<[f32; 2]> {
         r01 = x[i].mul_add(x[i + delay], r01);
         r02 = x[i].mul_add(x[i + 2 * delay], r02);
     }
+    tone_lpc_fma_finish(x, delay, r00, r01, r02)
+}
+
+/// Second half of [`tone_lpc_fma`]: the edge terms and the 2x2 solve from the sums.
+fn tone_lpc_fma_finish(x: &[f32], delay: usize, r00: f32, r01: f32, r02: f32) -> Option<[f32; 2]> {
+    let len = x.len();
     let edge = |a: f32, b: f32, c: f32, d: f32| a.mul_add(b, -(c * d));
     let mut edges = 0.0f32;
     for i in 0..delay {
@@ -315,8 +321,21 @@ fn tone_lpc_fma(x: &[f32], delay: usize) -> Option<[f32; 2]> {
 /// `tone_detect` for stock arm64 mode: one `tone_lpc_fma` per delay, and the complex-root test
 /// `lpc0*lpc0 + 3.999999*lpc1 < 0` fused as `fma(lpc0, lpc0, 3.999999*lpc1)`.
 fn tone_detect_fma(inb: &[f32]) -> (f32, f32) {
+    // With an even length every range `len - 2 * delay` is even, so the sums have no fused
+    // remainder and are the plain multiply-then-add sums of exact mode: one shared pass.
+    #[cfg(target_arch = "aarch64")]
+    let sums = (inb.len() % 2 == 0 && inb.len() > 66 && inb.len() <= 2048 && simd()).then(|| tone_sums_neon(inb));
+    #[cfg(not(target_arch = "aarch64"))]
+    let sums: Option<[(f32, f32, f32); 6]> = None;
+    let lpc = |delay: usize| match &sums {
+        Some(s) => {
+            let (a, b, c) = s[delay.trailing_zeros() as usize];
+            tone_lpc_fma_finish(inb, delay, a, b, c)
+        }
+        None => tone_lpc_fma(inb, delay),
+    };
     let mut delay = 1usize;
-    let mut r = tone_lpc_fma(inb, delay);
+    let mut r = lpc(delay);
     while delay <= 16 {
         let again = match r {
             None => true,
@@ -326,7 +345,7 @@ fn tone_detect_fma(inb: &[f32]) -> (f32, f32) {
             break;
         }
         delay *= 2;
-        r = tone_lpc_fma(inb, delay);
+        r = lpc(delay);
     }
     if let Some(l) = r {
         if l[0].mul_add(l[0], 3.999999f32 * l[1]) < 0.0 {
@@ -445,6 +464,34 @@ mod tone_tests_avx2 {
                         "len {len} delay {d}"
                     );
                 }
+            }
+        }
+    }
+
+    /// Stock arm64 mode: the shared-pass sums fed to `tone_lpc_fma_finish` equal `tone_lpc_fma`
+    /// for every delay at even lengths (no fused remainder).
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn stock_tone_shared_sums_match_per_delay() {
+        if !simd() {
+            return;
+        }
+        let mut seed = 5u32;
+        for (t, len) in [120usize, 240, 480, 960, 1080, 600].into_iter().cycle().take(120).enumerate() {
+            let f = 0.002 + 0.4 * (t as f32 / 120.0);
+            let x: Vec<f32> = (0..len)
+                .map(|i| {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let noise = ((seed >> 8) as f32 / (1 << 24) as f32 - 0.5) * [1e-3f32, 0.3, 1.0][t % 3];
+                    (f * i as f32).sin() * 1e4 + noise * 1e4
+                })
+                .collect();
+            let sums = tone_sums_neon(&x);
+            for (k, &(a, b, c)) in sums.iter().enumerate() {
+                let d = 1usize << k;
+                let want = tone_lpc_fma(&x, d).map(|l| l.map(f32::to_bits));
+                let got = tone_lpc_fma_finish(&x, d, a, b, c).map(|l| l.map(f32::to_bits));
+                assert_eq!(got, want, "len {len} delay {d}");
             }
         }
     }

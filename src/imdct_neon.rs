@@ -105,7 +105,14 @@ pub fn mdct_pre_rotate<const F: bool>(
 
 /// Forward MDCT pre-rotation of 4 complex values per step, scaled and scattered to the
 /// bit-reversed slots: `f2[bitrev[i]] = ((re*t0 - im*t1)*scale, (im*t0 + re*t1)*scale)`.
-pub fn mdct_fwd_pre_rotate(f: &[f32], trig: &[f32], bitrev: &[i16], f2: &mut [f32], n4: usize, scale: f32) -> usize {
+pub fn mdct_fwd_pre_rotate<const F: bool>(
+    f: &[f32],
+    trig: &[f32],
+    bitrev: &[i16],
+    f2: &mut [f32],
+    n4: usize,
+    scale: f32,
+) -> usize {
     assert!(f.len() >= 2 * n4 && trig.len() >= 2 * n4 && bitrev.len() >= n4 && f2.len() >= 2 * n4);
     // SAFETY: NEON is baseline; reads 8 floats at 2i with i + 4 <= n4; every store goes to
     // f2[2r .. 2r + 2] with r = bitrev[..] < n4 (asserted below).
@@ -116,8 +123,18 @@ pub fn mdct_fwd_pre_rotate(f: &[f32], trig: &[f32], bitrev: &[i16], f2: &mut [f3
         while i + 4 <= n4 {
             let float32x4x2_t(re, im) = vld2q_f32(f.as_ptr().add(2 * i));
             let float32x4x2_t(t1, t0) = vld2q_f32(trig.as_ptr().add(2 * i));
-            let yr = vmulq_f32(vsubq_f32(vmulq_f32(re, t0), vmulq_f32(im, t1)), sc);
-            let yi = vmulq_f32(vaddq_f32(vmulq_f32(im, t0), vmulq_f32(re, t1)), sc);
+            let (yr, yi) = if F {
+                // stock arm64: `fma(re, t0, -(im*t1))` and `fma(im, t0, re*t1)`, as the scalar loop
+                (
+                    vmulq_f32(vfmaq_f32(vnegq_f32(vmulq_f32(im, t1)), re, t0), sc),
+                    vmulq_f32(vfmaq_f32(vmulq_f32(re, t1), im, t0), sc),
+                )
+            } else {
+                (
+                    vmulq_f32(vsubq_f32(vmulq_f32(re, t0), vmulq_f32(im, t1)), sc),
+                    vmulq_f32(vaddq_f32(vmulq_f32(im, t0), vmulq_f32(re, t1)), sc),
+                )
+            };
             let z0 = vzip1q_f32(yr, yi);
             let z1 = vzip2q_f32(yr, yi);
             let r: [usize; 4] = std::array::from_fn(|k| bitrev[i + k] as usize);
@@ -134,7 +151,7 @@ pub fn mdct_fwd_pre_rotate(f: &[f32], trig: &[f32], bitrev: &[i16], f2: &mut [f3
 
 /// Forward MDCT post-rotation (stride 1) from both ends: `out[2i] = im*t1 - re*t0` and
 /// `out[n2 - 1 - 2i] = re*t1 + im*t0`; blocks of 4 at `i` and at `n4 - 4 - i`.
-pub fn mdct_fwd_post_rotate(f2: &[f32], trig: &[f32], out: &mut [f32], n2: usize, n4: usize) -> usize {
+pub fn mdct_fwd_post_rotate<const F: bool>(f2: &[f32], trig: &[f32], out: &mut [f32], n2: usize, n4: usize) -> usize {
     assert!(f2.len() >= n2 && trig.len() >= n2 && out.len() >= n2 && n2 == 2 * n4);
     // SAFETY: NEON is baseline; the blocks of 8 floats at 2i and 2j = n2 - 8 - 2i are in bounds
     // and disjoint while i + 4 <= n4 / 2.
@@ -143,7 +160,12 @@ pub fn mdct_fwd_post_rotate(f2: &[f32], trig: &[f32], out: &mut [f32], n2: usize
         let rot = |i: usize| {
             let float32x4x2_t(re, im) = vld2q_f32(f2.as_ptr().add(2 * i));
             let float32x4x2_t(t1, t0) = vld2q_f32(trig.as_ptr().add(2 * i));
-            (vsubq_f32(vmulq_f32(im, t1), vmulq_f32(re, t0)), vaddq_f32(vmulq_f32(re, t1), vmulq_f32(im, t0)))
+            if F {
+                // `fma(im, t1, -(re*t0))` and `fma(re, t1, im*t0)`
+                (vfmaq_f32(vnegq_f32(vmulq_f32(re, t0)), im, t1), vfmaq_f32(vmulq_f32(im, t0), re, t1))
+            } else {
+                (vsubq_f32(vmulq_f32(im, t1), vmulq_f32(re, t0)), vaddq_f32(vmulq_f32(re, t1), vmulq_f32(im, t0)))
+            }
         };
         let mut i = 0;
         while i + 4 <= n4 / 2 {
@@ -276,6 +298,12 @@ mod tests {
     /// size, a random bit-reversal permutation.
     #[test]
     fn mdct_fwd_rotations_match_scalar() {
+        mdct_fwd_rotations::<false>();
+        mdct_fwd_rotations::<true>();
+    }
+
+    fn mdct_fwd_rotations<const F: bool>() {
+        let mad = |a: f32, b: f32, c: f32| if F { a.mul_add(b, c) } else { a * b + c };
         let mut seed = 3u32;
         for n4 in [60usize, 120, 240, 480] {
             let n2 = 2 * n4;
@@ -288,14 +316,14 @@ mod tests {
             }
             let scale = 0.0123f32;
             let mut got = vec![9f32; n2];
-            let start = super::mdct_fwd_pre_rotate(&f, &trig, &bitrev, &mut got, n4, scale);
+            let start = super::mdct_fwd_pre_rotate::<F>(&f, &trig, &bitrev, &mut got, n4, scale);
             let mut want = got.clone();
             for i in 0..start {
                 let (t0, t1) = (trig[2 * i + 1], trig[2 * i]);
                 let (re, im) = (f[2 * i], f[2 * i + 1]);
                 let r = bitrev[i] as usize;
-                want[2 * r] = (re * t0 - im * t1) * scale;
-                want[2 * r + 1] = (im * t0 + re * t1) * scale;
+                want[2 * r] = mad(re, t0, -(im * t1)) * scale;
+                want[2 * r + 1] = mad(im, t0, re * t1) * scale;
             }
             assert!(start + 4 > n4);
             assert_eq!(
@@ -305,15 +333,15 @@ mod tests {
             );
 
             let mut out = vec![9f32; n2];
-            let start = super::mdct_fwd_post_rotate(&f, &trig, &mut out, n2, n4);
+            let start = super::mdct_fwd_post_rotate::<F>(&f, &trig, &mut out, n2, n4);
             let mut want = vec![9f32; n2];
             let (mut yp1, mut yp2) = (0usize, n2 - 1);
             for i in 0..n4 {
                 let (t0, t1) = (trig[2 * i + 1], trig[2 * i]);
                 let (re, im) = (f[2 * i], f[2 * i + 1]);
                 if i < start || i >= n4 - start {
-                    want[yp1] = im * t1 - re * t0;
-                    want[yp2] = re * t1 + im * t0;
+                    want[yp1] = mad(im, t1, -(re * t0));
+                    want[yp2] = mad(re, t1, im * t0);
                 }
                 yp1 += 2;
                 yp2 = yp2.wrapping_sub(2);
