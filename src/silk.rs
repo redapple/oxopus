@@ -1220,6 +1220,11 @@ fn lpc_synth<const ORDER: usize>(
         unsafe { lpc_synth_avx2::<ORDER>(s_lpc, res_q14, a_q12, gain_q10, out) };
         return;
     }
+    #[cfg(target_arch = "aarch64")]
+    if crate::cpu::neon() {
+        lpc_synth_neon::<ORDER>(s_lpc, res_q14, a_q12, gain_q10, out);
+        return;
+    }
     let mut a = [0i64; ORDER];
     for j in 0..ORDER {
         a[j] = a_q12[j] as i64;
@@ -1296,6 +1301,71 @@ unsafe fn lpc_synth_avx2<const ORDER: usize>(
         out[i] = sat16(rshift_round(smulww(val, gain_q10), 8)) as i16;
     }
     s_lpc.copy_from_slice(&pb[2..]);
+}
+
+/// NEON `lpc_synth`, the same split as `lpc_synth_avx2`: taps 2..ORDER-1 (samples at least
+/// three iterations old) are summed 16 at a time off the recurrence's critical path, each as
+/// `(s * a) >> 16` of a widening 32x32 -> 64 multiply narrowed by `SHRN`; the two newest taps
+/// stay scalar. Integer-exact: the scalar sum of the truncated products wraps in 32 bits.
+#[cfg(target_arch = "aarch64")]
+fn lpc_synth_neon<const ORDER: usize>(
+    s_lpc: &mut [i32; MAX_SUB_FRAME_LENGTH + MAX_LPC_ORDER],
+    res_q14: &[i32; MAX_SUB_FRAME_LENGTH],
+    a_q12: &[i16; MAX_LPC_ORDER],
+    gain_q10: i32,
+    out: &mut [i16],
+) {
+    use std::arch::aarch64::*;
+    const L: usize = MAX_SUB_FRAME_LENGTH + MAX_LPC_ORDER;
+    assert!(out.len() <= MAX_SUB_FRAME_LENGTH);
+    // pb[2 + k] = s_lpc[k]; two zero pads in front.
+    let mut pb = [0i32; L + 2 + 16];
+    pb[2..L + 2].copy_from_slice(s_lpc);
+    // Lane k of the 16-lane window at iteration i is s_lpc[i - 2 + k], which is tap j = 17 - k.
+    let mut c = [0i32; 16];
+    for (k, ck) in c.iter_mut().enumerate() {
+        let j = 17 - k as i32;
+        if j >= 2 && (j as usize) < ORDER {
+            *ck = a_q12[j as usize] as i32;
+        }
+    }
+    let a0 = a_q12[0] as i64;
+    let a1 = a_q12[1] as i64;
+    let p = pb.as_mut_ptr();
+    // SAFETY: NEON is baseline. At iteration i < out.len() <= 80 the window reads pb[i..i + 16]
+    // (below L + 2 + 16) and the newest taps pb[2 + 16 + i - 1], pb[2 + 16 + i - 2]; the store
+    // is pb[2 + 16 + i] < L + 2.
+    unsafe {
+        let cv = [
+            vld1q_s32(c.as_ptr()),
+            vld1q_s32(c.as_ptr().add(4)),
+            vld1q_s32(c.as_ptr().add(8)),
+            vld1q_s32(c.as_ptr().add(12)),
+        ];
+        #[inline(always)]
+        unsafe fn tap(x: int32x4_t, c: int32x4_t) -> int32x4_t {
+            let lo = vshrn_n_s64::<16>(vmull_s32(vget_low_s32(x), vget_low_s32(c)));
+            vshrn_high_n_s64::<16>(lo, vmull_high_s32(x, c))
+        }
+        for i in 0..out.len() {
+            let x = p.add(i);
+            let v0 = tap(vld1q_s32(x), cv[0]);
+            let v1 = tap(vld1q_s32(x.add(4)), cv[1]);
+            let v2 = tap(vld1q_s32(x.add(8)), cv[2]);
+            let v3 = tap(vld1q_s32(x.add(12)), cv[3]);
+            let older = vaddvq_s32(vaddq_s32(vaddq_s32(v0, v1), vaddq_s32(v2, v3)));
+            let s1 = *p.add(2 + MAX_LPC_ORDER + i - 1) as i64;
+            let s2 = *p.add(2 + MAX_LPC_ORDER + i - 2) as i64;
+            let pred = ((ORDER >> 1) as i32)
+                .wrapping_add(older)
+                .wrapping_add(((s1 * a0) >> 16) as i32)
+                .wrapping_add(((s2 * a1) >> 16) as i32);
+            let val = res_q14[i].saturating_add(lshift_sat32(pred, 4));
+            *p.add(2 + MAX_LPC_ORDER + i) = val;
+            out[i] = sat16(rshift_round(smulww(val, gain_q10), 8)) as i16;
+        }
+    }
+    s_lpc.copy_from_slice(&pb[2..L + 2]);
 }
 
 impl ChannelState {
@@ -1871,6 +1941,55 @@ mod fir_neon_tests {
                 let n = Resampler::fir(&r.coefs, r.inv_ratio_q16, &buf, n_in, &mut got);
                 assert_eq!(n, w, "fs {fs} n_in {n_in}");
                 assert_eq!(got[..n], want[..n], "fs {fs} n_in {n_in}");
+            }
+        }
+    }
+
+    /// `lpc_synth_neon` equals the scalar `i64` recurrence, for both LPC orders.
+    #[test]
+    fn lpc_synth_matches_scalar() {
+        let mut seed = 0xD1B54A32D192ED03u64;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 32) as i32
+        };
+        for trial in 0..400 {
+            let n = [40usize, 60, 80][trial % 3];
+            let shift = [0, 6, 12, 18][(trial / 3) % 4];
+            let mut s_lpc = [0i32; MAX_SUB_FRAME_LENGTH + MAX_LPC_ORDER];
+            for v in s_lpc.iter_mut().take(MAX_LPC_ORDER) {
+                *v = rnd() >> (shift / 2 + 2);
+            }
+            let res: [i32; MAX_SUB_FRAME_LENGTH] = std::array::from_fn(|_| rnd() >> (shift + 4));
+            let a: [i16; MAX_LPC_ORDER] = std::array::from_fn(|_| (rnd() >> (16 + (trial & 3) * 2)) as i16);
+            let gain = (rnd() >> 12).abs() | 1;
+            for order in [10usize, 16] {
+                let (mut s_ref, mut out_ref) = (s_lpc, vec![0i16; n]);
+                let mut aa = [0i64; MAX_LPC_ORDER];
+                for j in 0..order {
+                    aa[j] = a[j] as i64;
+                }
+                for i in 0..n {
+                    let mut p = (order >> 1) as i64;
+                    for j in 0..order {
+                        p += (s_ref[MAX_LPC_ORDER + i - 1 - j] as i64 * aa[j]) >> 16;
+                    }
+                    let v = res[i].saturating_add(lshift_sat32(p as i32, 4));
+                    s_ref[MAX_LPC_ORDER + i] = v;
+                    out_ref[i] = sat16(rshift_round(smulww(v, gain), 8)) as i16;
+                }
+                let (mut s_got, mut out_got) = (s_lpc, vec![0i16; n]);
+                if order == 16 {
+                    lpc_synth_neon::<16>(&mut s_got, &res, &a, gain, &mut out_got);
+                } else {
+                    lpc_synth_neon::<10>(&mut s_got, &res, &a, gain, &mut out_got);
+                }
+                assert_eq!(out_got, out_ref, "trial {trial} order {order}");
+                assert_eq!(
+                    s_got[..MAX_LPC_ORDER + n],
+                    s_ref[..MAX_LPC_ORDER + n],
+                    "state, trial {trial} order {order}"
+                );
             }
         }
     }
