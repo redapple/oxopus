@@ -750,7 +750,7 @@ over the speech corpus:
       check `enc_sweep.py <kind> --stock-arm` (under qemu: `OXOPUS_SWEEP_EMU`), and on real hardware
       `arm-bench.yml` (clang 18, Neoverse-N2). Exact mode unchanged and not slowed (hot functions
       take a `const F: bool` chosen once per call). A different clang major version may differ.
-  - [ ] **Round 8: the ARM gap to opus1, music first (planned 2026-12-09).** Supersedes the old
+  - [x] **Round 8: the ARM gap to opus1, music first (planned 2026-12-09, closed 2026-12-11).** Supersedes the old
         "remaining CELT items" list (`dots8` done in #84, `downmix_and_resample` in #90).
 
         **Where things stand** (main after #90; `arm-bench.yml` run 48347495160, Neoverse-N2, median
@@ -886,7 +886,7 @@ over the speech corpus:
         Out of scope here: FCMA (`fcmla`) in exact mode (it fuses; stock mode only, and its
         intrinsics need `asm!` on stable Rust), and anything that changes exact-mode bits.
 
-        **Round 8 results so far (2026-12-10; ARM runner, median of 7, B/A against the main before
+        **Round 8 results (2026-12-11; ARM runner, median of 7, B/A against the main before
         each PR, packets identical to libopus and to clang libopus every time):**
 
         | PR | change | music 128k / 64k | speech 24k / 12k | decode |
@@ -896,22 +896,33 @@ over the speech corpus:
         | #98 | `rate::bits2pulses`: 3-level 4-way search (shared with the decoder) | 0.997 / 0.998 | unchanged | 0.982 / 0.984 |
         | #99 | analysis: NEON down-mix ahead of the 24 kHz allpass resampler | 0.991 / 0.989 | 0.995 / 0.993 | |
         | #100 | analysis: NEON max/min scan for `is_digital_silence32` | 0.993 / 0.990 | 0.995 / 0.995 | |
+        | #102 | NSQ lanes: delay lines move by a `column[state][slot]` table instead of copying five 40-row arrays (what opus1 does); aarch64 `copy_lane` as one `TBL` per row | 0.999 / 1.000 | 0.938 / 0.935 | |
+        | #103 | NSQ aarch64: per-subframe `c << 15` tables, `vqdmulhq_n_s32` per tap in short prediction and the warped filter | 1.002 / 1.002 | 0.988 / 0.986 | |
 
-        Music encode is now 1.24x (128k) and 1.28x (64k) opus1 in exact mode, from 1.36x / 1.42x;
-        speech is still about 1.48x. Tried and not kept (numbers in `HISTORY.md`): reciprocal
-        estimate instead of `vdivq_f32` in the pulse search (slower), block-store update of `y` in
-        the pulse search (no change), and the two `remove_doubling` `yy` changes (instructions
-        -0.5%, wall time -0.1%). Per-frame allocations were measured and not attempted: 28 calls and
-        87 KB per music frame, `malloc` + `calloc` + `free` about 0.7% of cycles on ARM, so a
-        scratch-buffer pass over ten call sites has a ceiling under 1% and is not worth the
-        plumbing.
+        Exact mode / opus1 now: music 128k 1.23x, 64k 1.27x (from 1.36x / 1.42x); speech 24k / 12k
+        about 1.35-1.37x (from 1.50x / 1.48x). Stock arm64 follows (music about 1.24x / 1.31x).
 
-        **What is left, with measured shares of music encode cycles:** `pitch_downsample` about
+        **Tried and not kept** (numbers in `HISTORY.md`): reciprocal estimate instead of
+        `vdivq_f32` in the pulse search (slower); block-store update of `y` in the pulse search (no
+        change); the two `remove_doubling` `yy` changes (instructions -0.5%, wall time -0.1%);
+        NSQ `copy_lane` alone as `TBL` (neutral); branch-free survivor replacement, always copying
+        (speech +2-3% slower, still +1.6-2.0% with `s_ar2` moved by lane index); `s_ar2` by lane
+        index (`TBL` on every old row, neutral). Measured and skipped: per-frame allocations (28
+        calls, 87 KB per music frame, `malloc` + `calloc` + `free` about 0.7% of ARM cycles, ceiling
+        under 1%); forward MDCT (3.0% of encode cycles, the fold about 1.1%).
+
+        **What is left, with measured shares of encode cycles:** music: `pitch_downsample` about
         1.2%; `alloc_trim_analysis` closure 0.7%; `compute_gru` and `unmask_metric` about 0.5% of
         instructions each; the rest of `tonality_analysis_f` about 1%; `pitch_xcorr`, the rotation
-        and `remove_doubling` are bound by serial sums in exact mode (see above). Steps 4 (forward
-        MDCT fold), 7 and 9 are unmeasured. **The largest remaining gap is speech (1.48x opus1):
-        step 8 (`nsq_del_dec_lanes`, 35% of speech 24k) is next.**
+        and `remove_doubling` are bound by serial sums in exact mode (see above). Nothing is above
+        about 1% any more, so each remaining item is below the 0.5%-per-PR bar after noise on its
+        own. Speech: the NSQ is still about a third of the cycles (`quantizer_lanes` self 21% of
+        it, `per_state_neon` 15%, the warped filter about 20%) and what separates it from opus1 is
+        instruction count in the per-sample arithmetic, not the survivor bookkeeping. opus1 gets
+        it from sample loops specialised per state count and shaping order; porting that is one
+        large change worth an estimated 2-4% of speech, not attempted. Round 7 decoder leftovers
+        and the stock `tone_lpc_fma` NEON are unmeasured. **Round 8 is closed unless one of those
+        is picked up.**
   - [x] **Encoder round 5 (2026-12-05)**: `tone_detect` takes every retry delay from eight shared
         AVX2 lanes (PR #26, both modes, test `tone_tests_avx2`). Stock mode now level with the AVX2
         libopus on a 12-track, 4291 s music set (c10: 64/80/128/160/192 kb/s = 15083/17182/21227/23862/25229 ms
