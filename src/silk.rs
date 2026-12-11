@@ -559,6 +559,44 @@ unsafe fn fir_batch_avx2(
     (w, idx)
 }
 
+/// `fir_batch_avx2` in NEON: eight outputs per iteration, each the eight-tap dot product as
+/// `SMULL` + `SMLAL` into four partial sums, four outputs reduced by `ADDP` into one vector.
+/// Integer-exact (wrapping, as the scalar sum).
+#[cfg(target_arch = "aarch64")]
+fn fir_batch_neon(buf: &[i16], coefs: &[[i16; 8]; 12], inv: i32, max_index_q16: i32, out: &mut [i16]) -> (usize, i32) {
+    use std::arch::aarch64::*;
+    let mut idx = 0i32;
+    let mut w = 0usize;
+    // SAFETY: NEON is baseline. The loop condition keeps the last index
+    // `(idx + 7 * inv) >> 16` below `max_index_q16 >> 16 = 2 * n_in`, and `buf` holds
+    // `2 * n_in + 8` samples, so each 8-sample load is in bounds; `out` has room for 8 more.
+    unsafe {
+        let bp = buf.as_ptr();
+        while idx + 7 * inv < max_index_q16 && w + 8 <= out.len() {
+            let mut h = [vdupq_n_s32(0); 2];
+            for (g, hg) in h.iter_mut().enumerate() {
+                let mut m = [vdupq_n_s32(0); 4];
+                for (k, mk) in m.iter_mut().enumerate() {
+                    let i0 = idx.wrapping_add((4 * g + k) as i32 * inv);
+                    let t = smulwb(i0 & 0xFFFF, 12) as usize;
+                    let x = vld1q_s16(bp.add((i0 >> 16) as usize));
+                    let c = vld1q_s16(coefs.get_unchecked(t).as_ptr());
+                    *mk = vmlal_high_s16(vmull_s16(vget_low_s16(x), vget_low_s16(c)), x, c);
+                }
+                *hg = vpaddq_s32(vpaddq_s32(m[0], m[1]), vpaddq_s32(m[2], m[3]));
+            }
+            // rshift_round(r, 15) = ((r >> 14) + 1) >> 1, then saturate to i16
+            let one = vdupq_n_s32(1);
+            let r0 = vshrq_n_s32::<1>(vaddq_s32(vshrq_n_s32::<14>(h[0]), one));
+            let r1 = vshrq_n_s32::<1>(vaddq_s32(vshrq_n_s32::<14>(h[1]), one));
+            vst1q_s16(out.as_mut_ptr().add(w), vcombine_s16(vqmovn_s32(r0), vqmovn_s32(r1)));
+            w += 8;
+            idx = idx.wrapping_add(8 * inv);
+        }
+    }
+    (w, idx)
+}
+
 // ---------------------------------------------------------------------
 // Resampler (silk_resampler: 8/12/16 kHz -> 48 kHz, IIR_FIR)
 // ---------------------------------------------------------------------
@@ -663,6 +701,12 @@ impl Resampler {
         if crate::cpu::avx2() {
             // SAFETY: AVX2 checked; all buffer reads stay within `buf`.
             let (w, idx) = unsafe { fir_batch_avx2(buf, coefs, inv, max_index_q16, out) };
+            written = w;
+            index_q16 = idx;
+        }
+        #[cfg(target_arch = "aarch64")]
+        if crate::cpu::neon() {
+            let (w, idx) = fir_batch_neon(buf, coefs, inv, max_index_q16, out);
             written = w;
             index_q16 = idx;
         }
@@ -1782,6 +1826,52 @@ impl SilkDecoder {
             let b = x2[i + 1] as i32;
             x1[i + 1] = sat16(a + b) as i16;
             x2[i + 1] = sat16(a - b) as i16;
+        }
+    }
+}
+
+#[cfg(all(test, target_arch = "aarch64"))]
+mod fir_neon_tests {
+    use super::*;
+
+    /// `fir_batch_neon` equals the scalar polyphase loop for every resampler rate pair.
+    #[test]
+    fn fir_batch_matches_scalar() {
+        let mut seed = 0x9E3779B97F4A7C15u64;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let v = (seed >> 33) as i32;
+            match seed & 3 {
+                0 => v as i16,
+                1 => (v >> 4) as i16,
+                2 => [i16::MIN, i16::MAX, -1, 0][(v & 3) as usize],
+                _ => (v >> 9) as i16,
+            }
+        };
+        for fs in [8000, 12000, 16000] {
+            let r = Resampler::new(fs, 48000);
+            for n_in in [1usize, 5, 40, 80, 160] {
+                let buf: Vec<i16> = (0..2 * n_in + RESAMPLER_ORDER_FIR_12).map(|_| rnd()).collect();
+                let max_index_q16 = (n_in as i32) << 17;
+                let mut want = vec![0i16; 8 * n_in + 16];
+                let mut index = 0i32;
+                let mut w = 0;
+                while index < max_index_q16 {
+                    let t = smulwb(index & 0xFFFF, 12) as usize;
+                    let b: &[i16; 8] = buf[(index >> 16) as usize..][..8].try_into().unwrap();
+                    let mut acc = 0i32;
+                    for k in 0..8 {
+                        acc = acc.wrapping_add(smulbb(b[k] as i32, r.coefs[t][k] as i32));
+                    }
+                    want[w] = sat16(rshift_round(acc, 15)) as i16;
+                    w += 1;
+                    index = index.wrapping_add(r.inv_ratio_q16);
+                }
+                let mut got = vec![0i16; 8 * n_in + 16];
+                let n = Resampler::fir(&r.coefs, r.inv_ratio_q16, &buf, n_in, &mut got);
+                assert_eq!(n, w, "fs {fs} n_in {n_in}");
+                assert_eq!(got[..n], want[..n], "fs {fs} n_in {n_in}");
+            }
         }
     }
 }
