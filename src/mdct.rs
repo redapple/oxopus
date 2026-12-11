@@ -309,6 +309,10 @@ pub fn mdct_backward(input: &[f32], in_off: usize, out: &mut [f32], shift: usize
         if crate::cpu::avx2() {
             start = unsafe { crate::fft_avx2::mdct_pre_rotate(input, in_off, stride, trig, st.bitrev, yp, n2, n4) };
         }
+        #[cfg(target_arch = "aarch64")]
+        if crate::cpu::neon() {
+            start = crate::imdct_neon::mdct_pre_rotate(input, in_off, stride, trig, st.bitrev, yp, n2, n4);
+        }
         let mut xp1 = in_off + 2 * stride * start;
         // Wraps (unused) when the SIMD path did every iteration.
         let mut xp2 = (in_off + stride * (n2 - 1)).wrapping_sub(2 * stride * start);
@@ -571,6 +575,51 @@ mod fft_tests {
                 _ => unreachable!(),
             }
             m = m2;
+        }
+    }
+
+    /// The NEON inverse-MDCT pre-rotation (stride 1) plus the scalar remainder equals the scalar loop.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn mdct_pre_rotate_neon_matches_scalar() {
+        let mut seed = 5u32;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((seed >> 8) as f32 / (1 << 24) as f32 - 0.5) * if seed.is_multiple_of(5) { 1e4 } else { 2.0 }
+        };
+        for shift in 0..4usize {
+            let mut n = 1920usize;
+            let mut trig_off = 0usize;
+            for _ in 0..shift {
+                n >>= 1;
+                trig_off += n;
+            }
+            let (n2, n4) = (n >> 1, n >> 2);
+            let trig = &MDCT_TRIG[trig_off..];
+            let st = fft_state(shift);
+            for in_off in [0usize, 3] {
+                let input: Vec<f32> = (0..in_off + n2 + 4).map(|_| rnd()).collect();
+                let mut want = vec![0f32; n2];
+                for i in 0..n4 {
+                    let rev = st.bitrev[i] as usize;
+                    let x1 = input[in_off + 2 * i];
+                    let x2 = input[in_off + n2 - 1 - 2 * i];
+                    want[2 * rev + 1] = x2 * trig[2 * i + 1] + x1 * trig[2 * i];
+                    want[2 * rev] = x1 * trig[2 * i + 1] - x2 * trig[2 * i];
+                }
+                let mut got = vec![0f32; n2];
+                let start = crate::imdct_neon::mdct_pre_rotate(&input, in_off, 1, trig, st.bitrev, &mut got, n2, n4);
+                assert!(start > 0 || n4 < 4);
+                for i in start..n4 {
+                    let rev = st.bitrev[i] as usize;
+                    let x1 = input[in_off + 2 * i];
+                    let x2 = input[in_off + n2 - 1 - 2 * i];
+                    got[2 * rev + 1] = x2 * trig[2 * i + 1] + x1 * trig[2 * i];
+                    got[2 * rev] = x1 * trig[2 * i + 1] - x2 * trig[2 * i];
+                }
+                let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                assert_eq!(bits(&got), bits(&want), "shift {shift} in_off {in_off}");
+            }
         }
     }
 

@@ -38,6 +38,51 @@ pub fn mdct_post_rotate(yp: &mut [f32], trig: &[f32], n2: usize, n4: usize) -> u
     }
 }
 
+/// Inverse MDCT pre-rotation (stride 1) of 4 complex values per step, scattered to the bit-reversed
+/// slots: with `x1 = input[in_off + 2i]`, `x2 = input[in_off + n2 - 1 - 2i]`,
+/// `yp[2r + 1] = x2*t1 + x1*t0` and `yp[2r] = x1*t1 - x2*t0` (`r = bitrev[i]`). Returns 0 for
+/// `stride != 1` (short blocks), which the scalar loop does.
+pub fn mdct_pre_rotate(
+    input: &[f32],
+    in_off: usize,
+    stride: usize,
+    trig: &[f32],
+    bitrev: &[i16],
+    yp: &mut [f32],
+    n2: usize,
+    n4: usize,
+) -> usize {
+    if stride != 1 {
+        return 0;
+    }
+    assert!(input.len() >= in_off + n2 && trig.len() >= n2 && bitrev.len() >= n4 && yp.len() >= n2 && n2 == 2 * n4);
+    // SAFETY: NEON is baseline; for i + 4 <= n4 the loads read input[in_off + 2i .. + 8] and
+    // input[in_off + n2 - 8 - 2i .. + 8] (both inside in_off..in_off + n2) and trig[2i .. 2i + 8];
+    // every store goes to yp[2r .. 2r + 2] with r = bitrev[..] < n4 (asserted below).
+    unsafe {
+        let o = yp.as_mut_ptr();
+        let mut i = 0;
+        while i + 4 <= n4 {
+            let float32x4x2_t(x1, _) = vld2q_f32(input.as_ptr().add(in_off + 2 * i));
+            let float32x4x2_t(_, xo) = vld2q_f32(input.as_ptr().add(in_off + n2 - 8 - 2 * i));
+            let x2 = rev(xo);
+            let float32x4x2_t(t0, t1) = vld2q_f32(trig.as_ptr().add(2 * i));
+            let yr = vaddq_f32(vmulq_f32(x2, t1), vmulq_f32(x1, t0));
+            let yi = vsubq_f32(vmulq_f32(x1, t1), vmulq_f32(x2, t0));
+            let z0 = vzip1q_f32(yi, yr);
+            let z1 = vzip2q_f32(yi, yr);
+            let r: [usize; 4] = std::array::from_fn(|k| bitrev[i + k] as usize);
+            assert!(r.iter().all(|&v| v < n4));
+            vst1_f32(o.add(2 * r[0]), vget_low_f32(z0));
+            vst1_f32(o.add(2 * r[1]), vget_high_f32(z0));
+            vst1_f32(o.add(2 * r[2]), vget_low_f32(z1));
+            vst1_f32(o.add(2 * r[3]), vget_high_f32(z1));
+            i += 4;
+        }
+        i
+    }
+}
+
 /// Forward MDCT pre-rotation of 4 complex values per step, scaled and scattered to the
 /// bit-reversed slots: `f2[bitrev[i]] = ((re*t0 - im*t1)*scale, (im*t0 + re*t1)*scale)`.
 pub fn mdct_fwd_pre_rotate(f: &[f32], trig: &[f32], bitrev: &[i16], f2: &mut [f32], n4: usize, scale: f32) -> usize {
