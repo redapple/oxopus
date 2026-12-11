@@ -187,6 +187,9 @@ audio) is described in [docs/TESTING.md](docs/TESTING.md).
 
 ## License
 
-BSD-3-Clause, as declared in `Cargo.toml`. Opus and libopus are by the Xiph.Org
-Foundation and others; this is an independent reimplementation that follows
-their algorithms and is tested against their output.
+BSD-3-Clause (`LICENSE`), Copyright (c) 2026 The oxopus authors. oxopus is a port
+of libopus, libopusenc (with its speex resampler) and opus-tools' `opusenc`, by
+the Xiph.Org Foundation, Skype, Broadcom, Mozilla, Jean-Marc Valin and many
+others; their copyright notices and licenses are reproduced in `NOTICE`, which
+also says which source file follows which upstream code. It is an independent
+reimplementation tested against their output.

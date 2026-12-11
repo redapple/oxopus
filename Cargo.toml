@@ -2,8 +2,14 @@
 name = "oxopus"
 version = "0.1.0"
 edition = "2021"
-description = "Contained Opus decoder (CELT, SILK, hybrid), bit-exact with libopus"
+description = "Opus decoder and encoder (CELT, SILK, hybrid) in plain Rust, bit-exact with libopus, no dependencies"
 license = "BSD-3-Clause"
+repository = "https://github.com/redapple/oxopus"
+readme = "README.md"
+keywords = ["opus", "audio", "codec", "decoder", "encoder"]
+categories = ["multimedia::audio", "multimedia::encoding"]
+rust-version = "1.88"
+include = ["/src", "/tests", "/docs", "/README.md", "/LICENSE", "/NOTICE", "/Cargo.toml"]
 
 [features]
 # Everything for working on the crate itself: the fuzz entry points, the SILK unit dumper and the
