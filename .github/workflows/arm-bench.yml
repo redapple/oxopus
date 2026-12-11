@@ -201,6 +201,8 @@ jobs:
               python3 -I $GITHUB_WORKSPACE/tools/perf_inline.py /tmp/bin/B_enc_lines l$v.txt encode_core --top 40
               echo "== B $([ $v = s ] && echo stock || echo exact): quant_partition + compute_theta ($ev)"
               python3 -I $GITHUB_WORKSPACE/tools/perf_inline.py /tmp/bin/B_enc_lines l$v.txt 'quant_partition|compute_theta' --top 40
+              echo "== B $([ $v = s ] && echo stock || echo exact): forward mdct ($ev)"
+              python3 -I $GITHUB_WORKSPACE/tools/perf_inline.py /tmp/bin/B_enc_lines l$v.txt 'mdct_forward' --top 40
               echo "== B $([ $v = s ] && echo stock || echo exact): tonality ($ev)"
               python3 -I $GITHUB_WORKSPACE/tools/perf_inline.py /tmp/bin/B_enc_lines l$v.txt 'tonality_analysis|downmix_and_resample|run_analysis' --top 40
             done
@@ -220,7 +222,7 @@ jobs:
           for ev in instructions cycles; do
             $PERF record -q -e $ev:u -c 100003 -o lo.data /tmp/bin/opus1_lines enc opus1 music_30s_s.f32 2 128000 10 cvbr 1 >/dev/null 2>&1
             $PERF script -i lo.data -F ip,sym,symoff 2>/dev/null > lo.txt
-            for f in 'CeltEncoder(>::|6)encode$' 'encode_frame$' 'encode_impl$' 'quant_all_bands|quant_partition|alg_quant|compute_theta|op_pvq_search' 'tonality_get_info|run_analysis|tonality_analysis|downmix_and_resample|opus_analysis'; do
+            for f in 'CeltEncoder(>::|6)encode$' 'encode_frame$' 'encode_impl$' 'quant_all_bands|quant_partition|alg_quant|compute_theta|op_pvq_search' 'tonality_get_info|run_analysis|tonality_analysis|downmix_and_resample|opus_analysis' 'clt_mdct_forward|mdct_forward'; do
               echo "== opus1: $f ($ev)"
               python3 -I $GITHUB_WORKSPACE/tools/perf_inline.py /tmp/bin/opus1_lines lo.txt "$f" --top 40
             done
