@@ -1337,16 +1337,14 @@ fn quantizer_lanes(
         }
         let rd_max_ind = lane_argmax(&ss_rd[0], n_states);
         let rd_min_ind = lane_argmin(&ss_rd[1], n_states);
-        if ss_rd[1][rd_min_ind] < ss_rd[0][rd_max_ind] {
-            dd.copy_lane(rd_max_ind, rd_min_ind, i);
-            let (d, s) = (rd_max_ind, rd_min_ind);
-            ss_q[0][d] = ss_q[1][s];
-            ss_rd[0][d] = ss_rd[1][s];
-            ss_xq[0][d] = ss_xq[1][s];
-            ss_lf_ar[0][d] = ss_lf_ar[1][s];
-            ss_diff[0][d] = ss_diff[1][s];
-            ss_shp[0][d] = ss_shp[1][s];
-            ss_exc[0][d] = ss_exc[1][s];
+        // Whether a state is replaced is unpredictable and a wrong guess costs more than the copy:
+        // always copy, lane 0 onto itself (a no-op) when nothing is replaced, and take every
+        // replaced value through a select.
+        let replace = ss_rd[1][rd_min_ind] < ss_rd[0][rd_max_ind];
+        let (d, s) = if replace { (rd_max_ind, rd_min_ind) } else { (0, 0) };
+        dd.copy_lane(d, s, i);
+        for rows in [&mut ss_q, &mut ss_rd, &mut ss_xq, &mut ss_lf_ar, &mut ss_diff, &mut ss_shp, &mut ss_exc] {
+            rows[0][d] = if replace { rows[1][s] } else { rows[0][d] };
         }
         if q.subfr > 0 || i >= delay {
             let c = dd.col(winner, last);
