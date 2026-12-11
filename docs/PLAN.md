@@ -950,6 +950,15 @@ over the speech corpus:
         and PVQ about 40% (already close to opus1's `alg_unquant` + `quant_partition`).
         **Round 9 is closed.** A decoder fast mode (FMA, like the encoder's) would be the way to
         close the rest; it is out of scope for the bit-exact contract.
+  - [x] **Decoder fast mode on aarch64 (2026-12-11, PR #112)**: `set_fast(true)` now runs the
+        decoder under a `DecFast` kernel mode: stock-arm64 fused FFT butterflies and spreading
+        rotation, plus fused NEON IMDCT pre/post rotation, TDAC mirror, comb filter and a
+        two-lane fused de-emphasis (the NEON kernels are const-generic over the fused flag, so
+        exact mode is unchanged). ARM runner, decode time over opus1, exact -> fast: music 128k
+        1.059 -> 1.026, music 64k 1.091 -> 1.048, speech 24k 1.030 -> 1.012, speech 12k 1.093
+        -> 1.092 (SILK has no FFT). SNR vs exact 140 dB; exact output and stock encoder output
+        still identical to libopus / clang libopus. Fast mode closes about two thirds of the
+        music gap; the last 3-5% is not arithmetic (band decoding, PVQ).
   - [x] **Encoder round 5 (2026-12-05)**: `tone_detect` takes every retry delay from eight shared
         AVX2 lanes (PR #26, both modes, test `tone_tests_avx2`). Stock mode now level with the AVX2
         libopus on a 12-track, 4291 s music set (c10: 64/80/128/160/192 kb/s = 15083/17182/21227/23862/25229 ms
