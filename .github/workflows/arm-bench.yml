@@ -274,6 +274,31 @@ jobs:
             $PERF report -i p.data --no-children --percent-limit 1 --stdio 2>/dev/null | grep -v '^#' | grep -v '^$' | head -25
           done < configs.txt
 
+      - name: Resampler cost in oxenc (44.1 kHz vs 48 kHz input, same samples)
+        run: |
+          PERF=$(ls /usr/lib/linux-tools*/*/perf /usr/lib/linux-tools/*/perf 2>/dev/null | head -1)
+          sb=$(git rev-parse --short "origin/$B" 2>/dev/null || git rev-parse --short "$B")
+          (cd /tmp/w/$sb && cargo build -q --release --bin oxenc)
+          cd /tmp/c
+          python3 -I - <<'PY'
+          import array, wave
+          a = array.array('f')
+          with open('music_30s_s.f32', 'rb') as f:
+              a.frombytes(f.read())
+          pcm = array.array('h', (max(-32768, min(32767, int(v * 32768))) for v in a))
+          for sr in (44100, 48000):
+              w = wave.open(f'rs{sr}.wav', 'wb'); w.setnchannels(2); w.setsampwidth(2); w.setframerate(sr)
+              w.writeframes(pcm.tobytes()); w.close()
+          PY
+          for sr in 48000 44100; do
+            for i in 1 2 3 4 5 6 7; do
+              s0=$(date +%s%N); /tmp/w/$sb/target/release/oxenc --bitrate 128 rs$sr.wav rs$sr.opus >/dev/null 2>&1; e0=$(date +%s%N)
+              echo $(( (e0 - s0) / 1000 ))
+            done | sort -n | sed -n 4p | sed "s/^/oxenc $sr median us: /"
+          done
+          $PERF record -q -e cycles:u -c 100003 -o rs.data /tmp/w/$sb/target/release/oxenc --bitrate 128 rs44100.wav rs44100.opus >/dev/null 2>&1
+          $PERF report -i rs.data --no-children --sort symbol --stdio -F overhead,sample,symbol 2>/dev/null | grep '%' | head -12 | cut -c1-140
+
   sweep:
     if: ${{ inputs.sweep }}
     runs-on: ubuntu-24.04-arm
