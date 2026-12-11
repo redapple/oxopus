@@ -1193,7 +1193,13 @@ pub(crate) fn decode_pulses(
 // ---------------------------------------------------------------------
 
 pub(crate) fn lpc_analysis_filter(out: &mut [i16], inp: &[i16], b: &[i16], len: usize, d: usize) {
-    for ix in d..len {
+    #[allow(unused_mut)]
+    let mut start = d;
+    #[cfg(target_arch = "aarch64")]
+    if crate::cpu::neon() && d >= 1 && d <= b.len() && len <= inp.len() && len <= out.len() {
+        start = lpc_analysis_filter_neon(out, inp, b, len, d);
+    }
+    for ix in start..len {
         let mut acc = smulbb(inp[ix - 1] as i32, b[0] as i32);
         for j in 1..d {
             acc = acc.wrapping_add(smulbb(inp[ix - 1 - j] as i32, b[j] as i32));
@@ -1202,6 +1208,40 @@ pub(crate) fn lpc_analysis_filter(out: &mut [i16], inp: &[i16], b: &[i16], len: 
         out[ix] = sat16(rshift_round(o, 12)) as i16;
     }
     out[..d].fill(0);
+}
+
+/// NEON `lpc_analysis_filter` for eight outputs at a time: tap `j` is one widening multiply-
+/// accumulate of the eight samples `inp[ix - 1 - j + lane]` by `b[j]`; the 32-bit sums wrap as
+/// the scalar ones. Returns the first output index it did not write (`d` plus a multiple of 8).
+#[cfg(target_arch = "aarch64")]
+fn lpc_analysis_filter_neon(out: &mut [i16], inp: &[i16], b: &[i16], len: usize, d: usize) -> usize {
+    use std::arch::aarch64::*;
+    let mut ix = d;
+    // SAFETY: NEON is baseline. For ix + 8 <= len the loads read inp[ix - d .. ix + 8) (ix >= d,
+    // len <= inp.len()) and the store writes out[ix .. ix + 8) (len <= out.len()); b[..d] exists.
+    unsafe {
+        let ip = inp.as_ptr();
+        while ix + 8 <= len {
+            let mut lo = vdupq_n_s32(0);
+            let mut hi = vdupq_n_s32(0);
+            for j in 0..d {
+                let x = vld1q_s16(ip.add(ix - 1 - j));
+                let bj = *b.get_unchecked(j);
+                lo = vmlal_n_s16(lo, vget_low_s16(x), bj);
+                hi = vmlal_high_n_s16(hi, x, bj);
+            }
+            let cur = vld1q_s16(ip.add(ix));
+            let o_lo = vsubq_s32(vshll_n_s16::<12>(vget_low_s16(cur)), lo);
+            let o_hi = vsubq_s32(vshll_n_s16::<12>(vget_high_s16(cur)), hi);
+            // rshift_round(o, 12) = ((o >> 11) + 1) >> 1, then saturate to i16
+            let one = vdupq_n_s32(1);
+            let r_lo = vshrq_n_s32::<1>(vaddq_s32(vshrq_n_s32::<11>(o_lo), one));
+            let r_hi = vshrq_n_s32::<1>(vaddq_s32(vshrq_n_s32::<11>(o_hi), one));
+            vst1q_s16(out.as_mut_ptr().add(ix), vcombine_s16(vqmovn_s32(r_lo), vqmovn_s32(r_hi)));
+            ix += 8;
+        }
+    }
+    ix
 }
 
 /// Short-term (LPC) synthesis of one subframe: sLPC[16 + i] = res[i] + pred,
@@ -1218,6 +1258,11 @@ fn lpc_synth<const ORDER: usize>(
     if crate::cpu::avx2() {
         // SAFETY: AVX2 checked.
         unsafe { lpc_synth_avx2::<ORDER>(s_lpc, res_q14, a_q12, gain_q10, out) };
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if crate::cpu::neon() {
+        lpc_synth_neon::<ORDER>(s_lpc, res_q14, a_q12, gain_q10, out);
         return;
     }
     let mut a = [0i64; ORDER];
@@ -1296,6 +1341,71 @@ unsafe fn lpc_synth_avx2<const ORDER: usize>(
         out[i] = sat16(rshift_round(smulww(val, gain_q10), 8)) as i16;
     }
     s_lpc.copy_from_slice(&pb[2..]);
+}
+
+/// NEON `lpc_synth`, the same split as `lpc_synth_avx2`: taps 2..ORDER-1 (samples at least
+/// three iterations old) are summed 16 at a time off the recurrence's critical path, each as
+/// `(s * a) >> 16` of a widening 32x32 -> 64 multiply narrowed by `SHRN`; the two newest taps
+/// stay scalar. Integer-exact: the scalar sum of the truncated products wraps in 32 bits.
+#[cfg(target_arch = "aarch64")]
+fn lpc_synth_neon<const ORDER: usize>(
+    s_lpc: &mut [i32; MAX_SUB_FRAME_LENGTH + MAX_LPC_ORDER],
+    res_q14: &[i32; MAX_SUB_FRAME_LENGTH],
+    a_q12: &[i16; MAX_LPC_ORDER],
+    gain_q10: i32,
+    out: &mut [i16],
+) {
+    use std::arch::aarch64::*;
+    const L: usize = MAX_SUB_FRAME_LENGTH + MAX_LPC_ORDER;
+    assert!(out.len() <= MAX_SUB_FRAME_LENGTH);
+    // pb[2 + k] = s_lpc[k]; two zero pads in front.
+    let mut pb = [0i32; L + 2 + 16];
+    pb[2..L + 2].copy_from_slice(s_lpc);
+    // Lane k of the 16-lane window at iteration i is s_lpc[i - 2 + k], which is tap j = 17 - k.
+    let mut c = [0i32; 16];
+    for (k, ck) in c.iter_mut().enumerate() {
+        let j = 17 - k as i32;
+        if j >= 2 && (j as usize) < ORDER {
+            *ck = a_q12[j as usize] as i32;
+        }
+    }
+    let a0 = a_q12[0] as i64;
+    let a1 = a_q12[1] as i64;
+    let p = pb.as_mut_ptr();
+    // SAFETY: NEON is baseline. At iteration i < out.len() <= 80 the window reads pb[i..i + 16]
+    // (below L + 2 + 16) and the newest taps pb[2 + 16 + i - 1], pb[2 + 16 + i - 2]; the store
+    // is pb[2 + 16 + i] < L + 2.
+    unsafe {
+        let cv = [
+            vld1q_s32(c.as_ptr()),
+            vld1q_s32(c.as_ptr().add(4)),
+            vld1q_s32(c.as_ptr().add(8)),
+            vld1q_s32(c.as_ptr().add(12)),
+        ];
+        #[inline(always)]
+        unsafe fn tap(x: int32x4_t, c: int32x4_t) -> int32x4_t {
+            let lo = vshrn_n_s64::<16>(vmull_s32(vget_low_s32(x), vget_low_s32(c)));
+            vshrn_high_n_s64::<16>(lo, vmull_high_s32(x, c))
+        }
+        for i in 0..out.len() {
+            let x = p.add(i);
+            let v0 = tap(vld1q_s32(x), cv[0]);
+            let v1 = tap(vld1q_s32(x.add(4)), cv[1]);
+            let v2 = tap(vld1q_s32(x.add(8)), cv[2]);
+            let v3 = tap(vld1q_s32(x.add(12)), cv[3]);
+            let older = vaddvq_s32(vaddq_s32(vaddq_s32(v0, v1), vaddq_s32(v2, v3)));
+            let s1 = *p.add(2 + MAX_LPC_ORDER + i - 1) as i64;
+            let s2 = *p.add(2 + MAX_LPC_ORDER + i - 2) as i64;
+            let pred = ((ORDER >> 1) as i32)
+                .wrapping_add(older)
+                .wrapping_add(((s1 * a0) >> 16) as i32)
+                .wrapping_add(((s2 * a1) >> 16) as i32);
+            let val = res_q14[i].saturating_add(lshift_sat32(pred, 4));
+            *p.add(2 + MAX_LPC_ORDER + i) = val;
+            out[i] = sat16(rshift_round(smulww(val, gain_q10), 8)) as i16;
+        }
+    }
+    s_lpc.copy_from_slice(&pb[2..L + 2]);
 }
 
 impl ChannelState {
@@ -1872,6 +1982,88 @@ mod fir_neon_tests {
                 assert_eq!(n, w, "fs {fs} n_in {n_in}");
                 assert_eq!(got[..n], want[..n], "fs {fs} n_in {n_in}");
             }
+        }
+    }
+
+    /// `lpc_synth_neon` equals the scalar `i64` recurrence, for both LPC orders.
+    #[test]
+    fn lpc_synth_matches_scalar() {
+        let mut seed = 0xD1B54A32D192ED03u64;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 32) as i32
+        };
+        for trial in 0..400 {
+            let n = [40usize, 60, 80][trial % 3];
+            let shift = [0, 6, 12, 18][(trial / 3) % 4];
+            let mut s_lpc = [0i32; MAX_SUB_FRAME_LENGTH + MAX_LPC_ORDER];
+            for v in s_lpc.iter_mut().take(MAX_LPC_ORDER) {
+                *v = rnd() >> (shift / 2 + 2);
+            }
+            let res: [i32; MAX_SUB_FRAME_LENGTH] = std::array::from_fn(|_| rnd() >> (shift + 4));
+            let a: [i16; MAX_LPC_ORDER] = std::array::from_fn(|_| (rnd() >> (16 + (trial & 3) * 2)) as i16);
+            let gain = (rnd() >> 12).abs() | 1;
+            for order in [10usize, 16] {
+                let (mut s_ref, mut out_ref) = (s_lpc, vec![0i16; n]);
+                let mut aa = [0i64; MAX_LPC_ORDER];
+                for j in 0..order {
+                    aa[j] = a[j] as i64;
+                }
+                for i in 0..n {
+                    let mut p = (order >> 1) as i64;
+                    for j in 0..order {
+                        p += (s_ref[MAX_LPC_ORDER + i - 1 - j] as i64 * aa[j]) >> 16;
+                    }
+                    let v = res[i].saturating_add(lshift_sat32(p as i32, 4));
+                    s_ref[MAX_LPC_ORDER + i] = v;
+                    out_ref[i] = sat16(rshift_round(smulww(v, gain), 8)) as i16;
+                }
+                let (mut s_got, mut out_got) = (s_lpc, vec![0i16; n]);
+                if order == 16 {
+                    lpc_synth_neon::<16>(&mut s_got, &res, &a, gain, &mut out_got);
+                } else {
+                    lpc_synth_neon::<10>(&mut s_got, &res, &a, gain, &mut out_got);
+                }
+                assert_eq!(out_got, out_ref, "trial {trial} order {order}");
+                assert_eq!(
+                    s_got[..MAX_LPC_ORDER + n],
+                    s_ref[..MAX_LPC_ORDER + n],
+                    "state, trial {trial} order {order}"
+                );
+            }
+        }
+    }
+
+    /// `lpc_analysis_filter` (NEON path) equals the scalar loop.
+    #[test]
+    fn lpc_analysis_filter_matches_scalar() {
+        let mut seed = 0x2545F4914F6CDD1Du64;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let v = (seed >> 33) as i32;
+            match seed & 3 {
+                0 => v as i16,
+                1 => (v >> 6) as i16,
+                2 => [i16::MIN, i16::MAX][(v & 1) as usize],
+                _ => (v >> 10) as i16,
+            }
+        };
+        for trial in 0..300 {
+            let len = [17usize, 20, 40, 64, 80, 160, 321][trial % 7];
+            let d = [6usize, 10, 12, 16][trial % 4];
+            let inp: Vec<i16> = (0..len).map(|_| rnd()).collect();
+            let b: Vec<i16> = (0..16).map(|_| rnd()).collect();
+            let mut got = vec![7i16; len];
+            lpc_analysis_filter(&mut got, &inp, &b, len, d);
+            let mut want = vec![0i16; len];
+            for ix in d..len {
+                let mut acc = 0i32;
+                for j in 0..d {
+                    acc = acc.wrapping_add(smulbb(inp[ix - 1 - j] as i32, b[j] as i32));
+                }
+                want[ix] = sat16(rshift_round(((inp[ix] as i32).wrapping_shl(12)).wrapping_sub(acc), 12)) as i16;
+            }
+            assert_eq!(got, want, "trial {trial} len {len} d {d}");
         }
     }
 }
