@@ -934,6 +934,11 @@ fn rewhiten_stock(st: &EncState, nsq: &NsqState, s_ltp: &mut [i16], a_q12: &[i16
 struct DdLanes {
     s_lpc: [[i32; 4]; MAX_SUB_FRAME_LENGTH + NSQ_LPC_BUF_LENGTH],
     s_ar2: [[i32; 4]; MAX_SHAPE_LPC_ORDER],
+    /// aarch64: byte permutation that is still to be applied to the rows of `s_ar2` (lane `k`
+    /// holds the shaping state of the state `ar_idx[4k] / 4`). A replaced state takes over
+    /// another state's shaping state by index; the next `warped_ar` reads the old rows through
+    /// it and writes them back in natural order. Identity on every other target.
+    ar_idx: [u8; 16],
     rand_state: [[i32; 4]; DECISION_DELAY],
     q_q10: [[i32; 4]; DECISION_DELAY],
     xq_q14: [[i32; 4]; DECISION_DELAY],
@@ -967,7 +972,14 @@ impl DdLanes {
     /// from `i + NSQ_LPC_BUF_LENGTH` on is written (by each state) before it is read. A fixed
     /// count also keeps the copy loop's exit predictable.
     fn copy_lane(&mut self, dst: usize, src: usize, i: usize) {
-        x4::copy_lane([&mut self.s_lpc[i..i + NSQ_LPC_BUF_LENGTH], &mut self.s_ar2], dst, src);
+        if cfg!(target_arch = "aarch64") && lanes_available() {
+            x4::copy_lane([&mut self.s_lpc[i..i + NSQ_LPC_BUF_LENGTH]], dst, src);
+            for b in 0..4 {
+                self.ar_idx[4 * dst + b] = self.ar_idx[4 * src + b];
+            }
+        } else {
+            x4::copy_lane([&mut self.s_lpc[i..i + NSQ_LPC_BUF_LENGTH], &mut self.s_ar2], dst, src);
+        }
         self.column[dst] = self.column[src];
         self.lf_ar[dst] = self.lf_ar[src];
         self.diff[dst] = self.diff[src];
@@ -1025,6 +1037,7 @@ fn nsq_del_dec_lanes(st: &mut EncState, nsq: &mut NsqState, x16: &[i16], pulses:
     let mut dd = Box::new(DdLanes {
         s_lpc: [[0; 4]; MAX_SUB_FRAME_LENGTH + NSQ_LPC_BUF_LENGTH],
         s_ar2: [[0; 4]; MAX_SHAPE_LPC_ORDER],
+        ar_idx: x4::IDENTITY,
         rand_state: [[0; 4]; DECISION_DELAY],
         q_q10: [[0; 4]; DECISION_DELAY],
         xq_q14: [[0; 4]; DECISION_DELAY],
@@ -1190,7 +1203,7 @@ fn nsq_del_dec_lanes(st: &mut EncState, nsq: &mut NsqState, x16: &[i16], pulses:
         nsq.s_lpc_q14[j] = dd.s_lpc[sub + j][winner];
     }
     for j in 0..MAX_SHAPE_LPC_ORDER {
-        nsq.s_ar2_q14[j] = dd.s_ar2[j][winner];
+        nsq.s_ar2_q14[j] = dd.s_ar2[j][(dd.ar_idx[4 * winner] / 4) as usize];
     }
     nsq.s_lf_ar_shp_q14 = dd.lf_ar[winner];
     nsq.s_diff_shp_q14 = dd.diff[winner];
@@ -1293,7 +1306,8 @@ fn quantizer_lanes(
         // --- per-state part, one lane per state
         let base = NSQ_LPC_BUF_LENGTH - 1 + i;
         let lpc_pred = x4::short_prediction(&dd.s_lpc[base + 1 - predict_order..=base], a, &a_cv, predict_order);
-        let (n_ar, _) = x4::warped_ar(&mut dd.s_ar2, dd.diff, ar, &ar_cv, shaping_order, q.warping_q16);
+        let ar_idx = std::mem::replace(&mut dd.ar_idx, x4::IDENTITY);
+        let (n_ar, _) = x4::warped_ar(&mut dd.s_ar2, dd.diff, ar, &ar_cv, shaping_order, q.warping_q16, &ar_idx);
         let input = x4::PerStateIn {
             seed: dd.seed,
             lpc_pred,
@@ -1421,6 +1435,9 @@ mod x4 {
         // SAFETY: NEON is baseline on aarch64.
         unsafe { vdupq_n_s32(((c as i16) as i32) << 15) }
     }
+
+    /// The identity byte permutation of the four lanes.
+    pub(super) const IDENTITY: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
 
     /// `short_prediction` for 4 states: `rows[k]` is `s_lpc[base - order + 1 + k]`.
     #[inline(always)]
@@ -1955,7 +1972,10 @@ mod x4 {
         arv: &[[i32; 8]],
         order: usize,
         w: i32,
+        idx: &[u8; 16],
     ) -> ([i32; 4], [i32; 4]) {
+        #[cfg(not(target_arch = "aarch64"))]
+        debug_assert!(*idx == IDENTITY);
         #[cfg(target_arch = "x86_64")]
         if super::lanes_available() {
             // SAFETY: AVX2 detected; order <= s_ar2.len() - 1 (even, <= 24) and arv.len() >= order.
@@ -1973,10 +1993,10 @@ mod x4 {
         #[cfg(target_arch = "aarch64")]
         if super::lanes_available() {
             return match order {
-                24 => warped_ar_neon::<24>(s_ar2, diff, arv, order, w),
-                20 => warped_ar_neon::<20>(s_ar2, diff, arv, order, w),
-                16 => warped_ar_neon::<16>(s_ar2, diff, arv, order, w),
-                _ => warped_ar_neon::<0>(s_ar2, diff, arv, order, w),
+                24 => warped_ar_neon::<24>(s_ar2, diff, arv, order, w, idx),
+                20 => warped_ar_neon::<20>(s_ar2, diff, arv, order, w, idx),
+                16 => warped_ar_neon::<16>(s_ar2, diff, arv, order, w, idx),
+                _ => warped_ar_neon::<0>(s_ar2, diff, arv, order, w, idx),
             };
         }
         let mut tmp2 = [0i32; 4];
@@ -2073,30 +2093,36 @@ mod x4 {
         arv: &[[i32; 8]],
         order: usize,
         w: i32,
+        idx: &[u8; 16],
     ) -> ([i32; 4], [i32; 4]) {
         let order = if O > 0 { O } else { order };
         assert!(order >= 2 && order <= s_ar2.len() && arv.len() >= order);
         // SAFETY: NEON is baseline; rows 0..=order of s_ar2 and taps 0..order of ar exist (asserted).
         unsafe {
             let p = s_ar2.as_mut_ptr() as *mut i32;
-            let ld = |k: usize| vld1q_s32(p.add(4 * k));
+            let tbl = vld1q_u8(idx.as_ptr());
+            // an old row, with the pending lane permutation applied
+            let ld = |k: usize| vreinterpretq_s32_u8(vqtbl1q_u8(vreinterpretq_u8_s32(vld1q_s32(p.add(4 * k))), tbl));
             let st = |k: usize, v: int32x4_t| vst1q_s32(p.add(4 * k), v);
             let wv = c15(w);
             let smlaw = |a: int32x4_t, b: int32x4_t| vaddq_s32(a, smulw4(b, wv));
             let mac =
                 |acc: int32x4_t, x: int32x4_t, k: usize| vaddq_s32(acc, vqdmulhq_n_s32(x, arv.get_unchecked(k)[0]));
             let s0 = ld(0);
+            let mut prev = ld(1);
             let mut tmp2 = smlaw(vld1q_s32(diff.as_ptr()), s0);
-            let mut tmp1 = smlaw(s0, vsubq_s32(ld(1), tmp2));
+            let mut tmp1 = smlaw(s0, vsubq_s32(prev, tmp2));
             st(0, tmp2);
             let mut acc = mac(vdupq_n_s32((order >> 1) as i32), tmp2, 0);
             let mut j = 2;
             while j < order {
+                // each old row is loaded (and permuted) once: `prev` is the old row j - 1
                 let sj = ld(j);
-                tmp2 = smlaw(ld(j - 1), vsubq_s32(sj, tmp1));
+                tmp2 = smlaw(prev, vsubq_s32(sj, tmp1));
                 acc = mac(acc, tmp1, j - 1);
                 st(j - 1, tmp1);
-                tmp1 = smlaw(sj, vsubq_s32(ld(j + 1), tmp2));
+                prev = ld(j + 1);
+                tmp1 = smlaw(sj, vsubq_s32(prev, tmp2));
                 acc = mac(acc, tmp2, j);
                 st(j, tmp2);
                 j += 2;
@@ -2215,12 +2241,19 @@ mod lane_tests {
             let diff: [i32; 4] = std::array::from_fn(|_| rng(&mut seed));
             let ar: Vec<i16> = (0..MAX_SHAPE_LPC_ORDER).map(|_| rng(&mut seed) as i16).collect();
             let w = rng(&mut seed);
+            // pending lane permutation (aarch64 only): lane l reads the old rows of lane src[l]
+            let src: [usize; 4] = if cfg!(target_arch = "aarch64") {
+                std::array::from_fn(|_| (rng(&mut seed) & 3) as usize)
+            } else {
+                [0, 1, 2, 3]
+            };
+            let idx: [u8; 16] = std::array::from_fn(|b| (4 * src[b / 4] + b % 4) as u8);
             // scalar reference: the loop of `quantizer_del_dec`, per state
             let mut ref_s = s_ar2.clone();
             let mut ref_nar = [0i32; 4];
             let mut ref_t1 = [0i32; 4];
             for l in 0..4 {
-                let mut sl: Vec<i32> = ref_s.iter().map(|r| r[l]).collect();
+                let mut sl: Vec<i32> = s_ar2.iter().map(|r| r[src[l]]).collect();
                 let mut tmp2 = smlawb(diff[l], sl[0], w);
                 let mut tmp1 = smlawb(sl[0], sl[1].wrapping_sub(tmp2), w);
                 sl[0] = tmp2;
@@ -2246,9 +2279,10 @@ mod lane_tests {
             }
             let mut got_s = s_ar2.clone();
             let (n_ar, t1) =
-                x4::warped_ar(&mut got_s, diff, &ar[..sorder], &x4::coef_vectors::<24>(&ar[..sorder]), sorder, w);
+                x4::warped_ar(&mut got_s, diff, &ar[..sorder], &x4::coef_vectors::<24>(&ar[..sorder]), sorder, w, &idx);
             assert_eq!((n_ar, t1), (ref_nar, ref_t1), "warped_ar trial {trial}");
-            assert_eq!(got_s, ref_s, "warped_ar state, trial {trial}");
+            // rows from `sorder` on are never read (all lanes equal in the codec), so not permuted
+            assert_eq!(got_s[..sorder], ref_s[..sorder], "warped_ar state, trial {trial}");
         }
     }
 }
