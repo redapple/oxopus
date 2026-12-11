@@ -21,6 +21,21 @@ jobs:
       # overflow checks and debug assertions, as in fuzz builds
       - run: cargo test --profile fuzz --all-features
 
+  # The floor declared as rust-version in Cargo.toml (first stable with slice::as_chunks).
+  msrv:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.88 --profile minimal
+      - run: cargo +1.88 build --release --all-targets
+      - run: cargo +1.88 test --release
+
+  docs:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
+
   aarch64:
     runs-on: ubuntu-24.04-arm
     steps:
