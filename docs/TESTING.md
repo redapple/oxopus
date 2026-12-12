@@ -125,3 +125,11 @@ multiply-adds on arm64 by default, which changes libopus's float results and
 which oxopus never does. The Android benchmark app (`android/` on the
 `android-bench` branch) builds libopus, FFmpeg and oxopus for arm64 and
 compares encode and decode times on a phone; see [BENCHMARKS.md](BENCHMARKS.md).
+
+## FLAC input (`oxenc`)
+
+`tools/setup_references.sh` builds `opusenc` with `--without-flac`. To check FLAC input against the real
+thing, build opus-tools 0.2 (git tag `v0.2`, after libogg 1.3.5, the plain-C libopus and libopusenc 0.3 of
+the script) with libFLAC: give `./configure` a `flac.pc` (or `FLAC_CFLAGS`/`FLAC_LIBS`) and `LIBS=-lm`. On
+2026-12-12 `oxenc` and that `opusenc` wrote identical pages (all but the OpusTags page) for the three
+`tests/data/flac_*.flac` fixtures and two real 44.1 kHz stereo tracks at 48 and 128 kbps.

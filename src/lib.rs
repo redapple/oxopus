@@ -46,6 +46,7 @@ mod fast_neon;
 pub(crate) mod fft_avx2;
 #[cfg(target_arch = "aarch64")]
 mod fft_neon;
+pub mod flac;
 #[cfg(feature = "devtools")]
 #[doc(hidden)]
 pub mod fuzzing;

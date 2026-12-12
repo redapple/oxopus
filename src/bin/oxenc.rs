@@ -1,7 +1,8 @@
-//! `oxenc [options] in.wav out.opus`: encodes like opusenc (opus-tools 0.2 on
+//! `oxenc [options] in.wav|in.flac out.opus`: encodes like opusenc (opus-tools 0.2 on
 //! libopusenc 0.3) and writes the same Ogg Opus bytes, except the OpusTags
-//! page, which names oxopus. WAV input: 16/24-bit PCM, 32-bit float; mono or
-//! stereo; any sample rate (resampled to 48 kHz like opusenc).
+//! page, which names oxopus. WAV input: 16/24-bit PCM, 32-bit float; FLAC input: native
+//! FLAC up to 24 bits (`oxopus::flac`, no Ogg FLAC); mono or stereo; any sample rate
+//! (resampled to 48 kHz like opusenc). The input kind is told apart by its first bytes.
 //!
 //! Options (subset of opusenc's): --bitrate KBPS, --vbr, --cvbr, --hard-cbr,
 //! --comp N, --framesize 20, --serial N, --max-delay MS, --comment-padding N,
@@ -93,8 +94,30 @@ fn read_wav(data: &[u8]) -> Result<Wav, String> {
     Err("no data chunk".into())
 }
 
+/// Native FLAC input. Samples are scaled by `2^(1-bits)` exactly like opusenc's FLAC reader
+/// (`scale = (0x80000000 >> (bits-1)) / 2^31`), so a FLAC and the WAV of its decoded audio
+/// encode to the same bytes.
+fn read_flac(data: &[u8]) -> Result<Wav, String> {
+    let f = oxopus::flac::decode(data).map_err(|e| e.to_string())?;
+    if f.channels != 1 && f.channels != 2 {
+        return Err(format!("{} channels: only mono and stereo are supported", f.channels));
+    }
+    let scale = 1.0f32 / (1u32 << (f.bits_per_sample - 1)) as f32;
+    let samples = f.interleaved.iter().map(|&s| s as f32 * scale).collect();
+    Ok(Wav { rate: f.sample_rate, channels: f.channels as usize, samplesize: f.bits_per_sample as i32, samples })
+}
+
+/// WAV or native FLAC, told apart by the magic bytes.
+fn read_input(data: &[u8]) -> Result<Wav, String> {
+    if data.starts_with(b"fLaC") {
+        read_flac(data)
+    } else {
+        read_wav(data)
+    }
+}
+
 fn usage() -> ! {
-    eprintln!("usage: oxenc [--bitrate KBPS] [--vbr|--cvbr|--hard-cbr] [--comp N] [--serial N] [--max-delay MS] [--comment-padding N] [--stock-x86] [--quiet] in.wav out.opus");
+    eprintln!("usage: oxenc [--bitrate KBPS] [--vbr|--cvbr|--hard-cbr] [--comp N] [--serial N] [--max-delay MS] [--comment-padding N] [--stock-x86] [--quiet] in.wav|in.flac out.opus");
     eprintln!("  --stock-x86  same bytes as opusenc over a stock x86 libopus (AVX2+FMA CPU) instead of plain-C libopus; faster");
     exit(2)
 }
@@ -158,7 +181,7 @@ fn main() {
         eprintln!("{}: {e}", files[0]);
         exit(1);
     }
-    let wav = read_wav(&data).unwrap_or_else(|e| {
+    let wav = read_input(&data).unwrap_or_else(|e| {
         eprintln!("{}: {e}", files[0]);
         exit(1)
     });
