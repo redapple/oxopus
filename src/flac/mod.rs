@@ -9,6 +9,8 @@
 //! the "bits per sample from STREAMINFO" frame code are handled instead of misparsed; decoding
 //! stops at the declared length so trailing bytes (such as an ID3v1 tag) are ignored.
 
+#![allow(unknown_lints, clippy::chunks_exact_to_as_chunks)] // keep MSRV low
+
 mod bitreader;
 mod crc;
 
