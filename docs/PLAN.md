@@ -1096,7 +1096,8 @@ Today every module is `pub` (about 220 public items in 35 modules), including in
 - [~] Errors: `impl std::error::Error + Display` for `DecodeError`/`EncodeError`; `ogg::parse` returns
       a real error type instead of `String`. Review the `#[non_exhaustive]` candidates (error and
       config enums).
-      (checked 2026-12-13) done for `EncodeError` and `WriteError`; `DecodeError` and `ogg::parse` still open.
+      (checked 2026-12-13) done for `EncodeError`, `WriteError` and `DecodeError`; `ogg::parse` and the
+            `#[non_exhaustive]` review still open.
 - [ ] Decoder ergonomics that every user otherwise rewrites: a helper that applies pre-skip, output gain
       and end-of-stream trimming (granule position) over a parsed `OggOpus`, `OpusDecoder::reset`,
       and an honest doc line for the fixed 48 kHz stereo f32 output (no 8/12/16/24 kHz or mono output, no PLC).
