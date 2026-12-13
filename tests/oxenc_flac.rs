@@ -70,3 +70,57 @@ fn bad_flac_is_a_clean_error() {
     assert!(String::from_utf8_lossy(&r.stderr).contains("FLAC"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `--decode-thread` decodes on a second thread but must write the same bytes; a truncated file
+/// still ends in a clean error.
+#[test]
+fn decode_thread_matches_default() {
+    let dir = std::env::temp_dir().join(format!("oxenc_flac_thr_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let run = |input: &std::path::Path, out: &std::path::Path| {
+        Command::new(env!("CARGO_BIN_EXE_oxenc"))
+            .args(["--serial", "1", "--bitrate", "48", "--quiet", "--decode-thread"])
+            .arg(input)
+            .arg(out)
+            .output()
+            .unwrap()
+    };
+    for name in ["flac_st16.flac", "flac_mono24.flac", "flac_mono16w.flac"] {
+        let path = std::path::PathBuf::from(format!("{}/tests/data/{name}", env!("CARGO_MANIFEST_DIR")));
+        let (a, b) = (dir.join("a.opus"), dir.join("b.opus"));
+        assert!(oxenc(&path, &a).status.success());
+        let r = run(&path, &b);
+        assert!(r.status.success(), "{name}: {}", String::from_utf8_lossy(&r.stderr));
+        assert_eq!(std::fs::read(&a).unwrap(), std::fs::read(&b).unwrap(), "{name}");
+    }
+    let mut d = std::fs::read(format!("{}/tests/data/flac_st16.flac", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    d.truncate(d.len() / 2);
+    let bad = dir.join("bad.flac");
+    std::fs::write(&bad, d).unwrap();
+    let r = run(&bad, &dir.join("o.opus"));
+    assert_eq!(r.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&r.stderr).contains("FLAC"));
+    // MP4 output (built from the streamed Ogg) and FLAC tags go through the same path.
+    let path = std::path::PathBuf::from(format!("{}/tests/data/flac_st16.flac", env!("CARGO_MANIFEST_DIR")));
+    let (a, b) = (dir.join("a.mp4"), dir.join("b.mp4"));
+    assert!(oxenc(&path, &a).status.success());
+    assert!(run(&path, &b).status.success());
+    assert_eq!(std::fs::read(&a).unwrap(), std::fs::read(&b).unwrap(), "mp4");
+    // Cut on a frame boundary: every frame left is valid, but the declared length is not reached.
+    let full = std::fs::read(&path).unwrap();
+    let mut audio = 4;
+    loop {
+        let last = full[audio] & 0x80 != 0;
+        audio += 4 + u32::from_be_bytes([0, full[audio + 1], full[audio + 2], full[audio + 3]]) as usize;
+        if last {
+            break;
+        }
+    }
+    let sync = &full[audio..audio + 2];
+    let cut = audio + 2 + full[audio + 2..].windows(2).position(|w| w == sync).unwrap();
+    std::fs::write(&bad, &full[..cut]).unwrap();
+    let r = run(&bad, &dir.join("o.opus"));
+    assert_eq!(r.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&r.stderr).contains("FLAC"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
