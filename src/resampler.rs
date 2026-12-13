@@ -83,6 +83,38 @@ fn inner_product_single(a: &[f32], b: &[f32], len: usize) -> f32 {
     }
 }
 
+/// Four `inner_product_single`s at once (aarch64 NEON): each output keeps its own two-adds-per-8-taps
+/// chain with separate multiply and add, in the order of the scalar code, so the bits are
+/// unchanged; the four chains run side by side, which hides the add latency that bounds one
+/// product. `n` is a multiple of 8.
+#[cfg(target_arch = "aarch64")]
+fn inner_product_x4(sinc: &[f32], rows: [usize; 4], mem: &[f32], pos: [usize; 4], n: usize) -> [f32; 4] {
+    use std::arch::aarch64::*;
+    assert!(n.is_multiple_of(8));
+    for k in 0..4 {
+        assert!(rows[k] + n <= sinc.len() && pos[k] + n <= mem.len());
+    }
+    // SAFETY: NEON is baseline; every load is inside the ranges asserted above.
+    unsafe {
+        let a: [*const f32; 4] = rows.map(|r| sinc.as_ptr().add(r));
+        let b: [*const f32; 4] = pos.map(|q| mem.as_ptr().add(q));
+        let mut acc = [vdupq_n_f32(0.0); 4];
+        let mut i = 0;
+        while i < n {
+            for k in 0..4 {
+                acc[k] = vaddq_f32(acc[k], vmulq_f32(vld1q_f32(a[k].add(i)), vld1q_f32(b[k].add(i))));
+                acc[k] = vaddq_f32(acc[k], vmulq_f32(vld1q_f32(a[k].add(i + 4)), vld1q_f32(b[k].add(i + 4))));
+            }
+            i += 8;
+        }
+        // (l0 + l2) + (l1 + l3)
+        std::array::from_fn(|k| {
+            let h = vadd_f32(vget_low_f32(acc[k]), vget_high_f32(acc[k]));
+            vget_lane_f32::<0>(vpadd_f32(h, h))
+        })
+    }
+}
+
 fn gcd(mut a: u32, mut b: u32) -> u32 {
     while b != 0 {
         let t = a % b;
@@ -164,16 +196,33 @@ impl SpeexResampler {
         let mut frac_num = self.samp_frac_num[c];
         let mut out_sample = 0u32;
         while !(last_sample >= in_len as i32 || out_sample >= out_len) {
-            let iptr = &mem[last_sample as usize..];
-            let v = inner_product_single(&self.sinc_table[(frac_num as usize) * n..], iptr, n);
-            out[(out_off + out_sample as usize) * self.channels + c] = v;
-            out_sample += 1;
-            last_sample += self.int_advance as i32;
-            frac_num += self.frac_advance;
-            if frac_num >= self.den_rate {
-                frac_num -= self.den_rate;
-                last_sample += 1;
+            // Up to four consecutive outputs: their positions only depend on the advance
+            // arithmetic, so collect them first and run the products side by side.
+            let (mut pos, mut rows) = ([0usize; 4], [0usize; 4]);
+            let mut cnt = 0;
+            while cnt < 4 && !(last_sample >= in_len as i32 || out_sample + cnt as u32 >= out_len) {
+                pos[cnt] = last_sample as usize;
+                rows[cnt] = frac_num as usize * n;
+                cnt += 1;
+                last_sample += self.int_advance as i32;
+                frac_num += self.frac_advance;
+                if frac_num >= self.den_rate {
+                    frac_num -= self.den_rate;
+                    last_sample += 1;
+                }
             }
+            #[cfg(target_arch = "aarch64")]
+            let batch = (cnt == 4).then(|| inner_product_x4(&self.sinc_table, rows, mem, pos, n));
+            #[cfg(not(target_arch = "aarch64"))]
+            let batch: Option<[f32; 4]> = None;
+            for k in 0..cnt {
+                let v = match batch {
+                    Some(b) => b[k],
+                    None => inner_product_single(&self.sinc_table[rows[k]..], &mem[pos[k]..], n),
+                };
+                out[(out_off + out_sample as usize + k) * self.channels + c] = v;
+            }
+            out_sample += cnt as u32;
         }
         self.last_sample[c] = last_sample;
         self.samp_frac_num[c] = frac_num;
@@ -223,5 +272,31 @@ impl SpeexResampler {
             r = self.process_channel(c, inp, in_len as u32, out, out_len as u32);
         }
         (r.0 as usize, r.1 as usize)
+    }
+}
+
+#[cfg(all(test, target_arch = "aarch64"))]
+mod x4_tests {
+    use super::*;
+
+    /// Four side-by-side products equal four single products bit for bit.
+    #[test]
+    fn inner_product_x4_matches_single() {
+        let mut seed = 3u32;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) as f32 / (1 << 24) as f32 * 4.0 - 2.0
+        };
+        for n in [8usize, 16, 32, 64, 128] {
+            let sinc: Vec<f32> = (0..n * 12).map(|_| rnd()).collect();
+            let mem: Vec<f32> = (0..400).map(|_| rnd() * 1e3).collect();
+            for t in 0..50 {
+                let rows: [usize; 4] = std::array::from_fn(|k| ((t * 7 + k * 5) % 12) * n);
+                let pos: [usize; 4] = std::array::from_fn(|k| (t * 13 + k * 31) % (400 - n));
+                let got = inner_product_x4(&sinc, rows, &mem, pos, n);
+                let want: [f32; 4] = std::array::from_fn(|k| inner_product_single(&sinc[rows[k]..], &mem[pos[k]..], n));
+                assert_eq!(got.map(f32::to_bits), want.map(f32::to_bits), "n {n} t {t}");
+            }
+        }
     }
 }
