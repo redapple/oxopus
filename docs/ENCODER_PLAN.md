@@ -121,13 +121,14 @@ control (CBR shrink / VBR `compute_vbr`), stereo analysis (C = 2).
    (`comb_filter_oop` needs a pre-sized slice), `freq` and `x` in `transform`
    (`x` must be zero past the coded bands), `f`/`f2` in `mdct_forward`
    (avoid `MaybeUninit`). Gain uncertain; callgrind overstates memset.
-   **TODO (not started):** merge the decoder (`bands.rs`) and encoder
+   **Done in part (2026-12-07, PLAN.md Phase 10):** merge the decoder (`bands.rs`) and encoder
    (`enc_bands.rs`) ports of `quant_partition` / `quant_band` /
    `quant_band_stereo` / `quant_all_bands` into one generic port, as in
    libopus (`encode` flag / `BandCoder` trait). Shared helpers already live in
    `bands.rs`, `ec.rs`, `energy.rs`; what is left is the control flow, the
    decoder's aliasing raw pointers vs the encoder's X transforms/resynthesis/
    theta RDO. Check decoder speed (~1060x) and all sweeps after each step.
+   Outcome: `quant_partition` is one generic function; the other three stay as two ports.
    Inline `floor_i32` instead of the libm `floorf` call (baseline x86-64 has
    no `roundss`): c0 stereo 84.6 -> 79.4 ms, c2 107 -> 102, c9 224 -> 215.
    `exp_rotation1` stride 1 (the serial recurrence) keeps the carried value in
@@ -136,8 +137,10 @@ control (CBR shrink / VBR `compute_vbr`), stereo analysis (C = 2).
    Tried, no gain, not kept: AVX2 dense/GRU layers of the music/speech MLP
    (bit-exact, but c7 151.4 vs 149.6 ms, c9 224-228 vs 226 ms: LLVM already
    vectorises the scalar `gemm_accum` across neurons).
-   **TODO (not started), AVX2 ideas of the libopus `avx2-analysis` branch not
-   yet ported:** the per-bin
+   **AVX2 ideas of the libopus `avx2-analysis` branch** (checked 2026-12-13:
+   the tonality per-bin loop, `maxabs` and `pitch_downsample` are ported, strides 2-3 of
+   `exp_rotation` carry their values in registers (#95); no x86 kernel for the rest).
+   Original list: the per-bin
    tonality loop, `spreading_decision` counting loop, `maxabs`, preemphasis,
    `haar1`, `pitch_downsample` (`celt_fir5` + stride-2 smoothing). Others:
    `exp_rotation` strides 2-3 (stride 1 and >= 4 are done), `deinterleave_hadamard`, resampler `down2_hp`.

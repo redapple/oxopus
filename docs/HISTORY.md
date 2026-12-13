@@ -125,3 +125,19 @@ send redundancy, so this only shows up after packet loss).
 - NSQ lanes, branch-free survivor replacement (always `copy_lane`, lane 0 onto itself when nothing is replaced; every replaced value through a select), aarch64: speech 24k/12k 1.023/1.029 (slower), music 1.000/0.998, packets identical. The copy of ~40 rows every sample costs more than the mispredicted branch it removes. opus1 can afford it because it copies only 16 `s_lpc` rows and a 40-byte column row (its shaping state moves by a `source[k]` index); to retry, first give `s_ar2` the same indirection.
 - NSQ `s_ar2` by lane index (aarch64: pending byte permutation `ar_idx`, applied by the next `warped_ar` through `TBL` on each old row, every row loaded once; `copy_lane` then moves only 16 `s_lpc` rows and a column row; packets identical): speech 24k/12k 1.004/1.001, music 0.999/1.000. Neutral: the 24 `TBL`s per sample cost what the copy saved. With the branch-free always-copy on top: speech 1.016/1.020 (still slower; the always-copy loses even when it copies only 16 rows plus a column row). Neither kept; the branches on `replace` are cheap on this core. Remaining NSQ time is in the per-sample arithmetic (`quantizer_lanes` self, `per_state_neon`, `warped_ar_neon`), not in the survivor bookkeeping.
 - Forward MDCT on ARM (round 8 step 3), measured, not changed: `mdct_forward` is 3.0% of encode cycles (4.2% of instructions) on music 128k exact, 3.8% / 5.1% in stock; `mdct_fwd_pre_rotate` is 36% of it and `mdct_fwd_post_rotate` 20%, so the fold is about 1.1% of the encode. Even halving it stays below the 0.5%-per-PR bar after noise, so it was skipped. (opus1's `clt_mdct_forward` is inlined and has no symbol for the inline-aware split.)
+
+## x86 experiments (2026-12-13, shared Xeon VM)
+
+- AVX2 IMDCT pre-rotation with plain loads and permutes instead of `vpgatherdps` (stride 1):
+  the function 19-29% faster, whole decode about 0.5%, bits identical. Not merged.
+- AVX2 `lpc_analysis_filter` in the SILK decoder (#120, merged): decode 12k -3.8%, 16k -3.1%,
+  32k -2.4%.
+- Forward MDCT fold, still scalar: 1.0% of encode instructions on music 128k/64k, 0.6% on
+  speech 32k. Not vectorised (under 2%, and it would need a new kernel and `unsafe`). Same
+  conclusion as on ARM above.
+- PGO (`-Cprofile-generate`, then `-Cprofile-use`), packets identical. Decode, trained on
+  `tests/data`: music 128k/64k -2.1/-2.0%, speech 32k/12k -2.3/-2.7%. Encode, trained on other
+  corpus clips (speech clips overlap a little with the timed file), best of 20: speech 32k/12k
+  -4.3/-4.8%, music 128k/64k +0.9/+1.9% (instructions +1.8/+3.9%). Not adopted.
+- `tools/opusenc_sweep.sh full` on the #120 branch: 4176 configs, 0 failures (`opusenc` built
+  from the Xiph GitHub tags, as `downloads.xiph.org` was not reachable).

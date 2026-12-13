@@ -1,6 +1,6 @@
 # Plan: splitting `OpusEncoder` and `encode_core`
 
-Status: **step 1 done** (#52 `Settings`, #53 `CeltState`, and `OpusLayer` in the PR that carries this edit). Step 2 is **comments only**, by decision: no code change in `encode_core`. The original proposal follows; deviations are marked. It follows the code review
+Status (checked 2026-12-13): **complete**, the step 2 phase headers are in `encode_core`. **Step 1 done** (#52 `Settings`, #53 `CeltState`, and `OpusLayer` in the PR that carries this edit). Step 2 is **comments only**, by decision: no code change in `encode_core`. The original proposal follows; deviations are marked. It follows the code review
 (Suggested order of work, items 6 to 8) and the five `encoder.rs` moves (#46 to #50), which
 took the file from 4208 to 2659 lines without touching any code.
 

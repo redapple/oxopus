@@ -1,4 +1,4 @@
-# Handoff (2026-12-09)
+# Handoff (2026-12-13)
 
 Start here in a fresh session. `CLAUDE.md` has commands and invariants, `docs/PLAN.md` the phases
 and status table, `README.md` the overview, `docs/BENCHMARKS.md` the benchmark tables.
@@ -34,14 +34,12 @@ On x86-64 the gap to opus1 is much smaller (music encode about 1.05-1.08x), beca
 tuned ARM-first and is not bit-exact on x86. PLAN.md, phase 9, round 7 ("What opus1 matches")
 and round 8 explain the asymmetry with per-function numbers.
 
-## Next session: round 8 (PLAN.md, phase 9)
+## Next session
 
-Close the ARM gap to opus1, music first: split `encode_core` on ARM (step 1, a measurement),
-then per-frame allocations, the spreading rotation (3.6x opus1), the forward MDCT fold, the
-pitch cross-correlation, band quantisation, stock-mode leftovers, then speech (NSQ) and the
-decoder. Each step is one PR, kept only with >= 0.5% on the ARM bench and all sweeps passing
-in exact and stock arm64 mode. Read opus1's `docs/guide/08-performance.md` (in
-`~/.cargo/git/checkouts/opus1-*/8ff38d5/`, fetched by building `tools/cmp_opus1`) first.
+Rounds 8 and 9 are closed, as are the ARM decoder fast mode (#112) and #116-#120; see the status
+table in PLAN.md. No round is planned. Candidates, roughly in the order of the release plan:
+phase 11 R2 (public API) and R4/R5 (docs, release CI), hybrid and CELT frames longer than 20 ms
+(`Unsupported` today), tonality analysis on another thread, decoder at high bitrates.
 
 ## ARM tooling
 
@@ -73,15 +71,10 @@ in exact and stock arm64 mode. Read opus1's `docs/guide/08-performance.md` (in
 ## Leftover items
 
 Needs Paul:
-- Run the 30 min `fuzz` workflow (`workflow_dispatch`) to close phase 4, if not done yet.
-- Stale remote branches (sessions cannot delete branches): `android-bench` (keep: phone bench),
-  `bench/ropus-opus1`, `docs/readme-split`, `perf-experiments`, `plan/p6-audio-app`,
-  `plan/p9-neon-imdct`, `plan/p9-neon-pvq`, `plan/p9-speech-gap`, `plan/p9-stock-x86`,
-  `tools/flac-bench` (FLAC comparison script, never PR'd).
-
-Open work after round 8, in the order I would take it: decoder at high bitrates (PLAN.md,
-phase 9), hybrid/CELT frames longer than 20 ms (returns `Unsupported`), phase 10 (one band
-coder), phase 11 (release).
+- Delete stale remote branches (sessions cannot): the merged `plan/*` ones. Decide on
+  `bench/ropus-opus1` (one commit not on `main`), `docs/readme-split`, `perf-experiments` and
+  `tools/flac-bench` (never PR'd). Keep `android-bench` (phone bench).
+- Allow `downloads.xiph.org` for sessions that run `tools/setup_references.sh`.
 
 ## Gotchas
 
