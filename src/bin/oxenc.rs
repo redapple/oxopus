@@ -17,6 +17,7 @@
 use oxopus::encoder::{EncodeError, RateMode};
 use oxopus::mp4::{from_ogg_opus, Mp4Options};
 use oxopus::oggopus_enc::{default_bitrate, OggOpusWriter, WriteError, WriterConfig};
+use oxopus::tags::Tags;
 use std::io::{BufWriter, Read};
 use std::process::exit;
 
@@ -122,11 +123,36 @@ fn read_input(data: &[u8]) -> Result<Wav, String> {
 }
 
 fn usage() -> ! {
-    eprintln!("usage: oxenc [--bitrate KBPS] [--vbr|--cvbr|--hard-cbr] [--comp N] [--serial N] [--max-delay MS] [--comment-padding N] [--stock-x86] [--mp4] [--fragment SECONDS] [--quiet] in.wav|in.flac out.opus|out.mp4");
+    eprintln!("usage: oxenc [--bitrate KBPS] [--vbr|--cvbr|--hard-cbr] [--comp N] [--serial N] [--max-delay MS] [--comment-padding N] [--stock-x86] [--mp4] [--fragment SECONDS] [TAG OPTIONS] [--quiet] in.wav|in.flac out.opus|out.mp4");
     eprintln!("  --stock-x86  same bytes as opusenc over a stock x86 libopus (AVX2+FMA CPU) instead of plain-C libopus; faster");
     eprintln!("  --mp4        MP4 output (implied by a .mp4 or .m4a name); in.opus is then repackaged as is");
     eprintln!("  --fragment S fragmented MP4 with a sidx index, fragments of S seconds (implies --mp4)");
+    eprintln!("  tags: --title S --artist S --album S --tracknumber S --date S --genre S --comment NAME=VALUE");
+    eprintln!("        --picture FILE|SPEC (SPEC: TYPE|MIME|DESCRIPTION|WxHxD|FILE)");
+    eprintln!("        --discard-comments --discard-pictures (FLAC tags are copied otherwise)");
     exit(2)
+}
+
+/// `--picture`: an image file, or opusenc's `TYPE|MIME|DESCRIPTION|WxHxD|FILE`.
+fn add_picture(tags: &mut Tags, spec: &str) {
+    let fail = |e: &str| -> ! {
+        eprintln!("--picture {spec}: {e}");
+        exit(2)
+    };
+    let (mut kind, mut description, mut file) = (3, "", spec);
+    if !std::path::Path::new(spec).is_file() && spec.contains('|') {
+        let fields: Vec<&str> = spec.splitn(5, '|').collect();
+        let [k, mime, desc, _dimensions, name] = fields[..] else { fail("not enough fields") };
+        if !k.is_empty() {
+            kind = k.parse().unwrap_or_else(|_| fail("invalid picture type"));
+        }
+        if mime == "-->" {
+            fail("picture URLs are not supported");
+        }
+        (description, file) = (desc, name);
+    }
+    let image = std::fs::read(file).unwrap_or_else(|e| fail(&e.to_string()));
+    tags.add_picture(&image, kind, description).unwrap_or_else(|e| fail(e));
 }
 
 /// Writes `ogg` to `path` as an MP4 file.
@@ -172,6 +198,9 @@ fn main() {
     let mut mp4 = false;
     let mut mp4_opts = Mp4Options::default();
     let mut encoding_option = false;
+    let mut tags = Tags::default();
+    tags.comments.push(format!("ENCODER=oxenc {}", env!("CARGO_PKG_VERSION")));
+    let (mut copy_comments, mut copy_pictures) = (true, true);
     while let Some(a) = args.next() {
         let mut val = |name: &str| {
             args.next().unwrap_or_else(|| {
@@ -195,6 +224,21 @@ fn main() {
             "--bitrate" => {
                 bitrate = Some((val("--bitrate").parse::<f64>().unwrap_or_else(|_| usage()) * 1000.0) as i32)
             }
+            "--title" | "--artist" | "--album" | "--tracknumber" | "--date" | "--genre" => {
+                let value = val(&a);
+                tags.comments.push(format!("{}={value}", &a[2..]));
+            }
+            "--comment" => {
+                let c = val("--comment");
+                if !c.contains('=') {
+                    eprintln!("--comment takes NAME=VALUE");
+                    exit(2);
+                }
+                tags.comments.push(c);
+            }
+            "--picture" => add_picture(&mut tags, &val("--picture")),
+            "--discard-comments" => (copy_comments, copy_pictures) = (false, false),
+            "--discard-pictures" => copy_pictures = false,
             "--vbr" => mode = RateMode::Vbr,
             "--cvbr" => mode = RateMode::Cvbr,
             "--hard-cbr" => mode = RateMode::Cbr,
@@ -203,7 +247,7 @@ fn main() {
             "--max-delay" => {
                 max_delay = (val("--max-delay").parse::<f64>().unwrap_or_else(|_| usage()) * 48.0).floor() as u64
             }
-            "--comment-padding" => padding = val("--comment-padding").parse().unwrap_or_else(|_| usage()),
+            "--padding" | "--comment-padding" => padding = val("--padding").parse().unwrap_or_else(|_| usage()),
             "--framesize" => {
                 if val("--framesize") != "20" {
                     eprintln!("only --framesize 20 is supported");
@@ -236,7 +280,7 @@ fn main() {
     mp4 |= ext.is_some_and(|e| e.eq_ignore_ascii_case("mp4") || e.eq_ignore_ascii_case("m4a"));
     if mp4 && data.starts_with(b"OggS") {
         if encoding_option {
-            eprintln!("an Ogg Opus input is repackaged as is: encoding options do not apply");
+            eprintln!("an Ogg Opus input is repackaged as is: encoding and tag options do not apply");
             exit(2);
         }
         write_mp4(&files[1], &data, &mp4_opts);
@@ -249,6 +293,10 @@ fn main() {
     if !(100..=768_000).contains(&wav.rate) {
         eprintln!("unsupported sample rate {} Hz", wav.rate);
         exit(1);
+    }
+    // Command-line tags come first, then the input file's, as in opusenc.
+    for w in tags.add_flac_metadata(&oxopus::flac::metadata_blocks(&data), copy_comments, copy_pictures) {
+        eprintln!("oxenc: warning: {w}");
     }
     let ch = wav.channels;
     let bitrate = bitrate.unwrap_or_else(|| default_bitrate(wav.rate, ch));
@@ -273,7 +321,8 @@ fn main() {
         muxing_delay: max_delay,
         comment_padding: padding,
         vendor: format!("oxopus {}", env!("CARGO_PKG_VERSION")),
-        comments: vec![format!("ENCODER=oxenc {}", env!("CARGO_PKG_VERSION"))],
+        output_gain: tags.gain,
+        comments: tags.comments,
     };
     let fail = |e: Box<dyn std::error::Error>| -> ! {
         eprintln!("oxenc: {e}");

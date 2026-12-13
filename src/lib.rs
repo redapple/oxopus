@@ -62,6 +62,7 @@ pub mod oggopus_enc;
 pub(crate) mod opus_layer;
 pub mod packet;
 pub(crate) mod pitch;
+pub mod tags;
 #[rustfmt::skip]
 pub(crate) mod pvq_table;
 #[cfg(feature = "devtools")]

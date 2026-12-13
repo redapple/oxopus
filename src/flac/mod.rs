@@ -84,6 +84,23 @@ pub fn decode(data: &[u8]) -> Result<Flac, FlacError> {
     })
 }
 
+/// The metadata blocks `(type, body)` of a native FLAC file, STREAMINFO included.
+/// Stops at the first block that runs past the end.
+pub fn metadata_blocks(data: &[u8]) -> Vec<(u8, &[u8])> {
+    let mut out = Vec::new();
+    let Some(mut rest) = data.strip_prefix(b"fLaC") else { return out };
+    while let Some((h, tail)) = rest.split_first_chunk::<4>() {
+        let len = u32::from_be_bytes([0, h[1], h[2], h[3]]) as usize;
+        let Some((body, tail)) = tail.split_at_checked(len) else { break };
+        out.push((h[0] & 0x7f, body));
+        if h[0] & 0x80 != 0 {
+            break;
+        }
+        rest = tail;
+    }
+    out
+}
+
 struct StreamInfo {
     sample_rate: u32,
     channels: u32,

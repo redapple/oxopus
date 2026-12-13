@@ -61,6 +61,7 @@ Dev-only code (`fuzzing`, `silk_enc::unit`, and the `dump`, `rawdump`, `andump`,
 ## Architecture
 
 - `flac/`: minimal FLAC decoder for `oxenc` input (native FLAC <= 24 bit, CRC-checked, no MD5/seek/Ogg FLAC), vendored from libflac-rs-fast; `read_flac` in `bin/oxenc.rs` scales by `2^(1-bits)` like opusenc's `flac.c`. Tests: `tests/flac.rs` (fixtures from C `flac`), `tests/oxenc_flac.rs` (FLAC vs WAV input).
+- `tags.rs`: opusenc's OpusTags handling behind `oxenc` (FLAC comments/pictures, ReplayGain -> header gain and `R128_TRACK_GAIN`, `METADATA_BLOCK_PICTURE`); `mp4.rs` turns the tags into iTunes-style `ilst` items. Tests: `tests/tags.rs`.
 - `mp4.rs`: Ogg Opus -> MP4 repackaging behind `oxenc`'s MP4 output (flat faststart or fragmented + `sidx`; `elst`/`roll` gapless and pre-roll signalling; strict Ogg checks). Packets are copied, never re-encoded. Tests: `tests/mp4.rs`, and the `ogg_parse` fuzz target.
 - `oggopus_enc.rs`: libopusenc port behind `oxenc` (multistream single-stream layer, 2 s analysis look-ahead via `encode_float_ahead`, Ogg packer, LPC drain) with `resampler.rs` (speex, quality 5, full sinc table); see `docs/OPUSENC_NOTES.md`.
 - `decoder.rs`: public `OpusDecoder` (handles all modes). `decode_packet` -> `packet.rs` splits TOC/frames (codes 0–3) -> `decode_opus_frame()` mirrors libopus `opus_decode_frame()`: mode selection, CELT redundancy frames, SILK/CELT state resets on mode change, hybrid->SILK fade-out. Always outputs 48 kHz interleaved stereo f32 (`ogg.rs` is a minimal Ogg demuxer).

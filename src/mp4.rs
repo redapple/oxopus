@@ -12,6 +12,7 @@
 //! of stream), so a damaged file is an error rather than a shorter MP4.
 
 use crate::packet::Toc;
+use crate::tags::{base64_decode, flac_picture};
 
 const RATE: u32 = 48000;
 /// 80 ms, the pre-roll an Opus decoder needs after a seek.
@@ -33,6 +34,8 @@ pub struct Mp4Options {
 /// The parts of an Ogg Opus stream that go into the MP4.
 struct Stream {
     head: Vec<u8>,
+    /// The OpusTags packet.
+    tags: Vec<u8>,
     packets: Vec<Vec<u8>>,
     /// Decoded samples of each packet, the last one shortened by the end trim.
     durations: Vec<u32>,
@@ -144,6 +147,10 @@ fn read_ogg(data: &[u8]) -> Result<Stream, String> {
     if head[18] != 0 && head.len() < 21 + head[9] as usize {
         return Err("short channel mapping table".into());
     }
+    let tags = std::mem::take(&mut packets[1]);
+    if !tags.starts_with(b"OpusTags") {
+        return Err("second packet is not OpusTags".into());
+    }
     packets.drain(..2);
     let pre_skip = u32::from(u16::from_le_bytes([head[10], head[11]]));
     let length = end.checked_sub(start.unwrap_or(0)).ok_or("end of stream before its start")?;
@@ -159,7 +166,15 @@ fn read_ogg(data: &[u8]) -> Result<Stream, String> {
             *last -= excess;
         }
     }
-    Ok(Stream { head, packets, durations, pre_skip, playable: playable as u32, roll: PRE_ROLL.div_ceil(min) as u16 })
+    Ok(Stream {
+        head,
+        tags,
+        packets,
+        durations,
+        pre_skip,
+        playable: playable as u32,
+        roll: PRE_ROLL.div_ceil(min) as u16,
+    })
 }
 
 fn be16(b: &mut Vec<u8>, v: u16) {
@@ -262,6 +277,140 @@ fn chunks(durations: &[u32], target: u32) -> Vec<(usize, usize)> {
     out
 }
 
+/// The `NAME=value` comments of an OpusTags packet. A damaged list ends early.
+fn comments(tags: &[u8]) -> Vec<(String, &[u8])> {
+    fn string<'a>(d: &mut &'a [u8]) -> Option<&'a [u8]> {
+        let (n, rest) = d.split_first_chunk::<4>()?;
+        let (s, rest) = rest.split_at_checked(u32::from_le_bytes(*n) as usize)?;
+        *d = rest;
+        Some(s)
+    }
+    let mut out = Vec::new();
+    let mut d = tags.get(8..).unwrap_or_default();
+    if string(&mut d).is_none() {
+        return out; // vendor
+    }
+    let Some((n, rest)) = d.split_first_chunk::<4>() else { return out };
+    d = rest;
+    for _ in 0..u32::from_le_bytes(*n) {
+        let Some(entry) = string(&mut d) else { break };
+        if let Some(eq) = entry.iter().position(|&b| b == b'=') {
+            out.push((String::from_utf8_lossy(&entry[..eq]).into_owned(), &entry[eq + 1..]));
+        }
+    }
+    out
+}
+
+/// A `data` box of an iTunes metadata item.
+fn data_box(kind: u32, value: &[u8]) -> Vec<u8> {
+    let mut b = Vec::new();
+    atom(&mut b, b"data", |b| {
+        be32(b, kind);
+        be32(b, 0); // locale
+        b.extend_from_slice(value);
+    });
+    b
+}
+
+/// `udta`: the OpusTags as iTunes-style metadata. Common names get their own
+/// atom, pictures go to `covr`, the rest become freeform (`----`) items.
+fn metadata(b: &mut Vec<u8>, tags: &[u8]) {
+    let all = comments(tags);
+    let get = |names: &[&str]| {
+        let v = all.iter().find(|(n, _)| names.iter().any(|x| n.eq_ignore_ascii_case(x)))?.1;
+        std::str::from_utf8(v).ok()?.trim().parse::<u16>().ok()
+    };
+    // (atom name, data boxes), in order of first appearance.
+    let mut items: Vec<([u8; 4], Vec<u8>)> = Vec::new();
+    let mut freeform: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut add = |name: &[u8; 4], data: Vec<u8>| match items.iter_mut().find(|i| i.0 == *name) {
+        Some(i) => i.1.extend(data),
+        None => items.push((*name, data)),
+    };
+    // `trkn` and `disk` hold "number of total"; a total may come in its own tag.
+    let pair = |value: &[u8], total: Option<u16>| {
+        let text = std::str::from_utf8(value).ok()?;
+        let (n, of) = match text.split_once('/') {
+            Some((n, of)) => (n, of.trim().parse().ok()?),
+            None => (text, total.unwrap_or(0)),
+        };
+        Some((n.trim().parse::<u16>().ok()?, of))
+    };
+    let (mut track, mut disc) = (false, false);
+    for (name, value) in &all {
+        let text = |a: &[u8; 4]| Some((*a, data_box(1, value)));
+        let item = match name.to_ascii_uppercase().as_str() {
+            "TITLE" => text(b"\xa9nam"),
+            "ARTIST" => text(b"\xa9ART"),
+            "ALBUM" => text(b"\xa9alb"),
+            "ALBUMARTIST" => text(b"aART"),
+            "DATE" => text(b"\xa9day"),
+            "GENRE" => text(b"\xa9gen"),
+            "COMPOSER" => text(b"\xa9wrt"),
+            "COMMENT" => text(b"\xa9cmt"),
+            "ENCODER" => text(b"\xa9too"),
+            "TRACKNUMBER" if !track => pair(value, get(&["TRACKTOTAL", "TOTALTRACKS"])).map(|(n, of)| {
+                track = true;
+                let v = [0, 0, (n >> 8) as u8, n as u8, (of >> 8) as u8, of as u8, 0, 0];
+                (*b"trkn", data_box(0, &v))
+            }),
+            "DISCNUMBER" if !disc => pair(value, get(&["DISCTOTAL", "TOTALDISCS"])).map(|(n, of)| {
+                disc = true;
+                let v = [0, 0, (n >> 8) as u8, n as u8, (of >> 8) as u8, of as u8];
+                (*b"disk", data_box(0, &v))
+            }),
+            "METADATA_BLOCK_PICTURE" => {
+                let block = base64_decode(value);
+                let picture = block.as_deref().and_then(flac_picture).and_then(|(_, mime, _, image)| {
+                    let kind = match mime {
+                        "image/jpeg" => 13,
+                        "image/png" => 14,
+                        "image/gif" => 12,
+                        _ => return None,
+                    };
+                    Some((*b"covr", data_box(kind, image)))
+                });
+                if let Some((n, d)) = picture {
+                    add(&n, d);
+                }
+                continue;
+            }
+            _ => None,
+        };
+        match item {
+            Some((n, d)) => add(&n, d),
+            None => match freeform.iter_mut().find(|i| i.0.eq_ignore_ascii_case(name)) {
+                Some(i) => i.1.extend(data_box(1, value)),
+                None => freeform.push((name.clone(), data_box(1, value))),
+            },
+        }
+    }
+    if items.is_empty() && freeform.is_empty() {
+        return;
+    }
+    atom(b, b"udta", |b| {
+        full(b, b"meta", 0, 0, |b| {
+            full(b, b"hdlr", 0, 0, |b| {
+                be32(b, 0);
+                b.extend_from_slice(b"mdirappl");
+                b.extend_from_slice(&[0; 9]);
+            });
+            atom(b, b"ilst", |b| {
+                for (name, data) in &items {
+                    atom(b, name, |b| b.extend_from_slice(data));
+                }
+                for (name, data) in &freeform {
+                    atom(b, b"----", |b| {
+                        full(b, b"mean", 0, 0, |b| b.extend_from_slice(b"com.apple.iTunes"));
+                        full(b, b"name", 0, 0, |b| b.extend_from_slice(name.as_bytes()));
+                        b.extend_from_slice(data);
+                    });
+                }
+            });
+        });
+    });
+}
+
 /// `moov`. `tables` holds the chunks and their file offsets; `None` for the
 /// fragmented layout, whose sample tables stay empty.
 fn moov(b: &mut Vec<u8>, s: &Stream, tables: Option<Tables>) {
@@ -343,6 +492,7 @@ fn moov(b: &mut Vec<u8>, s: &Stream, tables: Option<Tables>) {
                 });
             });
         }
+        metadata(b, &s.tags);
     });
 }
 
@@ -489,7 +639,8 @@ fn fragmented(s: &Stream, target: u32) -> Result<Vec<u8>, String> {
 }
 
 /// Repackages a complete Ogg Opus file as MP4. The Opus packets are copied
-/// unchanged. OpusTags are not carried over.
+/// unchanged and the
+/// OpusTags become iTunes-style metadata.
 pub fn from_ogg_opus(ogg: &[u8], opts: &Mp4Options) -> Result<Vec<u8>, String> {
     let s = read_ogg(ogg)?;
     match opts.fragment {

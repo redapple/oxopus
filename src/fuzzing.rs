@@ -232,6 +232,7 @@ pub fn oggopus(data: &[u8]) {
         serial: 1,
         muxing_delay: 48000,
         comment_padding: 512,
+        output_gain: 0,
         vendor: "fuzz".into(),
         comments: vec![],
     };

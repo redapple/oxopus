@@ -60,6 +60,8 @@ target/release/oxenc --bitrate 128 --cvbr in.wav out.opus   # in.flac works too 
 target/release/oxenc in.flac out.mp4                 # also .m4a or --mp4; sample tables ahead of the audio
 target/release/oxenc --fragment 2 in.flac out.mp4    # fragmented, 2 s fragments indexed by one sidx
 target/release/oxenc in.opus out.mp4                 # repackage an Ogg Opus file without re-encoding
+# FLAC tags and cover art are copied, ReplayGain becomes the header gain (as in opusenc)
+target/release/oxenc --title T --artist A --picture cover.jpg in.wav out.opus
 #   options: --bitrate KBPS  --vbr | --cvbr | --hard-cbr  --comp N  --serial N  --max-delay MS
 
 # decode an Ogg Opus file to raw 48 kHz stereo f32le (pre-skip samples included)

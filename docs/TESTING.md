@@ -142,3 +142,10 @@ input to identical samples. On the fragmented file it gives one sample more for 
 lengths (those 2 mod 3 among the ten tried), probably nanosecond rounding; the flat file is exact. FFmpeg 6.1.1 trims the pre-skip but not the end padding (up to one frame more),
 and after a seek in a fragmented file is off by the pre-skip; its own muxer's files behave the same.
 Not checked: Apple players, browsers (MSE), and a validator such as MP4Box.
+
+## Tags
+
+Checked by hand on 2026-12-13 against opusenc 0.2 (distro build): for tagged FLAC inputs (text, ReplayGain
+variants, JPEG/PNG/GIF pictures up to 600 KB, command-line tags and discard options) the OpusTags comment
+list, apart from `ENCODER`/`ENCODER_OPTIONS`, and the OpusHead gain are identical. One deliberate
+difference: an unreadable `REPLAYGAIN_TRACK_GAIN` is skipped (opusenc takes it as 0).
