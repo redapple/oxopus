@@ -60,7 +60,7 @@ Dev-only code (`fuzzing`, `silk_enc::unit`, and the `dump`, `rawdump`, `andump`,
 
 ## Architecture
 
-- `flac/`: minimal FLAC decoder for `oxenc` input (native FLAC <= 24 bit, CRC-checked, no MD5/seek/Ogg FLAC), vendored from libflac-rs-fast; `read_flac` in `bin/oxenc.rs` scales by `2^(1-bits)` like opusenc's `flac.c`. Tests: `tests/flac.rs` (fixtures from C `flac`), `tests/oxenc_flac.rs` (FLAC vs WAV input).
+- `flac/`: minimal FLAC decoder for `oxenc` input (native FLAC <= 24 bit, CRC-checked, no MD5/seek/Ogg FLAC), vendored from libflac-rs-fast; `flac::Decoder` is frame by frame (`decode` wraps it); `read_flac` in `bin/oxenc.rs` converts each frame to f32 while it is in cache, `--decode-thread` (`stream_flac`) decodes on a second thread, and both scale by `2^(1-bits)` like opusenc's `flac.c`. Tests: `tests/flac.rs` (fixtures from C `flac`), `tests/oxenc_flac.rs` (FLAC vs WAV input).
 - `tags.rs`: opusenc's OpusTags handling behind `oxenc` (FLAC comments/pictures, ReplayGain -> header gain and `R128_TRACK_GAIN`, `METADATA_BLOCK_PICTURE`); `mp4.rs` turns the tags into iTunes-style `ilst` items. Tests: `tests/tags.rs`.
 - `mp4.rs`: Ogg Opus -> MP4 repackaging behind `oxenc`'s MP4 output (flat faststart or fragmented + `sidx`; `elst`/`roll` gapless and pre-roll signalling; strict Ogg checks). Packets are copied, never re-encoded. Tests: `tests/mp4.rs`, and the `ogg_parse` fuzz target.
 - `oggopus_enc.rs`: libopusenc port behind `oxenc` (multistream single-stream layer, 2 s analysis look-ahead via `encode_float_ahead`, Ogg packer, LPC drain) with `resampler.rs` (speex, quality 5, full sinc table); see `docs/OPUSENC_NOTES.md`.

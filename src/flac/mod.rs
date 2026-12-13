@@ -49,33 +49,93 @@ pub struct Flac {
     pub sample_rate: u32,
 }
 
-/// Decode a whole native FLAC file held in memory.
-pub fn decode(data: &[u8]) -> Result<Flac, FlacError> {
-    let mut br = BitReader::new(data);
-    let info = parse_header(&mut br)?;
-    if info.bits_per_sample > 24 {
-        return Err(FlacError::Unsupported);
+/// Stream parameters from STREAMINFO.
+#[derive(Clone, Copy, Debug)]
+pub struct Info {
+    pub channels: u32,
+    pub bits_per_sample: u32,
+    pub sample_rate: u32,
+    /// 0 when the encoder did not record it.
+    pub total_samples: u64,
+}
+
+/// Frame-by-frame decoder over a FLAC file held in memory.
+pub struct Decoder<'a> {
+    data: &'a [u8],
+    br: BitReader<'a>,
+    info: Info,
+    scratch: Scratch,
+    /// Interleaved samples still to produce (`usize::MAX` when the length is unknown).
+    left: usize,
+}
+
+impl<'a> Decoder<'a> {
+    /// Parse the metadata; the first call to [`next_frame`](Self::next_frame) decodes frame 0.
+    pub fn new(data: &'a [u8]) -> Result<Self, FlacError> {
+        let mut br = BitReader::new(data);
+        let si = parse_header(&mut br)?;
+        if si.bits_per_sample > 24 {
+            return Err(FlacError::Unsupported);
+        }
+        let left = if si.total_samples == 0 {
+            usize::MAX
+        } else {
+            (si.total_samples as usize).saturating_mul(si.channels as usize)
+        };
+        let info = Info {
+            channels: si.channels,
+            bits_per_sample: si.bits_per_sample,
+            sample_rate: si.sample_rate,
+            total_samples: si.total_samples,
+        };
+        Ok(Decoder { data, br, info, scratch: Scratch::default(), left })
     }
-    let want = (info.total_samples as usize).saturating_mul(info.channels as usize);
-    let mut interleaved = Vec::with_capacity(want.min(data.len().saturating_mul(16)));
-    let mut scratch = Scratch::default();
-    // With a declared length, stop once it is reached (trailing bytes are not audio).
-    while br.byte_pos() < data.len() && (info.total_samples == 0 || interleaved.len() < want) {
-        let h = parse_frame_header(&mut br, info.bits_per_sample).ok_or(FlacError::Corrupt)?;
-        if h.channels != info.channels {
+
+    pub fn info(&self) -> Info {
+        self.info
+    }
+
+    /// Decode the next frame and append its interleaved samples to `out`. Returns `false` at the
+    /// end of the stream: the declared length is reached, or the data ends and no length was
+    /// declared. Data that ends short of the declared length is an error.
+    pub fn next_frame(&mut self, out: &mut Vec<i32>) -> Result<bool, FlacError> {
+        if self.left == 0 {
+            return Ok(false);
+        }
+        if self.br.byte_pos() >= self.data.len() {
+            if self.info.total_samples > 0 {
+                return Err(FlacError::Corrupt); // cut on a frame boundary
+            }
+            return Ok(false);
+        }
+        let h = parse_frame_header(&mut self.br, self.info.bits_per_sample).ok_or(FlacError::Corrupt)?;
+        if h.channels != self.info.channels {
             return Err(FlacError::Corrupt);
         }
-        if h.bits_per_sample != info.bits_per_sample {
+        if h.bits_per_sample != self.info.bits_per_sample {
             return Err(FlacError::Unsupported); // libFLAC allows it; opusenc rescales per frame
         }
-        decode_frame_fast(&mut br, &h, &mut scratch, &mut interleaved).ok_or(FlacError::Corrupt)?;
-    }
-    if info.total_samples > 0 {
-        if interleaved.len() < want {
-            return Err(FlacError::Corrupt); // cut on a frame boundary
+        let start = out.len();
+        decode_frame_fast(&mut self.br, &h, &mut self.scratch, out).ok_or(FlacError::Corrupt)?;
+        // Samples past the declared length are not audio.
+        let got = out.len() - start;
+        if got > self.left {
+            out.truncate(start + self.left);
+            self.left = 0;
+        } else if self.left != usize::MAX {
+            self.left -= got;
         }
-        interleaved.truncate(want);
+        Ok(true)
     }
+}
+
+/// Decode a whole native FLAC file held in memory.
+pub fn decode(data: &[u8]) -> Result<Flac, FlacError> {
+    let mut d = Decoder::new(data)?;
+    let info = d.info();
+    let want = (info.total_samples as usize).saturating_mul(info.channels as usize);
+    let mut interleaved = Vec::with_capacity(want.min(data.len().saturating_mul(16)));
+    while d.next_frame(&mut interleaved)? {}
     Ok(Flac {
         interleaved,
         channels: info.channels,
