@@ -56,6 +56,7 @@ pub(crate) mod mathops;
 pub(crate) mod mdct;
 #[rustfmt::skip]
 pub(crate) mod modes;
+pub mod mp4;
 pub mod ogg;
 pub mod oggopus_enc;
 pub(crate) mod opus_layer;

@@ -69,6 +69,9 @@ pub fn decode(data: &[u8]) -> Result<Flac, FlacError> {
         decode_frame_fast(&mut br, &h, &mut scratch, &mut interleaved).ok_or(FlacError::Corrupt)?;
     }
     if info.total_samples > 0 {
+        if interleaved.len() < want {
+            return Err(FlacError::Corrupt); // cut on a frame boundary
+        }
         interleaved.truncate(want);
     }
     Ok(Flac {

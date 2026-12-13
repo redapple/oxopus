@@ -65,6 +65,24 @@ fn truncation_is_an_error_not_a_panic() {
     }
 }
 
+/// A cut between two frames leaves only valid frames; the STREAMINFO length must catch it.
+#[test]
+fn truncation_on_a_frame_boundary_is_an_error() {
+    let d = fixture("flac_st16.flac");
+    let mut p = 4;
+    loop {
+        let last = d[p] & 0x80 != 0;
+        p += 4 + u32::from_be_bytes([0, d[p + 1], d[p + 2], d[p + 3]]) as usize;
+        if last {
+            break;
+        }
+    }
+    let sync = [d[p], d[p + 1]];
+    for cut in (p..d.len() - 1).filter(|&i| d[i..i + 2] == sync) {
+        assert_eq!(decode(&d[..cut]).err(), Some(FlacError::Corrupt), "cut at {cut} decoded");
+    }
+}
+
 /// Deterministic byte corruption: every outcome is fine (frame CRCs usually catch it), none may panic.
 #[test]
 fn corrupted_streams_do_not_panic() {

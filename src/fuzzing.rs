@@ -84,8 +84,11 @@ pub fn decode_packet(data: &[u8]) {
     }
 }
 
-/// `ogg_parse`: arbitrary bytes, no panic; parsed packets decode without panic.
+/// `ogg_parse`: arbitrary bytes, no panic (MP4 repackaging included); parsed packets decode without panic.
 pub fn ogg_parse(data: &[u8]) {
+    for fragment in [None, Some(4800)] {
+        let _ = crate::mp4::from_ogg_opus(data, &crate::mp4::Mp4Options { fragment });
+    }
     if let Ok(f) = crate::ogg::parse(data) {
         let mut dec = OpusDecoder::new();
         let mut out = Vec::new();

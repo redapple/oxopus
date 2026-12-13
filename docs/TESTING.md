@@ -133,3 +133,12 @@ thing, build opus-tools 0.2 (git tag `v0.2`, after libogg 1.3.5, the plain-C lib
 the script) with libFLAC: give `./configure` a `flac.pc` (or `FLAC_CFLAGS`/`FLAC_LIBS`) and `LIBS=-lm`. On
 2026-12-12 `oxenc` and that `opusenc` wrote identical pages (all but the OpusTags page) for the three
 `tests/data/flac_*.flac` fixtures and two real 44.1 kHz stereo tracks at 48 and 128 kbps.
+
+## MP4 output (`oxenc`, `oxopus::mp4`)
+
+`tests/mp4.rs` checks the boxes against the Ogg input. Checked by hand on 2026-12-13 against players:
+GStreamer 1.24 (`decodebin`) decodes the Ogg file, the flat MP4 and the fragmented MP4 of a 480123-sample
+input to identical samples. On the fragmented file it gives one sample more for some
+lengths (those 2 mod 3 among the ten tried), probably nanosecond rounding; the flat file is exact. FFmpeg 6.1.1 trims the pre-skip but not the end padding (up to one frame more),
+and after a seek in a fragmented file is off by the pre-skip; its own muxer's files behave the same.
+Not checked: Apple players, browsers (MSE), and a validator such as MP4Box.
