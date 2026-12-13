@@ -125,6 +125,17 @@ send redundancy, so this only shows up after packet loss).
 - NSQ lanes, branch-free survivor replacement (always `copy_lane`, lane 0 onto itself when nothing is replaced; every replaced value through a select), aarch64: speech 24k/12k 1.023/1.029 (slower), music 1.000/0.998, packets identical. The copy of ~40 rows every sample costs more than the mispredicted branch it removes. opus1 can afford it because it copies only 16 `s_lpc` rows and a 40-byte column row (its shaping state moves by a `source[k]` index); to retry, first give `s_ar2` the same indirection.
 - NSQ `s_ar2` by lane index (aarch64: pending byte permutation `ar_idx`, applied by the next `warped_ar` through `TBL` on each old row, every row loaded once; `copy_lane` then moves only 16 `s_lpc` rows and a column row; packets identical): speech 24k/12k 1.004/1.001, music 0.999/1.000. Neutral: the 24 `TBL`s per sample cost what the copy saved. With the branch-free always-copy on top: speech 1.016/1.020 (still slower; the always-copy loses even when it copies only 16 rows plus a column row). Neither kept; the branches on `replace` are cheap on this core. Remaining NSQ time is in the per-sample arithmetic (`quantizer_lanes` self, `per_state_neon`, `warped_ar_neon`), not in the survivor bookkeeping.
 - Forward MDCT on ARM (round 8 step 3), measured, not changed: `mdct_forward` is 3.0% of encode cycles (4.2% of instructions) on music 128k exact, 3.8% / 5.1% in stock; `mdct_fwd_pre_rotate` is 36% of it and `mdct_fwd_post_rotate` 20%, so the fold is about 1.1% of the encode. Even halving it stays below the 0.5%-per-PR bar after noise, so it was skipped. (opus1's `clt_mdct_forward` is inlined and has no symbol for the inline-aware split.)
+- `remove_doubling` (exact, ARM): stopping the `yy_lookup` running sum at the largest index read (`t0` and
+  the candidates' periods) and walking its two windows as reversed slices (no index arithmetic or bounds
+  checks) cut instructions 0.5% but wall time only 0.1-0.2% (music 128k/64k B/A 0.999/0.998, speech
+  0.995/0.996, packets identical). The loop is bound by its two-add serial chain, so fewer instructions do not
+  shorten it; `dots8_neon` is bound by its 4x4 transposes (16 of 32 vector ops per block of 4 samples).
+  `run_prefilter` is 5% of music encode, 63% of it `remove_doubling`: not worth more rounds.
+- `op_pvq_search_impl_f`: `y[best_id] += 2.0` as a read-modify-write of the aligned 4-lane block (so the next
+  pulse's scan load could forward from it instead of waiting on a 4-byte store). No change on Neoverse-N2
+  (music 128k B/A 1.002, 64k 1.001, packets identical) and none on x86, so the store forwarding stall
+  was not what the loop head waits for; the per-pulse latency is the scan-to-index reduction, which the
+  `argmax_neon` tail rewrite already shortened.
 
 ## x86 experiments (2026-12-13, shared Xeon VM)
 
