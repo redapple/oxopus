@@ -294,18 +294,91 @@ unsafe fn downsample2_avx2(x: &[f32], x_lp: &mut [f32], len: usize, accumulate: 
     i
 }
 
+/// Stock arm64 `pitch_downsample` 2:1 filter, four outputs per step from `i = 1`:
+/// `x_lp[i] (+)= fma(0.5, x[2i], fma(0.25, x[2i-1], 0.25 * x[2i+1]))`, each lane the scalar
+/// expression. Returns the first index it did not do (the caller finishes the rest).
+#[cfg(target_arch = "aarch64")]
+fn downsample2_fma_neon(x: &[f32], x_lp: &mut [f32], len: usize, add: bool) -> usize {
+    use std::arch::aarch64::*;
+    assert!(x.len() >= 2 * len && x_lp.len() >= len);
+    let mut i = 1;
+    // SAFETY: NEON is baseline; for i + 4 <= len the loads read x[2i - 2 .. 2i + 8) (inside
+    // 2 * len) and the load/store touches x_lp[i .. i + 4).
+    unsafe {
+        let (q, h) = (vdupq_n_f32(0.25), vdupq_n_f32(0.5));
+        while i + 4 <= len {
+            let float32x4x2_t(_, prev) = vld2q_f32(x.as_ptr().add(2 * i - 2));
+            let float32x4x2_t(even, next) = vld2q_f32(x.as_ptr().add(2 * i));
+            let t = vfmaq_f32(vmulq_f32(next, q), prev, q);
+            let mut r = vfmaq_f32(t, even, h);
+            if add {
+                r = vaddq_f32(vld1q_f32(x_lp.as_ptr().add(i)), r);
+            }
+            vst1q_f32(x_lp.as_mut_ptr().add(i), r);
+            i += 4;
+        }
+    }
+    i
+}
+
+/// Stock arm64 `celt_fir5`, four outputs per step on a zero-padded copy of the input (the
+/// filter reads the original previous inputs, the scalar loop keeps them in `m0..m4`):
+/// `sum = fma(num[4], m4, ... fma(num[0], m0, x))`. Returns the outputs done and the five
+/// original inputs before that point, newest first, for the scalar tail.
+#[cfg(target_arch = "aarch64")]
+fn fir5_fma_neon(x: &mut [f32], num: &[f32; 5]) -> (usize, [f32; 5]) {
+    use std::arch::aarch64::*;
+    const MAX: usize = 1100;
+    let len = x.len();
+    if len < 4 || len > MAX {
+        return (0, [0.0; 5]);
+    }
+    let mut tmp = [0.0f32; MAX + 8];
+    tmp[8..8 + len].copy_from_slice(x);
+    let done = len & !3;
+    // SAFETY: NEON is baseline; for i + 4 <= len the loads read tmp[i + 3 .. i + 12) <= len + 8.
+    unsafe {
+        let c = num.map(|v| vdupq_n_f32(v));
+        let mut i = 0;
+        while i + 4 <= len {
+            let p = tmp.as_ptr().add(8 + i);
+            let mut sum = vfmaq_f32(vld1q_f32(p), vld1q_f32(p.sub(1)), c[0]);
+            sum = vfmaq_f32(sum, vld1q_f32(p.sub(2)), c[1]);
+            sum = vfmaq_f32(sum, vld1q_f32(p.sub(3)), c[2]);
+            sum = vfmaq_f32(sum, vld1q_f32(p.sub(4)), c[3]);
+            sum = vfmaq_f32(sum, vld1q_f32(p.sub(5)), c[4]);
+            vst1q_f32(x.as_mut_ptr().add(i), sum);
+            i += 4;
+        }
+    }
+    let at = |k: usize| tmp[8 + done - k];
+    (done, [at(1), at(2), at(3), at(4), at(5)])
+}
+
 /// `pitch_downsample` as clang builds it for arm64 (stock arm64 mode): `.25a + .25b + .5c` as
 /// `fma(.5, c, fma(.25, a, .25*b))`, the lag window `ac -= (ac*w)*w` as `fma(-(ac*w), w, ac)`,
 /// `_celt_autocorr`'s tail sums 8-wide unfused with a fused remainder, `_celt_lpc` (order 4, so
 /// always scalar) and `celt_fir5` fused.
 fn pitch_downsample_fma(x: &[&[f32]], x_lp: &mut [f32], len: usize) {
     let x0 = x[0];
-    for i in 1..len {
+    #[allow(unused_mut)]
+    let mut first = 1;
+    #[cfg(target_arch = "aarch64")]
+    if crate::cpu::neon() {
+        first = downsample2_fma_neon(x0, x_lp, len, false);
+    }
+    for i in first..len {
         x_lp[i] = 0.5f32.mul_add(x0[2 * i], 0.25f32.mul_add(x0[2 * i - 1], 0.25f32 * x0[2 * i + 1]));
     }
     x_lp[0] = 0.25f32.mul_add(x0[1], 0.5f32 * x0[0]);
     if let Some(x1) = x.get(1) {
-        for i in 1..len {
+        #[allow(unused_mut)]
+        let mut first = 1;
+        #[cfg(target_arch = "aarch64")]
+        if crate::cpu::neon() {
+            first = downsample2_fma_neon(x1, x_lp, len, true);
+        }
+        for i in first..len {
             x_lp[i] += 0.5f32.mul_add(x1[2 * i], 0.25f32.mul_add(x1[2 * i - 1], 0.25f32 * x1[2 * i + 1]));
         }
         x_lp[0] += 0.25f32.mul_add(x1[1], 0.5f32 * x1[0]);
@@ -368,8 +441,16 @@ fn pitch_downsample_fma(x: &[&[f32]], x_lp: &mut [f32], len: usize) {
         c1 * lpc[3],
     ];
     // celt_fir5, fused chain
-    let (mut m0, mut m1, mut m2, mut m3, mut m4) = (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
-    for v in x_lp[..len].iter_mut() {
+    #[allow(unused_mut)]
+    let mut done = 0usize;
+    #[allow(unused_mut)]
+    let mut mem = [0.0f32; 5];
+    #[cfg(target_arch = "aarch64")]
+    if crate::cpu::neon() {
+        (done, mem) = fir5_fma_neon(&mut x_lp[..len], &num);
+    }
+    let [mut m0, mut m1, mut m2, mut m3, mut m4] = mem;
+    for v in x_lp[done..len].iter_mut() {
         let xi = *v;
         let mut sum = num[0].mul_add(m0, xi);
         sum = num[1].mul_add(m1, sum);
@@ -1191,6 +1272,67 @@ mod dots8_tests {
             let a = super::dots8(&x, base, n, lags);
             let b = super::dots8_scalar(&x, base, n, lags);
             assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits), "n {n} lags {lags:?}");
+        }
+    }
+}
+
+#[cfg(all(test, target_arch = "aarch64"))]
+mod stock_downsample_tests {
+    /// The NEON 2:1 filter and 5-tap FIR of stock arm64 mode against their scalar fused loops.
+    #[test]
+    fn neon_downsample_and_fir5_match_scalar() {
+        let mut seed = 77u32;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) as f32 / (1 << 24) as f32 * 6e3 - 3e3
+        };
+        for len in [8usize, 9, 10, 11, 12, 33, 120, 240, 497, 992] {
+            let x: Vec<f32> = (0..2 * len).map(|_| rnd()).collect();
+            for add in [false, true] {
+                let base: Vec<f32> = (0..len).map(|_| rnd()).collect();
+                let mut got = base.clone();
+                let first = super::downsample2_fma_neon(&x, &mut got, len, add);
+                let mut want = base.clone();
+                for i in 1..first {
+                    let v = 0.5f32.mul_add(x[2 * i], 0.25f32.mul_add(x[2 * i - 1], 0.25f32 * x[2 * i + 1]));
+                    want[i] = if add { want[i] + v } else { v };
+                }
+                assert_eq!(got.map_bits(), want.map_bits(), "down len {len} add {add}");
+            }
+            let num = [0.93f32, 0.31, -0.2, 0.07, -0.03];
+            let mut got: Vec<f32> = (0..len).map(|_| rnd()).collect();
+            let orig = got.clone();
+            let (done, mem) = super::fir5_fma_neon(&mut got, &num);
+            let (mut m0, mut m1, mut m2, mut m3, mut m4) = (0.0f32, 0.0, 0.0, 0.0, 0.0);
+            let mut want = orig.clone();
+            for (i, v) in want.iter_mut().enumerate() {
+                if i == done {
+                    assert_eq!(mem.map(f32::to_bits), [m0, m1, m2, m3, m4].map(f32::to_bits), "mem len {len}");
+                }
+                let xi = *v;
+                let mut sum = num[0].mul_add(m0, xi);
+                sum = num[1].mul_add(m1, sum);
+                sum = num[2].mul_add(m2, sum);
+                sum = num[3].mul_add(m3, sum);
+                sum = num[4].mul_add(m4, sum);
+                (m4, m3, m2, m1, m0) = (m3, m2, m1, m0, xi);
+                *v = sum;
+            }
+            assert_eq!(got[..done].map_bits(), want[..done].map_bits(), "fir len {len}");
+        }
+    }
+
+    trait MapBits {
+        fn map_bits(&self) -> Vec<u32>;
+    }
+    impl MapBits for [f32] {
+        fn map_bits(&self) -> Vec<u32> {
+            self.iter().map(|v| v.to_bits()).collect()
+        }
+    }
+    impl MapBits for Vec<f32> {
+        fn map_bits(&self) -> Vec<u32> {
+            self.as_slice().map_bits()
         }
     }
 }

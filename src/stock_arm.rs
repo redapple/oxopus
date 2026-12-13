@@ -114,28 +114,41 @@ mod neon {
         xy
     }
 
-    /// Lane `k` of a group: `s = fma(y[i + k + j], x[j], s)` for `j` ascending; two groups (8
-    /// lags) at a time for independent chains, then single groups, then `inner_prod`.
+    /// `G` groups of four lags at once: lane `k` of group `g` is `s = fma(y[i + 4g + k + j], x[j], s)`
+    /// for `j` ascending. One fused add has a latency of four cycles, so eight independent
+    /// accumulators (32 lags) keep both FMA pipes busy where one or two groups left them idle.
+    #[inline(always)]
+    unsafe fn block<const G: usize>(px: *const f32, py: *const f32, pc: *mut f32, i: usize, len: usize) {
+        let mut acc = [vdupq_n_f32(0.0); G];
+        for j in 0..len {
+            let xj = *px.add(j);
+            for (g, a) in acc.iter_mut().enumerate() {
+                *a = vfmaq_n_f32(*a, vld1q_f32(py.add(i + 4 * g + j)), xj);
+            }
+        }
+        for (g, a) in acc.iter().enumerate() {
+            vst1q_f32(pc.add(i + 4 * g), *a);
+        }
+    }
+
+    /// Blocks of 32, 16, 8 and 4 lags (each lane its own sequential chain), then `inner_prod`.
     pub(super) unsafe fn pitch_xcorr(x: &[f32], y: &[f32], xcorr: &mut [f32], len: usize, max_pitch: usize) {
         let (px, py, pc) = (x.as_ptr(), y.as_ptr(), xcorr.as_mut_ptr());
         let mut i = 0;
-        while i + 8 <= max_pitch {
-            let (mut a, mut b) = (vdupq_n_f32(0.0), vdupq_n_f32(0.0));
-            for j in 0..len {
-                let xj = *px.add(j);
-                a = vfmaq_n_f32(a, vld1q_f32(py.add(i + j)), xj);
-                b = vfmaq_n_f32(b, vld1q_f32(py.add(i + 4 + j)), xj);
-            }
-            vst1q_f32(pc.add(i), a);
-            vst1q_f32(pc.add(i + 4), b);
+        while i + 32 <= max_pitch {
+            block::<8>(px, py, pc, i, len);
+            i += 32;
+        }
+        if i + 16 <= max_pitch {
+            block::<4>(px, py, pc, i, len);
+            i += 16;
+        }
+        if i + 8 <= max_pitch {
+            block::<2>(px, py, pc, i, len);
             i += 8;
         }
-        while i + 4 <= max_pitch {
-            let mut a = vdupq_n_f32(0.0);
-            for j in 0..len {
-                a = vfmaq_n_f32(a, vld1q_f32(py.add(i + j)), *px.add(j));
-            }
-            vst1q_f32(pc.add(i), a);
+        if i + 4 <= max_pitch {
+            block::<1>(px, py, pc, i, len);
             i += 4;
         }
         while i < max_pitch {

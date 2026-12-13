@@ -68,6 +68,19 @@ pub fn dc_reject(input: &[f32], out: &mut [f32], hp_mem: &mut [f32; 2], ch: usiz
     // stock arm64: clang fuses `(coef*x + VERY_SMALL) + coef2*m` into two FMAs
     if crate::stock_x86::arm_fma() {
         use crate::mathops::madd;
+        if ch == 2 {
+            // two independent recurrences in lock-step (a fused add has a four-cycle latency)
+            let (mut m0, mut m1) = (hp_mem[0], hp_mem[1]);
+            for (o, x) in out.as_chunks_mut::<2>().0.iter_mut().zip(input.as_chunks::<2>().0) {
+                let [x0, x1] = *x;
+                o[0] = x0 - m0;
+                o[1] = x1 - m1;
+                m0 = madd(coef2, m0, madd(coef, x0, VERY_SMALL, true), true);
+                m1 = madd(coef2, m1, madd(coef, x1, VERY_SMALL, true), true);
+            }
+            *hp_mem = [m0, m1];
+            return;
+        }
         for c in 0..ch {
             let mut m0 = hp_mem[c];
             let mut k = c;
