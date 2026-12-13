@@ -152,3 +152,18 @@ send redundancy, so this only shows up after packet loss).
   -4.3/-4.8%, music 128k/64k +0.9/+1.9% (instructions +1.8/+3.9%). Not adopted.
 - `tools/opusenc_sweep.sh full` on the #120 branch: 4176 configs, 0 failures (`opusenc` built
   from the Xiph GitHub tags, as `downloads.xiph.org` was not reachable).
+
+## x86 resampler: several outputs at once (2026-12-13, tried, not kept)
+
+The NEON trick of #118 (four inner products side by side, same lane order) on x86-64, for
+44.1 -> 48 kHz input to `oxenc`. 8 CD-rate tracks, 128 kbps, `.opus` files byte-identical.
+
+- Four-wide SSE: resampler alone 34.1 -> 33.7 ms per 30 s of audio; whole encode -2%.
+- AVX2, two outputs per ymm register: resampler alone -9%; whole encode -1%.
+- Per-file times ranged from about 5% faster to 2% slower, so the whole-encode gains are within
+  noise. Not worth a new `unsafe` kernel.
+- The resampler is 20-23% of instructions on such input but only about 10% of run time (estimated
+  from the two timings above). The single product already runs much faster than a strictly serial
+  chain of adds would, probably because the CPU overlaps consecutive outputs.
+- For many files, running encodes in parallel is the gain: 2 at once on 2 cores, 1.97x
+  (`--decode-thread` alone 1.19x, and nothing more on top of 2 at once).
