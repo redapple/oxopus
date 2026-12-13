@@ -202,3 +202,19 @@ fn decode_errors_are_std_errors() {
     let e = dec.decode_packet_into(&[0xe0, 0], &mut [0.0; 239]).unwrap_err();
     assert!(matches!(e, DecodeError::BufferTooSmall), "{e:?}");
 }
+
+#[test]
+fn ogg_parse_errors() {
+    use oxopus::ogg::{parse, OggWriter, ParseError};
+    let err = |data: &[u8]| parse(data).err().unwrap();
+    assert_eq!(err(&[]), ParseError::MissingHeaders);
+    assert_eq!(err(&[0; 27]), ParseError::BadCapturePattern { offset: 0 });
+    let mut w = OggWriter::new(1);
+    w.page(&[&[0u8; 19], b"tags"], 0, 0x02);
+    let page = w.into_bytes();
+    assert_eq!(err(&page), ParseError::NotOpusHead);
+    assert_eq!(err(&page[..28]), ParseError::TruncatedSegmentTable { offset: 0 });
+    assert_eq!(err(&page[..30]), ParseError::TruncatedPageBody { offset: 29 });
+    let boxed: Box<dyn std::error::Error> = err(&[]).into();
+    assert_eq!(boxed.to_string(), "missing Opus headers");
+}
