@@ -1199,6 +1199,11 @@ pub(crate) fn lpc_analysis_filter(out: &mut [i16], inp: &[i16], b: &[i16], len: 
     if crate::cpu::neon() && d >= 1 && d <= b.len() && len <= inp.len() && len <= out.len() {
         start = lpc_analysis_filter_neon(out, inp, b, len, d);
     }
+    #[cfg(target_arch = "x86_64")]
+    if crate::cpu::avx2() && d >= 2 && d & 1 == 0 && d <= b.len() && len <= inp.len() && len <= out.len() {
+        // SAFETY: AVX2 checked, and the bounds the kernel relies on.
+        start = unsafe { lpc_analysis_filter_avx2(out, inp, b, len, d) };
+    }
     for ix in start..len {
         let mut acc = smulbb(inp[ix - 1] as i32, b[0] as i32);
         for j in 1..d {
@@ -1240,6 +1245,40 @@ fn lpc_analysis_filter_neon(out: &mut [i16], inp: &[i16], b: &[i16], len: usize,
             vst1q_s16(out.as_mut_ptr().add(ix), vcombine_s16(vqmovn_s32(r_lo), vqmovn_s32(r_hi)));
             ix += 8;
         }
+    }
+    ix
+}
+
+/// AVX2 `lpc_analysis_filter` for eight outputs at a time, two taps per `pmaddwd` (`d` is even).
+/// The 32-bit sums wrap as the scalar ones. Returns the first output index it did not write.
+///
+/// # Safety
+/// Needs AVX2, `2 <= d <= b.len()`, `d` even, `len <= inp.len()` and `len <= out.len()`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn lpc_analysis_filter_avx2(out: &mut [i16], inp: &[i16], b: &[i16], len: usize, d: usize) -> usize {
+    use std::arch::x86_64::*;
+    let ip = inp.as_ptr();
+    let one = _mm256_set1_epi32(1);
+    let mut ix = d;
+    while ix + 8 <= len {
+        let mut acc = _mm256_setzero_si256();
+        let mut j = 0;
+        while j < d {
+            let x0 = _mm_loadu_si128(ip.add(ix - 1 - j) as *const __m128i);
+            let x1 = _mm_loadu_si128(ip.add(ix - 2 - j) as *const __m128i);
+            let x = _mm256_set_m128i(_mm_unpackhi_epi16(x0, x1), _mm_unpacklo_epi16(x0, x1));
+            let pair = (b[j] as u16 as u32 | (b[j + 1] as u16 as u32) << 16) as i32;
+            acc = _mm256_add_epi32(acc, _mm256_madd_epi16(x, _mm256_set1_epi32(pair)));
+            j += 2;
+        }
+        let cur = _mm256_cvtepi16_epi32(_mm_loadu_si128(ip.add(ix) as *const __m128i));
+        let o = _mm256_sub_epi32(_mm256_slli_epi32::<12>(cur), acc);
+        // rshift_round(o, 12) = ((o >> 11) + 1) >> 1, then saturate to i16
+        let r = _mm256_srai_epi32::<1>(_mm256_add_epi32(_mm256_srai_epi32::<11>(o), one));
+        let packed = _mm_packs_epi32(_mm256_castsi256_si128(r), _mm256_extracti128_si256::<1>(r));
+        _mm_storeu_si128(out.as_mut_ptr().add(ix) as *mut __m128i, packed);
+        ix += 8;
     }
     ix
 }
@@ -2034,7 +2073,7 @@ mod fir_neon_tests {
         }
     }
 
-    /// `lpc_analysis_filter` (NEON path) equals the scalar loop.
+    /// `lpc_analysis_filter` (NEON and AVX2 paths) equals the scalar loop.
     #[test]
     fn lpc_analysis_filter_matches_scalar() {
         let mut seed = 0x2545F4914F6CDD1Du64;
