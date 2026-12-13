@@ -191,3 +191,14 @@ fn mono_shortcut_matches_two_channel_path() {
     assert!(a.len() > 100_000);
     assert_eq!(fnv1a(&a), fnv1a(&b), "mono shortcut changed the output");
 }
+
+#[test]
+fn decode_errors_are_std_errors() {
+    use oxopus::decoder::{DecodeError, OpusDecoder};
+    let mut dec = OpusDecoder::new();
+    let e: Box<dyn std::error::Error> = dec.decode_packet(&[], &mut Vec::new()).unwrap_err().into();
+    assert_eq!(e.to_string(), "invalid packet: empty packet");
+    // One 2.5 ms CELT frame needs 240 output values.
+    let e = dec.decode_packet_into(&[0xe0, 0], &mut [0.0; 239]).unwrap_err();
+    assert!(matches!(e, DecodeError::BufferTooSmall), "{e:?}");
+}

@@ -48,12 +48,32 @@ pub struct OpusDecoder {
     mono_shortcut: bool,
 }
 
+/// Why [`OpusDecoder::decode_packet`] or [`OpusDecoder::decode_packet_into`]
+/// failed.
 #[derive(Debug)]
 pub enum DecodeError {
+    /// A valid stream that needs something not implemented (packet loss concealment).
     Unsupported(&'static str),
+    /// The packet framing is invalid (RFC 6716 §3).
     Packet(String),
+    /// The output slice is too short for the packet.
+    BufferTooSmall,
+    /// The coded data is inconsistent with the packet length.
     Corrupt,
 }
+
+impl std::fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DecodeError::Unsupported(what) => write!(f, "unsupported stream: {what}"),
+            DecodeError::Packet(why) => write!(f, "invalid packet: {why}"),
+            DecodeError::BufferTooSmall => f.write_str("output buffer too small"),
+            DecodeError::Corrupt => f.write_str("corrupt frame data"),
+        }
+    }
+}
+
+impl std::error::Error for DecodeError {}
 
 impl Default for OpusDecoder {
     fn default() -> Self {
@@ -138,7 +158,7 @@ impl OpusDecoder {
     pub fn decode_packet_into(&mut self, pkt: &[u8], out: &mut [f32]) -> Result<usize, DecodeError> {
         let (toc, frames) = packet::split(pkt).map_err(DecodeError::Packet)?;
         if out.len() < 2 * toc.frame_size * frames.len() {
-            return Err(DecodeError::Packet("output buffer too small".into()));
+            return Err(DecodeError::BufferTooSmall);
         }
         self.decode_frames(&toc, &frames, out)
     }
