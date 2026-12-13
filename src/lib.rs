@@ -46,6 +46,7 @@ mod fast_neon;
 pub(crate) mod fft_avx2;
 #[cfg(target_arch = "aarch64")]
 mod fft_neon;
+pub mod flac;
 #[cfg(feature = "devtools")]
 #[doc(hidden)]
 pub mod fuzzing;
@@ -55,11 +56,13 @@ pub(crate) mod mathops;
 pub(crate) mod mdct;
 #[rustfmt::skip]
 pub(crate) mod modes;
+pub mod mp4;
 pub mod ogg;
 pub mod oggopus_enc;
 pub(crate) mod opus_layer;
 pub mod packet;
 pub(crate) mod pitch;
+pub mod tags;
 #[rustfmt::skip]
 pub(crate) mod pvq_table;
 #[cfg(feature = "devtools")]

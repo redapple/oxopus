@@ -1,7 +1,12 @@
-//! `oxenc [options] in.wav out.opus`: encodes like opusenc (opus-tools 0.2 on
+//! `oxenc [options] in.wav|in.flac out.opus|out.mp4`: encodes like opusenc (opus-tools 0.2 on
 //! libopusenc 0.3) and writes the same Ogg Opus bytes, except the OpusTags
-//! page, which names oxopus. WAV input: 16/24-bit PCM, 32-bit float; mono or
-//! stereo; any sample rate (resampled to 48 kHz like opusenc).
+//! page, which names oxopus. WAV input: 16/24-bit PCM, 32-bit float; FLAC input: native
+//! FLAC up to 24 bits (`oxopus::flac`, no Ogg FLAC); mono or stereo; any sample rate
+//! (resampled to 48 kHz like opusenc). The input kind is told apart by its first bytes.
+//!
+//! MP4 output (`--mp4`, `--fragment SECONDS`, or an output name ending in `.mp4`
+//! or `.m4a`): the same packets as the Ogg file, repackaged by `oxopus::mp4` with
+//! gapless signalling. An Ogg Opus input is then repackaged without re-encoding.
 //!
 //! Options (subset of opusenc's): --bitrate KBPS, --vbr, --cvbr, --hard-cbr,
 //! --comp N, --framesize 20, --serial N, --max-delay MS, --comment-padding N,
@@ -10,7 +15,9 @@
 #![allow(unknown_lints, clippy::chunks_exact_to_as_chunks)] // keep MSRV low
 
 use oxopus::encoder::{EncodeError, RateMode};
+use oxopus::mp4::{from_ogg_opus, Mp4Options};
 use oxopus::oggopus_enc::{default_bitrate, OggOpusWriter, WriteError, WriterConfig};
+use oxopus::tags::Tags;
 use std::io::{BufWriter, Read};
 use std::process::exit;
 
@@ -93,10 +100,89 @@ fn read_wav(data: &[u8]) -> Result<Wav, String> {
     Err("no data chunk".into())
 }
 
+/// Native FLAC input. Samples are scaled by `2^(1-bits)` exactly like opusenc's FLAC reader
+/// (`scale = (0x80000000 >> (bits-1)) / 2^31`), so a FLAC and the WAV of its decoded audio
+/// encode to the same bytes.
+fn read_flac(data: &[u8]) -> Result<Wav, String> {
+    let f = oxopus::flac::decode(data).map_err(|e| e.to_string())?;
+    if f.channels != 1 && f.channels != 2 {
+        return Err(format!("{} channels: only mono and stereo are supported", f.channels));
+    }
+    let scale = 1.0f32 / (1u32 << (f.bits_per_sample - 1)) as f32;
+    let samples = f.interleaved.iter().map(|&s| s as f32 * scale).collect();
+    Ok(Wav { rate: f.sample_rate, channels: f.channels as usize, samplesize: f.bits_per_sample as i32, samples })
+}
+
+/// WAV or native FLAC, told apart by the magic bytes.
+fn read_input(data: &[u8]) -> Result<Wav, String> {
+    if data.starts_with(b"fLaC") {
+        read_flac(data)
+    } else {
+        read_wav(data)
+    }
+}
+
 fn usage() -> ! {
-    eprintln!("usage: oxenc [--bitrate KBPS] [--vbr|--cvbr|--hard-cbr] [--comp N] [--serial N] [--max-delay MS] [--comment-padding N] [--stock-x86] [--quiet] in.wav out.opus");
+    eprintln!("usage: oxenc [--bitrate KBPS] [--vbr|--cvbr|--hard-cbr] [--comp N] [--serial N] [--max-delay MS] [--comment-padding N] [--stock-x86] [--mp4] [--fragment SECONDS] [TAG OPTIONS] [--quiet] in.wav|in.flac out.opus|out.mp4");
     eprintln!("  --stock-x86  same bytes as opusenc over a stock x86 libopus (AVX2+FMA CPU) instead of plain-C libopus; faster");
+    eprintln!("  --mp4        MP4 output (implied by a .mp4 or .m4a name); in.opus is then repackaged as is");
+    eprintln!("  --fragment S fragmented MP4 with a sidx index, fragments of S seconds (implies --mp4)");
+    eprintln!("  tags: --title S --artist S --album S --tracknumber S --date S --genre S --comment NAME=VALUE");
+    eprintln!("        --picture FILE|SPEC (SPEC: TYPE|MIME|DESCRIPTION|WxHxD|FILE)");
+    eprintln!("        --discard-comments --discard-pictures (FLAC tags are copied otherwise)");
     exit(2)
+}
+
+/// `--picture`: an image file, or opusenc's `TYPE|MIME|DESCRIPTION|WxHxD|FILE`.
+fn add_picture(tags: &mut Tags, spec: &str) {
+    let fail = |e: &str| -> ! {
+        eprintln!("--picture {spec}: {e}");
+        exit(2)
+    };
+    let (mut kind, mut description, mut file) = (3, "", spec);
+    if !std::path::Path::new(spec).is_file() && spec.contains('|') {
+        let fields: Vec<&str> = spec.splitn(5, '|').collect();
+        let [k, mime, desc, _dimensions, name] = fields[..] else { fail("not enough fields") };
+        if !k.is_empty() {
+            kind = k.parse().unwrap_or_else(|_| fail("invalid picture type"));
+        }
+        if mime == "-->" {
+            fail("picture URLs are not supported");
+        }
+        (description, file) = (desc, name);
+    }
+    let image = std::fs::read(file).unwrap_or_else(|e| fail(&e.to_string()));
+    tags.add_picture(&image, kind, description).unwrap_or_else(|e| fail(e));
+}
+
+/// Writes `ogg` to `path` as an MP4 file.
+fn write_mp4(path: &str, ogg: &[u8], opts: &Mp4Options) {
+    let res = from_ogg_opus(ogg, opts).and_then(|mp4| std::fs::write(path, mp4).map_err(|e| e.to_string()));
+    if let Err(e) = res {
+        eprintln!("oxenc: {path}: {e}");
+        exit(1);
+    }
+}
+
+/// The Ogg Opus stream for `samples`, written to `out`.
+fn encode<W: std::io::Write>(
+    out: W,
+    cfg: WriterConfig,
+    stock: bool,
+    samples: &[f32],
+) -> Result<W, Box<dyn std::error::Error>> {
+    let ch = cfg.channels;
+    let mut w = OggOpusWriter::new(out, cfg)?;
+    if stock && !w.set_stock_x86_kernels(true) {
+        return Err("--stock-x86 needs an x86-64 CPU with AVX2 and FMA".into());
+    }
+    // opusenc reads and writes 960 frames per call; the result does not
+    // depend on the chunking, but keep it anyway.
+    for chunk in samples.chunks(960 * ch) {
+        w.write_float(chunk)?;
+    }
+    w.write_float(&[])?;
+    Ok(w.finish()?)
 }
 
 fn main() {
@@ -109,6 +195,12 @@ fn main() {
     let mut padding = 512usize;
     let mut stock = false;
     let mut files = Vec::new();
+    let mut mp4 = false;
+    let mut mp4_opts = Mp4Options::default();
+    let mut encoding_option = false;
+    let mut tags = Tags::default();
+    tags.comments.push(format!("ENCODER=oxenc {}", env!("CARGO_PKG_VERSION")));
+    let (mut copy_comments, mut copy_pictures) = (true, true);
     while let Some(a) = args.next() {
         let mut val = |name: &str| {
             args.next().unwrap_or_else(|| {
@@ -116,11 +208,37 @@ fn main() {
                 usage()
             })
         };
+        encoding_option |= a.starts_with("--") && !matches!(a.as_str(), "--mp4" | "--fragment" | "--quiet");
         match a.as_str() {
+            "--mp4" => mp4 = true,
+            "--fragment" => {
+                let s = val("--fragment").parse::<f64>().unwrap_or_else(|_| usage());
+                if !(0.02..=3600.0).contains(&s) {
+                    eprintln!("--fragment takes 0.02 to 3600 seconds");
+                    exit(2);
+                }
+                mp4_opts.fragment = Some((s * 48000.0).round() as u32);
+                mp4 = true;
+            }
             // opusenc: (opus_int32)(atof(optarg)*1000.)
             "--bitrate" => {
                 bitrate = Some((val("--bitrate").parse::<f64>().unwrap_or_else(|_| usage()) * 1000.0) as i32)
             }
+            "--title" | "--artist" | "--album" | "--tracknumber" | "--date" | "--genre" => {
+                let value = val(&a);
+                tags.comments.push(format!("{}={value}", &a[2..]));
+            }
+            "--comment" => {
+                let c = val("--comment");
+                if !c.contains('=') {
+                    eprintln!("--comment takes NAME=VALUE");
+                    exit(2);
+                }
+                tags.comments.push(c);
+            }
+            "--picture" => add_picture(&mut tags, &val("--picture")),
+            "--discard-comments" => (copy_comments, copy_pictures) = (false, false),
+            "--discard-pictures" => copy_pictures = false,
             "--vbr" => mode = RateMode::Vbr,
             "--cvbr" => mode = RateMode::Cvbr,
             "--hard-cbr" => mode = RateMode::Cbr,
@@ -129,7 +247,7 @@ fn main() {
             "--max-delay" => {
                 max_delay = (val("--max-delay").parse::<f64>().unwrap_or_else(|_| usage()) * 48.0).floor() as u64
             }
-            "--comment-padding" => padding = val("--comment-padding").parse().unwrap_or_else(|_| usage()),
+            "--padding" | "--comment-padding" => padding = val("--padding").parse().unwrap_or_else(|_| usage()),
             "--framesize" => {
                 if val("--framesize") != "20" {
                     eprintln!("only --framesize 20 is supported");
@@ -158,13 +276,27 @@ fn main() {
         eprintln!("{}: {e}", files[0]);
         exit(1);
     }
-    let wav = read_wav(&data).unwrap_or_else(|e| {
+    let ext = std::path::Path::new(&files[1]).extension().and_then(|e| e.to_str());
+    mp4 |= ext.is_some_and(|e| e.eq_ignore_ascii_case("mp4") || e.eq_ignore_ascii_case("m4a"));
+    if mp4 && data.starts_with(b"OggS") {
+        if encoding_option {
+            eprintln!("an Ogg Opus input is repackaged as is: encoding and tag options do not apply");
+            exit(2);
+        }
+        write_mp4(&files[1], &data, &mp4_opts);
+        return;
+    }
+    let wav = read_input(&data).unwrap_or_else(|e| {
         eprintln!("{}: {e}", files[0]);
         exit(1)
     });
     if !(100..=768_000).contains(&wav.rate) {
         eprintln!("unsupported sample rate {} Hz", wav.rate);
         exit(1);
+    }
+    // Command-line tags come first, then the input file's, as in opusenc.
+    for w in tags.add_flac_metadata(&oxopus::flac::metadata_blocks(&data), copy_comments, copy_pictures) {
+        eprintln!("oxenc: warning: {w}");
     }
     let ch = wav.channels;
     let bitrate = bitrate.unwrap_or_else(|| default_bitrate(wav.rate, ch));
@@ -189,31 +321,26 @@ fn main() {
         muxing_delay: max_delay,
         comment_padding: padding,
         vendor: format!("oxopus {}", env!("CARGO_PKG_VERSION")),
-        comments: vec![format!("ENCODER=oxenc {}", env!("CARGO_PKG_VERSION"))],
+        output_gain: tags.gain,
+        comments: tags.comments,
     };
-    let out = std::fs::File::create(&files[1]).unwrap_or_else(|e| {
-        eprintln!("{}: {e}", files[1]);
-        exit(1)
-    });
-    let run = || -> Result<(), Box<dyn std::error::Error>> {
-        let mut w = OggOpusWriter::new(BufWriter::new(out), cfg)?;
-        if stock && !w.set_stock_x86_kernels(true) {
-            return Err("--stock-x86 needs an x86-64 CPU with AVX2 and FMA".into());
-        }
-        // opusenc reads and writes 960 frames per call; the result does not
-        // depend on the chunking, but keep it anyway.
-        for chunk in wav.samples.chunks(960 * ch) {
-            w.write_float(chunk)?;
-        }
-        w.write_float(&[])?;
-        let mut bw = w.finish()?;
-        std::io::Write::flush(&mut bw)?;
-        Ok(())
-    };
-    if let Err(e) = run() {
+    let fail = |e: Box<dyn std::error::Error>| -> ! {
         eprintln!("oxenc: {e}");
         // 3: libopus would code a 40/60 ms hybrid frame here (not ported yet).
         let unsupported = matches!(e.downcast_ref::<WriteError>(), Some(WriteError::Encode(EncodeError::Unsupported)));
         exit(if unsupported { 3 } else { 1 });
+    };
+    if mp4 {
+        // MP4 is built from the whole Ogg stream, so that one is kept in memory.
+        let ogg = encode(Vec::new(), cfg, stock, &wav.samples).unwrap_or_else(|e| fail(e));
+        write_mp4(&files[1], &ogg, &mp4_opts);
+    } else {
+        let out = std::fs::File::create(&files[1]).unwrap_or_else(|e| {
+            eprintln!("{}: {e}", files[1]);
+            exit(1)
+        });
+        let res = encode(BufWriter::new(out), cfg, stock, &wav.samples)
+            .and_then(|mut bw| Ok(std::io::Write::flush(&mut bw)?));
+        res.unwrap_or_else(|e| fail(e));
     }
 }

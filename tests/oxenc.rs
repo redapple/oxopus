@@ -77,6 +77,7 @@ fn oxenc_matches_opusenc() {
             serial: 1,
             muxing_delay: 48000,
             comment_padding: 512,
+            output_gain: 0,
             vendor: "oxopus test".into(),
             comments: vec![],
         };

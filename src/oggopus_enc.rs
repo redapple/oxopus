@@ -166,37 +166,46 @@ impl OggPacker {
         Ok(())
     }
 
-    /// `oggp_flush_page` + `output_pages`. Pages never need continuation here:
-    /// `commit` flushes before the lacing passes 255 entries.
+    /// `oggp_flush_page` + `output_pages`. A packet longer than one page holds
+    /// (a large OpusTags, `commit` leaves it alone in the buffer) is continued
+    /// over several; only the page that ends it has a granule position.
     pub fn flush<W: Write>(&mut self, out: &mut W) -> io::Result<()> {
-        if self.lacing.is_empty() {
-            return Ok(());
+        let (mut lacing, mut data) = (&self.lacing[..], &self.data[..]);
+        let mut continued = 0u8;
+        while !lacing.is_empty() {
+            let segments = lacing.len().min(255);
+            let last = segments == lacing.len();
+            let size = if last { data.len() } else { lacing[..segments].iter().map(|&l| l as usize).sum() };
+            let mut flags = continued;
+            if last && self.is_eos {
+                flags |= 0x04;
+            }
+            if self.pageno == 0 {
+                flags |= 0x02;
+            }
+            let granule = if last { self.curr_granule } else { u64::MAX };
+            let mut page = Vec::with_capacity(27 + segments + size);
+            page.extend_from_slice(b"OggS");
+            page.push(0);
+            page.push(flags);
+            page.extend_from_slice(&granule.to_le_bytes());
+            page.extend_from_slice(&self.serial.to_le_bytes());
+            page.extend_from_slice(&self.pageno.to_le_bytes());
+            page.extend_from_slice(&[0; 4]);
+            page.push(segments as u8);
+            page.extend_from_slice(&lacing[..segments]);
+            page.extend_from_slice(&data[..size]);
+            let crc = ogg_crc(&page);
+            page[22..26].copy_from_slice(&crc.to_le_bytes());
+            out.write_all(&page)?;
+            self.pageno += 1;
+            self.last_granule = self.curr_granule;
+            (lacing, data) = (&lacing[segments..], &data[size..]);
+            continued = 0x01;
         }
-        let mut flags = 0u8;
-        if self.is_eos {
-            flags |= 0x04;
-        }
-        if self.pageno == 0 {
-            flags |= 0x02;
-        }
-        let mut page = Vec::with_capacity(27 + self.lacing.len() + self.data.len());
-        page.extend_from_slice(b"OggS");
-        page.push(0);
-        page.push(flags);
-        page.extend_from_slice(&self.curr_granule.to_le_bytes());
-        page.extend_from_slice(&self.serial.to_le_bytes());
-        page.extend_from_slice(&self.pageno.to_le_bytes());
-        page.extend_from_slice(&[0; 4]);
-        page.push(self.lacing.len() as u8);
-        page.extend_from_slice(&self.lacing);
-        page.extend_from_slice(&self.data);
-        let crc = ogg_crc(&page);
-        page[22..26].copy_from_slice(&crc.to_le_bytes());
-        self.pageno += 1;
-        self.last_granule = self.curr_granule;
         self.lacing.clear();
         self.data.clear();
-        out.write_all(&page)
+        Ok(())
     }
 }
 
@@ -314,6 +323,8 @@ pub struct WriterConfig {
     pub muxing_delay: u64,
     /// `OPE_SET_COMMENT_PADDING`.
     pub comment_padding: usize,
+    /// `OPE_SET_HEADER_GAIN`: OpusHead output gain, Q7.8 dB.
+    pub output_gain: i16,
     pub vendor: String,
     /// `TAG=value` strings.
     pub comments: Vec<String>,
@@ -369,7 +380,7 @@ impl<W: Write> OggOpusWriter<W> {
         header.push(ch as u8);
         header.extend_from_slice(&(preskip as u16).to_le_bytes());
         header.extend_from_slice(&cfg.rate.to_le_bytes());
-        header.extend_from_slice(&0u16.to_le_bytes());
+        header.extend_from_slice(&cfg.output_gain.to_le_bytes());
         header.push(0);
         let mut tags = Vec::new();
         tags.extend_from_slice(b"OpusTags");

@@ -1098,7 +1098,7 @@ Today every module is `pub` (about 220 public items in 35 modules), including in
       `cargo build` skip them; CI builds with `--all-features`. Update `CLAUDE.md` and the README commands.
 - [ ] `--help`/`--version` and exit codes on `oxenc`/`oxdec`; clear errors for unsupported input (multistream,
       mapping family != 0, sample rates other than what `oxenc` resamples).
-- [ ] Optional: FLAC input in `oxenc` is out of scope (no dependencies); document `ffmpeg -i x.flac -f wav -` piping instead.
+- [x] (2026-12-12) FLAC input in `oxenc`: a trimmed, vendored decoder (`src/flac/`, from libflac-rs-fast; no new dependency), byte-identical to a FLAC-enabled `opusenc` on 5 files; Ogg FLAC, AIFF and >24-bit FLAC are not supported.
 
 ### R4. Documentation
 

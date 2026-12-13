@@ -81,6 +81,11 @@ const fn crc_table() -> [u32; 256] {
 
 static CRC: [u32; 256] = crc_table();
 
+/// Ogg page checksum over the concatenation of `parts` (the CRC field zeroed).
+pub(crate) fn crc(parts: &[&[u8]]) -> u32 {
+    parts.iter().flat_map(|p| p.iter()).fold(0, |c, &b| (c << 8) ^ CRC[((c >> 24) as u8 ^ b) as usize])
+}
+
 /// Ogg page writer for one logical stream (RFC 3533).
 pub struct OggWriter {
     out: Vec<u8>,

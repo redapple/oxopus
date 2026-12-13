@@ -15,7 +15,7 @@ grew into a full encoder whose Ogg Opus files match `opusenc` byte for byte.
 |---|---|
 | **Decoder** | CELT, SILK and hybrid; mono and stereo; every frame size (2.5 to 60 ms); mode switches as libopus produces them. Output is 48 kHz interleaved stereo `f32`. |
 | **Encoder** | CELT-only, SILK-only and hybrid, with libopus's automatic mode, bandwidth and channel decisions, redundancy frames on CELT/SILK switches and SILK internal-rate switches. Mono or stereo, frames up to 20 ms, complexity 0 to 10, CBR / VBR / constrained VBR. |
-| **`oxenc`** | An `opusenc` work-alike: WAV in, `.opus` out, **the same bytes as `opusenc`** (opus-tools 0.2, libopusenc 0.3) except the OpusTags comment page. |
+| **`oxenc`** | An `opusenc` work-alike: WAV or FLAC in, `.opus` out, **the same bytes as `opusenc`** (opus-tools 0.2, libopusenc 0.3) except the OpusTags comment page. |
 | **Out of scope** | Packet-loss concealment, comfort noise and DTX (frames of one byte or less decode as silence), FEC/LBRR encoding, multistream, encoder frames longer than 20 ms, 80 to 120 ms frames. |
 
 **Bit-exact** is the contract: the reference is libopus built as plain C
@@ -55,7 +55,13 @@ cargo test --release           # checks bit-exactness against libopus fixtures
 
 ```
 # encode a WAV like opusenc (same bytes as opusenc)
-target/release/oxenc --bitrate 128 --cvbr in.wav out.opus
+target/release/oxenc --bitrate 128 --cvbr in.wav out.opus   # in.flac works too (native FLAC, up to 24 bit)
+# MP4 instead of Ogg: the same packets, gapless (edit list) and seekable
+target/release/oxenc in.flac out.mp4                 # also .m4a or --mp4; sample tables ahead of the audio
+target/release/oxenc --fragment 2 in.flac out.mp4    # fragmented, 2 s fragments indexed by one sidx
+target/release/oxenc in.opus out.mp4                 # repackage an Ogg Opus file without re-encoding
+# FLAC tags and cover art are copied, ReplayGain becomes the header gain (as in opusenc)
+target/release/oxenc --title T --artist A --picture cover.jpg in.wav out.opus
 #   options: --bitrate KBPS  --vbr | --cvbr | --hard-cbr  --comp N  --serial N  --max-delay MS
 
 # decode an Ogg Opus file to raw 48 kHz stereo f32le (pre-skip samples included)

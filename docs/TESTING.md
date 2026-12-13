@@ -125,3 +125,27 @@ multiply-adds on arm64 by default, which changes libopus's float results and
 which oxopus never does. The Android benchmark app (`android/` on the
 `android-bench` branch) builds libopus, FFmpeg and oxopus for arm64 and
 compares encode and decode times on a phone; see [BENCHMARKS.md](BENCHMARKS.md).
+
+## FLAC input (`oxenc`)
+
+`tools/setup_references.sh` builds `opusenc` with `--without-flac`. To check FLAC input against the real
+thing, build opus-tools 0.2 (git tag `v0.2`, after libogg 1.3.5, the plain-C libopus and libopusenc 0.3 of
+the script) with libFLAC: give `./configure` a `flac.pc` (or `FLAC_CFLAGS`/`FLAC_LIBS`) and `LIBS=-lm`. On
+2026-12-12 `oxenc` and that `opusenc` wrote identical pages (all but the OpusTags page) for the three
+`tests/data/flac_*.flac` fixtures and two real 44.1 kHz stereo tracks at 48 and 128 kbps.
+
+## MP4 output (`oxenc`, `oxopus::mp4`)
+
+`tests/mp4.rs` checks the boxes against the Ogg input. Checked by hand on 2026-12-13 against players:
+GStreamer 1.24 (`decodebin`) decodes the Ogg file, the flat MP4 and the fragmented MP4 of a 480123-sample
+input to identical samples. On the fragmented file it gives one sample more for some
+lengths (those 2 mod 3 among the ten tried), probably nanosecond rounding; the flat file is exact. FFmpeg 6.1.1 trims the pre-skip but not the end padding (up to one frame more),
+and after a seek in a fragmented file is off by the pre-skip; its own muxer's files behave the same.
+Not checked: Apple players, browsers (MSE), and a validator such as MP4Box.
+
+## Tags
+
+Checked by hand on 2026-12-13 against opusenc 0.2 (distro build): for tagged FLAC inputs (text, ReplayGain
+variants, JPEG/PNG/GIF pictures up to 600 KB, command-line tags and discard options) the OpusTags comment
+list, apart from `ENCODER`/`ENCODER_OPTIONS`, and the OpusHead gain are identical. One deliberate
+difference: an unreadable `REPLAYGAIN_TRACK_GAIN` is skipped (opusenc takes it as 0).
