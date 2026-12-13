@@ -12,8 +12,57 @@ pub(crate) fn inner_product(a: &[f32], b: &[f32], n: usize) -> f64 {
     if crate::stock_x86::arm_fma() {
         return dot4_fma(a, b);
     }
+    #[cfg(target_arch = "x86_64")]
+    if crate::cpu::avx2() {
+        // SAFETY: AVX2 detected; the slices have the same length.
+        return unsafe { inner_product_avx2(a, b) };
+    }
     let mut r = 0.0f64;
     let mut i = 0;
+    while i + 3 < n {
+        r += a[i] as f64 * b[i] as f64
+            + a[i + 1] as f64 * b[i + 1] as f64
+            + a[i + 2] as f64 * b[i + 2] as f64
+            + a[i + 3] as f64 * b[i + 3] as f64;
+        i += 4;
+    }
+    while i < n {
+        r += a[i] as f64 * b[i] as f64;
+        i += 1;
+    }
+    r
+}
+
+/// [`inner_product`], four groups of four per step: the sixteen products (exact in f64) are
+/// transposed so that each lane sums one group in the C order, and the group sums are then added
+/// to `r` one after the other, so the bits are unchanged.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn inner_product_avx2(a: &[f32], b: &[f32]) -> f64 {
+    use std::arch::x86_64::*;
+    let n = a.len().min(b.len());
+    let (pa, pb) = (a.as_ptr(), b.as_ptr());
+    let mut r = 0.0f64;
+    let mut i = 0;
+    while i + 16 <= n {
+        let p: [__m256d; 4] = std::array::from_fn(|g| {
+            let x = _mm256_cvtps_pd(_mm_loadu_ps(pa.add(i + 4 * g)));
+            let y = _mm256_cvtps_pd(_mm_loadu_ps(pb.add(i + 4 * g)));
+            _mm256_mul_pd(x, y)
+        });
+        let (t0, t1) = (_mm256_unpacklo_pd(p[0], p[1]), _mm256_unpackhi_pd(p[0], p[1]));
+        let (t2, t3) = (_mm256_unpacklo_pd(p[2], p[3]), _mm256_unpackhi_pd(p[2], p[3]));
+        let c0 = _mm256_permute2f128_pd::<0x20>(t0, t2);
+        let c1 = _mm256_permute2f128_pd::<0x20>(t1, t3);
+        let c2 = _mm256_permute2f128_pd::<0x31>(t0, t2);
+        let c3 = _mm256_permute2f128_pd::<0x31>(t1, t3);
+        let mut g = [0f64; 4];
+        _mm256_storeu_pd(g.as_mut_ptr(), _mm256_add_pd(_mm256_add_pd(_mm256_add_pd(c0, c1), c2), c3));
+        for v in g {
+            r += v;
+        }
+        i += 16;
+    }
     while i + 3 < n {
         r += a[i] as f64 * b[i] as f64
             + a[i + 1] as f64 * b[i + 1] as f64
@@ -356,6 +405,40 @@ mod simd_tests {
                     }
                 }
             }
+        }
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests {
+    /// The AVX2 kernel keeps the C summation order: same bits as the plain loop, all tail lengths.
+    #[test]
+    fn inner_product_avx2_matches_scalar() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let mut seed = 7u32;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            // Widely spread magnitudes, so that a different summation order shows.
+            ((seed >> 8) as f32 / (1 << 24) as f32 - 0.5) * (1u32 << (seed & 23)) as f32
+        };
+        let a: Vec<f32> = (0..700).map(|_| rnd()).collect();
+        let b: Vec<f32> = (0..700).map(|_| rnd()).collect();
+        for n in (0..80).chain([319, 320, 697]) {
+            let mut want = 0.0f64;
+            let mut i = 0;
+            while i + 3 < n {
+                let p = |k: usize| a[i + k] as f64 * b[i + k] as f64;
+                want += p(0) + p(1) + p(2) + p(3);
+                i += 4;
+            }
+            for k in i..n {
+                want += a[k] as f64 * b[k] as f64;
+            }
+            // SAFETY: AVX2 detected above.
+            let got = unsafe { super::inner_product_avx2(&a[..n], &b[..n]) };
+            assert_eq!(got.to_bits(), want.to_bits(), "n {n}");
         }
     }
 }
