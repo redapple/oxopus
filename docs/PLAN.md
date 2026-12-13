@@ -63,10 +63,11 @@ failed and continue with the phases that don't need it (5, parts of 3, 9).
 ## Phase 0: housekeeping (Paul, outside Claude Code)
 
 - [x] Merge PR #1 (`encoder` → `main`; fast-forward).
-- [ ] Delete the `renaming` branch (contained in `encoder`).
-- [ ] Rename the GitHub repo to `oxopus`, then run
+- [x] Delete the `renaming` branch (contained in `encoder`).
+      (checked 2026-12-13) the branch is gone from origin.
+- [x] Rename the GitHub repo to `oxopus`, then run
       `git remote set-url origin https://github.com/redapple/oxopus`.
-- [ ] Give the Claude Code environment network access (table above).
+- [x] Give the Claude Code environment network access (table above).
 
 ## Phase 1: references and corpus (~0.5 day, network)
 
@@ -195,8 +196,9 @@ script, so every later change is checked the same way.
     encoder's.
 - [ ] Optional: a differential decoder target linking plain-C libopus through
       `cc` in the fuzz crate (output must be identical, or both reject).
-- [ ] Run each target for 30 min. Every crash gets a fix and a regression
+- [x] Run each target for 30 min. Every crash gets a fix and a regression
       test in `tests/`.
+      (checked 2026-12-13) `fuzz.yml` succeeded on dispatch (2026-12-04) and on schedule (2026-12-06), about 32 min each.
 - Status (2026-12-04): targets in `src/fuzzing.rs` (plus `oggopus`, the oxenc
   writer), driven by `fuzz/` (libFuzzer; `fuzz.yml` in CI) and `fuzzlite`
   (stable). One finding: a usize underflow in `analysis.rs` that wrapped back
@@ -353,12 +355,13 @@ the code is identical (put shared code in one place, as with CELT).
 
 Ladder, each step gated by `enc_ref --force-mode` fixtures and a sweep
 over the speech corpus:
-- [ ] S1: range-coded SILK frame writer and the side info, checked by
+- [x] S1: range-coded SILK frame writer and the side info, checked by
       decoding our packets with `refdec`.
+      (checked 2026-12-13) done through S2-S8a below.
       - [x] entropy coding of indices and excitation (`src/silk_enc.rs`),
             round-trip tested against the decoder's `decode_indices` /
             `decode_pulses`; encoder tables added to `gen_silk_tables.c`.
-      - [ ] packet framing (VAD/LBRR flags, `silk_Encode` payload layout):
+      - [x] packet framing (VAD/LBRR flags, `silk_Encode` payload layout):
             lands with S2's first packets, checked with `refdec`.
 - [x] S2: SILK-only, mono, WB, 20 ms, fixed bitrate, complexity 0 → 10:
       VAD, pitch analysis, LPC/NLSF quantisation, LTP, noise shaping, NSQ
@@ -500,13 +503,15 @@ over the speech corpus:
       `silk.rs` encode 6%, `lpc_analysis_filter` 5%, speex resampler 12%, memset/memcpy 6%.
       `lpc_analysis_filter` now runs 8 outputs per AVX2 op (`fft_avx2::lpc_analysis_filter`, same
       mul-then-add order per lane): 1-3% on SILK-heavy files, bytes identical.
-- [ ] **PGO** (cargo-pgo, network for the install): measure decoder and
+- [x] **PGO** (cargo-pgo, network for the install): measure decoder and
       encoder. If it wins more than 3%, document a `make pgo`-style recipe.
+      Measured 2026-12-13 on a shared x86 VM (plain `-Cprofile-generate/use`): decode 2.0-2.7% faster; encode speech 4.3-4.8% faster (32k, 12k), music 0.9-1.9% slower (128k, 64k); packets identical. Mixed and mostly under 3%: no recipe. Numbers in `HISTORY.md`.
 - [ ] **Whole-frame `#[target_feature(enable = "avx2,bmi2,lzcnt")]`**
       multiversioning of the decode and encode loops, *without* FMA (so the
       output stays bit-exact): range coder `lzcnt`, CWRS.
-- [ ] Once Phase 7 is done, profile `oxenc` against `opusenc` end to end
+- [x] Once Phase 7 is done, profile `oxenc` against `opusenc` end to end
       (the resampler and Ogg writing included).
+      (checked 2026-12-13) covered by the end-to-end `oxenc` vs `opusenc` item above.
 
 - [x] **Speed against stock libopus and the redapple AVX2 series** (2026-12-05, README
       "Against stock libopus"). Decoder: oxopus exact is level with the AVX2 libopus on CELT
@@ -621,24 +626,27 @@ over the speech corpus:
           loop does (2 of the 8 taps per iteration?) before writing anything.
     - [ ] **5. `burg_modified` (46M vs 38M; the float version, so the sums keep their order).** Small; look
           at it only after 1-4, and only for lane-parallel independent sums.
-    - [ ] **6. aarch64** (moved to round 7, steps 3-4). The wavefront (and the AVX2 NSQ lanes) have no NEON version, so the Galaxy S10e
+    - [x] **6. aarch64** (moved to round 7, steps 3-4). The wavefront (and the AVX2 NSQ lanes) have no NEON version, so the Galaxy S10e
           encoder still runs the scalar kernels. Measure first with `oxenc` / `appbench` on the phone
           (scalar f64 chain: each tap is one dependent `fsub`, ~4 cycles on big cores, so a 24-tap sample
           is ~100 cycles); then a 2-lane `float64x2_t` wavefront (same anti-diagonal scheme, `vmulq_f64`/
           `vaddq_f64`/`vsubq_f64`, no `vfmaq`) mirrors the AVX2 one, with `fast_neon.rs`-style test
           against the scalar loop. Keep `warped_autocorrelation_dyn` as the reference.
-    - [ ] **7. Per-frame allocation (calloc/memset), measured not assumed.** Already a TODO above (c0-c3
+          (checked 2026-12-13) done in round 7 and in stock arm64 mode (#86-#88).
+    - [x] **7. Per-frame allocation (calloc/memset), measured not assumed.** Already a TODO above (c0-c3
           buffers) with two warnings: `perf` gave ~1% wall where callgrind gave 7.6%, and a thread-local
           `mdct_forward` scratch was not faster. New data point: callgrind shows `calloc` at 4.7% of a
           stereo 128k encode (`encode_core` 1.9%, `Frontend::transform` 1.9%, `alloc_zeroed` 0.9%,
           `downmix_and_resample` 0.4%) and `memset` at 3% of SILK-only speech. Do this only if `perf`
           on the speech and music sets shows `memset`/`calloc` above 2% of cycles.
-    - [ ] **8. Housekeeping from this round.** (a) `CLAUDE.md` still says "CELT encoder" in "What this is"
+          (checked 2026-12-13) measured in round 8 and skipped: about 0.7% of ARM cycles.
+    - [~] **8. Housekeeping from this round.** (a) `CLAUDE.md` still says "CELT encoder" in "What this is"
           and `(CELT only)` on the `encode` line; the encoder covers CELT, SILK and hybrid
           (PLAN.md Phase 8). (b) `docs/BENCHMARKS.md` quotes callgrind shares for `calloc`/`memset`; add the
           "overstates wall time" caveat from item 7. (c) Merge `perf/warped-autocorr-wavefront` and
           `bench/ropus-opus1`; re-run the opus1 and ropus rows after item 1 or any other round-6 change that
           lands, and update the README speed claim if the encoder ordering changes.
+          (checked 2026-12-13) (a) and (b) done. (c) only partly: `bench/ropus-opus1` still has one commit not on `main` (`main` has `tools/cmp_opus1` instead), and the README speed table still dates from 2026-12-06.
     - Not worth retrying (reasons above): the wavefront through memory; porting opus1's fixed-point SILK
       front end (not bit-exact with libopus's float analysis); ropus (fixed-point, 2x slower on x86).
   - [x] **Round 7: aarch64 (planned 2026-12-09; steps 1-5 done 2026-12-09: #79-#84, #89, #90; 6-8 move to round 8).** Bring rounds 5-6 to ARM. On aarch64 every AVX2
@@ -1011,6 +1019,13 @@ over the speech corpus:
     and the > 20 dB SNR-vs-exact test. Do not build further optimisations on it, and drop
     it rather than let it constrain changes to the exact or stock paths.
 
+**Since round 9** (details in the PR descriptions and `HISTORY.md`):
+
+- #116, #117: stock arm64 encoder: shared tone sums, NEON forward-MDCT rotations, wider pitch
+  xcorr, stereo `dc_reject`, NEON pitch downsample. Music 128k stock time over opus1 1.20x -> 1.15x.
+- #118: aarch64 resampler runs four inner products side by side (resampling time -40%).
+- #120: AVX2 SILK `lpc_analysis_filter` in the decoder (SILK and hybrid decode 2.4-3.8% faster).
+
 ## Phase 10: merge the band coders (last)
 
 - [x] (2026-12-07) `quant_partition` is one generic function in `bands.rs` (`PartitionCoder` trait,
@@ -1047,22 +1062,24 @@ experimental modes stay labelled experimental.
 
 ### R1. Legal and metadata (blocking everything else)
 
-- [ ] `LICENSE` file (none exists today although `Cargo.toml` says `BSD-3-Clause`), `NOTICE` with the
+Done: #114 (LICENSE, NOTICE, metadata) and #115 (MSRV 1.88, `cargo doc -D warnings`).
+
+- [x] `LICENSE` file (none exists today although `Cargo.toml` says `BSD-3-Clause`), `NOTICE` with the
       Xiph.Org / Skype / Broadcom / Mozilla copyright notices for the ported libopus code, the
       libopusenc and speex-resampler parts (`resampler.rs`, `oggopus_enc.rs`), and the generated tables
       (`modes.rs`, `tables.rs`, `silk_tables.rs`, `pvq_table.rs`, `analysis_tables.rs`). Add a short
       header to each ported source file naming the libopus file it mirrors.
-- [ ] `Cargo.toml`: `repository`, `readme`, `keywords`, `categories` (`multimedia::audio`,
+- [x] `Cargo.toml`: `repository`, `readme`, `keywords`, `categories` (`multimedia::audio`,
       `multimedia::encoding`), `rust-version`, `documentation` (docs.rs default), better `description`
       (it still says "decoder"; now: Opus decoder and encoder, bit-exact with libopus, no dependencies),
       `exclude`/`include` so only `src/`, `tests/` (+ `tests/data`), docs and licenses ship. Today
       `cargo package` is 244 files / 12.4 MiB because it picks up my untracked `target-v3/`; add it
       and the stray `IS_SANDBOX=1` file to `.gitignore`/delete them, and keep `tests/data` (2.6 MB) only
       if the packaged tests run from it (otherwise exclude and say so in the README).
-- [ ] MSRV: the code uses `as_chunks` (recent stable). Decide the floor (default: the stable that
+- [x] MSRV: the code uses `as_chunks` (recent stable). Decide the floor (default: the stable that
       ships it), set `rust-version`, add a CI job on exactly that toolchain, and drop the stale
       `// keep MSRV low` allow in `tests/encoder.rs` if it no longer applies.
-- [ ] Fix the `cargo doc` warning (unresolved link to `i`) and add `RUSTDOCFLAGS=-D warnings cargo doc` to CI.
+- [x] Fix the `cargo doc` warning (unresolved link to `i`) and add `RUSTDOCFLAGS=-D warnings cargo doc` to CI.
 
 ### R2. Public API (one breaking pass, before 0.1.0)
 
@@ -1076,9 +1093,10 @@ Today every module is `pub` (about 220 public items in 35 modules), including in
 - [x] (2026-12-07: `devtools` cargo feature) Everything else `pub(crate)`; what the dev bins, fuzz target and integration tests need goes
       behind a `#[doc(hidden)] pub mod internals` (or an `unstable-internals` cargo feature) so it is
       not part of the semver promise. Move `fuzzing.rs` under that gate.
-- [ ] Errors: `impl std::error::Error + Display` for `DecodeError`/`EncodeError`; `ogg::parse` returns
+- [~] Errors: `impl std::error::Error + Display` for `DecodeError`/`EncodeError`; `ogg::parse` returns
       a real error type instead of `String`. Review the `#[non_exhaustive]` candidates (error and
       config enums).
+      (checked 2026-12-13) done for `EncodeError` and `WriteError`; `DecodeError` and `ogg::parse` still open.
 - [ ] Decoder ergonomics that every user otherwise rewrites: a helper that applies pre-skip, output gain
       and end-of-stream trimming (granule position) over a parsed `OggOpus`, `OpusDecoder::reset`,
       and an honest doc line for the fixed 48 kHz stereo f32 output (no 8/12/16/24 kHz or mono output, no PLC).
@@ -1118,13 +1136,15 @@ The README is a 34 KB development log. Users need a front page; the log stays, i
       "Development" section only; make sure nothing user-facing links into them.
 - [ ] `CONTRIBUTING.md` (the bit-exactness rule, which sweeps to run, how to get the references), `SECURITY.md`
       (decoder input is untrusted: fuzz status, how to report), `CHANGELOG.md` (Keep a Changelog; 0.1.0 entry).
-- [ ] Small fix: `CLAUDE.md` invariants line is missing a comma between the decoder and encoder `set_fast`/stock items.
+- [x] Small fix: `CLAUDE.md` invariants line is missing a comma between the decoder and encoder `set_fast`/stock items.
+      (checked 2026-12-13) the line reads correctly now.
 
 ### R5. CI and release machinery
 
-- [ ] CI additions: MSRV job, `cargo doc -D warnings`, `cargo package --locked` (and check the file list size),
+- [~] CI additions: MSRV job, `cargo doc -D warnings`, `cargo package --locked` (and check the file list size),
       `cargo publish --dry-run`, `cargo test --doc`, `--all-features` build, `cargo deny`/`cargo audit` not needed
       (no dependencies).
+      (checked 2026-12-13) done: MSRV job, `cargo doc -D warnings`, `--all-features` (#115). Open: `cargo package`, `publish --dry-run`, `test --doc`.
 - [ ] `release.yml` on tags `v*`: build `oxenc` and `oxdec` for x86_64 Linux (glibc), aarch64 Linux, x86_64/aarch64
       macOS, x86_64 Windows; attach archives + SHA256SUMS to the GitHub release. Do not enable `target-cpu=native`
       (runtime detection already selects AVX2).
@@ -1160,17 +1180,19 @@ About 3-4 days of work plus the long sweeps, which run in the background.
 
 ## Status
 
+Reviewed 2026-12-13. `[x]` done, `[~]` partly done, `[ ]` open.
+
 | Phase | State |
 |---|---|
-| 0 housekeeping | done 2026-12-03 (PR #1 merged; repo renamed to oxopus; `renaming`, `encoder`, `plan/*` branches to delete by hand) |
+| 0 housekeeping | done (repo renamed; `renaming` and `encoder` branches gone). Merged `plan/*` branches still to delete by hand |
 | 1 references, corpus | done 2026-12-03 (SQAM zip supplied by hand: tech.ebu.ch returns 403 to scripts) |
 | 2 sweeps | done 2026-12-03 (full: 75,244 configs, 0 failures, SIMD 1556 s, scalar 570 s) |
 | 3 CI | done 2026-12-03 (PR #3 green; bit-exact on glibc x86-64/arm64, macOS, Windows) |
-| 4 fuzzing | targets, CI workflow and one fix merged (PR #10); waiting on the 30 min `fuzz` workflow run |
+| 4 fuzzing | done: targets, CI workflow, one fix (PR #10), 30 min runs green (2026-12-04, 2026-12-06). Optional differential target not built |
 | 5 encoder API | done 2026-12-03 except per-call allocation (see Phase 5); `enc_sweep.sh api` 0 failures |
 | 6 AUDIO application | done 2026-12-03 (PR #7; SILK/hybrid frames return `Unsupported`, see `docs/MODE_REPORT.md`) |
 | 7 opusenc parity | done 2026-12-03 (`opusenc_sweep.sh full`: 1800 files, 0 differences, 12 SILK/hybrid; oxenc 1.08x opusenc wall time) |
-| 8 SILK/hybrid encoder | S1–S8a done (SILK-only, hybrid, automatic mode/bandwidth, mode switches, byte-identical on both sweeps); open: hybrid 40/60 ms |
-| 9 speed | in progress (encoder at libopus+AVX2 parity in stock mode; round 6, the gap to opus1 on speech, planned 2026-12-07: NSQ quantizer first; round 7, aarch64 NEON ports, done 2026-12-09 (#79-#84, #89, #90); stock arm64 mode done (#86-#88); round 8, the ARM gap to opus1, planned 2026-12-09, music steps done 2026-12-10 (#96-#100), speech NSQ next; open: decoder high-bitrate band decoding, PGO) |
-| 10 band-coder merge | not started |
-| 11 release | planned (audit 2026-12-05: no LICENSE file, package pulls untracked build dirs, all modules public, 13 bins installed by `cargo install`, README is a dev log) |
+| 8 SILK/hybrid encoder | done (S1-S8a; byte-identical on both sweeps). Open: hybrid 40/60 ms and CELT > 20 ms (`Unsupported`) |
+| 9 speed | rounds 1-9 closed (x86 and aarch64), ARM decoder fast mode (#112), then #116-#118 and #120. Open: tonality on another thread, c0-c3, whole-frame `target_feature`, NSQ (round 6 item 1, rest), tonality and Burg (items 3, 5), decoder at high bitrates. PGO measured, not adopted |
+| 10 band-coder merge | done 2026-12-07 (`quant_partition` generic; the other three stay as two ports by decision) |
+| 11 release | R1 done (#114, #115); R3 partly (dev bins gated, FLAC input); R4 partly (new README, docs split); R5 partly; R2 mostly open; R6 open. Nothing published yet |

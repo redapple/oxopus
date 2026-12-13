@@ -42,7 +42,7 @@ inputs; the full tables, build flags and caveats are in
 
 ## Getting started
 
-You need a recent stable Rust toolchain. There are no dependencies.
+You need Rust 1.88 or newer. There are no dependencies.
 
 ```
 git clone https://github.com/redapple/oxopus
