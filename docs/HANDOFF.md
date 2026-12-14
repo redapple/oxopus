@@ -39,7 +39,7 @@ and round 8 explain the asymmetry with per-function numbers.
 Rounds 8 and 9 are closed, as are the ARM decoder fast mode (#112) and #116-#120; see the status
 table in PLAN.md. No round is planned. Candidates, roughly in the order of the release plan:
 phase 11 R2 (public API) and R4/R5 (docs, release CI), hybrid and CELT frames longer than 20 ms
-(`Unsupported` today), tonality analysis on another thread, decoder at high bitrates.
+(`Unsupported` today), tonality analysis on another thread.
 
 ## ARM tooling
 
