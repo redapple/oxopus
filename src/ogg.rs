@@ -14,22 +14,51 @@ pub struct OggOpus {
     pub packets: Vec<Vec<u8>>,
 }
 
-fn read_packets(data: &[u8]) -> Result<Vec<Vec<u8>>, String> {
+/// Why [`parse`] failed. Offsets are in bytes from the start of the input.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ParseError {
+    /// No `OggS` where a page should start.
+    BadCapturePattern { offset: usize },
+    /// The input ends inside the segment table of the page at `offset`.
+    TruncatedSegmentTable { offset: usize },
+    /// The input ends inside the segment that starts at `offset`.
+    TruncatedPageBody { offset: usize },
+    /// Fewer than the two header packets.
+    MissingHeaders,
+    /// The first packet is not a valid `OpusHead`.
+    NotOpusHead,
+}
+
+impl std::fmt::Display for ParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ParseError::BadCapturePattern { offset } => write!(f, "bad capture pattern at {offset}"),
+            ParseError::TruncatedSegmentTable { offset } => write!(f, "truncated segment table at {offset}"),
+            ParseError::TruncatedPageBody { offset } => write!(f, "truncated page body at {offset}"),
+            ParseError::MissingHeaders => f.write_str("missing Opus headers"),
+            ParseError::NotOpusHead => f.write_str("first packet is not OpusHead"),
+        }
+    }
+}
+
+impl std::error::Error for ParseError {}
+
+fn read_packets(data: &[u8]) -> Result<Vec<Vec<u8>>, ParseError> {
     let mut packets = Vec::new();
     let mut cur: Vec<u8> = Vec::new();
     let mut serial: Option<u32> = None;
     let mut p = 0usize;
     while p + 27 <= data.len() {
         if &data[p..p + 4] != b"OggS" {
-            return Err(format!("bad capture pattern at {p}"));
+            return Err(ParseError::BadCapturePattern { offset: p });
         }
         let page_serial = u32::from_le_bytes(data[p + 14..p + 18].try_into().unwrap());
         let nseg = data[p + 26] as usize;
-        let lacing = data.get(p + 27..p + 27 + nseg).ok_or_else(|| format!("truncated segment table at {p}"))?;
+        let lacing = data.get(p + 27..p + 27 + nseg).ok_or(ParseError::TruncatedSegmentTable { offset: p })?;
         let mut q = p + 27 + nseg;
         let ours = *serial.get_or_insert(page_serial) == page_serial;
         for &l in lacing {
-            let seg = data.get(q..q + l as usize).ok_or_else(|| format!("truncated page body at {q}"))?;
+            let seg = data.get(q..q + l as usize).ok_or(ParseError::TruncatedPageBody { offset: q })?;
             if ours {
                 cur.extend_from_slice(seg);
                 if l < 255 {
@@ -43,14 +72,14 @@ fn read_packets(data: &[u8]) -> Result<Vec<Vec<u8>>, String> {
     Ok(packets)
 }
 
-pub fn parse(data: &[u8]) -> Result<OggOpus, String> {
+pub fn parse(data: &[u8]) -> Result<OggOpus, ParseError> {
     let mut packets = read_packets(data)?;
     if packets.len() < 2 {
-        return Err("missing Opus headers".into());
+        return Err(ParseError::MissingHeaders);
     }
     let h = &packets[0];
     if h.len() < 19 || &h[..8] != b"OpusHead" {
-        return Err("first packet is not OpusHead".into());
+        return Err(ParseError::NotOpusHead);
     }
     let head = OpusHead {
         channels: h[9],
