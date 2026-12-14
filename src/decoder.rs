@@ -34,6 +34,8 @@ pub struct OpusDecoder {
     // Per-frame scratch, kept to avoid allocation (contents need no reset:
     // libopus leaves these buffers uninitialised too).
     fast: bool,
+    /// f32 output of the last packet, before [`OpusDecoder::decode_packet_i24`] converts it.
+    pcm_i24: Vec<f32>,
     x: Vec<f32>,
     freq: Vec<f32>,
     norm: Vec<f32>,
@@ -75,6 +77,16 @@ impl std::fmt::Display for DecodeError {
 
 impl std::error::Error for DecodeError {}
 
+/// The int32 conversion of libopus 1.6.1 `opus_decode24`: scale by 2^23 and round to nearest,
+/// ties to even.
+///
+/// There is no clamp, so a loud decode can exceed the 24-bit range: clamp to
+/// `-8_388_608..=8_388_607` before storing 3-byte samples. (libopus after 1.6.1 saturates at
+/// +/-2^24; the two differ only beyond twice full scale.)
+pub fn f32_to_i24(x: f32) -> i32 {
+    (x * 8_388_608.0).round_ties_even() as i32
+}
+
 impl Default for OpusDecoder {
     fn default() -> Self {
         Self::new()
@@ -100,6 +112,7 @@ impl OpusDecoder {
             pf_tapset_old: 0,
             disable_inv: false,
             fast: false,
+            pcm_i24: Vec::new(),
             x: vec![0.0; 2 * 960],
             freq: vec![0.0; 960],
             norm: vec![0.0; 2 * 8 * 78],
@@ -161,6 +174,19 @@ impl OpusDecoder {
             return Err(DecodeError::BufferTooSmall);
         }
         self.decode_frames(&toc, &frames, out)
+    }
+
+    /// [`Self::decode_packet`] with 24-bit integer output, the same values as libopus
+    /// `opus_decode24`: see [`f32_to_i24`] for the range.
+    pub fn decode_packet_i24(&mut self, pkt: &[u8], out: &mut Vec<i32>) -> Result<usize, DecodeError> {
+        let mut pcm = std::mem::take(&mut self.pcm_i24);
+        pcm.clear();
+        let n = self.decode_packet(pkt, &mut pcm);
+        if n.is_ok() {
+            out.extend(pcm.iter().map(|&x| f32_to_i24(x)));
+        }
+        self.pcm_i24 = pcm;
+        n
     }
 
     fn decode_frames(&mut self, toc: &packet::Toc, frames: &[&[u8]], out: &mut [f32]) -> Result<usize, DecodeError> {

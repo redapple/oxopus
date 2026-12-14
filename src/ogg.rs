@@ -92,6 +92,22 @@ pub fn parse(data: &[u8]) -> Result<OggOpus, ParseError> {
     Ok(OggOpus { head, packets })
 }
 
+/// Granule position of the last page of the first logical stream that carries one: the
+/// stream's length in 48 kHz samples, pre-skip included.
+pub fn last_granule(data: &[u8]) -> Option<u64> {
+    let (mut p, mut serial, mut last) = (0usize, None, None);
+    while let Some(h) = data.get(p..p + 27).filter(|h| h.starts_with(b"OggS")) {
+        let nseg = h[26] as usize;
+        let lacing = data.get(p + 27..p + 27 + nseg)?;
+        if *serial.get_or_insert(&h[14..18]) == &h[14..18] {
+            let g = i64::from_le_bytes(h[6..14].try_into().unwrap());
+            last = u64::try_from(g).ok().or(last);
+        }
+        p += 27 + nseg + lacing.iter().map(|&l| l as usize).sum::<usize>();
+    }
+    last
+}
+
 const fn crc_table() -> [u32; 256] {
     let mut t = [0u32; 256];
     let mut i = 0;

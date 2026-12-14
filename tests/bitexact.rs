@@ -218,3 +218,24 @@ fn ogg_parse_errors() {
     let boxed: Box<dyn std::error::Error> = err(&[]).into();
     assert_eq!(boxed.to_string(), "missing Opus headers");
 }
+
+/// `decode_packet_i24` against `opus_decode24` of libopus 1.6.1 (`refdec x.pkts out.i32 24`).
+/// The fixture goes past full scale, so this also pins the absence of a clamp.
+#[test]
+fn int24_output_matches_libopus() {
+    let data = std::fs::read(format!("{}/tests/data/enc_syn_c2_20ms.pkts", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let mut dec = OpusDecoder::new();
+    let (mut pcm, mut p) = (Vec::new(), 0);
+    while p + 4 <= data.len() {
+        let n = u32::from_le_bytes(data[p..p + 4].try_into().unwrap()) as usize;
+        dec.decode_packet_i24(&data[p + 4..p + 4 + n], &mut pcm).unwrap();
+        p += 4 + n;
+    }
+    assert_eq!(pcm.len(), 96000);
+    assert!(pcm.iter().any(|&v| !(-8_388_608..=8_388_607).contains(&v)));
+    let hash = pcm
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .fold(0xcbf29ce484222325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100000001b3));
+    assert_eq!(hash, 0x3f43d7e658797cf9);
+}

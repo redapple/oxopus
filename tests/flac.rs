@@ -50,6 +50,49 @@ fn mono_16_bit_fixed_predictors_and_wasted_bits() {
     assert_eq!(f.interleaved, want);
 }
 
+/// `(left, right)` per sample at 32 bits: near-opposite phases (the side channel needs 33 bits),
+/// noise (verbatim), constants, then wasted bits.
+fn gen32() -> Vec<i32> {
+    let tri = |i: i32, step: i32, period: i32| {
+        let t = (i * step) % period;
+        (if t < period / 2 { t } else { period - t }) - period / 4
+    };
+    let mut st: u32 = 1;
+    (0..6000)
+        .flat_map(|i| {
+            st = st.wrapping_mul(1103515245).wrapping_add(12345);
+            let noise = (st >> 16) as i32 - 32768;
+            match i {
+                0..2000 => {
+                    let l = tri(i, 37, 4000) * 2_147_000 + noise;
+                    [l, -l + noise.div_euclid(4)]
+                }
+                2000..3000 => [(st ^ 0x8000_0000) as i32, (st ^ 0xda5a_5a5a) as i32],
+                3000..4000 => [1_234_567_890, i32::MIN],
+                _ => [tri(i, 53, 3000) << 20, tri(i, 37, 4000) << 20],
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn stereo_32_bit() {
+    let f = decode(&fixture("flac_st32.flac")).unwrap();
+    assert_eq!((f.channels, f.bits_per_sample, f.sample_rate), (2, 32, 96000));
+    assert_eq!(f.interleaved, gen32());
+}
+
+#[test]
+fn damaged_32_bit_stream_does_not_panic() {
+    let data = fixture("flac_st32.flac");
+    for i in (42..data.len()).step_by(7) {
+        let mut bad = data.clone();
+        bad[i] ^= 1 << (i % 8);
+        let _ = decode(&bad);
+        assert!(decode(&data[..i]).is_err());
+    }
+}
+
 #[test]
 fn rejects_non_flac() {
     assert_eq!(decode(b"RIFF....WAVE").err(), Some(FlacError::NotFlac));

@@ -2,8 +2,8 @@
 //!
 //! Vendored and trimmed from the decoder of `libflac-rs-fast` (a faster, byte-identical fork of
 //! `libflac-rs`, itself a Rust port of Xiph's libFLAC; BSD-3-Clause, see `NOTICE`). Only what
-//! `oxenc` needs is kept: native FLAC with up to 24 bits per sample (the `i32` path), no Ogg FLAC,
-//! no seeking and no MD5 check (frame headers and every frame are CRC-checked, so corruption is
+//! `oxenc` needs is kept: native FLAC (up to 24 bits per sample on the `i32` fast path, above that
+//! the `i64` path of `wide.rs`), no Ogg FLAC, no seeking and no MD5 check (frame headers and every frame are CRC-checked, so corruption is
 //! still caught). Changes against the original: the AVX2 dispatch checks every feature it
 //! enables (not only AVX2) and honours `OXOPUS_NO_SIMD`; a negative LPC quantisation shift and
 //! the "bits per sample from STREAMINFO" frame code are handled instead of misparsed; decoding
@@ -13,6 +13,7 @@
 
 mod bitreader;
 mod crc;
+mod wide;
 
 use bitreader::BitReader;
 use crc::{crc16, crc8};
@@ -24,7 +25,7 @@ pub enum FlacError {
     NotFlac,
     /// A header, CRC or subframe is invalid, or the stream is truncated.
     Corrupt,
-    /// Valid FLAC that this decoder does not handle (more than 24 bits per sample).
+    /// Valid FLAC that this decoder does not handle (bits per sample changing mid-stream).
     Unsupported,
 }
 
@@ -33,7 +34,7 @@ impl std::fmt::Display for FlacError {
         f.write_str(match self {
             FlacError::NotFlac => "not a FLAC stream",
             FlacError::Corrupt => "corrupt or truncated FLAC stream",
-            FlacError::Unsupported => "unsupported FLAC stream (more than 24 bits per sample)",
+            FlacError::Unsupported => "unsupported FLAC stream (bits per sample changes mid-stream)",
         })
     }
 }
@@ -74,9 +75,6 @@ impl<'a> Decoder<'a> {
     pub fn new(data: &'a [u8]) -> Result<Self, FlacError> {
         let mut br = BitReader::new(data);
         let si = parse_header(&mut br)?;
-        if si.bits_per_sample > 24 {
-            return Err(FlacError::Unsupported);
-        }
         let left = if si.total_samples == 0 {
             usize::MAX
         } else {
@@ -116,7 +114,12 @@ impl<'a> Decoder<'a> {
             return Err(FlacError::Unsupported); // libFLAC allows it; opusenc rescales per frame
         }
         let start = out.len();
-        decode_frame_fast(&mut self.br, &h, &mut self.scratch, out).ok_or(FlacError::Corrupt)?;
+        if h.bits_per_sample <= 24 {
+            decode_frame_fast(&mut self.br, &h, &mut self.scratch, out)
+        } else {
+            wide::decode_frame(&mut self.br, &h, &mut self.scratch.resid, out)
+        }
+        .ok_or(FlacError::Corrupt)?;
         // Samples past the declared length are not audio.
         let got = out.len() - start;
         if got > self.left {
