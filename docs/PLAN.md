@@ -990,7 +990,13 @@ over the speech corpus:
         libopus does (36-38 dB SNR between decodes) and from stock by 73 dB. `dc_reject` as a
         scan was slower than the exact two-channel lock-step loop (dropped); scans for bands < 32
         slower than FMA.
-  - [ ] **Decoder, high bitrates (planned; the one place oxopus is not clearly ahead).** Same music
+  - [x] **Decoder, high bitrates (goal met 2026-12-14, no code change).** Planned as
+      the one place oxopus was not clearly ahead. Re-measured on `main` at 3166c2a (x86 Xeon VM, FFmpeg 6.1 / libavcodec 60.31,
+      8 CD tracks, hard CBR, exact mode, best of 5): oxopus ahead of FFmpeg by 13% at 64 kb/s,
+      11% at 128k, 5% at 192k, 2% at 256k and 384k (decode time). The >= 3% goal at 192k is met.
+      Different machine, music and FFmpeg build from the figures below, so the change since then
+      is not all attributable to oxopus. Steps 1-4 not done.
+      Original measurement and plan: same music
         set, 128 kb/s packets, exact mode, ms: 64 kb/s oxopus 4227 vs FFmpeg 4475 (-6%); 128k 5912 vs
         6112 (-3%); 160k 6900 vs 6988 (-1%); 192k 7572 vs 7546 (+0.3%, noise-level, trend real).
         perf at 128k: `quant_partition` 47%, `decode_frame_ec` 15%, `compute_theta` 13%, range
@@ -1169,7 +1175,7 @@ The README is a 34 KB development log. Users need a front page; the log stays, i
 
 ### R7. After 0.1.0 (not blocking)
 
-- [ ] Phase 10 (band-coder merge) and the decoder high-bitrate item from Phase 9 can follow; neither changes the API.
+- [x] Phase 10 (band-coder merge) and the decoder high-bitrate item from Phase 9: both closed; neither changed the API.
 - [ ] aarch64 NEON kernels (the scalar path is exact but slower there), `no_std` + `alloc`, WASM build, a C ABI
       (`opus_decode_float`-shaped) if people want a drop-in; each is its own phase and decided on demand.
 - [ ] Semver policy: 0.x while the internals gate settles; 1.0 after one release cycle without API changes.
@@ -1194,6 +1200,6 @@ Reviewed 2026-12-13. `[x]` done, `[~]` partly done, `[ ]` open.
 | 6 AUDIO application | done 2026-12-03 (PR #7; SILK/hybrid frames return `Unsupported`, see `docs/MODE_REPORT.md`) |
 | 7 opusenc parity | done 2026-12-03 (`opusenc_sweep.sh full`: 1800 files, 0 differences, 12 SILK/hybrid; oxenc 1.08x opusenc wall time) |
 | 8 SILK/hybrid encoder | done (S1-S8a; byte-identical on both sweeps). Open: hybrid 40/60 ms and CELT > 20 ms (`Unsupported`) |
-| 9 speed | rounds 1-9 closed (x86 and aarch64), ARM decoder fast mode (#112), then #116-#118 and #120. Open: tonality on another thread, c0-c3, whole-frame `target_feature`, NSQ (round 6 item 1, rest), tonality and Burg (items 3, 5), decoder at high bitrates. PGO measured, not adopted |
+| 9 speed | rounds 1-9 closed (x86 and aarch64), ARM decoder fast mode (#112), then #116-#118 and #120. Open: tonality on another thread, c0-c3, whole-frame `target_feature`, NSQ (round 6 item 1, rest), tonality and Burg (items 3, 5). PGO measured, not adopted |
 | 10 band-coder merge | done 2026-12-07 (`quant_partition` generic; the other three stay as two ports by decision) |
 | 11 release | R1 done (#114, #115); R3 partly (dev bins gated, FLAC input); R4 partly (new README, docs split); R5 partly; R2 mostly open; R6 open. Nothing published yet |
