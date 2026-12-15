@@ -250,6 +250,58 @@ fn write_mp4(path: &str, ogg: &[u8], opts: &Mp4Options) {
     }
 }
 
+/// Counts the bytes written through it.
+struct CountW<W> {
+    inner: W,
+    n: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+impl<W: std::io::Write> std::io::Write for CountW<W> {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        let k = self.inner.write(b)?;
+        self.n.fetch_add(k as u64, std::sync::atomic::Ordering::Relaxed);
+        Ok(k)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// opusenc-style progress line on a terminal: `[===>   ] 54% 00:05:09.22 155x realtime, 105.7 kbit/s`.
+struct Progress {
+    on: bool,
+    rate: f64,
+    total: u64, // input frames, 0 = unknown
+    done: u64,
+    bytes: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    t: std::time::Instant,
+    last: std::time::Instant,
+}
+impl Progress {
+    fn add(&mut self, frames: usize) {
+        self.done += frames as u64;
+        if !self.on || self.last.elapsed().as_millis() < 100 {
+            return;
+        }
+        self.last = std::time::Instant::now();
+        let secs = self.done as f64 / self.rate;
+        let wall = self.t.elapsed().as_secs_f64().max(1e-6);
+        let kbps = self.bytes.load(std::sync::atomic::Ordering::Relaxed) as f64 * 8.0 / secs.max(1e-6) / 1000.0;
+        let (h, m, sec) = ((secs / 3600.0) as u64, (secs / 60.0) as u64 % 60, secs % 60.0);
+        let spin = ['|', '/', '-', '\\'][(self.t.elapsed().as_millis() / 100) as usize & 3];
+        let bar = if self.total > 0 {
+            format!("[{spin}] {:2}% ", ((self.done as f64 / self.total as f64).min(1.0) * 100.0) as u32)
+        } else {
+            format!("[{spin}] ")
+        };
+        eprint!("\r\x1b[K{bar}{h:02}:{m:02}:{sec:05.2} {:.0}x realtime, {kbps:.1} kbit/s", secs / wall);
+    }
+    fn finish(&self) {
+        if self.on {
+            eprint!("\r\x1b[K");
+        }
+    }
+}
+
 /// The Ogg Opus stream for `samples`, or for `stream` decoded as it goes, written to `out`.
 fn encode<W: std::io::Write>(
     out: W,
@@ -257,26 +309,50 @@ fn encode<W: std::io::Write>(
     stock: bool,
     samples: &[f32],
     stream: Option<oxopus::flac::Decoder<'_>>,
+    show_progress: bool,
 ) -> Result<W, Box<dyn std::error::Error>> {
+    use std::io::IsTerminal;
     let ch = cfg.channels;
-    let mut w = OggOpusWriter::new(out, cfg)?;
+    let bytes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let total = match &stream {
+        Some(d) => d.info().total_samples,
+        None => (samples.len() / ch) as u64,
+    };
+    let mut prog = Progress {
+        on: show_progress && std::io::stderr().is_terminal(),
+        rate: cfg.rate as f64,
+        total,
+        done: 0,
+        bytes: bytes.clone(),
+        t: std::time::Instant::now(),
+        last: std::time::Instant::now(),
+    };
+    let mut w = OggOpusWriter::new(CountW { inner: out, n: bytes }, cfg)?;
     if stock && !w.set_stock_x86_kernels(true) {
         return Err("--stock-x86 needs an x86-64 CPU with AVX2 and FMA".into());
     }
     // opusenc reads and writes 960 frames per call; the result does not
     // depend on the chunking, but keep it anyway.
     if let Some(d) = stream {
-        stream_flac(d, ch, |c| Ok(w.write_float(c)?))?;
+        stream_flac(d, ch, |c| {
+            w.write_float(c)?;
+            prog.add(c.len() / ch);
+            Ok(())
+        })?;
     } else {
         for chunk in samples.chunks(960 * ch) {
             w.write_float(chunk)?;
+            prog.add(chunk.len() / ch);
         }
     }
     w.write_float(&[])?;
-    Ok(w.finish()?)
+    let r = w.finish()?;
+    prog.finish();
+    Ok(r.inner)
 }
 
 fn main() {
+    let start = std::time::Instant::now();
     let mut args = std::env::args().skip(1);
     let mut bitrate: Option<i32> = None;
     let mut mode = RateMode::Vbr;
@@ -286,6 +362,7 @@ fn main() {
     let mut padding = 512usize;
     let mut stock = false;
     let mut decode_thread = false;
+    let mut quiet = false;
     let mut files = Vec::new();
     let mut mp4 = false;
     let mut mp4_opts = Mp4Options::default();
@@ -346,7 +423,7 @@ fn main() {
                     exit(2);
                 }
             }
-            "--quiet" => {}
+            "--quiet" => quiet = true,
             "--stock-x86" => stock = true,
             "--decode-thread" => decode_thread = true,
             s if s.starts_with("--") => {
@@ -414,6 +491,7 @@ fn main() {
         eprintln!("bitrate {bitrate} bits/sec is out of range");
         exit(1);
     }
+    let stats_in = StatsIn { rate: wav.rate, channels: ch, bitrate, mode, t: start };
     let cfg = WriterConfig {
         rate: wav.rate,
         channels: ch,
@@ -442,15 +520,78 @@ fn main() {
     };
     if mp4 {
         // MP4 is built from the whole Ogg stream, so that one is kept in memory.
-        let ogg = encode(Vec::new(), cfg, stock, &wav.samples, stream).unwrap_or_else(|e| fail(e));
+        let ogg = encode(Vec::new(), cfg, stock, &wav.samples, stream, !quiet).unwrap_or_else(|e| fail(e));
         write_mp4(&files[1], &ogg, &mp4_opts);
+        if !quiet {
+            report(&ogg, &stats_in);
+        }
     } else {
         let out = std::fs::File::create(&files[1]).unwrap_or_else(|e| {
             eprintln!("{}: {e}", files[1]);
             exit(1)
         });
-        let res = encode(BufWriter::new(out), cfg, stock, &wav.samples, stream)
+        let res = encode(BufWriter::new(out), cfg, stock, &wav.samples, stream, !quiet)
             .and_then(|mut bw| Ok(std::io::Write::flush(&mut bw)?));
         res.unwrap_or_else(|e| fail(e));
+        if !quiet {
+            match std::fs::read(&files[1]) {
+                Ok(ogg) => report(&ogg, &stats_in),
+                Err(e) => eprintln!("oxenc: {}: {e}", files[1]),
+            }
+        }
     }
+}
+
+/// What the summary says about the input and the settings.
+struct StatsIn {
+    rate: u32,
+    channels: usize,
+    bitrate: i32,
+    mode: RateMode,
+    t: std::time::Instant,
+}
+
+/// opusenc-style summary of the finished Ogg Opus stream on stderr.
+fn report(ogg: &[u8], i: &StatsIn) {
+    let (mut pages, mut p) = (0usize, 0usize);
+    while p + 27 <= ogg.len() && &ogg[p..p + 4] == b"OggS" {
+        let n = ogg[p + 26] as usize;
+        if p + 27 + n > ogg.len() {
+            break;
+        }
+        let body: usize = ogg[p + 27..p + 27 + n].iter().map(|&b| b as usize).sum();
+        pages += 1;
+        p += 27 + n + body;
+    }
+    let Ok(o) = oxopus::ogg::parse(ogg) else { return };
+    let sizes: Vec<usize> = o.packets.iter().map(|x| x.len()).collect();
+    let payload: usize = sizes.iter().sum();
+    // opusenc: samples coded in the packets (so lookahead included), not the granule position.
+    let secs = sizes.len() as f64 * 960.0 / 48000.0;
+    let (min, max) = (sizes.iter().copied().min().unwrap_or(0), sizes.iter().copied().max().unwrap_or(0));
+    let kbps = |bytes: usize| bytes as f64 * 8.0 * 50.0 / 1000.0; // 20 ms packets
+    let mode = match i.mode {
+        RateMode::Vbr => "VBR",
+        RateMode::Cvbr => "constrained VBR",
+        _ => "hard CBR",
+    };
+    let wall = i.t.elapsed().as_secs_f64();
+    let (m, s) = ((secs / 60.0) as u64, secs % 60.0);
+    eprintln!("Encoding complete");
+    eprintln!("-----------------------------------------------------");
+    eprintln!("   Input: {} Hz, {} channel{}", i.rate, i.channels, if i.channels == 1 { "" } else { "s" });
+    eprintln!("          20ms packets, {} kbit/s {mode}", i.bitrate / 1000);
+    eprintln!(" Preskip: {}", o.head.pre_skip);
+    eprintln!();
+    eprintln!("       Encoded: {m} minutes and {s:.2} seconds");
+    eprintln!("       Runtime: {wall:.2} seconds ({:.1}x realtime)", if wall > 0.0 { secs / wall } else { 0.0 });
+    eprintln!("         Wrote: {} bytes, {} packets, {pages} pages", ogg.len(), sizes.len());
+    if secs > 0.0 {
+        eprintln!("       Bitrate: {:.3} kbit/s (without overhead)", payload as f64 * 8.0 / secs / 1000.0);
+    }
+    eprintln!("Instant rates: {:.1} to {:.1} kbit/s ({min} to {max} bytes per packet)", kbps(min), kbps(max));
+    eprintln!(
+        "      Overhead: {:.3}% (container+metadata)",
+        (ogg.len() - payload.min(ogg.len())) as f64 * 100.0 / ogg.len() as f64
+    );
 }
