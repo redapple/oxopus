@@ -123,23 +123,50 @@ impl<'a> BitReader<'a> {
     }
 
     /// Read `n` Rice-coded signed values into `out`.
+    ///
+    /// One 57-bit window is loaded and as many symbols as lie wholly inside it are decoded from
+    /// registers before the next load (a symbol of about 10 bits means 5 symbols per load). A
+    /// symbol longer than the window, and the last 9 bytes of the data, take the one-at-a-time
+    /// path, which reads past the end as zeros and reports truncation.
     #[inline(always)]
     pub fn read_rice_signed_block(&mut self, out: &mut [i32], parameter: u32) -> Option<()> {
-        for o in out.iter_mut() {
-            // Fast path: unary part, terminator and `parameter` low bits all lie
-            // inside one 57-bit window of real stream bits.
-            let left = self.bits_left();
-            if left >= 57 && parameter < 32 {
-                let w = self.peek64();
-                let lz = w.leading_zeros();
-                if lz + 1 + parameter <= 57 {
+        let n = out.len();
+        let mut i = 0;
+        if parameter < 32 {
+            while i < n {
+                let b = self.pos >> 3;
+                if b + 9 > self.data.len() {
+                    break;
+                }
+                let off = (self.pos & 7) as u32;
+                let mut w = (u64::from_be_bytes(self.data[b..b + 8].try_into().unwrap()) << off)
+                    | ((self.data[b + 8] as u64) >> (8 - off));
+                let mut avail = 57u32; // real stream bits at the top of `w`
+                let mut pos = self.pos;
+                let first = i;
+                while i < n {
+                    let lz = w.leading_zeros();
+                    let need = lz + 1 + parameter;
+                    if need > avail {
+                        break;
+                    }
                     let lsbs = if parameter == 0 { 0 } else { ((w << (lz + 1)) >> (64 - parameter)) as u32 };
                     let uval = (lz << parameter) | lsbs;
-                    self.pos += (lz + 1 + parameter) as usize;
-                    *o = ((uval >> 1) as i32) ^ -((uval & 1) as i32);
-                    continue;
+                    out[i] = ((uval >> 1) as i32) ^ -((uval & 1) as i32);
+                    w <<= need;
+                    avail -= need;
+                    pos += need as usize;
+                    i += 1;
+                }
+                self.pos = pos;
+                if i == first {
+                    // The next symbol does not fit in a window: decode it the long way.
+                    out[i] = self.read_rice_signed(parameter)?;
+                    i += 1;
                 }
             }
+        }
+        for o in &mut out[i..] {
             *o = self.read_rice_signed(parameter)?;
         }
         Some(())
@@ -240,4 +267,56 @@ fn sign_extend(v: u64, bits: u32) -> i64 {
     }
     let shift = 64 - bits;
     ((v << shift) as i64) >> shift
+}
+
+#[cfg(test)]
+mod tests {
+    use super::BitReader;
+
+    fn rng(s: &mut u64) -> u32 {
+        *s ^= *s << 13;
+        *s ^= *s >> 7;
+        *s ^= *s << 17;
+        (*s >> 16) as u32
+    }
+
+    /// The windowed block reader gives what a loop over `read_rice_signed` gives, values, end
+    /// position and truncation alike, on random bytes (short and long unary runs, any parameter)
+    /// and on streams of zeros (unary codes longer than a window).
+    #[test]
+    fn rice_block_matches_one_at_a_time() {
+        let mut s = 0x1234_5678_9abc_def1u64;
+        for case in 0..4000 {
+            let len = 1 + (rng(&mut s) % 70) as usize;
+            let mut data: Vec<u8> = (0..len).map(|_| rng(&mut s) as u8).collect();
+            match case % 4 {
+                1 => data.iter_mut().for_each(|b| *b &= rng(&mut s) as u8 & rng(&mut s) as u8), // sparse ones
+                2 => data[..len / 2].fill(0),                                                   // long unary codes
+                _ => {}
+            }
+            let param = rng(&mut s) % 31; // 0..=30, what FLAC can code (31 is the escape)
+            let skip = (rng(&mut s) % 9) as u32;
+            let n = (rng(&mut s) % 40) as usize;
+            let (mut a, mut b) = (BitReader::new(&data), BitReader::new(&data));
+            let _ = (a.read_raw_u32(skip), b.read_raw_u32(skip));
+            let mut got = vec![0i32; n];
+            let ra = a.read_rice_signed_block(&mut got, param);
+            let mut want = Vec::new();
+            let mut rb = Some(());
+            for _ in 0..n {
+                match b.read_rice_signed(param) {
+                    Some(v) => want.push(v),
+                    None => {
+                        rb = None;
+                        break;
+                    }
+                }
+            }
+            assert_eq!(ra.is_some(), rb.is_some(), "case {case} param {param} n {n}");
+            if ra.is_some() {
+                assert_eq!(got, want, "case {case} param {param}");
+                assert_eq!(a.pos, b.pos, "case {case} param {param}");
+            }
+        }
+    }
 }
