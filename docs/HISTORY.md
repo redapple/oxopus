@@ -167,3 +167,30 @@ The NEON trick of #118 (four inner products side by side, same lane order) on x8
   chain of adds would, probably because the CPU overlaps consecutive outputs.
 - For many files, running encodes in parallel is the gain: 2 at once on 2 cores, 1.97x
   (`--decode-thread` alone 1.19x, and nothing more on top of 2 at once).
+
+## FLAC decoder (2026-12-15/16)
+
+What worked is in `docs/BENCHMARKS.md` (wide `i64` and narrow `i32` LPC vectorised across blocks of
+4 samples, Rice symbols decoded from one loaded 57-bit window). Decode of a 9.5 min 16-bit track,
+one pinned core, best of 8: 0.66 s -> 0.40 s (wide LPC) -> 0.30 s (Rice window); files on the
+32-bit path gain another 30-40% from the narrow loop. What did not:
+
+- **Zero-fill of the output buffer** (about 5% of instructions, a memset per frame): writing the
+  interleaved samples into `spare_capacity_mut()` and `set_len` instead was slower, 0.302 -> 0.313 s.
+- **Per-sample AVX2 dot product** (vectorise the taps of one sample, newest 8 samples in a
+  register): only 5% (0.66 -> 0.51 s with the first wide version). The recurrence, not the multiplies,
+  is the cost; vectorising across samples (lag >= 4 taps for a whole block at once) is what paid.
+- **Rice lookup table** (12 index bits, one table per parameter 0-9, 4 KB-8 KB each, miss falls back
+  to `lzcnt`): 15% fewer instructions but 7% slower on every file (4 files, 2 runs each). The decode
+  is bound by the dependency chain through the bit window, not by instruction count: `lzcnt` ->
+  add -> shift is about 5 cycles per symbol, a table lookup puts a load in that chain (about 8).
+  The unary/`lzcnt` decoder is at that floor; do not retry tables unless the chain changes.
+- **Interleaving Rice decoding and prediction** (the two chains are independent, so decode a chunk
+  of residuals, then restore the previous chunk in the same loop; resumable LPC state, chunked
+  residual driver): 4.5% faster over 9 files (6-8% on files whose frames take the 32-bit path, 0% on
+  the rest; chunk 16 beat 8, 12, 24, 32 and 64; lagging one chunk beat not lagging), checksums equal.
+  Not adopted: a resumable state machine for each LPC variant and more `unsafe` for a few percent. The
+  wide path was not done. If decode becomes the bottleneck again this is the next step.
+- Where the time goes now (cello file, callgrind): Rice decoding about 44% of instructions,
+  narrow LPC about 35%, output zero-fill about 6%, CRC about 3%. Prediction is 40-45% of the time
+  (`So What` 0.323 s, 0.175 s with the prediction step skipped).
