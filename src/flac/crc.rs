@@ -78,8 +78,21 @@ pub fn crc8(data: &[u8]) -> u8 {
 /// CRC-16 of `data` (`FLAC__crc16`, `crc.c:376`). Byte-at-a-time form of the C's
 /// table-of-8 loop; identical result.
 pub fn crc16(data: &[u8]) -> u16 {
+    #[cfg(target_arch = "x86_64")]
+    if data.len() >= 128 && has_clmul() {
+        // SAFETY: the features `crc16_clmul` is compiled with were just detected.
+        return unsafe { crc16_clmul(data) };
+    }
+    crc16_sliced(data)
+}
+
+/// Slicing-by-8 form of [`crc16`].
+fn crc16_sliced(data: &[u8]) -> u16 {
+    crc16_sliced_from(0, data)
+}
+
+fn crc16_sliced_from(mut crc: u16, data: &[u8]) -> u16 {
     let t = &CRC16_SLICES;
-    let mut crc = 0u16;
     let mut chunks = data.chunks_exact(8);
     for c in &mut chunks {
         let x = crc ^ u16::from_be_bytes([c[0], c[1]]);
@@ -96,6 +109,72 @@ pub fn crc16(data: &[u8]) -> u16 {
         crc = (crc << 8) ^ CRC16_TABLE[((crc >> 8) as u8 ^ b) as usize];
     }
     crc
+}
+
+/// `x^n mod P` for `P = x^16 + x^15 + x^2 + 1`, as a 16-bit polynomial.
+const fn x_pow_mod(n: u32) -> u64 {
+    let mut r = 1u32;
+    let mut i = 0;
+    while i < n {
+        r <<= 1;
+        if r & 0x1_0000 != 0 {
+            r ^= 0x1_8005;
+        }
+        i += 1;
+    }
+    r as u64
+}
+
+#[cfg(target_arch = "x86_64")]
+fn has_clmul() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::cpu::avx2()
+            && std::arch::is_x86_feature_detected!("pclmulqdq")
+            && std::arch::is_x86_feature_detected!("ssse3")
+    })
+}
+
+/// CRC-16 by carry-less multiplication: the data is read as one big polynomial (first byte most
+/// significant), four 128-bit accumulators each advance by 512 bits per step (`A * x^512 + next
+/// block`, with the high and low halves of `A` multiplied by `x^576 mod P` and `x^512 mod P`),
+/// are combined into one, and the 16 bytes of that and the tail go through the table loop.
+/// The CRC of a message equals the CRC of any polynomial congruent to it modulo `P`, which is why
+/// the accumulators can be fed to the table loop as if they were data.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "pclmulqdq,sse2,ssse3")]
+unsafe fn crc16_clmul(data: &[u8]) -> u16 {
+    use std::arch::x86_64::*;
+    debug_assert!(data.len() >= 64);
+    // Multipliers for "advance by n bits": (x^(n+64) mod P) for the high qword, (x^n mod P) for
+    // the low one.
+    const fn k(n: u32) -> (u64, u64) {
+        (x_pow_mod(n + 64), x_pow_mod(n))
+    }
+    const K512: (u64, u64) = k(512);
+    const K384: (u64, u64) = k(384);
+    const K256: (u64, u64) = k(256);
+    const K128: (u64, u64) = k(128);
+    let rev = _mm_setr_epi8(15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0);
+    let load = |off: usize| _mm_shuffle_epi8(_mm_loadu_si128(data.as_ptr().add(off) as *const __m128i), rev);
+    let kv = |c: (u64, u64)| _mm_set_epi64x(c.0 as i64, c.1 as i64);
+    let fold =
+        |a: __m128i, c: __m128i| _mm_xor_si128(_mm_clmulepi64_si128(a, c, 0x11), _mm_clmulepi64_si128(a, c, 0x00));
+    let (k512, k384, k256, k128) = (kv(K512), kv(K384), kv(K256), kv(K128));
+    let (mut a0, mut a1, mut a2, mut a3) = (load(0), load(16), load(32), load(48));
+    let mut p = 64;
+    while data.len() - p >= 64 {
+        a0 = _mm_xor_si128(fold(a0, k512), load(p));
+        a1 = _mm_xor_si128(fold(a1, k512), load(p + 16));
+        a2 = _mm_xor_si128(fold(a2, k512), load(p + 32));
+        a3 = _mm_xor_si128(fold(a3, k512), load(p + 48));
+        p += 64;
+    }
+    let a = _mm_xor_si128(_mm_xor_si128(fold(a0, k384), fold(a1, k256)), _mm_xor_si128(fold(a2, k128), a3));
+    let mut bytes = [0u8; 16];
+    _mm_storeu_si128(bytes.as_mut_ptr() as *mut __m128i, _mm_shuffle_epi8(a, rev));
+    let crc = crc16_sliced_from(0, &bytes);
+    crc16_sliced_from(crc, &data[p..])
 }
 
 #[cfg(test)]
@@ -117,6 +196,31 @@ mod tests {
                 crc = (crc << 8) ^ CRC16_TABLE[((crc >> 8) as u8 ^ b) as usize];
             }
             assert_eq!(crc16(&data[..n]), crc, "n={n}");
+        }
+    }
+
+    #[test]
+    fn crc16_clmul_matches_sliced() {
+        let mut st = 987654321u32;
+        let data: Vec<u8> = (0..70_000)
+            .map(|_| {
+                st = st.wrapping_mul(1664525).wrapping_add(1013904223);
+                (st >> 24) as u8
+            })
+            .collect();
+        // Every length around the 64-byte steps, and big ones, at several alignments.
+        let mut lens: Vec<usize> = (0..700).collect();
+        lens.extend([1023, 1024, 4095, 4096, 4097, 8191, 20_000, 65_535]);
+        for off in [0usize, 1, 3, 7, 15] {
+            for &n in &lens {
+                let d = &data[off..off + n];
+                assert_eq!(crc16(d), crc16_sliced(d), "off {off} n {n}");
+            }
+        }
+        // All zero and all 0xff inputs (degenerate accumulators).
+        for fill in [0u8, 0xff] {
+            let d = vec![fill; 5000];
+            assert_eq!(crc16(&d), crc16_sliced(&d));
         }
     }
 
