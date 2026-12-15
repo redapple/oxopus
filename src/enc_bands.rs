@@ -9,7 +9,7 @@ use crate::bands::{
     compute_qn, deinterleave_hadamard, fill_band, haar1, interleave_hadamard, stereo_merge, theta_split,
     PartitionCoder, Split,
 };
-use crate::mathops::{bitexact_cos, bitexact_log2tan, celt_inner_prod, celt_rsqrt, celt_sqrt, floor_i32};
+use crate::mathops::{bitexact_cos, bitexact_log2tan, celt_rsqrt, celt_sqrt, floor_i32};
 use crate::modes::LOGN;
 use crate::range_enc::{EncSnapshot, RangeEncoder};
 use crate::tables::*;
@@ -71,8 +71,7 @@ fn celt_atan2p_norm(y: f32, x: f32) -> f32 {
 /// `stereo_itheta` with `stereo == 0` (split of one channel into two halves).
 fn split_itheta(x: &[f32], y: &[f32]) -> i32 {
     // libopus: celt_inner_prod_norm_shift(X, X) and (Y, Y)
-    let emid = celt_inner_prod(x, x);
-    let eside = celt_inner_prod(y, y);
+    let (emid, eside) = crate::mathops::celt_inner_prod2(x, x, y, y);
     let mid = celt_sqrt(emid);
     let side = celt_sqrt(eside);
     floor_i32(0.5f32 + 65536.0f32 * 16384.0f32 * celt_atan2p_norm(side, mid))
@@ -221,12 +220,16 @@ unsafe fn argmax_avx2(xa: &[f32; PVQ_PAD], ya: &[f32; PVQ_PAD], n: usize, xy: f3
     let mut idx = _mm256_setzero_si256();
     let mut cur = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
     let eight = _mm256_set1_epi32(8);
+    let mut nan = _mm256_setzero_ps();
     let mut j = 0usize;
     while j < n {
         // SAFETY: j + 8 <= n + 7 <= PVQ_PAD; lanes past n read the padding (x 0, y +inf: ratio 0).
         let rxy = _mm256_add_ps(vxy, _mm256_loadu_ps(xa.as_ptr().add(j)));
         let ryy = _mm256_add_ps(vyy, _mm256_loadu_ps(ya.as_ptr().add(j)));
         let r = _mm256_div_ps(_mm256_mul_ps(rxy, rxy), ryy);
+        // `maxps` hands back its second operand when either is NaN, so a NaN ratio could be
+        // overwritten by a later one: remember it separately
+        nan = _mm256_or_ps(nan, _mm256_cmp_ps::<_CMP_UNORD_Q>(r, r));
         let gt = _mm256_cmp_ps::<_CMP_GT_OQ>(r, top1);
         top2 = _mm256_max_ps(top2, _mm256_min_ps(top1, r));
         top1 = _mm256_max_ps(top1, r);
@@ -234,26 +237,23 @@ unsafe fn argmax_avx2(xa: &[f32; PVQ_PAD], ya: &[f32; PVQ_PAD], n: usize, xy: f3
         cur = _mm256_add_epi32(cur, eight);
         j += 8;
     }
-    // horizontal max of top1, then the first lane holding it
+    // horizontal max of top1
     let hmax = |v: __m256| {
         let m = _mm256_max_ps(v, _mm256_permute2f128_ps::<1>(v, v));
         let m = _mm256_max_ps(m, _mm256_shuffle_ps::<0b01_00_11_10>(m, m));
         _mm256_max_ps(m, _mm256_shuffle_ps::<0b10_11_00_01>(m, m))
     };
     let vm = hmax(top1);
-    let eq = _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_EQ_OQ>(top1, vm)) as u32;
-    let w = (eq | 0x100).trailing_zeros() as usize & 7;
-    let mut id = [0i32; 8];
-    _mm256_storeu_si256(id.as_mut_ptr() as *mut __m256i, idx);
-    // everything but lane w's top1 (lanes equal to the max other than w make it a tie)
-    let one_lane =
-        _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7), _mm256_set1_epi32(w as i32)));
-    let rest = _mm256_max_ps(top2, _mm256_blendv_ps(top1, top2, one_lane));
-    let second = _mm256_cvtss_f32(hmax(rest));
-    let m = _mm256_cvtss_f32(vm);
-    // NaN-safe: anything but a clear win goes to the serial search
-    if second < m * (1.0 - 1.0 / (1 << 20) as f32) {
-        Some(id[w] as usize)
+    // A clear win: no NaN ratio, exactly one lane's best, and none of the lanes' second bests, reaches
+    // `m * (1 - 2^-20)`. `!(x < thr)` also holds for NaN, so a NaN anywhere (or a NaN max, whose
+    // threshold is NaN) is never a clear win and goes to the serial search.
+    let thr = _mm256_mul_ps(vm, _mm256_set1_ps(1.0 - 1.0 / (1 << 20) as f32));
+    let c1 = _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_NLT_UQ>(top1, thr)) as u32;
+    let c2 = _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_NLT_UQ>(top2, thr));
+    if c1.is_power_of_two() && c2 == 0 && _mm256_movemask_ps(nan) == 0 {
+        let w = c1.trailing_zeros() as i32;
+        let at = _mm256_permutevar8x32_epi32(idx, _mm256_set1_epi32(w));
+        Some(_mm_cvtsi128_si32(_mm256_castsi256_si128(at)) as usize)
     } else {
         None
     }
@@ -1256,12 +1256,8 @@ pub fn quant_all_bands(
                     cm as i32,
                 );
                 let fma = crate::stock_x86::arm_fma();
-                let dist0 = crate::mathops::madd(
-                    w[0],
-                    celt_inner_prod(&x_save[..nu], xb),
-                    w[1] * celt_inner_prod(&y_save[..nu], yb),
-                    fma,
-                );
+                let (dx, dy) = crate::mathops::celt_inner_prod2(&x_save[..nu], xb, &y_save[..nu], yb);
+                let dist0 = crate::mathops::madd(w[0], dx, w[1] * dy, fma);
                 // Without a coded angle (qn == 1) both trials are identical and
                 // trial 1 wins the tie: nothing to compare.
                 if ctx.theta_rounded {
@@ -1291,12 +1287,8 @@ pub fn quant_all_bands(
                         Some(&mut lb_scratch),
                         cm as i32,
                     );
-                    let dist1 = crate::mathops::madd(
-                        w[0],
-                        celt_inner_prod(&x_save[..nu], xb),
-                        w[1] * celt_inner_prod(&y_save[..nu], yb),
-                        fma,
-                    );
+                    let (dx, dy) = crate::mathops::celt_inner_prod2(&x_save[..nu], xb, &y_save[..nu], yb);
+                    let dist1 = crate::mathops::madd(w[0], dx, w[1] * dy, fma);
                     if dist0 >= dist1 {
                         x_cm = cm2;
                         ctx.enc.restore(&ec_save2);
@@ -1351,6 +1343,67 @@ mod simd_tests {
     fn lcg(seed: &mut u32) -> f32 {
         *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
         (*seed >> 8) as f32 / (1 << 24) as f32 - 0.5
+    }
+
+    /// `argmax_avx2` answers `Some(i)` exactly when one ratio `(xy + x[j])^2 / (yy + y[j])` beats every
+    /// other by more than `1 - 2^-20` (and no value is NaN), else `None`; checked against that
+    /// definition on random, tied, infinite and NaN inputs.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn argmax_avx2_guard() {
+        if !crate::cpu::avx2() {
+            return;
+        }
+        let mut seed = 5u32;
+        for n in 1usize..=176 {
+            for trial in 0..60 {
+                let mut xa = [0.0f32; PVQ_PAD];
+                let mut ya = [f32::INFINITY; PVQ_PAD];
+                for j in 0..n {
+                    xa[j] = lcg(&mut seed) * 4.0;
+                    ya[j] = 1.0 + (lcg(&mut seed) + 0.5) * 8.0;
+                }
+                let (xy, yy) = (lcg(&mut seed) * 3.0, 2.0 + lcg(&mut seed));
+                match trial % 6 {
+                    // a near-tie and an exact tie
+                    1 if n > 1 => {
+                        xa[n - 1] = xa[0];
+                        ya[n - 1] = ya[0];
+                    }
+                    2 if n > 1 => {
+                        xa[n / 2] = xa[0] * (1.0 + 1e-7);
+                        ya[n / 2] = ya[0];
+                    }
+                    3 => xa[(lcg(&mut seed).abs() * n as f32) as usize % n] = f32::NAN,
+                    4 => ya[(lcg(&mut seed).abs() * n as f32) as usize % n] = f32::INFINITY,
+                    5 => xa[(lcg(&mut seed).abs() * n as f32) as usize % n] = 1.0e30,
+                    _ => {}
+                }
+                // the scan covers whole vectors: lanes past `n` hold the padding (ratio 0)
+                let r: Vec<f32> = (0..n.div_ceil(8) * 8)
+                    .map(|j| {
+                        let a = xy + xa[j];
+                        a * a / (yy + ya[j])
+                    })
+                    .collect();
+                // libopus's serial search never lets a NaN win, so NaN lanes drop out of the contest
+                let has_nan = r.iter().any(|v| v.is_nan());
+                let valid: Vec<(usize, f32)> = r.iter().cloned().enumerate().filter(|(_, v)| !v.is_nan()).collect();
+                let m = valid.iter().map(|&(_, v)| v).fold(f32::MIN, f32::max);
+                let want = valid.iter().find(|&&(_, v)| v == m).and_then(|&(first, _)| {
+                    let second = valid.iter().filter(|&&(j, _)| j != first).map(|&(_, v)| v).fold(-1.0f32, f32::max);
+                    (second < m * (1.0 - 1.0 / (1 << 20) as f32)).then_some(first)
+                });
+                // SAFETY: AVX2 detected.
+                let got = unsafe { argmax_avx2(&xa, &ya, n, xy, yy) };
+                if has_nan {
+                    // a NaN may force the exact search (`None`), but an answer must be the right one
+                    assert!(got.is_none() || got == want, "n {n} trial {trial}: {got:?} vs {want:?}");
+                } else {
+                    assert_eq!(got, want, "n {n} trial {trial}");
+                }
+            }
+        }
     }
 
     /// The branch-free argmax and the padded AVX2 scan with vector replay pick the same pulses as the scalar search,

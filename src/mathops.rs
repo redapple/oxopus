@@ -108,6 +108,31 @@ pub fn celt_inner_prod(x: &[f32], y: &[f32]) -> f32 {
     inner_prod(x, y)
 }
 
+/// `(celt_inner_prod(a, b), celt_inner_prod(c, d))`. In the plain-C flavour the two serial sums
+/// are independent chains of dependent adds, so one loop runs both: each sum still adds its terms
+/// in the same order (same bits), but the add latencies overlap. Other flavours call each form.
+#[inline]
+pub fn celt_inner_prod2(a: &[f32], b: &[f32], c: &[f32], d: &[f32]) -> (f32, f32) {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    if crate::fast::reassociated() {
+        return (celt_inner_prod(a, b), celt_inner_prod(c, d));
+    }
+    let n = a.len().min(b.len()).min(c.len()).min(d.len());
+    let (mut s, mut t) = (0.0f32, 0.0f32);
+    for i in 0..n {
+        s += a[i] * b[i];
+        t += c[i] * d[i];
+    }
+    // lengths differ only if a caller passes uneven slices: finish each sum on its own
+    for (&u, &v) in a.iter().zip(b).skip(n) {
+        s += u * v;
+    }
+    for (&u, &v) in c.iter().zip(d).skip(n) {
+        t += u * v;
+    }
+    (s, t)
+}
+
 /// `dual_inner_prod`: `(sum x*y01, sum x*y02)`, plain C or `dual_inner_prod_sse`.
 #[inline]
 pub fn dual_inner_prod(x: &[f32], y01: &[f32], y02: &[f32]) -> (f32, f32) {

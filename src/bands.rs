@@ -567,8 +567,7 @@ unsafe fn quant_band(
 pub(crate) fn stereo_merge(x: &mut [f32], y: &mut [f32], mid: f32) {
     let n = x.len();
     // celt_inner_prod_norm_shift(Y, X) and (Y, Y): serial, or SSE in the encoder's stock x86 mode
-    let mut xp = crate::mathops::celt_inner_prod(y, x);
-    let side = crate::mathops::celt_inner_prod(y, y);
+    let (mut xp, side) = crate::mathops::celt_inner_prod2(y, x, y, y);
     xp *= mid;
     // stock arm64 (encoder only): `mid*mid + side` fused; `+- 2*xp` is exact either way
     let mm = crate::mathops::madd(mid, mid, side, crate::stock_x86::arm_fma());
