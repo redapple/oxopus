@@ -619,6 +619,88 @@ pub(crate) struct Resampler {
     input_delay: usize,
 }
 
+/// `up2_step` over a block, the six recurrences as SIMD lanes. The even and odd allpass
+/// cascades of a channel are independent and each stage's state depends only on its own previous
+/// value, so the three stages of both phases (and of the second channel, for `b`) run as 64-bit
+/// lanes in one cascade: `(y * c) >> 16` is a signed 32 x 32 -> 64-bit multiply (`vpmuldq`) and a
+/// logical shift (only bits 16..47 are used, so the sign fill does not matter); all additions
+/// are 32-bit wrapping adds on the low halves.
+///
+/// Writes `2 * xa.len()` samples (even, odd) to `da` and likewise to `db`. Without `b` the second
+/// pair of lanes repeats the first one's work and `xb`/`db` are ignored.
+///
+/// # Safety
+/// AVX2 must be available.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn up2_block_avx2(
+    sa: &mut [i32; 6],
+    mut sb: Option<&mut [i32; 6]>,
+    xa: &[i16],
+    xb: &[i16],
+    da: &mut [i16],
+    db: &mut [i16],
+) {
+    use std::arch::x86_64::*;
+    let n = xa.len();
+    assert!(da.len() >= 2 * n);
+    if sb.is_some() {
+        assert!(xb.len() >= n && db.len() >= 2 * n);
+    }
+    // Lanes: [a even, a odd, b even, b odd].
+    let (b0, b1, b2, b3, b4, b5) = match &sb {
+        Some(b) => (b[0], b[1], b[2], b[3], b[4], b[5]),
+        None => (sa[0], sa[1], sa[2], sa[3], sa[4], sa[5]),
+    };
+    let lane = |e: i32, o: i32, e2: i32, o2: i32| _mm256_set_epi64x(o2 as i64, e2 as i64, o as i64, e as i64);
+    let mut s0 = lane(sa[0], sa[3], b0, b3);
+    let mut s1 = lane(sa[1], sa[4], b1, b4);
+    let mut s2 = lane(sa[2], sa[5], b2, b5);
+    const C0: [i64; 3] = [1746, 14986, 39083 - 65536];
+    const C1: [i64; 3] = [6854, 25769, 55542 - 65536];
+    let k0 = _mm256_set_epi64x(C1[0], C0[0], C1[0], C0[0]);
+    let k1 = _mm256_set_epi64x(C1[1], C0[1], C1[1], C0[1]);
+    let k2 = _mm256_set_epi64x(C1[2], C0[2], C1[2], C0[2]);
+    let mulwb = |y: __m256i, k: __m256i| _mm256_srli_epi64(_mm256_mul_epi32(y, k), 16);
+    let one = _mm256_set1_epi32(1);
+    for i in 0..n {
+        let ia = (*xa.get_unchecked(i) as i64) << 10;
+        let ib = if sb.is_some() { (*xb.get_unchecked(i) as i64) << 10 } else { ia };
+        let inp = _mm256_set_epi64x(ib, ib, ia, ia);
+        let y = _mm256_sub_epi32(inp, s0);
+        let xx = mulwb(y, k0);
+        let out1 = _mm256_add_epi32(s0, xx);
+        s0 = _mm256_add_epi32(inp, xx);
+        let y = _mm256_sub_epi32(out1, s1);
+        let xx = mulwb(y, k1);
+        let out2 = _mm256_add_epi32(s1, xx);
+        s1 = _mm256_add_epi32(out1, xx);
+        let y = _mm256_sub_epi32(out2, s2);
+        let xx = _mm256_add_epi32(y, mulwb(y, k2)); // smlawb(y, y, C)
+        let res = _mm256_add_epi32(s2, xx);
+        s2 = _mm256_add_epi32(out2, xx);
+        // sat16(rshift_round(res, 10)): ((res >> 9) + 1) >> 1, then the saturating pack.
+        let r = _mm256_srai_epi32(_mm256_add_epi32(_mm256_srai_epi32(res, 9), one), 1);
+        let g = _mm256_permutevar8x32_epi32(r, _mm256_setr_epi32(0, 2, 4, 6, 0, 2, 4, 6));
+        let p = _mm_packs_epi32(_mm256_castsi256_si128(g), _mm256_castsi256_si128(g));
+        let w = _mm_cvtsi128_si64(p);
+        (da.as_mut_ptr().add(2 * i) as *mut i32).write_unaligned(w as i32);
+        if sb.is_some() {
+            (db.as_mut_ptr().add(2 * i) as *mut i32).write_unaligned((w >> 32) as i32);
+        }
+    }
+    for (v, o) in [(s0, 0usize), (s1, 1), (s2, 2)] {
+        let mut t = [0i64; 4];
+        _mm256_storeu_si256(t.as_mut_ptr() as *mut __m256i, v);
+        sa[o] = t[0] as i32;
+        sa[o + 3] = t[1] as i32;
+        if let Some(b) = sb.as_deref_mut() {
+            b[o] = t[2] as i32;
+            b[o + 3] = t[3] as i32;
+        }
+    }
+}
+
 impl Resampler {
     pub(crate) fn new(fs_in_hz: i32, fs_out_hz: i32) -> Self {
         // delay_matrix_dec[in][48 kHz]: 8 -> 0, 12 -> 4, 16 -> 7
@@ -730,6 +812,27 @@ impl Resampler {
         let mut pos = 0usize;
         loop {
             let n_in = (inp.len() - pos).min(self.batch_size);
+            #[cfg(target_arch = "x86_64")]
+            if crate::cpu::avx2() {
+                // SAFETY: AVX2 was just detected.
+                unsafe {
+                    up2_block_avx2(
+                        &mut self.s_iir,
+                        None,
+                        &inp[pos..pos + n_in],
+                        &[],
+                        &mut buf[F..F + 2 * n_in],
+                        &mut [],
+                    )
+                };
+            } else {
+                for (k, &x) in inp[pos..pos + n_in].iter().enumerate() {
+                    let (e, o) = Self::up2_step(&mut self.s_iir, x);
+                    buf[F + 2 * k] = e;
+                    buf[F + 2 * k + 1] = o;
+                }
+            }
+            #[cfg(not(target_arch = "x86_64"))]
             for (k, &x) in inp[pos..pos + n_in].iter().enumerate() {
                 let (e, o) = Self::up2_step(&mut self.s_iir, x);
                 buf[F + 2 * k] = e;
@@ -763,13 +866,34 @@ impl Resampler {
         let mut pos = 0usize;
         loop {
             let n_in = (in_a.len() - pos).min(a.batch_size);
-            for k in 0..n_in {
-                let (e0, o0) = Self::up2_step(&mut a.s_iir, in_a[pos + k]);
-                let (e1, o1) = Self::up2_step(&mut b.s_iir, in_b[pos + k]);
-                a.buf[F + 2 * k] = e0;
-                a.buf[F + 2 * k + 1] = o0;
-                b.buf[F + 2 * k] = e1;
-                b.buf[F + 2 * k + 1] = o1;
+            #[cfg(target_arch = "x86_64")]
+            let done = if crate::cpu::avx2() {
+                // SAFETY: AVX2 was just detected.
+                unsafe {
+                    up2_block_avx2(
+                        &mut a.s_iir,
+                        Some(&mut b.s_iir),
+                        &in_a[pos..pos + n_in],
+                        &in_b[pos..pos + n_in],
+                        &mut a.buf[F..F + 2 * n_in],
+                        &mut b.buf[F..F + 2 * n_in],
+                    )
+                };
+                true
+            } else {
+                false
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let done = false;
+            if !done {
+                for k in 0..n_in {
+                    let (e0, o0) = Self::up2_step(&mut a.s_iir, in_a[pos + k]);
+                    let (e1, o1) = Self::up2_step(&mut b.s_iir, in_b[pos + k]);
+                    a.buf[F + 2 * k] = e0;
+                    a.buf[F + 2 * k + 1] = o0;
+                    b.buf[F + 2 * k] = e1;
+                    b.buf[F + 2 * k + 1] = o1;
+                }
             }
             let w = Self::fir(&a.coefs, a.inv_ratio_q16, &a.buf[..], n_in, &mut out_a[written..]);
             Self::fir(&b.coefs, b.inv_ratio_q16, &b.buf[..], n_in, &mut out_b[written..]);
@@ -2103,6 +2227,79 @@ mod fir_neon_tests {
                 want[ix] = sat16(rshift_round(((inp[ix] as i32).wrapping_shl(12)).wrapping_sub(acc), 12)) as i16;
             }
             assert_eq!(got, want, "trial {trial} len {len} d {d}");
+        }
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod up2_tests {
+    use super::*;
+
+    fn rng(s: &mut u64) -> u32 {
+        *s ^= *s << 13;
+        *s ^= *s >> 7;
+        *s ^= *s << 17;
+        (*s >> 16) as u32
+    }
+
+    /// `up2_block_avx2` against `up2_step`, mono and stereo, from random and extreme states, on
+    /// random, full-scale and silent input, over several blocks (the state carries over).
+    #[test]
+    fn up2_block_matches_scalar() {
+        if !crate::cpu::avx2() {
+            return;
+        }
+        let mut s = 0x5851_f42d_4c95_7f2du64;
+        for case in 0..300 {
+            let n = 1 + (rng(&mut s) % 330) as usize;
+            let mut st_a = [0i32; 6];
+            let mut st_b = [0i32; 6];
+            for v in st_a.iter_mut().chain(st_b.iter_mut()) {
+                *v = match case % 3 {
+                    0 => 0,
+                    1 => (rng(&mut s) as i32) >> 8,
+                    _ => rng(&mut s) as i32, // anything, wrapping included
+                };
+            }
+            let gen = |s: &mut u64| -> Vec<i16> {
+                (0..n)
+                    .map(|_| match case % 4 {
+                        0 => 0,
+                        1 => {
+                            if rng(s) & 1 == 0 {
+                                i16::MAX
+                            } else {
+                                i16::MIN
+                            }
+                        }
+                        _ => rng(s) as i16,
+                    })
+                    .collect()
+            };
+            let (xa, xb) = (gen(&mut s), gen(&mut s));
+            // Scalar reference, two blocks in a row.
+            let (mut ra, mut rb) = (st_a, st_b);
+            let (mut wa, mut wb) = (vec![0i16; 2 * n], vec![0i16; 2 * n]);
+            for k in 0..n {
+                let (e, o) = Resampler::up2_step(&mut ra, xa[k]);
+                wa[2 * k] = e;
+                wa[2 * k + 1] = o;
+                let (e, o) = Resampler::up2_step(&mut rb, xb[k]);
+                wb[2 * k] = e;
+                wb[2 * k + 1] = o;
+            }
+            // Stereo.
+            let (mut va, mut vb) = (st_a, st_b);
+            let (mut ga, mut gb) = (vec![0i16; 2 * n], vec![0i16; 2 * n]);
+            // SAFETY: AVX2 checked above.
+            unsafe { up2_block_avx2(&mut va, Some(&mut vb), &xa, &xb, &mut ga, &mut gb) };
+            assert_eq!((&ga, &gb, va, vb), (&wa, &wb, ra, rb), "stereo case {case} n {n}");
+            // Mono (channel a only).
+            let mut ma = st_a;
+            let mut ha = vec![0i16; 2 * n];
+            // SAFETY: as above.
+            unsafe { up2_block_avx2(&mut ma, None, &xa, &[], &mut ha, &mut []) };
+            assert_eq!((&ha, ma), (&wa, ra), "mono case {case} n {n}");
         }
     }
 }
