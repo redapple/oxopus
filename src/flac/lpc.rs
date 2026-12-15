@@ -29,57 +29,81 @@ fn restore_wide_scalar(data: &mut [i32], resid: &[i32], qrev: &[i32], shift: u32
     }
 }
 
-/// The dot product is four `vpmuldq` pairs per 8 taps (even and odd lanes) into 64-bit lanes.
-/// The coefficients are padded with zeros in front to a multiple of 8, so a window of
-/// `p = order.next_multiple_of(8)` samples is a whole number of vectors. The newest 8 samples
-/// live in a register (shifted in as each sample is produced) instead of being reloaded: a load
-/// that overlaps a store from the last few iterations would stall on store forwarding.
+/// Vectorised across samples, not across taps. A sample only needs the samples of the same block
+/// of 4 for its lags 1..=3; every tap of lag >= 4 reads earlier blocks, so one 4-lane `vpmuldq`
+/// per tap serves the whole block and only the (at most) three short-lag taps stay serial. The
+/// recurrence is then a few multiply-adds per sample whatever the order, instead of the whole
+/// dot product. The previous two blocks live in registers (lags 4..=8 are shuffles of them): a
+/// load that overlaps stores of the last few samples would stall on store forwarding.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn restore_wide_avx2(data: &mut [i32], resid: &[i32], qrev: &[i32], shift: u32) {
     use std::arch::x86_64::*;
     let order = qrev.len();
-    let p = order.next_multiple_of(8);
-    let chunks = p / 8;
-    // Until a whole window of history exists.
-    let warm = p.min(data.len());
+    let len = data.len();
+    // First sample with two whole blocks of history behind it.
+    let i0 = order.max(8);
+    let warm = i0.min(len);
     restore_wide_scalar(&mut data[..warm], resid, qrev, shift, order.min(warm));
-    if data.len() <= p {
+    if len < i0 + 4 {
+        restore_wide_scalar(data, resid, qrev, shift, warm);
         return;
     }
-    assert!(resid.len() >= data.len() - order);
-    let mut cpad = [0i32; 32];
-    cpad[p - order..p].copy_from_slice(qrev);
-    let mut ce = [_mm256_setzero_si256(); 4];
-    let mut co = [_mm256_setzero_si256(); 4];
-    for k in 0..chunks {
-        let c = _mm256_loadu_si256(cpad.as_ptr().add(8 * k) as *const __m256i);
-        ce[k] = c;
-        co[k] = _mm256_srli_epi64(c, 32);
+    assert!(resid.len() >= len - order);
+    // cl[l] multiplies the sample l back; zero beyond the order.
+    let mut cl = [0i32; 33];
+    for l in 1..=order {
+        cl[l] = qrev[order - l];
     }
-    let last = chunks - 1;
+    let mut cv = [_mm256_setzero_si256(); 33];
+    for l in 4..=order {
+        cv[l] = _mm256_set1_epi32(cl[l]);
+    }
+    let (c1, c2, c3) = (cl[1] as i64, cl[2] as i64, cl[3] as i64);
     let ptr = data.as_mut_ptr();
-    let len = data.len();
-    let rot = _mm256_setr_epi32(1, 2, 3, 4, 5, 6, 7, 0);
-    // The newest chunk: data[i - 8..i].
-    let mut h = _mm256_loadu_si256(ptr.add(p - 8) as *const __m256i);
-    let dot = |c_even: __m256i, c_odd: __m256i, x: __m256i| {
-        _mm256_add_epi64(_mm256_mul_epi32(c_even, x), _mm256_mul_epi32(c_odd, _mm256_srli_epi64(x, 32)))
-    };
-    for i in p..len {
-        // The older chunks come from memory: stored at least 8 samples ago.
+    let mul = |c: __m256i, x: __m128i| _mm256_mul_epi32(c, _mm256_cvtepi32_epi64(x));
+    let mut i = i0;
+    let mut h1 = _mm_loadu_si128(ptr.add(i - 4) as *const __m128i); // data[i-4..i]
+    let mut h2 = _mm_loadu_si128(ptr.add(i - 8) as *const __m128i); // data[i-8..i-4]
+    let (mut a1, mut a2, mut a3) = (*ptr.add(i - 1) as i64, *ptr.add(i - 2) as i64, *ptr.add(i - 3) as i64);
+    let mut part = [0i64; 4];
+    while i + 4 <= len {
         let mut acc = _mm256_setzero_si256();
-        for k in 0..last {
-            let x = _mm256_loadu_si256(ptr.add(i - p + 8 * k) as *const __m256i);
-            acc = _mm256_add_epi64(acc, dot(ce[k], co[k], x));
+        if order >= 4 {
+            acc = mul(cv[4], h1);
         }
-        acc = _mm256_add_epi64(acc, dot(ce[last], co[last], h));
-        let t = _mm_add_epi64(_mm256_castsi256_si128(acc), _mm256_extracti128_si256(acc, 1));
-        let sum = _mm_cvtsi128_si64(_mm_add_epi64(t, _mm_unpackhi_epi64(t, t)));
-        let v = (*resid.get_unchecked(i - order) as i64 + (sum >> shift)) as i32;
-        *ptr.add(i) = v;
-        h = _mm256_blend_epi32(_mm256_permutevar8x32_epi32(h, rot), _mm256_set1_epi32(v), 0x80);
+        if order >= 5 {
+            acc = _mm256_add_epi64(acc, mul(cv[5], _mm_alignr_epi8(h1, h2, 12)));
+        }
+        if order >= 6 {
+            acc = _mm256_add_epi64(acc, mul(cv[6], _mm_alignr_epi8(h1, h2, 8)));
+        }
+        if order >= 7 {
+            acc = _mm256_add_epi64(acc, mul(cv[7], _mm_alignr_epi8(h1, h2, 4)));
+        }
+        if order >= 8 {
+            acc = _mm256_add_epi64(acc, mul(cv[8], h2));
+        }
+        for l in 9..=order {
+            let x = _mm_loadu_si128(ptr.add(i - l) as *const __m128i);
+            acc = _mm256_add_epi64(acc, mul(cv[l], x));
+        }
+        _mm256_storeu_si256(part.as_mut_ptr() as *mut __m256i, acc);
+        let mut v = [0i32; 4];
+        for j in 0..4 {
+            let sum = part[j] + c1 * a1 + c2 * a2 + c3 * a3;
+            let x = (*resid.get_unchecked(i + j - order) as i64 + (sum >> shift)) as i32;
+            v[j] = x;
+            a3 = a2;
+            a2 = a1;
+            a1 = x as i64;
+        }
+        h2 = h1;
+        h1 = _mm_setr_epi32(v[0], v[1], v[2], v[3]);
+        _mm_storeu_si128(ptr.add(i) as *mut __m128i, h1);
+        i += 4;
     }
+    restore_wide_scalar(data, resid, qrev, shift, i);
 }
 
 #[cfg(test)]
@@ -97,7 +121,7 @@ mod tests {
     fn avx2_matches_scalar() {
         let mut s = 0x9e37_79b9_7f4a_7c15u64;
         for order in 1..=32usize {
-            for &n in &[order, order + 1, 7, 8, 9, 16, 17, 33, 100, 1000, 4096] {
+            for &n in &[order, order + 1, 7, 8, 9, 12, 13, 14, 15, 16, 17, 33, 100, 1000, 4096] {
                 if n < order {
                     continue;
                 }
