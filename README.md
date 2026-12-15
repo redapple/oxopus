@@ -55,7 +55,8 @@ cargo test --release           # checks bit-exactness against libopus fixtures
 
 ```
 # encode a WAV like opusenc (same bytes as opusenc)
-target/release/oxenc --bitrate 128 --cvbr in.wav out.opus   # in.flac works too (native FLAC, up to 24 bit; add --decode-thread to decode on a second thread, ~10-15% faster, same bytes)
+target/release/decode --wav24 in.opus out.wav   # 24-bit 48 kHz WAV
+target/release/oxenc --bitrate 128 --cvbr in.wav out.opus   # in.flac works too (native FLAC, up to 32 bit; add --decode-thread to decode on a second thread, ~10-15% faster, same bytes)
 # MP4 instead of Ogg: the same packets, gapless (edit list) and seekable
 target/release/oxenc in.flac out.mp4                 # also .m4a or --mp4; sample tables ahead of the audio
 target/release/oxenc --fragment 2 in.flac out.mp4    # fragmented, 2 s fragments indexed by one sidx
