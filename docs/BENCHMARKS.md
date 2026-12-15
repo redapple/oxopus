@@ -351,6 +351,52 @@ default settings (96 kb/s VBR, complexity 10), best of 5, ms (Xeon @ 2.1 GHz):
 | 69 ABBA | 33 | 379 | 383 | 0.99x |
 | total | 226 | 2668 | 2480 | 1.08x |
 
+### `oxenc` vs `opusenc` from FLAC, 20 tracks at 3 bitrates (2026-12-15)
+
+The command-line comparison the way it is used: FLAC in, `.opus` out, against the `opusenc`
+installed on the machine (opus-tools 0.2, **libopus 1.5.2 with its own SIMD**, reads FLAC with libFLAC).
+Every 5th file of a 100-track folder: 20 tracks, 44.1 kHz stereo 16-bit, 129-226 s each (60 min in total,
+so both resample), at 64, 96 and 128 kb/s (default VBR, complexity 10). i7-1370P (Latitude 7440), one
+pinned performance core (`taskset -c 4`, `powersave` governor), 3 rounds, tool order rotated every
+run, CPU time = user + sys from `wait4`. `oxenc` is the default (plain-C-exact) mode, `oxenc-stock` is
+`--stock-x86`; neither uses `--decode-thread`, so wall time equals CPU time for all three.
+
+CPU seconds, minimum of the rounds, summed over the 20 tracks (realtime factor in brackets):
+
+| kb/s | oxenc | oxenc `--stock-x86` | opusenc 1.5.2 |
+|---:|---:|---:|---:|
+| 64 | 17.08 (211x) | 16.11 (224x) | 18.43 (196x) |
+| 96 | 19.71 (183x) | 18.29 (197x) | 20.99 (172x) |
+| 128 | 21.78 (166x) | 20.10 (179x) | 22.96 (157x) |
+| all | 58.57 (185x) | 54.50 (198x) | 62.37 (173x) |
+
+Per-track CPU ratio to `opusenc` (minimum of rounds; below 1 is faster; 60 track/bitrate cells):
+
+| | geomean | range | faster on |
+|---|---:|---|---:|
+| oxenc | 0.939 | 0.886-0.987 | 60/60 |
+| oxenc `--stock-x86` | 0.875 | 0.841-0.925 | 60/60 |
+
+The lead of default `oxenc` shrinks with the bitrate (0.927 at 64, 0.940 at 96, 0.950 at 128 kb/s);
+`--stock-x86` stays at about 0.875. Medians over rounds give the same ratios (0.938, 0.873); run-to-run
+spread is about 2% per cell for every tool.
+
+Instructions (callgrind, a 10 s excerpt of each track, FLAC input, 180 runs): oxenc 0.914x of
+`opusenc` (range 0.895-0.936), `--stock-x86` 0.869x (0.861-0.878), 48.2 G / 45.8 G / 52.8 G in
+total. Peak RSS: 86 MB for `oxenc` (it reads the file and decodes the FLAC into memory) against
+11 MB for `opusenc`. Output: the files are 0.05% smaller in total; sizes never match `opusenc`'s
+here because libopus 1.5.2 codes slightly different packets from the 1.6.1 that `oxenc` is bit-exact
+with (against an `opusenc` built from libopus 1.6.1, plain C, the packets are identical).
+
+FLAC input matters: the decoder was about 1.8x slower than libFLAC on 16-bit files whose frames take
+libFLAC's wide (`i64`) prediction path. With the AVX2 wide LPC loop (`flac/lpc.rs`, vectorised across
+samples, same samples as the scalar loop) decoding a 9.5 min track takes 0.40 s (0.66 s before, libFLAC
+`flac -d` 0.39 s); files on the 32-bit path are unchanged.
+
+Reproduce: interleave the three commands with `taskset -c N`, read `wait4` rusage, take the minimum of
+a few rounds; instructions with `valgrind --tool=callgrind` on short excerpts (`perf` counters need
+`perf_event_paranoid` <= 1).
+
 ## Versus opus1 (2026-12-08)
 
 [opus1](https://github.com/RealEffect/opus1) is a pure-Rust port of libopus 1.6 (a hard fork of opus-rs); the
