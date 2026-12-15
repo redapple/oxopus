@@ -33,6 +33,10 @@ Against plain-C libopus, same input and settings, bit-identical output:
 | Xeon @ 2.3 GHz (AVX2): 11 tracks at 128 kb/s; 30 s at c0–c9 | 1.2× faster | 1.15–1.2× faster |
 | Galaxy S10e (arm64, NEON): 355 s at 128 kb/s, c10 | 1.15× faster (442× realtime) | 1.09× faster (98× realtime) |
 
+`oxenc` also beats the `opusenc` installed on a typical machine (libopus 1.5.2 with its own SIMD, FLAC
+input): 20 tracks at 64/96/128 kb/s, one core, it uses 6% less CPU time (12% less with `--stock-x86`) and
+is faster on all 60 track/bitrate cells.
+
 On the phone oxopus also decodes about 3% faster than FFmpeg's native decoder
 and encodes about 5× faster than FFmpeg's (experimental) Opus encoder. Against
 libopus builds with their own SIMD (stock x86 dispatch, the AVX2 series in
