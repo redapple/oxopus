@@ -458,14 +458,7 @@ fn decode_subframe_fast(
         let ilog2_order = 31 - (order as u32).leading_zeros();
         if subframe_bps + precision + ilog2_order <= 32 && (0..32).contains(&shift) {
             // libFLAC's own condition for 32-bit prediction arithmetic.
-            for i in order..blocksize {
-                let (hist, rest) = data.split_at_mut(i);
-                let mut sum = 0i32;
-                for (&c, &x) in qrev.iter().zip(&hist[i - order..]) {
-                    sum = sum.wrapping_add(c.wrapping_mul(x));
-                }
-                rest[0] = resid[i - order].wrapping_add(sum >> shift);
-            }
+            lpc::restore_narrow(data, resid, qrev, shift as u32);
         } else {
             lpc::restore_wide(data, resid, qrev, shift as u32);
         }
