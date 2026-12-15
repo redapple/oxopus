@@ -295,7 +295,7 @@ mod tests {
                 _ => {}
             }
             let param = rng(&mut s) % 31; // 0..=30, what FLAC can code (31 is the escape)
-            let skip = (rng(&mut s) % 9) as u32;
+            let skip = rng(&mut s) % 9;
             let n = (rng(&mut s) % 40) as usize;
             let (mut a, mut b) = (BitReader::new(&data), BitReader::new(&data));
             let _ = (a.read_raw_u32(skip), b.read_raw_u32(skip));
