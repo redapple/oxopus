@@ -13,6 +13,7 @@
 
 mod bitreader;
 mod crc;
+mod lpc;
 mod wide;
 
 use bitreader::BitReader;
@@ -466,14 +467,7 @@ fn decode_subframe_fast(
                 rest[0] = resid[i - order].wrapping_add(sum >> shift);
             }
         } else {
-            for i in order..blocksize {
-                let (hist, rest) = data.split_at_mut(i);
-                let mut sum = 0i64;
-                for (&c, &x) in qrev.iter().zip(&hist[i - order..]) {
-                    sum += c as i64 * x as i64;
-                }
-                rest[0] = (resid[i - order] as i64 + (sum >> shift)) as i32;
-            }
+            lpc::restore_wide(data, resid, qrev, shift as u32);
         }
     } else if type6 & 0x08 != 0 {
         let order = (type6 & 0x07) as usize;
