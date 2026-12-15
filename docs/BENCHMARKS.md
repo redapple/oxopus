@@ -389,9 +389,21 @@ here because libopus 1.5.2 codes slightly different packets from the 1.6.1 that 
 with (against an `opusenc` built from libopus 1.6.1, plain C, the packets are identical).
 
 FLAC input matters: the decoder was about 1.8x slower than libFLAC on 16-bit files whose frames take
-libFLAC's wide (`i64`) prediction path. With the AVX2 wide LPC loop (`flac/lpc.rs`, vectorised across
-samples, same samples as the scalar loop) decoding a 9.5 min track takes 0.40 s (0.66 s before, libFLAC
-`flac -d` 0.39 s); files on the 32-bit path are unchanged.
+libFLAC's wide (`i64`) prediction path. Decoding a 9.5 min track (one pinned core, best of 8) now
+takes 0.30 s, libFLAC `flac -d` 0.39 s, from 0.66 s at the start. What changed, in order:
+
+| step | 9.5 min track |
+|---|---:|
+| start | 0.66 s |
+| AVX2 wide (`i64`) LPC, vectorised across blocks of 4 samples (`flac/lpc.rs`) | 0.40 s |
+| Rice symbols decoded from one loaded 57-bit window | 0.30 s |
+
+Files on libFLAC's 32-bit prediction path (most of them) gain another 30-40% from the same scheme
+with `vpmulld` (e.g. 0.263 -> 0.172 s, 0.248 -> 0.160 s), and the frame CRC-16 by carry-less
+multiplication (`pclmulqdq`, four 128-bit accumulators, the table loop only for the 16-byte result
+and the tail) is another 7-8% on every file (10 files, 0.323 -> 0.298 s on the track above). Every
+step gives the same samples as the scalar code (unit tests against it, equal checksums on 12 files).
+What was tried and dropped is in [HISTORY.md](HISTORY.md#flac-decoder-2026-12-1516).
 
 Reproduce: interleave the three commands with `taskset -c N`, read `wait4` rusage, take the minimum of
 a few rounds; instructions with `valgrind --tool=callgrind` on short excerpts (`perf` counters need
