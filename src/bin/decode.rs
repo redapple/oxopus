@@ -75,7 +75,7 @@ fn wav24(stereo: &[f32], channels: u8, gain_q8: i16) -> Vec<u8> {
         let v = f32_to_i24(x * gain).clamp(-8_388_608, 8_388_607);
         out.extend(&v.to_le_bytes()[..3]);
     };
-    for f in stereo.chunks_exact(2) {
+    for f in stereo.as_chunks::<2>().0 {
         if channels == 1 {
             put(0.5 * (f[0] + f[1]));
         } else {
