@@ -7,6 +7,7 @@ pub(crate) mod band_decisions;
 pub(crate) mod bands;
 dev_mod!(decoder);
 pub(crate) mod enc_bands;
+pub(crate) mod encoder;
 pub(crate) mod energy;
 pub(crate) mod frontend;
 pub(crate) mod mdct;

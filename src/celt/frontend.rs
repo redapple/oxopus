@@ -3,7 +3,7 @@
 //! energies, one or two channels. `Frontend` keeps the filter memories between frames;
 //! `Prepared` is the result of the time-domain stage and `Analysis` the spectral one.
 
-use crate::opus::encoder::{amp2_log2, compute_band_energies, normalise_bands, Dbg};
+use crate::celt::encoder::{amp2_log2, compute_band_energies, normalise_bands, Dbg};
 use crate::arch::mathops::max32;
 use crate::celt::mdct::mdct_forward;
 use crate::celt::modes::{PREEMPH, WINDOW};
