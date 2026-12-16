@@ -129,7 +129,7 @@ const fn x_pow_mod(n: u32) -> u64 {
 fn has_clmul() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        crate::cpu::avx2()
+        crate::arch::cpu::avx2()
             && std::arch::is_x86_feature_detected!("pclmulqdq")
             && std::arch::is_x86_feature_detected!("ssse3")
     })

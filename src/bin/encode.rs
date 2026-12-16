@@ -1,7 +1,7 @@
 //! `encode in.f32 out.opus [bitrate=64000] [cx=9] [cbr|vbr|cvbr=vbr] [ch=2]`:
 //! 48 kHz interleaved f32le -> Ogg Opus (CELT-only, 20 ms frames). Prints the
 //! pure encode time (container writing excluded).
-use oxopus::encoder::{Bitrate, EncoderConfig, OpusEncoder, RateMode};
+use oxopus::opus::encoder::{Bitrate, EncoderConfig, OpusEncoder, RateMode};
 use std::time::Instant;
 
 fn main() {
@@ -38,7 +38,16 @@ fn main() {
     let el = t.elapsed().as_secs_f64();
 
     let pre_skip = enc.lookahead() as u16;
-    let file = oxopus::ogg::write_opus(&packets, 960, ch as u8, pre_skip, 48000, total as u64, "oxopus", 0x6f78_6f70);
+    let file = oxopus::container::ogg::write_opus(
+        &packets,
+        960,
+        ch as u8,
+        pre_skip,
+        48000,
+        total as u64,
+        "oxopus",
+        0x6f78_6f70,
+    );
     std::fs::write(&a[2], &file).unwrap();
     let bytes: usize = packets.iter().map(|p| p.len()).sum();
     let secs = total as f64 / 48000.0;

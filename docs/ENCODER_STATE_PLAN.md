@@ -1,10 +1,10 @@
 # Plan: splitting `OpusEncoder` and `encode_core`
 
 Status (checked 2026-12-13): **complete**, the step 2 phase headers are in `encode_core`. **Step 1 done** (#52 `Settings`, #53 `CeltState`, and `OpusLayer` in the PR that carries this edit). Step 2 is **comments only**, by decision: no code change in `encode_core`. The original proposal follows; deviations are marked. It follows the code review
-(Suggested order of work, items 6 to 8) and the five `encoder.rs` moves (#46 to #50), which
+(Suggested order of work, items 6 to 8) and the five `opus/encoder.rs` moves (#46 to #50), which
 took the file from 4208 to 2659 lines without touching any code.
 
-What is left in `encoder.rs` is `OpusEncoder` and its methods. Unlike the moves, splitting
+What is left in `opus/encoder.rs` is `OpusEncoder` and its methods. Unlike the moves, splitting
 them changes code, so each step below is small, checked against main byte for byte, and
 can be stopped or reverted on its own.
 
@@ -58,7 +58,7 @@ get the same treatment afterwards, only if step 2 went well.
 
 - `Scratch` buffers (removing per-frame `Vec` allocations). They are a performance change,
   not a structural one, and should be measured on their own.
-- Merging the two band coders (`bands.rs` / `enc_bands.rs`), which is Phase 10.
+- Merging the two band coders (`celt/bands.rs` / `celt/enc_bands.rs`), which is Phase 10.
 - Public API changes (the setters stay as they are).
 
 ## How each PR is checked

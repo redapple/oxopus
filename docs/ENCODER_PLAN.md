@@ -70,9 +70,9 @@ control (CBR shrink / VBR `compute_vbr`), stereo analysis (C = 2).
    24-510 kb/s) and `tests/encoder.rs::vbr_and_cvbr`. Speed: parity at c4
    (238 vs 239x stereo), c0 ~10 % slower than libopus. Analysis-driven VBR terms
    (tonality, activity: complexity >= 7) belong to M5.
-5. **Pitch prefilter (c5-6) and tonality analysis (c7) done.** `pitch.rs`
+5. **Pitch prefilter (c5-6) and tonality analysis (c7) done.** `celt/pitch.rs`
    (downsample, xcorr search, remove_doubling), `patch_transient_decision`,
-   `analysis.rs` (24 kHz downmix, 480-pt FFT, tbands, features, int8 MLP/GRU,
+   `analysis/mod.rs` (24 kHz downmix, 480-pt FFT, tbands, features, int8 MLP/GRU,
    `tonality_get_info`) feeding dynalloc leak boost, alloc trim slope,
    signalBandwidth, pitch gain ratio and compute_vbr activity/tonality.
    Byte-identical on c5/c6 sweeps (CBR/VBR/CVBR), analysis dump identical to C,
@@ -80,7 +80,7 @@ control (CBR shrink / VBR `compute_vbr`), stereo analysis (C = 2).
    `tests/encoder.rs::complexity_7_tonality_analysis`.
 6. **Complexity 8-10 done.** `secondMdct` (long-block energies for the dynalloc
    analysis on transient frames) and the stereo theta RDO. The RDO needs the
-   resynthesising band coder: `enc_bands.rs` is now a faithful port of
+   resynthesising band coder: `celt/enc_bands.rs` is now a faithful port of
    `quant_all_bands` with folding (`lowband`, `fill`, collapse masks, noise
    seed `st->rng`), `stereo_merge` and the two trial encodings per band
    (`theta_round` -1/+1, weighted distortion, range coder snapshot). The
@@ -121,11 +121,11 @@ control (CBR shrink / VBR `compute_vbr`), stereo analysis (C = 2).
    (`comb_filter_oop` needs a pre-sized slice), `freq` and `x` in `transform`
    (`x` must be zero past the coded bands), `f`/`f2` in `mdct_forward`
    (avoid `MaybeUninit`). Gain uncertain; callgrind overstates memset.
-   **Done in part (2026-12-07, PLAN.md Phase 10):** merge the decoder (`bands.rs`) and encoder
-   (`enc_bands.rs`) ports of `quant_partition` / `quant_band` /
+   **Done in part (2026-12-07, PLAN.md Phase 10):** merge the decoder (`celt/bands.rs`) and encoder
+   (`celt/enc_bands.rs`) ports of `quant_partition` / `quant_band` /
    `quant_band_stereo` / `quant_all_bands` into one generic port, as in
    libopus (`encode` flag / `BandCoder` trait). Shared helpers already live in
-   `bands.rs`, `ec.rs`, `energy.rs`; what is left is the control flow, the
+   `celt/bands.rs`, `rangecoder/mod.rs`, `celt/energy.rs`; what is left is the control flow, the
    decoder's aliasing raw pointers vs the encoder's X transforms/resynthesis/
    theta RDO. Check decoder speed (~1060x) and all sweeps after each step.
    Outcome: `quant_partition` is one generic function; the other three stay as two ports.

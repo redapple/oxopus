@@ -5,7 +5,7 @@
 //! (resampled to 48 kHz like opusenc). The input kind is told apart by its first bytes.
 //!
 //! MP4 output (`--mp4`, `--fragment SECONDS`, or an output name ending in `.mp4`
-//! or `.m4a`): the same packets as the Ogg file, repackaged by `oxopus::mp4` with
+//! or `.m4a`): the same packets as the Ogg file, repackaged by `oxopus::container::mp4` with
 //! gapless signalling. An Ogg Opus input is then repackaged without re-encoding.
 //!
 //! Options (subset of opusenc's): --bitrate KBPS, --vbr, --cvbr, --hard-cbr,
@@ -14,10 +14,10 @@
 
 #![allow(unknown_lints, clippy::chunks_exact_to_as_chunks)] // keep MSRV low
 
-use oxopus::encoder::{EncodeError, RateMode};
-use oxopus::mp4::{from_ogg_opus, Mp4Options};
-use oxopus::oggopus_enc::{default_bitrate, OggOpusWriter, WriteError, WriterConfig};
-use oxopus::tags::Tags;
+use oxopus::container::mp4::{from_ogg_opus, Mp4Options};
+use oxopus::container::tags::Tags;
+use oxopus::opus::encoder::{EncodeError, RateMode};
+use oxopus::opusenc::writer::{default_bitrate, OggOpusWriter, WriteError, WriterConfig};
 use std::io::{BufWriter, Read};
 use std::process::exit;
 
@@ -563,7 +563,7 @@ fn report(ogg: &[u8], i: &StatsIn) {
         pages += 1;
         p += 27 + n + body;
     }
-    let Ok(o) = oxopus::ogg::parse(ogg) else { return };
+    let Ok(o) = oxopus::container::ogg::parse(ogg) else { return };
     let sizes: Vec<usize> = o.packets.iter().map(|x| x.len()).collect();
     let payload: usize = sizes.iter().sum();
     // opusenc: samples coded in the packets (so lookahead included), not the granule position.

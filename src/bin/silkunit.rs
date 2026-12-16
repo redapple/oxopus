@@ -10,7 +10,7 @@ fn main() {
     };
     let mut input = Vec::new();
     std::io::stdin().read_to_end(&mut input).unwrap();
-    match oxopus::silk_enc::unit::run(name, &args[1..], &input) {
+    match oxopus::silk::enc::unit::run(name, &args[1..], &input) {
         Ok(out) => std::io::stdout().write_all(&out).unwrap(),
         Err(e) => {
             eprintln!("{e}");

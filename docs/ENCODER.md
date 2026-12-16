@@ -28,12 +28,12 @@ setting out of range) returns `EncodeError`, never panics. `reset()`,
 are available; `set_trace(true)` prints the symbol trace used by `tools/trace_cmp.py`.
 
 `cargo run --release --bin encode -- in.f32 out.opus [bitrate] [cx] [cbr|vbr|cvbr] [ch]`
-writes a plain Ogg Opus file from raw f32 (RESTRICTED_LOWDELAY, `oxopus::ogg::write_opus`).
+writes a plain Ogg Opus file from raw f32 (RESTRICTED_LOWDELAY, `oxopus::container::ogg::write_opus`).
 
 
 (The text above describes the first, CELT-only encoder, `OpusEncoder`. Since
-then the SILK encoder (`src/silk_enc/`), hybrid frames, the automatic mode,
-bandwidth and channel decisions of `opus_layer.rs`, and CELT/SILK switches with
+then the SILK encoder (`src/silk/enc/`), hybrid frames, the automatic mode,
+bandwidth and channel decisions of `opus/layer.rs`, and CELT/SILK switches with
 redundancy frames have been added, all byte-identical to libopus; see
 [HANDOFF.md](HANDOFF.md) for the current state.)
 
@@ -48,7 +48,7 @@ decisions with libopusenc's 2 s analysis look-ahead, the single-stream
 multistream layer (rate allocation, CBR sizing), the speex resampler at
 quality 5 with libopusenc's full sinc table and SSE summation order, the LPC
 extrapolation that pads the end, granule positions and Ogg page layout
-(`src/oggopus_enc.rs`, `src/resampler.rs`; details in `docs/OPUSENC_NOTES.md`).
+(`src/opusenc/writer.rs`, `src/opusenc/resampler.rs`; details in `docs/OPUSENC_NOTES.md`).
 
 `tools/opusenc_sweep.sh full` encodes every SQAM item (44.1 kHz original and a
 48 kHz version, stereo and mono) at 32/64/96/128/192 kb/s × VBR/CVBR/hard CBR ×

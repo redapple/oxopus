@@ -1,6 +1,6 @@
 //! Encoder debug: `CH=2 encdbg in.f32 [frames] [nbytes] ...` (CH = channels, default 1) encodes frames and dumps
 //! (OXOPUS_DBG=1) intermediate values in the libopus OPUS_DBG format.
-use oxopus::encoder::{Bitrate, EncoderConfig, OpusEncoder, RateMode};
+use oxopus::opus::encoder::{Bitrate, EncoderConfig, OpusEncoder, RateMode};
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
@@ -24,7 +24,7 @@ fn main() {
     let cfg = EncoderConfig { channels: ch, bitrate: Bitrate::Bits(bitrate), complexity, rate_mode, lsb_depth: 24 };
     let mut enc = OpusEncoder::new(cfg).unwrap();
     if std::env::var("APP").as_deref() == Ok("audio") {
-        enc.set_application(oxopus::encoder::Application::Audio);
+        enc.set_application(oxopus::opus::encoder::Application::Audio);
     }
     if let Some(fc) = std::env::var("FC").ok().and_then(|s| s.parse().ok()) {
         enc.set_force_channels(Some(fc)).unwrap();

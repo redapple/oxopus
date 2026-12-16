@@ -52,7 +52,7 @@ fn seeds(target: &str) -> Vec<Vec<u8>> {
                     }
                 }
                 Some("opus") => {
-                    if let Ok(f) = oxopus::ogg::parse(&d) {
+                    if let Ok(f) = oxopus::container::ogg::parse(&d) {
                         packets.extend(f.packets.into_iter().skip(2).take(2000));
                     }
                     files.push(d[..d.len().min(16384)].to_vec());

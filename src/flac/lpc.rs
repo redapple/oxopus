@@ -9,7 +9,7 @@
 /// dot product runs forward over the history.
 pub(super) fn restore_wide(data: &mut [i32], resid: &[i32], qrev: &[i32], shift: u32) {
     #[cfg(target_arch = "x86_64")]
-    if (1..=32).contains(&qrev.len()) && crate::cpu::avx2() {
+    if (1..=32).contains(&qrev.len()) && crate::arch::cpu::avx2() {
         // SAFETY: AVX2 was just detected at run time.
         unsafe { restore_wide_avx2(data, resid, qrev, shift) };
         return;
@@ -21,7 +21,7 @@ pub(super) fn restore_wide(data: &mut [i32], resid: &[i32], qrev: &[i32], shift:
 /// wrapping in 32 bits (`shift` < 32), for `i` in `order..data.len()`.
 pub(super) fn restore_narrow(data: &mut [i32], resid: &[i32], qrev: &[i32], shift: u32) {
     #[cfg(target_arch = "x86_64")]
-    if (1..=32).contains(&qrev.len()) && crate::cpu::avx2() {
+    if (1..=32).contains(&qrev.len()) && crate::arch::cpu::avx2() {
         // SAFETY: AVX2 was just detected at run time.
         unsafe { restore_narrow_avx2(data, resid, qrev, shift) };
         return;

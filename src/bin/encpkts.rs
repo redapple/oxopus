@@ -6,7 +6,7 @@
 //! dropped, like enc_ref. Default is CBR; any 7th argument other than `cvbr`
 //! selects VBR. `bitrate` may also be `auto` or `max`; `max=` is the output buffer
 //! size (default 4000, like enc_ref), `lsb=` the input bit depth (default 24).
-use oxopus::encoder::{Application, Bandwidth, Bitrate, EncoderConfig, ForceMode, OpusEncoder, RateMode};
+use oxopus::opus::encoder::{Application, Bandwidth, Bitrate, EncoderConfig, ForceMode, OpusEncoder, RateMode};
 use std::io::Write;
 
 fn main() {
@@ -139,7 +139,7 @@ fn main() {
                 eprintln!("encode: {e}");
                 out.flush().unwrap();
                 // exit code 3: libopus would have used SILK/hybrid here (sweeps skip those)
-                std::process::exit(if e == oxopus::encoder::EncodeError::Unsupported { 3 } else { 1 })
+                std::process::exit(if e == oxopus::opus::encoder::EncodeError::Unsupported { 3 } else { 1 })
             }
         };
         out.write_all(&(len as u32).to_le_bytes()).unwrap();

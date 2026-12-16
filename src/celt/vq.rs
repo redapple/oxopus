@@ -1,0 +1,553 @@
+//! Pulse vector decoding (`celt/cwrs.c`, `celt/vq.c`), float build.
+
+use crate::arch::mathops::{celt_cos_norm, celt_rsqrt};
+use crate::celt::pvq_table::{PVQ_U_DATA, PVQ_U_ROW};
+use crate::rangecoder::dec::RangeDecoder;
+
+/// Row n of the U(n, k) table. Callers only use (n, k) pairs reachable from
+/// valid CELT band sizes and pulse counts, which libopus also relies on.
+#[inline(always)]
+fn row(n: usize) -> *const u32 {
+    debug_assert!(n < PVQ_U_ROW.len());
+    unsafe { PVQ_U_DATA.as_ptr().add(*PVQ_U_ROW.get_unchecked(n)) }
+}
+
+#[inline(always)]
+fn at(r: *const u32, k: usize) -> u32 {
+    unsafe { *r.add(k) }
+}
+
+#[inline]
+pub(crate) fn pvq_u(n: usize, k: usize) -> u32 {
+    at(row(n.min(k)), n.max(k))
+}
+
+#[inline]
+pub(crate) fn pvq_v(n: usize, k: usize) -> u32 {
+    pvq_u(n, k).wrapping_add(pvq_u(n, k + 1))
+}
+
+/// Decodes a PVQ codeword index into `y` and returns sum(y^2) as float.
+fn cwrsi(mut n: usize, mut k: usize, mut i: u32, y: &mut [i32]) -> f32 {
+    // Integer sum of squares: exact, and equal to libopus's float sum since
+    // it stays far below 2^24.
+    let mut yy = 0i32;
+    let mut out = 0usize;
+    while n > 2 {
+        if k == 0 {
+            // Only zeros remain (the index is necessarily 0 here).
+            y[out..out + n].fill(0);
+            return yy as f32;
+        }
+        if k >= n {
+            let r = row(n);
+            let mut p = at(r, k + 1);
+            let s: i32 = -((i >= p) as i32);
+            i -= p & s as u32;
+            let k0 = k;
+            let q = at(r, n);
+            if q > i {
+                k = n;
+                loop {
+                    k -= 1;
+                    p = at(row(k), n);
+                    if p <= i {
+                        break;
+                    }
+                }
+            } else {
+                p = at(r, k);
+                while p > i {
+                    k -= 1;
+                    p = at(r, k);
+                }
+            }
+            i -= p;
+            let val = (k0 as i32 - k as i32 + s) ^ s;
+            y[out] = val;
+            out += 1;
+            yy += val * val;
+        } else {
+            // Unified form of libopus's three cases (no pulse / positive /
+            // negative): after removing the sign offset, the magnitude is
+            // found by searching down from k (a zero gives kk == k).
+            let q = at(row(k + 1), n);
+            let s: i32 = -((i >= q) as i32);
+            i -= q & s as u32;
+            let mut kk = k;
+            let mut p = at(row(kk), n);
+            while p > i {
+                kk -= 1;
+                p = at(row(kk), n);
+            }
+            i -= p;
+            let val = (k as i32 - kk as i32 + s) ^ s;
+            k = kk;
+            y[out] = val;
+            out += 1;
+            yy += val * val;
+        }
+        n -= 1;
+    }
+    // n == 2
+    let p = 2 * k as u32 + 1;
+    let s: i32 = -((i >= p) as i32);
+    i -= p & s as u32;
+    let k0 = k as i32;
+    let kk = ((i + 1) >> 1) as i32;
+    if kk != 0 {
+        i -= 2 * kk as u32 - 1;
+    }
+    let val = (k0 - kk + s) ^ s;
+    y[out] = val;
+    out += 1;
+    yy += val * val;
+    // n == 1
+    let s = -(i as i32);
+    let val = (kk + s) ^ s;
+    y[out] = val;
+    yy += val * val;
+    yy as f32
+}
+
+fn decode_pulses(y: &mut [i32], n: usize, k: usize, dec: &mut RangeDecoder) -> f32 {
+    let idx = dec.uint(pvq_v(n, k));
+    cwrsi(n, k, idx, y)
+}
+
+/// One step of the spreading rotation: `(x1, x2)` becomes `(c*x1 + ms*x2, c*x2 + s*x1)` with
+/// `ms = -s`. With `F` (stock arm64 mode) clang fuses the second product of each sum: `fma(c, x2, s*x1)`.
+#[inline(always)]
+fn rot_pair<const F: bool>(x1: f32, x2: f32, c: f32, s: f32, ms: f32) -> (f32, f32) {
+    if F {
+        (c.mul_add(x1, ms * x2), c.mul_add(x2, s * x1))
+    } else {
+        (c * x1 + ms * x2, c * x2 + s * x1)
+    }
+}
+
+/// `exp_rotation1` for a small stride `S` (1, 2 or 3). In the plain loops every step reads a value
+/// that the step `S` before it stored, so each step waits for a store and a reload. Here the `S`
+/// carried values stay in registers; each element still gets exactly the operations of the plain
+/// loops, in the same order. Needs `len > S`.
+#[inline(always)]
+fn rotate_carry<const S: usize, const F: bool>(x: &mut [f32], len: usize, c: f32, s: f32) {
+    use std::cell::Cell;
+    let ms = -s;
+    let cells = Cell::from_mut(&mut x[..len]).as_slice_of_cells();
+    // Forward: step i rotates (x[i], x[i + S]), i in 0..len - S. A group is S consecutive steps;
+    // carry[l] is the current x[i] of lane l, the freshly computed x[i + S] of the step before it.
+    let steps = len - S;
+    let groups = steps / S;
+    let mut carry = [0.0f32; S];
+    for (v, cell) in carry.iter_mut().zip(cells) {
+        *v = cell.get();
+    }
+    let (lo, _) = cells[..groups * S].as_chunks::<S>();
+    let (hi, _) = cells[S..S + groups * S].as_chunks::<S>();
+    for (lo, hi) in lo.iter().zip(hi) {
+        for l in 0..S {
+            let (y1, y2) = rot_pair::<F>(carry[l], hi[l].get(), c, s, ms);
+            lo[l].set(y1);
+            carry[l] = y2;
+        }
+    }
+    for l in 0..S {
+        cells[groups * S + l].set(carry[l]);
+    }
+    for i in groups * S..steps {
+        let (y1, y2) = rot_pair::<F>(cells[i].get(), cells[i + S].get(), c, s, ms);
+        cells[i + S].set(y2);
+        cells[i].set(y1);
+    }
+    // Backward: step i for i in (0..len - 2S).rev(); a group is the S steps of one chunk (they do
+    // not depend on each other). carry[l] is the current x[i + S] of lane l (the x[i] the step S
+    // above it computed).
+    if len < 2 * S {
+        return;
+    }
+    let top = len - 2 * S;
+    let rem = top % S;
+    for (l, v) in carry.iter_mut().enumerate() {
+        *v = cells[top + l].get();
+    }
+    let (_, lo) = cells[..top].as_rchunks::<S>();
+    let (_, hi) = cells[S..S + top].as_rchunks::<S>();
+    for (lo, hi) in lo.iter().zip(hi).rev() {
+        for l in 0..S {
+            let (y1, y2) = rot_pair::<F>(lo[l].get(), carry[l], c, s, ms);
+            hi[l].set(y2);
+            carry[l] = y1;
+        }
+    }
+    for l in 0..S {
+        cells[rem + l].set(carry[l]);
+    }
+    for i in (0..rem).rev() {
+        let (y1, y2) = rot_pair::<F>(cells[i].get(), cells[i + S].get(), c, s, ms);
+        cells[i + S].set(y2);
+        cells[i].set(y1);
+    }
+}
+
+/// `exp_rotation1`: stock arm64 mode (`arm_fma`) chosen once per call, so exact mode keeps its loops.
+fn exp_rotation1(x: &mut [f32], len: usize, stride: usize, c: f32, s: f32) {
+    if len <= stride {
+        return;
+    }
+    if crate::arch::stock_x86::arm_fma() {
+        exp_rotation1_f::<true>(x, len, stride, c, s);
+    } else {
+        exp_rotation1_f::<false>(x, len, stride, c, s);
+    }
+}
+
+#[inline(always)]
+fn exp_rotation1_f<const F: bool>(x: &mut [f32], len: usize, stride: usize, c: f32, s: f32) {
+    match stride {
+        1 => return rotate_carry::<1, F>(x, len, c, s),
+        2 => return rotate_carry::<2, F>(x, len, c, s),
+        3 => return rotate_carry::<3, F>(x, len, c, s),
+        _ => {}
+    }
+    let ms = -s;
+    #[allow(unused_mut)]
+    let mut start = 0usize;
+    #[cfg(target_arch = "x86_64")]
+    if !F && stride >= 4 && crate::arch::cpu::avx2() {
+        start = unsafe {
+            if stride >= 8 {
+                crate::celt::mdct::avx2::rot_forward(x, len, stride, c, s)
+            } else {
+                crate::celt::mdct::avx2::rot_forward4(x, len, stride, c, s)
+            }
+        };
+    }
+    #[cfg(target_arch = "aarch64")]
+    if stride >= 4 && crate::arch::cpu::neon() {
+        start = neon_rot_forward::<F>(x, len, stride, c, s);
+    }
+    for i in start..len - stride {
+        let (y1, y2) = rot_pair::<F>(x[i], x[i + stride], c, s, ms);
+        x[i + stride] = y2;
+        x[i] = y1;
+    }
+    if len < 2 * stride + 1 {
+        return;
+    }
+    #[allow(unused_mut)]
+    let mut top = (len - 2 * stride - 1) as isize;
+    #[cfg(target_arch = "x86_64")]
+    if !F && stride >= 4 && crate::arch::cpu::avx2() {
+        top = unsafe {
+            if stride >= 8 {
+                crate::celt::mdct::avx2::rot_backward(x, top as usize, stride, c, s)
+            } else {
+                crate::celt::mdct::avx2::rot_backward4(x, top as usize, stride, c, s)
+            }
+        };
+    }
+    #[cfg(target_arch = "aarch64")]
+    if stride >= 4 && crate::arch::cpu::neon() && top >= 0 {
+        top = neon_rot_backward::<F>(x, top as usize, stride, c, s);
+    }
+    if top < 0 {
+        return;
+    }
+    for i in (0..=top as usize).rev() {
+        let (y1, y2) = rot_pair::<F>(x[i], x[i + stride], c, s, ms);
+        x[i + stride] = y2;
+        x[i] = y1;
+    }
+}
+
+/// (cos, sin) of the spreading angle for a band of `len` with `fk` =
+/// factor * K. Pure function of two small ints, memoised in a small
+/// direct-mapped cache (values are computed exactly as in libopus).
+fn rotation_coefs(len: i32, fk: i32) -> (f32, f32) {
+    use std::cell::RefCell;
+    thread_local! {
+        static CACHE: RefCell<[(u32, f32, f32); 1024]> = const { RefCell::new([(u32::MAX, 0.0, 0.0); 1024]) };
+    }
+    let key = ((len as u32) << 16) | fk as u32;
+    let slot = ((key.wrapping_mul(0x9E37_79B1)) >> 22) as usize;
+    CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        let e = c[slot];
+        if e.0 == key {
+            return (e.1, e.2);
+        }
+        let gain = (1.0f32 * len as f32) / (len + fk) as f32;
+        let theta = 0.5f32 * (gain * gain);
+        let co = celt_cos_norm(theta);
+        let si = celt_cos_norm(1.0f32 - theta);
+        c[slot] = (key, co, si);
+        (co, si)
+    })
+}
+
+/// Encoder fast mode: bands at least this long use the blocked-scan rotation.
+/// Spreading rotation (`exp_rotation`), decoder direction only needs dir = -1.
+#[allow(clippy::too_many_arguments)]
+pub fn exp_rotation(x: &mut [f32], len: usize, dir: i32, stride: usize, k: usize, spread: usize, fast: bool) {
+    const SPREAD_FACTOR: [i32; 3] = [15, 10, 5];
+    if 2 * k >= len || spread == 0 {
+        return;
+    }
+    let factor = SPREAD_FACTOR[spread - 1];
+    let (c, s) = rotation_coefs(len as i32, factor * k as i32);
+    let mut stride2 = 0usize;
+    if len >= 8 * stride {
+        stride2 = 1;
+        while (stride2 * stride2 + stride2) * stride + (stride >> 2) < len {
+            stride2 += 1;
+        }
+    }
+    let l = len / stride;
+    for i in 0..stride {
+        let xs = &mut x[i * l..(i + 1) * l];
+        if dir < 0 {
+            if stride2 != 0 {
+                exp_rotation1(xs, l, stride2, s, c);
+            }
+            rotate_stride1(xs, l, c, s, fast);
+        } else {
+            rotate_stride1(xs, l, c, -s, fast);
+            if stride2 != 0 {
+                exp_rotation1(xs, l, stride2, s, -c);
+            }
+        }
+    }
+}
+
+/// The stride-1 rotation: in fast mode the FMA kernels (see `fast::rot1`), else `exp_rotation1`.
+fn rotate_stride1(xs: &mut [f32], l: usize, c: f32, s: f32, fast: bool) {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    if fast && l >= 2 && crate::arch::fast::available() {
+        // The blocked scan is used by the encoder's fast mode on both architectures, and by the
+        // decoder's on aarch64 only: on x86-64 the decoder keeps the FMA recurrence.
+        let scan = if cfg!(target_arch = "x86_64") { crate::arch::stock_x86::fast() } else { true };
+        crate::arch::fast::rot1(xs, l, c, s, scan);
+        return;
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let _ = fast;
+    exp_rotation1(xs, l, 1, c, s);
+}
+
+/// Decodes K pulses into `x` (length n), normalised to `gain`; returns the
+/// collapse mask over `b` blocks (`alg_unquant`).
+#[allow(clippy::too_many_arguments)]
+pub fn alg_unquant(
+    x: &mut [f32],
+    n: usize,
+    k: usize,
+    spread: usize,
+    b: usize,
+    dec: &mut RangeDecoder,
+    gain: f32,
+    iy: &mut [i32; 176],
+    fast: bool,
+) -> u32 {
+    debug_assert!(k > 0 && n > 1);
+    let iy = &mut iy[..n];
+    let ryy = decode_pulses(iy, n, k, dec);
+    let g = celt_rsqrt(ryy) * gain;
+    for i in 0..n {
+        x[i] = iy[i] as f32 * g;
+    }
+    exp_rotation(x, n, -1, b, k, spread, fast);
+    if b <= 1 {
+        return 1;
+    }
+    let n0 = n / b;
+    let mut mask = 0u32;
+    for i in 0..b {
+        let mut tmp = 0i32;
+        for j in 0..n0 {
+            tmp |= iy[i * n0 + j];
+        }
+        mask |= ((tmp != 0) as u32) << i;
+    }
+    mask
+}
+
+/// Scales `x` to norm `gain` (`renormalise_vector`).
+pub fn renormalise_vector(x: &mut [f32], gain: f32) {
+    // celt_inner_prod_norm(X, X): serial (plain C) or SSE (encoder stock x86 mode)
+    let e = 1e-15f32 + crate::arch::mathops::celt_inner_prod(x, x);
+    let g = celt_rsqrt(e) * gain;
+    for v in x.iter_mut() {
+        *v *= g;
+    }
+}
+
+/// `rot_pair` on four lanes: `(c*a + ms*b, c*b + s*a)`, the second product of each fused with `F`.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn rot4<const F: bool>(
+    a: std::arch::aarch64::float32x4_t,
+    b: std::arch::aarch64::float32x4_t,
+    vc: std::arch::aarch64::float32x4_t,
+    vs: std::arch::aarch64::float32x4_t,
+    vms: std::arch::aarch64::float32x4_t,
+) -> (std::arch::aarch64::float32x4_t, std::arch::aarch64::float32x4_t) {
+    use std::arch::aarch64::*;
+    if F {
+        (vfmaq_f32(vmulq_f32(vms, b), vc, a), vfmaq_f32(vmulq_f32(vs, a), vc, b))
+    } else {
+        (vaddq_f32(vmulq_f32(vc, a), vmulq_f32(vms, b)), vaddq_f32(vmulq_f32(vc, b), vmulq_f32(vs, a)))
+    }
+}
+
+/// NEON forward pass of `exp_rotation1` for `stride >= 4`: 4 steps at a time
+/// (steps within one block never depend on each other), same float ops per
+/// element as the scalar loop (no FMLA). Returns the number of steps done.
+#[cfg(target_arch = "aarch64")]
+fn neon_rot_forward<const F: bool>(x: &mut [f32], len: usize, stride: usize, c: f32, s: f32) -> usize {
+    use std::arch::aarch64::*;
+    assert!(stride >= 4 && len <= x.len());
+    // SAFETY: NEON is baseline; i + stride + 4 <= len.
+    unsafe {
+        let p = x.as_mut_ptr();
+        let (vc, vs, vms) = (vdupq_n_f32(c), vdupq_n_f32(s), vdupq_n_f32(-s));
+        let mut i = 0;
+        while i + 4 <= len - stride {
+            let a = vld1q_f32(p.add(i));
+            let b = vld1q_f32(p.add(i + stride));
+            let (na, nb) = rot4::<F>(a, b, vc, vs, vms);
+            vst1q_f32(p.add(i + stride), nb);
+            vst1q_f32(p.add(i), na);
+            i += 4;
+        }
+        i
+    }
+}
+
+/// Backward pass counterpart; returns the next step still to do (or -1..-4).
+#[cfg(target_arch = "aarch64")]
+fn neon_rot_backward<const F: bool>(x: &mut [f32], top: usize, stride: usize, c: f32, s: f32) -> isize {
+    use std::arch::aarch64::*;
+    assert!(stride >= 4 && top + stride < x.len());
+    // SAFETY: lo + stride + 4 <= top + stride + 1 <= x.len().
+    unsafe {
+        let p = x.as_mut_ptr();
+        let (vc, vs, vms) = (vdupq_n_f32(c), vdupq_n_f32(s), vdupq_n_f32(-s));
+        let mut hi = top as isize;
+        while hi - 3 >= 0 {
+            let lo = (hi - 3) as usize;
+            let a = vld1q_f32(p.add(lo));
+            let b = vld1q_f32(p.add(lo + stride));
+            let (na, nb) = rot4::<F>(a, b, vc, vs, vms);
+            vst1q_f32(p.add(lo + stride), nb);
+            vst1q_f32(p.add(lo), na);
+            hi -= 4;
+        }
+        hi
+    }
+}
+
+#[cfg(all(test, target_arch = "aarch64"))]
+mod neon_tests {
+    use super::*;
+
+    fn scalar(x: &mut [f32], len: usize, stride: usize, c: f32, s: f32) {
+        let ms = -s;
+        for i in 0..len - stride {
+            let (x1, x2) = (x[i], x[i + stride]);
+            x[i + stride] = c * x2 + s * x1;
+            x[i] = c * x1 + ms * x2;
+        }
+        if len < 2 * stride + 1 {
+            return;
+        }
+        for i in (0..=len - 2 * stride - 1).rev() {
+            let (x1, x2) = (x[i], x[i + stride]);
+            x[i + stride] = c * x2 + s * x1;
+            x[i] = c * x1 + ms * x2;
+        }
+    }
+
+    #[test]
+    fn rotation_neon_matches_scalar() {
+        let mut seed = 7u32;
+        for len in 5..=176 {
+            for stride in 4..len {
+                let x0: Vec<f32> = (0..len)
+                    .map(|_| {
+                        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                        (seed >> 8) as f32 / (1 << 24) as f32 - 0.5
+                    })
+                    .collect();
+                let (c, s) = (0.83f32, 0.557f32);
+                let mut a = x0.clone();
+                let mut b = x0.clone();
+                exp_rotation1(&mut a, len, stride, c, s);
+                scalar(&mut b, len, stride, c, s);
+                assert_eq!(
+                    a.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    b.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "len {len} stride {stride}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod rotation_tests {
+    use super::*;
+
+    /// The plain two-pass loops of libopus `exp_rotation1` (`F`: stock arm64's fused second product).
+    fn plain<const F: bool>(x: &mut [f32], len: usize, stride: usize, c: f32, s: f32) {
+        let ms = -s;
+        let step = |x: &mut [f32], i: usize| {
+            let (x1, x2) = (x[i], x[i + stride]);
+            if F {
+                x[i + stride] = c.mul_add(x2, s * x1);
+                x[i] = c.mul_add(x1, ms * x2);
+            } else {
+                x[i + stride] = c * x2 + s * x1;
+                x[i] = c * x1 + ms * x2;
+            }
+        };
+        for i in 0..len - stride {
+            step(x, i);
+        }
+        if len > 2 * stride {
+            for i in (0..=len - 2 * stride - 1).rev() {
+                step(x, i);
+            }
+        }
+    }
+
+    #[test]
+    fn exp_rotation1_matches_plain_loops() {
+        let mut seed = 11u32;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) as f32 / (1 << 24) as f32 - 0.5
+        };
+        for len in 2..=176usize {
+            for stride in 1..len.min(15) {
+                let x0: Vec<f32> = (0..len + 3).map(|_| rnd()).collect();
+                for (c, s) in [(0.83f32, 0.557f32), (0.2, -0.97), (-0.5, 0.31)] {
+                    let (mut a, mut b) = (x0.clone(), x0.clone());
+                    exp_rotation1_f::<false>(&mut a, len, stride, c, s);
+                    plain::<false>(&mut b, len, stride, c, s);
+                    assert!(
+                        a.iter().zip(&b).all(|(p, q)| p.to_bits() == q.to_bits()),
+                        "exact len {len} stride {stride}"
+                    );
+                    let (mut a, mut b) = (x0.clone(), x0.clone());
+                    exp_rotation1_f::<true>(&mut a, len, stride, c, s);
+                    plain::<true>(&mut b, len, stride, c, s);
+                    assert!(
+                        a.iter().zip(&b).all(|(p, q)| p.to_bits() == q.to_bits()),
+                        "fused len {len} stride {stride}"
+                    );
+                }
+            }
+        }
+    }
+}

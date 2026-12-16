@@ -1,5 +1,5 @@
 //! `[CH=2] [CX=n] [VBR=vbr|cvbr] encbench in.f32 [reps]`: encode-only throughput (CBR, 64 kb/s per channel, 20 ms).
-use oxopus::encoder::{Bitrate, EncoderConfig, OpusEncoder, RateMode};
+use oxopus::opus::encoder::{Bitrate, EncoderConfig, OpusEncoder, RateMode};
 use std::time::Instant;
 
 fn main() {

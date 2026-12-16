@@ -17,10 +17,10 @@ state for a fresh session: [HANDOFF.md](HANDOFF.md). Numbers are in
 - [x] Milestone 2: full scalar CELT decode. **Bit-exact** with libopus built as
       pure C (`-DOPUS_DISABLE_INTRINSICS=ON`, no `FLOAT_APPROX`) on real music
       (64–510 kbps, 2.5–60 ms frames, NB/WB/SWB/FB, mono and stereo, packet
-      codes 0–3) and on 24k random packets. The scalar code keeps `unsafe` to `bands.rs`
+      codes 0–3) and on 24k random packets. The scalar code keeps `unsafe` to `celt/bands.rs`
       (which keeps libopus's buffer aliasing on purpose), one f32-to-complex
-      slice cast in `mdct.rs` and the CWRS table lookups in `vq.rs`; the
-      AVX2 modules (`fft_avx2.rs`, parts of `silk.rs`) are `unsafe` throughout.
+      slice cast in `celt/mdct/mod.rs` and the CWRS table lookups in `celt/vq.rs`; the
+      AVX2 modules (`celt/mdct/avx2.rs`, parts of `silk/decoder.rs`) are `unsafe` throughout.
 - [x] Milestone 3: AVX2 (runtime-detected, still bit-exact): 1.3× faster than
       libopus pure C, slightly faster than libopus with the redapple AVX2
       series, ~5% behind FFmpeg's decoder.
@@ -66,12 +66,12 @@ Measured with `tools/bench_ffmpeg.c`, `tools/bench_libopus.c` and
 
 ## SILK and hybrid
 
-`src/silk.rs` is a bit-exact port of the libopus SILK decoder (fixed-point, so
+`src/silk/decoder.rs` is a bit-exact port of the libopus SILK decoder (fixed-point, so
 exactness is straightforward): NB/MB/WB, 10/20/40/60 ms, mono and stereo
 (predictor decoding, mid-only frames, MS->LR), LBRR parsed and skipped, and the
 same 48 kHz resampler as libopus. Hybrid frames run SILK and then CELT from
 band 17 on the same range decoder (`special_hybrid_folding`, accumulate
-de-emphasis). `decode_opus_frame()` in `src/decoder.rs` follows
+de-emphasis). `decode_opus_frame()` in `src/opus/decoder.rs` follows
 `opus_decode_frame()`: CELT redundancy frames, CELT/SILK state resets, the
 hybrid->SILK fade-out frame.
 
