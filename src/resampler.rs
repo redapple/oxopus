@@ -115,6 +115,37 @@ fn inner_product_x4(sinc: &[f32], rows: [usize; 4], mem: &[f32], pos: [usize; 4]
     }
 }
 
+/// Four `inner_product_single`s at once (x86-64 SSE): the same per-output chain as
+/// `inner_product_single` (separate multiply and add, two adds per 8 taps, reduced as
+/// `(l0 + l2) + (l1 + l3)`), so the bits are unchanged; the four chains run side by side, which
+/// hides the add latency that bounds one product. `n` is a multiple of 8.
+#[cfg(target_arch = "x86_64")]
+fn inner_product_x4(sinc: &[f32], rows: [usize; 4], mem: &[f32], pos: [usize; 4], n: usize) -> [f32; 4] {
+    use std::arch::x86_64::*;
+    assert!(n.is_multiple_of(8));
+    for k in 0..4 {
+        assert!(rows[k] + n <= sinc.len() && pos[k] + n <= mem.len());
+    }
+    // SAFETY: SSE is baseline on x86-64; every load is inside the ranges asserted above.
+    unsafe {
+        let a: [*const f32; 4] = rows.map(|r| sinc.as_ptr().add(r));
+        let b: [*const f32; 4] = pos.map(|q| mem.as_ptr().add(q));
+        let mut acc = [_mm_setzero_ps(); 4];
+        let mut i = 0;
+        while i < n {
+            for k in 0..4 {
+                acc[k] = _mm_add_ps(acc[k], _mm_mul_ps(_mm_loadu_ps(a[k].add(i)), _mm_loadu_ps(b[k].add(i))));
+                acc[k] = _mm_add_ps(acc[k], _mm_mul_ps(_mm_loadu_ps(a[k].add(i + 4)), _mm_loadu_ps(b[k].add(i + 4))));
+            }
+            i += 8;
+        }
+        std::array::from_fn(|k| {
+            let s = _mm_add_ps(acc[k], _mm_movehl_ps(acc[k], acc[k]));
+            _mm_cvtss_f32(_mm_add_ss(s, _mm_shuffle_ps::<0x55>(s, s)))
+        })
+    }
+}
+
 fn gcd(mut a: u32, mut b: u32) -> u32 {
     while b != 0 {
         let t = a % b;
@@ -211,9 +242,9 @@ impl SpeexResampler {
                     last_sample += 1;
                 }
             }
-            #[cfg(target_arch = "aarch64")]
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
             let batch = (cnt == 4).then(|| inner_product_x4(&self.sinc_table, rows, mem, pos, n));
-            #[cfg(not(target_arch = "aarch64"))]
+            #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
             let batch: Option<[f32; 4]> = None;
             for k in 0..cnt {
                 let v = match batch {
@@ -275,7 +306,7 @@ impl SpeexResampler {
     }
 }
 
-#[cfg(all(test, target_arch = "aarch64"))]
+#[cfg(all(test, any(target_arch = "aarch64", target_arch = "x86_64")))]
 mod x4_tests {
     use super::*;
 
