@@ -3,7 +3,7 @@
 //! changes, the hybrid and SILK to CELT transitions); the layers it drives are `silk::decoder`
 //! and `celt::decoder`.
 
-use crate::celt::decoder::CeltDecoder;
+use crate::celt::decoder::{CeltDecoder, CeltError};
 use crate::celt::modes::WINDOW;
 use crate::opus::packet::{self, Mode};
 use crate::rangecoder::dec::RangeDecoder;
@@ -48,6 +48,14 @@ impl std::fmt::Display for DecodeError {
 }
 
 impl std::error::Error for DecodeError {}
+
+impl From<CeltError> for DecodeError {
+    fn from(e: CeltError) -> Self {
+        match e {
+            CeltError::Corrupt => DecodeError::Corrupt,
+        }
+    }
+}
 
 /// The int32 conversion of libopus 1.6.1 `opus_decode24`: scale by 2^23 and round to nearest,
 /// ties to even.

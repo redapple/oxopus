@@ -7,7 +7,6 @@ use crate::celt::bands::{anti_collapse, denormalise_bands, quant_all_bands};
 use crate::celt::mdct::mdct_backward;
 use crate::celt::modes::{PREEMPH, WINDOW};
 use crate::celt::rate::{compute_allocation, init_caps};
-use crate::opus::decoder::DecodeError;
 use crate::celt::energy::{coarse_params, coarse_update, finalise_offset, fine_offset};
 use crate::rangecoder::dec::RangeDecoder;
 use crate::celt::tables::*;
@@ -167,6 +166,13 @@ pub fn decode_prefix(
 const DECODE_BUFFER_SIZE: usize = 2048;
 const MEM: usize = DECODE_BUFFER_SIZE + OVERLAP;
 
+/// A frame whose data cannot be decoded (a symbol out of range, a band count the mode
+/// does not allow). `OpusDecoder` reports it as `DecodeError::Corrupt`.
+#[derive(Debug)]
+pub(crate) enum CeltError {
+    Corrupt,
+}
+
 /// The CELT half of the Opus decoder: the synthesis history, the energy and post-filter state
 /// that carry from one frame to the next, and the per-frame scratch buffers
 /// (`celt_decode_with_ec` and the `CELTDecoder` of libopus).
@@ -254,7 +260,7 @@ impl CeltDecoder {
         end: usize,
         pcm: &mut [f32],
         accum: bool,
-    ) -> Result<(), DecodeError> {
+    ) -> Result<(), CeltError> {
         let mut dec = RangeDecoder::new(data);
         self.decode_frame_ec(&mut dec, lm, c, start, end, pcm, accum)
     }
@@ -272,7 +278,7 @@ impl CeltDecoder {
         end: usize,
         pcm: &mut [f32],
         accum: bool,
-    ) -> Result<(), DecodeError> {
+    ) -> Result<(), CeltError> {
         let cc = 2usize;
         let m = 1usize << lm;
         let n = m * SHORT_MDCT_SIZE;
@@ -524,7 +530,7 @@ impl CeltDecoder {
             }
             self.preemph_mem = [m0, m1];
             if dec.tell() > 8 * len {
-                return Err(DecodeError::Corrupt);
+                return Err(CeltError::Corrupt);
             }
             return Ok(());
         }
@@ -533,7 +539,7 @@ impl CeltDecoder {
             self.preemph_mem =
                 unsafe { crate::celt::mdct::avx2::deemph_fma(x0, x1, &mut pcm[..2 * n], coef0, self.preemph_mem) };
             if dec.tell() > 8 * len {
-                return Err(DecodeError::Corrupt);
+                return Err(CeltError::Corrupt);
             }
             return Ok(());
         }
@@ -542,7 +548,7 @@ impl CeltDecoder {
             self.preemph_mem =
                 crate::celt::mdct::imdct_neon::deemph_fma(x0, x1, &mut pcm[..2 * n], coef0, self.preemph_mem);
             if dec.tell() > 8 * len {
-                return Err(DecodeError::Corrupt);
+                return Err(CeltError::Corrupt);
             }
             return Ok(());
         }
@@ -558,7 +564,7 @@ impl CeltDecoder {
         self.preemph_mem = [m0, m1];
 
         if dec.tell() > 8 * len {
-            return Err(DecodeError::Corrupt);
+            return Err(CeltError::Corrupt);
         }
         Ok(())
     }
