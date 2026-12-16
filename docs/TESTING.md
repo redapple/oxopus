@@ -134,7 +134,7 @@ the script) with libFLAC: give `./configure` a `flac.pc` (or `FLAC_CFLAGS`/`FLAC
 2026-12-12 `oxenc` and that `opusenc` wrote identical pages (all but the OpusTags page) for the three
 `tests/data/flac_*.flac` fixtures and two real 44.1 kHz stereo tracks at 48 and 128 kbps.
 
-## MP4 output (`oxenc`, `oxopus::mp4`)
+## MP4 output (`oxenc`, `oxopus::container::mp4`)
 
 `tests/mp4.rs` checks the boxes against the Ogg input. Checked by hand on 2026-12-13 against players:
 GStreamer 1.24 (`decodebin`) decodes the Ogg file, the flat MP4 and the fragmented MP4 of a 480123-sample

@@ -28,7 +28,7 @@ setting out of range) returns `EncodeError`, never panics. `reset()`,
 are available; `set_trace(true)` prints the symbol trace used by `tools/trace_cmp.py`.
 
 `cargo run --release --bin encode -- in.f32 out.opus [bitrate] [cx] [cbr|vbr|cvbr] [ch]`
-writes a plain Ogg Opus file from raw f32 (RESTRICTED_LOWDELAY, `oxopus::ogg::write_opus`).
+writes a plain Ogg Opus file from raw f32 (RESTRICTED_LOWDELAY, `oxopus::container::ogg::write_opus`).
 
 
 (The text above describes the first, CELT-only encoder, `OpusEncoder`. Since

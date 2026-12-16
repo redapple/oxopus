@@ -88,7 +88,7 @@ with debug symbols for perf and callgrind.
 Decoding (CELT, SILK and hybrid, mono or stereo):
 
 ```rust
-use oxopus::{decoder::OpusDecoder, ogg};
+use oxopus::{container::ogg, opus::decoder::OpusDecoder};
 
 let file = std::fs::read("in.opus").unwrap();
 let opus = ogg::parse(&file).unwrap();    // Err on truncated or corrupt Ogg
@@ -106,11 +106,11 @@ caller. `set_fast(true)` trades bit-exactness for another 5 to 10% on
 AVX2 + FMA machines (about 140 dB SNR against libopus).
 
 Encoding, one packet per call (this is the CELT-only `opus_encode_float`
-equivalent; `oxopus::oggopus_enc::OggOpusWriter` is the whole `opusenc`
+equivalent; `oxopus::opusenc::writer::OggOpusWriter` is the whole `opusenc`
 pipeline with automatic mode decisions, resampling and Ogg output):
 
 ```rust
-use oxopus::encoder::{Bitrate, EncoderConfig, OpusEncoder, RateMode};
+use oxopus::opus::encoder::{Bitrate, EncoderConfig, OpusEncoder, RateMode};
 
 let mut enc = OpusEncoder::new(EncoderConfig {
     channels: 2,

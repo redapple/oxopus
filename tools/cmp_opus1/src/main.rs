@@ -28,7 +28,7 @@ fn dec(a: &[String]) {
         let t = Instant::now();
         match which.as_str() {
             "oxopus" => {
-                let mut d = oxopus::decoder::OpusDecoder::new();
+                let mut d = oxopus::opus::decoder::OpusDecoder::new();
                 d.set_fast(std::env::var_os("OXOPUS_FAST").is_some());
                 for p in &pk { if d.decode_packet(p, &mut pcm).is_err() { errs += 1; } }
             }
@@ -49,7 +49,7 @@ fn dec(a: &[String]) {
     }
 }
 
-enum Enc { Ox(oxopus::encoder::OpusEncoder), O1(Box<opus1::OpusEncoder>) }
+enum Enc { Ox(oxopus::opus::encoder::OpusEncoder), O1(Box<opus1::OpusEncoder>) }
 
 fn enc(a: &[String]) {
     let which = a[2].as_str();
@@ -65,7 +65,7 @@ fn enc(a: &[String]) {
     for r in 0..reps {
         let mut e = match which {
             "oxopus" => {
-                use oxopus::encoder::*;
+                use oxopus::opus::encoder::*;
                 let rate_mode = if !vbr { RateMode::Cbr } else if cvbr { RateMode::Cvbr } else { RateMode::Vbr };
                 let cfg = EncoderConfig { channels: ch, bitrate: Bitrate::Bits(bitrate), complexity: cx as i32, rate_mode, lsb_depth: 24 };
                 let mut e = OpusEncoder::new(cfg).unwrap();
