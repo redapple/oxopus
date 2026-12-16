@@ -194,3 +194,40 @@ one pinned core, best of 8: 0.66 s -> 0.40 s (wide LPC) -> 0.30 s (Rice window);
 - Where the time goes now (cello file, callgrind): Rice decoding about 44% of instructions,
   narrow LPC about 35%, output zero-fill about 6%, CRC about 3%. Prediction is 40-45% of the time
   (`So What` 0.323 s, 0.175 s with the prediction step skipped).
+
+## x86 encoder, oxenc on CD tracks (2026-12-16, nothing kept)
+
+Nine 44.1 kHz 16-bit stereo tracks (159-545 s) through `oxenc` with default options, 2-core sandbox
+Xeon (AVX2+FMA), CPU time (user + sys) of 5 runs, `--serial 1` outputs compared with `cmp`.
+About 150x realtime (Buddy Holly 159 s in ~1.01 s).
+
+- Callgrind split (instructions, Buddy Holly): band quantisation ~28%, speex resampler ~22%, pitch
+  ~8%, FLAC decode ~7.6%, tonality analysis ~6%, forward MDCT ~5%, `memset` + `calloc` ~10%. The
+  `memset` share is a callgrind artefact (`rep stos` counts per byte): the same zeroed allocations
+  cost ~51 ns each in a microbenchmark, ~3 ms of ~1,000 ms per track. Not worth the persistent-scratch
+  refactor in ENCODER_PLAN.md's TODO.
+- The four-wide SSE resampler of the 2026-12-13 entry above, redone without reading it first:
+  -2% to -3% CPU time, outputs identical. Same verdict as then; the branch
+  `perf/resampler-x4-sse` was pushed by mistake and should be deleted.
+- PGO on full tracks (stable rustc 1.97, `llvm-tools`; trained on 3 tracks, timed on 4 others):
+  +0.5% to +2.3% CPU time (Buddy Holly 1,010 -> 1,030 ms, Bohemian Rhapsody 2,145 -> 2,195 ms),
+  neutral on a training track; outputs identical. Confirms the 2026-12-13 encode result. BOLT not
+  tried (`llvm-bolt` not installed).
+- `--decode-thread` was 9% less wall time and byte-identical, but it only moves work to a second
+  core: for batches, one encode per core is the better use of the machine (see the resampler entry).
+
+opus1 (`redapple/opus1`) compared for PLAN.md Phase 9 step 6, nothing to port on x86:
+
+- `pvq_place_pulses` fuses the check of pulse p (libopus's exact compare against the candidate)
+  with the candidate pass of pulse p+1, assuming the check passes: one loop per pulse instead of two.
+  Its gains are on in-order cores (A55 8-11%, A76 6-7%, M4 1-2% of search time). oxopus's
+  `argmax_avx2` already finds the winner and its 2^-20 guard in one pass per pulse, so there is no
+  second loop to fuse; both wait on the same reduce -> index -> next pass chain. opus1 does not run
+  this code on x86-64 (SSE2 search there). On aarch64 it may still be worth porting: oxopus's
+  `argmax_neon` is one pass too, so measure on the A55/A76 phone before trying.
+- `quant_band_stereo_rdo`: opus1 copies only the range-coder bytes a pass wrote and reuses the first
+  trial's angle; oxopus already does both (`save_bytes_from`, `itheta_trial`). The one difference,
+  keeping trial 1 in place and copying only when trial 2 wins, saves one band-sized copy per stereo
+  band: well under 1%.
+- What is left on x86 exact mode is libopus's own work (two RDO trials per stereo band at
+  complexity >= 8, the serial per-pulse chain). For throughput on many files, run them in parallel.
