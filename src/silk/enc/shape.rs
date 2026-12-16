@@ -3,7 +3,7 @@
 
 use super::flp;
 use super::state::{EncCtrl, EncState, MAX_SHAPE_LPC_ORDER};
-use crate::silk::decoder::TYPE_VOICED;
+use crate::silk::define::TYPE_VOICED;
 
 const TARGET_RATE_NB_21: [u8; 107] = [
     0, 15, 39, 52, 61, 68, 74, 79, 84, 88, 92, 95, 99, 102, 105, 108, 111, 114, 117, 119, 122, 124, 126, 129, 131, 133,

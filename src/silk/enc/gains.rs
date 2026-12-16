@@ -3,7 +3,8 @@
 use super::shape::sigmoid;
 use super::sigproc::lin2log;
 use super::state::{EncCtrl, EncState};
-use crate::silk::decoder::{log2lin, smulwb, MAX_NB_SUBFR};
+use crate::silk::define::{MAX_NB_SUBFR};
+use crate::silk::fixed::{log2lin, smulwb};
 use crate::silk::tables::QUANTIZATION_OFFSETS_Q10;
 
 const N_LEVELS_QGAIN: i32 = 64;

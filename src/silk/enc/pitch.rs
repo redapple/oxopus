@@ -2,7 +2,7 @@
 //! `resampler_down2.c`, `resampler_down2_3.c`).
 
 use super::flp;
-use crate::silk::decoder::{rshift_round, sat16, smlawb, smulwb};
+use crate::silk::fixed::{rshift_round, sat16, smlawb, smulwb};
 use crate::silk::tables::{CB_LAGS_STAGE2, CB_LAGS_STAGE2_10MS, CB_LAGS_STAGE3, CB_LAGS_STAGE3_10MS};
 
 const PE_MAX_NB_SUBFR: usize = 4;

@@ -5,7 +5,8 @@
 use super::flp;
 use super::sigproc::{add_pos_sat32, lin2log};
 use super::state::{EncCtrl, EncState};
-use crate::silk::decoder::{log2lin, smlawb, smulbb, MAX_NB_SUBFR};
+use crate::silk::define::{MAX_NB_SUBFR};
+use crate::silk::fixed::{log2lin, smlawb, smulbb};
 use crate::silk::tables::*;
 
 pub(crate) const LTP_ORDER: usize = 5;

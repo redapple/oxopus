@@ -1,7 +1,7 @@
 //! Voice activity detector (`VAD.c`, `ana_filt_bank_1.c`).
 
 use super::sigproc::{add_pos_sat32, lin2log, sigm_q15, smlabb, sqrt_approx};
-use crate::silk::decoder::{rshift_round, sat16, smlawb, smulwb, smulww};
+use crate::silk::fixed::{rshift_round, sat16, smlawb, smulwb, smulww};
 
 const N_BANDS: usize = 4;
 const NOISE_LEVEL_SMOOTH_COEF_Q16: i32 = 1024;

@@ -3,7 +3,7 @@
 //! Fixed-point, bit-exact with libopus; wrapping where C relies on it.
 
 use crate::rangecoder::enc::RangeEncoder;
-use crate::silk::decoder::{clz32, div32_varq, rshift_round, sat16, smulbb, smulwb};
+use crate::silk::fixed::{clz32, div32_varq, rshift_round, sat16, smulbb, smulwb};
 use crate::silk::tables::{
     STEREO_ONLY_CODE_MID_ICDF, STEREO_PRED_JOINT_ICDF, STEREO_PRED_QUANT_Q13, UNIFORM3_ICDF, UNIFORM5_ICDF,
 };
@@ -82,14 +82,14 @@ pub(crate) fn find_predictor(x: &[i16], y: &[i16], mid_res_amp_q0: &mut [i32], s
     let pred2_q10 = smulwb(pred_q13, pred_q13);
     let smooth = smooth_coef_q16.max(pred2_q10.abs());
     scale >>= 1;
-    mid_res_amp_q0[0] = crate::silk::decoder::smlawb(
+    mid_res_amp_q0[0] = crate::silk::fixed::smlawb(
         mid_res_amp_q0[0],
         lshift(sqrt_approx(nrgx), scale as u32).wrapping_sub(mid_res_amp_q0[0]),
         smooth,
     );
     nrgy = nrgy.wrapping_sub(lshift(smulwb(corr, pred_q13), 4));
     nrgy = nrgy.wrapping_add(lshift(smulwb(nrgx, pred2_q10), 6));
-    mid_res_amp_q0[1] = crate::silk::decoder::smlawb(
+    mid_res_amp_q0[1] = crate::silk::fixed::smlawb(
         mid_res_amp_q0[1],
         lshift(sqrt_approx(nrgy), scale as u32).wrapping_sub(mid_res_amp_q0[1]),
         smooth,
@@ -158,7 +158,7 @@ pub(crate) fn lr_to_ms(
     frame_length: usize,
 ) -> [i32; 2] {
     let fl = frame_length;
-    let mut side = [0i16; crate::silk::decoder::MAX_FRAME_LENGTH + 2];
+    let mut side = [0i16; crate::silk::define::MAX_FRAME_LENGTH + 2];
     for n in 0..fl + 2 {
         let sum = x1[n] as i32 + x2[n] as i32;
         let diff = x1[n] as i32 - x2[n] as i32;
@@ -170,10 +170,10 @@ pub(crate) fn lr_to_ms(
     side[..2].copy_from_slice(&state.s_side);
     state.s_mid.copy_from_slice(&mid[fl..fl + 2]);
     state.s_side.copy_from_slice(&side[fl..fl + 2]);
-    let mut lp_mid = [0i16; crate::silk::decoder::MAX_FRAME_LENGTH];
-    let mut hp_mid = [0i16; crate::silk::decoder::MAX_FRAME_LENGTH];
-    let mut lp_side = [0i16; crate::silk::decoder::MAX_FRAME_LENGTH];
-    let mut hp_side = [0i16; crate::silk::decoder::MAX_FRAME_LENGTH];
+    let mut lp_mid = [0i16; crate::silk::define::MAX_FRAME_LENGTH];
+    let mut hp_mid = [0i16; crate::silk::define::MAX_FRAME_LENGTH];
+    let mut lp_side = [0i16; crate::silk::define::MAX_FRAME_LENGTH];
+    let mut hp_side = [0i16; crate::silk::define::MAX_FRAME_LENGTH];
     for n in 0..fl {
         let s = rshift_round((mid[n] as i32 + mid[n + 2] as i32) + ((mid[n + 1] as i32) << 1), 2);
         lp_mid[n] = s as i16;
@@ -211,7 +211,7 @@ pub(crate) fn lr_to_ms(
         1 << 14
     };
     state.smth_width_q14 =
-        crate::silk::decoder::smlawb(state.smth_width_q14 as i32, width_q14 - state.smth_width_q14 as i32, smooth_coef_q16)
+        crate::silk::fixed::smlawb(state.smth_width_q14 as i32, width_q14 - state.smth_width_q14 as i32, smooth_coef_q16)
             as i16;
     let mut mid_only = 0i8;
     let smth = state.smth_width_q14 as i32;
@@ -270,8 +270,8 @@ pub(crate) fn lr_to_ms(
     let interp = STEREO_INTERP_LEN_MS * fs_khz as usize;
     let one = |w: i32, p0: i32, p1: i32, n: usize| -> i16 {
         let mut sum = lshift(mid[n] as i32 + mid[n + 2] as i32 + ((mid[n + 1] as i32) << 1), 9);
-        sum = crate::silk::decoder::smlawb(smulwb(w, side[n + 1] as i32), sum, p0);
-        sum = crate::silk::decoder::smlawb(sum, lshift(mid[n + 1] as i32, 11), p1);
+        sum = crate::silk::fixed::smlawb(smulwb(w, side[n + 1] as i32), sum, p0);
+        sum = crate::silk::fixed::smlawb(sum, lshift(mid[n + 1] as i32, 11), p1);
         sat16(rshift_round(sum, 8)) as i16
     };
     for n in 0..interp {

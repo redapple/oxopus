@@ -4,10 +4,9 @@
 use super::flp::float2int;
 use super::sigproc::smlabb;
 use super::state::{EncCtrl, EncState, NsqState, MAX_SHAPE_LPC_ORDER, NSQ_LPC_BUF_LENGTH};
-use crate::silk::decoder::{
-    div32_varq, inverse32_varq, lpc_analysis_filter, rshift_round, sat16, smlawb, smulbb, smulwb, smulww,
-    MAX_FRAME_LENGTH, MAX_LPC_ORDER, MAX_NB_SUBFR, MAX_SUB_FRAME_LENGTH,
-};
+use crate::silk::decoder::{lpc_analysis_filter};
+use crate::silk::define::{MAX_FRAME_LENGTH, MAX_LPC_ORDER, MAX_NB_SUBFR, MAX_SUB_FRAME_LENGTH};
+use crate::silk::fixed::{div32_varq, inverse32_varq, rshift_round, sat16, smlawb, smulbb, smulwb, smulww};
 use crate::silk::tables::{LTPSCALES_TABLE_Q14, QUANTIZATION_OFFSETS_Q10};
 
 const LTP_ORDER: usize = 5;
@@ -1395,7 +1394,7 @@ fn quantizer_lanes(
 /// On aarch64 the NEON versions use `SQDMULH` against `c << 15` (see `smulw4`) for the same
 /// products. Without either, the same functions run the scalar formulas lane by lane.
 mod x4 {
-    use crate::silk::decoder::smlawb;
+    use crate::silk::fixed::smlawb;
 
     #[cfg(target_arch = "x86_64")]
     use std::arch::x86_64::*;

@@ -2,11 +2,10 @@
 //! (`encode_indices.c`, `encode_pulses.c`, `shell_coder.c`, `code_signs.c`).
 
 use crate::rangecoder::enc::RangeEncoder;
-use crate::silk::decoder::{
-    nlsf_cb, nlsf_unpack, pitch_contour_icdf, pitch_low_bits_icdf, Indices, CODE_CONDITIONALLY, CODE_INDEPENDENTLY,
-    MAX_LPC_ORDER, MAX_NB_SUBFR, NLSF_QUANT_MAX_AMPLITUDE, N_RATE_LEVELS, SHELL_CODEC_FRAME_LENGTH, SILK_MAX_PULSES,
-    TYPE_VOICED,
-};
+use crate::silk::codebooks::{nlsf_cb, pitch_contour_icdf, pitch_low_bits_icdf};
+use crate::silk::decoder::{Indices};
+use crate::silk::define::{CODE_CONDITIONALLY, CODE_INDEPENDENTLY, MAX_LPC_ORDER, MAX_NB_SUBFR, NLSF_QUANT_MAX_AMPLITUDE, N_RATE_LEVELS, SHELL_CODEC_FRAME_LENGTH, SILK_MAX_PULSES, TYPE_VOICED};
+use crate::silk::nlsf::{nlsf_unpack};
 use crate::silk::tables::*;
 
 /// The parts of `silk_encoder_state` the entropy coder reads and updates.
@@ -283,7 +282,8 @@ pub(crate) fn encode_pulses(
 mod tests {
     use super::*;
     use crate::rangecoder::dec::RangeDecoder;
-    use crate::silk::decoder::{decode_pulses, ChannelState, CODE_INDEPENDENTLY_NO_LTP_SCALING};
+    use crate::silk::decoder::{decode_pulses, ChannelState};
+use crate::silk::define::{CODE_INDEPENDENTLY_NO_LTP_SCALING};
 
     struct Lcg(u32);
     impl Lcg {

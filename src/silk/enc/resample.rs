@@ -2,7 +2,7 @@
 //! 16, 12 or 8 kHz with `silk_resampler_private_down_FIR` (order-36 FIR after
 //! the AR2 prefilter; `resampler_private_down_FIR.c`, `_AR2.c`).
 
-use crate::silk::decoder::{rshift_round, sat16, smlawb, smulwb, smulww};
+use crate::silk::fixed::{rshift_round, sat16, smlawb, smulwb, smulww};
 use crate::silk::tables::{RESAMPLER_1_3_COEFS, RESAMPLER_1_4_COEFS, RESAMPLER_1_6_COEFS};
 
 const ORDER: usize = 36; // RESAMPLER_DOWN_ORDER_FIR2

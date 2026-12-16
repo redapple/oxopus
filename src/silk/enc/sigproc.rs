@@ -1,7 +1,7 @@
 //! Fixed-point signal-processing helpers only the encoder uses
 //! (`Inlines.h`, `lin2log.c`, `sigm_Q15.c`, `SigProc_FIX.h`).
 
-use crate::silk::decoder::{clz32, ror32, smlawb, smulbb};
+use crate::silk::fixed::{clz32, ror32, smlawb, smulbb};
 
 /// `silk_CLZ_FRAC`: leading zeros and the 7 bits after the leading one.
 #[inline]
@@ -86,7 +86,7 @@ const TRANSITION_LP_A_Q28: [[i32; 2]; TRANSITION_INT_NUM] = [
 
 /// `silk_LP_interpolate_filter_taps`.
 fn lp_interpolate_filter_taps(ind: usize, fac_q16: i32) -> ([i32; 3], [i32; 2]) {
-    use crate::silk::decoder::smlawb;
+    use crate::silk::fixed::smlawb;
     let (tb, ta) = (&TRANSITION_LP_B_Q28, &TRANSITION_LP_A_Q28);
     if ind >= TRANSITION_INT_NUM - 1 {
         return (tb[TRANSITION_INT_NUM - 1], ta[TRANSITION_INT_NUM - 1]);
@@ -109,7 +109,7 @@ fn lp_interpolate_filter_taps(ind: usize, fac_q16: i32) -> ([i32; 3], [i32; 2]) 
 /// `silk_LP_variable_cutoff`: low-pass filter with a cut-off interpolated between elliptic
 /// filters, for smooth internal-rate transitions (inactive while `mode == 0`).
 pub(crate) fn lp_variable_cutoff(lp: &mut super::state::LpState, frame: &mut [i16]) {
-    use crate::silk::decoder::{rshift_round, sat16, smlawb, smulwb};
+    use crate::silk::fixed::{rshift_round, sat16, smlawb, smulwb};
     debug_assert!((0..=TRANSITION_FRAMES).contains(&lp.transition_frame_no));
     if lp.mode == 0 {
         return;

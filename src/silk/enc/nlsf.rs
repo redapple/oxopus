@@ -4,9 +4,10 @@
 use super::pred::interpolate;
 use super::sigproc::{lin2log, smlabb};
 use super::state::EncState;
-use crate::silk::decoder::{
-    div32_varq, nlsf2a, nlsf_decode, nlsf_stabilize, nlsf_unpack, smlawb, smulbb, NlsfCb, MAX_LPC_ORDER,
-};
+use crate::silk::codebooks::{NlsfCb};
+use crate::silk::define::{MAX_LPC_ORDER};
+use crate::silk::fixed::{div32_varq, smlawb, smulbb};
+use crate::silk::nlsf::{nlsf2a, nlsf_decode, nlsf_stabilize, nlsf_unpack};
 
 const NLSF_W_Q: u32 = 2;
 const MAX_AMP: i32 = 4;
@@ -566,7 +567,7 @@ pub(crate) fn process_nlsfs(
             w[i] = add16(w[i] as i32 >> 1, smulbb(w0[i] as i32, i_sqr_q15) >> 16);
         }
     }
-    let cb = crate::silk::decoder::nlsf_cb(st.fs_khz);
+    let cb = crate::silk::codebooks::nlsf_cb(st.fs_khz);
     let signal_type = st.indices.signal_type as i32;
     let survivors = st.nlsf_msvq_survivors;
     nlsf_encode(&mut st.indices.nlsf, nlsf_q15, cb, &w, mu_q20, survivors, signal_type);
@@ -592,7 +593,7 @@ mod group_tests {
             seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
             seed >> 8
         };
-        for cb in [&crate::silk::decoder::CB_NB_MB, &crate::silk::decoder::CB_WB] {
+        for cb in [&crate::silk::codebooks::CB_NB_MB, &crate::silk::codebooks::CB_WB] {
             let o = cb.order;
             for trial in 0..3000 {
                 let mu_q20 = 500 + (rnd() % 40000) as i32;

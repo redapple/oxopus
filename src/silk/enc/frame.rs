@@ -4,7 +4,8 @@
 use super::entropy::{encode_pulses, CoderState};
 use super::state::{EncCtrl, EncState, LA_SHAPE_MS};
 use crate::rangecoder::enc::{EncSnapshot, RangeEncoder};
-use crate::silk::decoder::{lshift_sat32, smulwb, MAX_FRAME_LENGTH, MAX_NB_SUBFR};
+use crate::silk::define::{MAX_FRAME_LENGTH, MAX_NB_SUBFR};
+use crate::silk::fixed::{lshift_sat32, smulwb};
 
 const SPEECH_ACTIVITY_DTX_THRES_Q8: i32 = 13; // SILK_FIX_CONST(0.05f, 8)
 const NB_SPEECH_FRAMES_BEFORE_DTX: i32 = 10;

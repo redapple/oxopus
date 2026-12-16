@@ -7,7 +7,8 @@ use super::sigproc::lin2log;
 use super::state::{EncState, NsqState};
 use super::stereo::{self, lr_to_ms, StereoEncState};
 use crate::rangecoder::enc::RangeEncoder;
-use crate::silk::decoder::{rshift_round, smlawb, smulbb, smulwb, MAX_FRAME_LENGTH, MAX_LPC_ORDER};
+use crate::silk::define::{MAX_FRAME_LENGTH, MAX_LPC_ORDER};
+use crate::silk::fixed::{rshift_round, smlawb, smulbb, smulwb};
 use crate::silk::tables::QUANTIZATION_OFFSETS_Q10;
 
 const BITRESERVOIR_DECAY_TIME_MS: i32 = 500;

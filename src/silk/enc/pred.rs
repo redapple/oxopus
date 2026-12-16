@@ -3,7 +3,9 @@
 
 use super::flp;
 use super::state::{EncCtrl, EncState};
-use crate::silk::decoder::{bwexpander_32, nlsf2a, rshift_round, smlaww, MAX_LPC_ORDER, MAX_NB_SUBFR};
+use crate::silk::define::{MAX_LPC_ORDER, MAX_NB_SUBFR};
+use crate::silk::fixed::{rshift_round, smlaww};
+use crate::silk::nlsf::{bwexpander_32, nlsf2a};
 use crate::silk::tables::LSF_COS_TAB_Q12;
 
 const FIND_LPC_COND_FAC: f32 = 1e-5;

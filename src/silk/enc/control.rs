@@ -2,7 +2,7 @@
 
 use super::resample::DownResampler;
 use super::state::{EncState, NsqState, LA_SHAPE_MS};
-use crate::silk::decoder::{MAX_LPC_ORDER, MAX_NB_SUBFR};
+use crate::silk::define::{MAX_LPC_ORDER, MAX_NB_SUBFR};
 
 const TRANSITION_FRAMES: i32 = 5120 / 20; // TRANSITION_TIME_MS / MAX_FRAME_LENGTH_MS
 const LA_PITCH_MS: usize = 2;
@@ -114,7 +114,7 @@ fn setup_resamplers(st: &mut EncState, fs_khz: usize) {
             let mut x_fix = vec![0i16; old_samples.max(new_samples)];
             super::flp::float2short(&mut x_fix[..old_samples], &st.x_buf[..old_samples]);
             // temporary resampling of the buffered data to the API rate
-            let mut up = crate::silk::decoder::Resampler::new(st.fs_khz as i32 * 1000, st.api_fs_hz);
+            let mut up = crate::silk::resampler::Resampler::new(st.fs_khz as i32 * 1000, st.api_fs_hz);
             let mut x_api = vec![0i16; api_samples];
             up.process(&mut x_api, &x_fix[..old_samples]);
             // the new resampler (API rate -> new internal rate) consumes the same data
@@ -211,7 +211,7 @@ fn setup_lbrr(st: &mut EncState, c: &EncControl) {
     let prev = st.lbrr_enabled;
     st.lbrr_enabled = c.lbrr_coded;
     if st.lbrr_enabled {
-        st.lbrr_gain_increases = if !prev { 7 } else { (7 - crate::silk::decoder::smulwb(st.packet_loss_perc, 13107)).max(3) };
+        st.lbrr_gain_increases = if !prev { 7 } else { (7 - crate::silk::fixed::smulwb(st.packet_loss_perc, 13107)).max(3) };
     }
 }
 
