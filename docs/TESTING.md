@@ -98,7 +98,7 @@ apart from `ci.yml` because GitHub's macOS runners are sometimes unavailable and
 would turn the main result red.
 
 **libm:** the decoder and encoder call the platform `exp`/`log`/`cos` (via
-`mathops.rs`). As of 2026-12-03 all fixtures (decoded-sample hashes against
+`arch/mathops.rs`). As of 2026-12-03 all fixtures (decoded-sample hashes against
 libopus, encoded packets against `enc_ref`) pass unchanged on glibc (Linux
 x86-64 and arm64), macOS and Windows, so no correctly-rounded replacements are
 needed for these tests. The fixtures cover a small set of streams; the 75k

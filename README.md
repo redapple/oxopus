@@ -140,7 +140,7 @@ lowers the bitrate and a large CBR buffer is padded. Bad input returns
 | anything else | scalar | cross-checked only |
 
 The decoder and encoder call the platform `exp`/`log`/`cos` (through
-`mathops.rs`); on glibc, macOS and Windows every fixture produces identical
+`arch/mathops.rs`); on glibc, macOS and Windows every fixture produces identical
 output, so no correctly-rounded replacements were needed so far.
 
 ## How it is verified
@@ -167,15 +167,16 @@ audio) is described in [docs/TESTING.md](docs/TESTING.md).
 
 ## Layout
 
-- Decoder: `ogg.rs`, `packet.rs`, `decoder.rs` (the `opus_decode_frame`
-  logic), CELT in `range.rs`, `celt.rs`, `rate.rs`, `bands.rs`, `vq.rs`,
-  `mdct.rs`; SILK in `silk.rs` and `silk_tables.rs`.
-- Encoder: `encoder.rs` (CELT), `enc_bands.rs`, `range_enc.rs`, `pitch.rs`,
-  `analysis.rs` (tonality), `opus_layer.rs` (mode, bandwidth and channel
-  decisions), `silk_enc/` (SILK), `oggopus_enc.rs` and `resampler.rs` (the
-  `opusenc` pipeline).
-- SIMD: `fft_avx2.rs`, `stock_x86.rs` (x86), `fft_neon.rs`, `imdct_neon.rs`
-  and the kernels next to their callers (arm64).
+`src/` follows the structure of RFC 6716 (and of libopus: `src/`, `celt/`, `silk/`), one directory
+per building block; `docs/LAYOUT.md` has the full map.
+
+- `opus/`: packet framing (section 3), `OpusDecoder` and `OpusEncoder`, the stream-level decisions.
+- `rangecoder/`: the range decoder and encoder (4.1, 5.1).
+- `celt/`: the CELT decoder and encoder (4.3, 5.3), with the MDCT and its AVX2/NEON kernels.
+- `silk/`: the SILK decoder (4.2) and, in `silk/enc/`, the encoder (5.2).
+- `container/`: Ogg (RFC 3533, RFC 7845), OpusTags, MP4. `opusenc/`: the `opusenc` compatible
+  writer and its resampler. `flac/`: the FLAC reader behind `oxenc`.
+- `analysis/`: tonality analysis. `arch/`: CPU detection and the stock-libopus kernels.
 - `src/bin/`: `decode`, `oxenc`, `encode`, `bench`, `encbench`, `appbench`
   and debugging dumps. `tools/`: C and shell harnesses for the references,
   sweeps and fuzzing.

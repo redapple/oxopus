@@ -1,4 +1,4 @@
-/* Generates src/silk_tables.rs from libopus' SILK ROM tables.
+/* Generates src/silk/tables.rs from libopus' SILK ROM tables.
    Build: see tools/gen_silk_tables.sh */
 #include <stdio.h>
 #include <string.h>

@@ -186,7 +186,7 @@ libopus. Full SQAM / 120 s speech, ms:
 - **Speech: the lead was reachable.** The exact libopus is within 3% of the
   AVX2 one; the difference with oxopus was the delayed-decision NSQ, now done
   as libopus's `NSQ_del_dec_avx2` does it (3-4 states in lanes, `DdLanes` in
-  `silk_enc/nsq.rs`): per-state steps as 4-lane loops, `silk_SMLAWB` through
+  `silk/enc/nsq.rs`): per-state steps as 4-lane loops, `silk_SMLAWB` through
   `_mm256_mul_epi32` with `coef << 16` (the high dword of the product is the
   exact `>> 16`), and the warped AR chain kept in the low dwords of 64-bit
   lanes so a tap is sub, mul, shift, add. Plus the warped autocorrelation

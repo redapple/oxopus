@@ -169,7 +169,7 @@ script, so every later change is checked the same way.
   - **aarch64**: `cargo check --target aarch64-unknown-linux-gnu`. If a
     runner is available, also `cargo test` on `ubuntu-24.04-arm`.
   - **macOS and Windows**: `cargo test --release`. This is the libm check:
-    the trigonometric and exponential code in `mathops.rs` and the encoder
+    the trigonometric and exponential code in `arch/mathops.rs` and the encoder
     call the platform `exp`/`log`/`cos`. If hashes or packets differ, record
     the first divergence. Then decide between documenting "bit-exact on
     glibc" and porting correctly-rounded `exp`/`log`/`cos` (glibc's results
@@ -201,7 +201,7 @@ script, so every later change is checked the same way.
       (checked 2026-12-13) `fuzz.yml` succeeded on dispatch (2026-12-04) and on schedule (2026-12-06), about 32 min each.
 - Status (2026-12-04): targets in `src/fuzzing.rs` (plus `oggopus`, the oxenc
   writer), driven by `fuzz/` (libFuzzer; `fuzz.yml` in CI) and `fuzzlite`
-  (stable). One finding: a usize underflow in `analysis.rs` that wrapped back
+  (stable). One finding: a usize underflow in `analysis/mod.rs` that wrapped back
   in release builds but panicked at complexity >= 7 with overflow checks;
   fixed, `tests/fuzz_regress.rs`, and CI now runs `cargo test --profile fuzz`.
   Local overflow-checked runs: `decode_packet` and `encode` ~19 min each,
@@ -241,7 +241,7 @@ encoder stays the same.
       call (NOT done: `encode_core` still allocates its working vectors and
       returns a `Vec`; moved to Phase 9 with the c0–c3 buffer-reuse item).
 - [x] Move the Ogg writer (`ogg::OggWriter`, `ogg::write_opus`; same bytes as before. Matching
-      libopusenc's header/page layout is Phase 7). from `bin/encode.rs` into `ogg.rs` (`OggWriter`:
+      libopusenc's header/page layout is Phase 7). from `bin/encode.rs` into `container/ogg.rs` (`OggWriter`:
       OpusHead, OpusTags, pages, granule positions, end trimming).
 - [x] `enc_ref` gains `max_data_bytes` and `lsb_depth` arguments. Add
       fixtures for extreme bitrates (1, 500, 600 000, `Max`), a small
@@ -259,7 +259,7 @@ Goal: packets identical to `opus_encode_float` with `OPUS_APPLICATION_AUDIO`
 - [x] `enc_ref app=audio` (default stays RESTRICTED_LOWDELAY for the existing
       fixtures) and `force=celt` for debugging. A run prints `non-celt N` on stderr
       when libopus emitted SILK/hybrid packets (e.g. SQAM 63 Verdi, stereo VBR: 96 of 2850 at 16 kb/s, 45 at 24-32 kb/s, none at 48 kb/s).
-- [x] Port the Opus-layer logic (`src/opus_layer.rs` + `encode_float`; `set_force_celt` mirrors `OPUS_SET_FORCE_MODE`) from `opus_encoder.c` that RESTRICTED_LOWDELAY
+- [x] Port the Opus-layer logic (`src/opus/layer.rs` + `encode_float`; `set_force_celt` mirrors `OPUS_SET_FORCE_MODE`) from `opus_encoder.c` that RESTRICTED_LOWDELAY
       skips. Check each item against v1.6.1 source rather than memory:
   - [x] the delay-compensation buffer (`delay_compensation = Fs/250`) and the
         look-ahead returned by `lookahead()`;
@@ -350,7 +350,7 @@ for byte, as `opusenc` (pinned opus-tools/libopusenc, plain-C libopus).
 Goal: remove `Unsupported` from Phase 6, so that speech, podcasts and
 low-bitrate content are byte-identical too. Port the libopus **float** SILK
 encoder (`silk/float/*`, `silk/enc_API.c`, `silk/encode_*`, NSQ,
-`silk/control_*`), reusing the decoder's `silk.rs` tables and helpers where
+`silk/control_*`), reusing the decoder's `silk/decoder.rs` tables and helpers where
 the code is identical (put shared code in one place, as with CELT).
 
 Ladder, each step gated by `enc_ref --force-mode` fixtures and a sweep
@@ -358,7 +358,7 @@ over the speech corpus:
 - [x] S1: range-coded SILK frame writer and the side info, checked by
       decoding our packets with `refdec`.
       (checked 2026-12-13) done through S2-S8a below.
-      - [x] entropy coding of indices and excitation (`src/silk_enc.rs`),
+      - [x] entropy coding of indices and excitation (`src/silk/enc/`),
             round-trip tested against the decoder's `decode_indices` /
             `decode_pulses`; encoder tables added to `gen_silk_tables.c`.
       - [x] packet framing (VAD/LBRR flags, `silk_Encode` payload layout):
@@ -368,7 +368,7 @@ over the speech corpus:
       and delayed-decision NSQ (which complexity uses which, from
       `control_codec.c`).
       Landed: every stage is checked per function against libopus
-      (`tools/silk_unit.sh`, `src/silk_enc/`), the rate loop and `silk_Encode`
+      (`tools/silk_unit.sh`, `src/silk/enc/`), the rate loop and `silk_Encode`
       too, and `OpusEncoder` codes forced SILK-only mono packets
       (`set_force_mode(Some(ForceMode::Silk))` + explicit NB/MB/WB bandwidth,
       10/20 ms, CBR/VBR/CVBR, complexity 0–10, `max=`/`lsb=` edges) that are
@@ -385,7 +385,7 @@ over the speech corpus:
       `OPUS_AUTO` bitrate for 60 ms (`60 * Fs / frame_size`, not the integer
       frame rate). `enc_sweep.sh silk`: 27.9k configs, 0 differences.
 - [x] S4: stereo (mid/side prediction, `stereo_LR_to_MS`).
-      Landed: `silk_enc/stereo.rs` (`stereo_LR_to_MS`, predictor search and
+      Landed: `silk/enc/stereo.rs` (`stereo_LR_to_MS`, predictor search and
       quantisation, `stereo_encode_pred`/`mid_only`, `sum_sqr_shift`), checked
       per function (`silk_unit.sh stereo`, panned/decorrelated/independent/
       near-mono input, 10/20 ms, all rates, `toMono`); the two-channel
@@ -477,7 +477,7 @@ over the speech corpus:
 - [x] **Triage `perf-experiments`** (done 2026-12-05; branch recovered, based before the
       encoder). Of its three decoder commits: the sliding synthesis buffer no longer applies
       (conflicts with the hybrid/redundancy decoder work; not retried); the const cap table and
-      the precomputed allocation base table (`rate.rs`) apply cleanly and stay bit-exact, but
+      the precomputed allocation base table (`celt/rate.rs`) apply cleanly and stay bit-exact, but
       gain about 0.5% on a 96 kb/s music file (68.9 vs 69.3 ms) and 1-3% on tiny test files,
       i.e. noise. Not merged. The branch can be deleted.
 - [ ] **Run the tonality analysis on another thread.** It depends only on the
@@ -500,7 +500,7 @@ over the speech corpus:
 - [x] End-to-end `oxenc` vs `opusenc` (2026-12-05, best of 5, plain-C libopus): oxenc is 7-16% faster
       (sqam_65 at 32/64/128 kb/s: 549/375/491 ms vs 603/416/559; speech_01: 67/26/28 vs 72/30/34).
       callgrind at 32 kb/s is flat: SILK NSQ 12% (+6% inlined integer helpers), `analyze`/shape 9%,
-      `silk.rs` encode 6%, `lpc_analysis_filter` 5%, speex resampler 12%, memset/memcpy 6%.
+      `silk/decoder.rs` encode 6%, `lpc_analysis_filter` 5%, speex resampler 12%, memset/memcpy 6%.
       `lpc_analysis_filter` now runs 8 outputs per AVX2 op (`fft_avx2::lpc_analysis_filter`, same
       mul-then-add order per lane): 1-3% on SILK-heavy files, bytes identical.
 - [x] **PGO** (cargo-pgo, network for the install): measure decoder and
@@ -541,7 +541,7 @@ over the speech corpus:
         2 states in lanes: no gain (kept scalar, as libopus).
   - [x] **Encoder stock x86 mode (2026-12-05)**: `set_stock_x86_kernels(true)` / `oxenc --stock-x86` /
         `OXOPUS_STOCK=1` runs the float kernels of a stock x86-64 libopus (AVX2+FMA dispatch) instruction
-        for instruction (`stock_x86.rs`) plus the `NSQ_del_dec_avx2` roundings that differ from its C;
+        for instruction (`arch/stock_x86.rs`) plus the `NSQ_del_dec_avx2` roundings that differ from its C;
         packets equal stock libopus 1.6.1 (`enc_ref_stock`, `tools/enc_sweep.sh <kind> --stock`): ~39k
         sampled configs (trans 8000, silk 4000, hybrid 2000, audio 2000, full 2000, all `--both`;
         audio-music 400, api 1500, quick), 0 differences. Full SQAM c10 64 kb/s 1772 ms vs 1740 for libopus
@@ -630,7 +630,7 @@ over the speech corpus:
           encoder still runs the scalar kernels. Measure first with `oxenc` / `appbench` on the phone
           (scalar f64 chain: each tap is one dependent `fsub`, ~4 cycles on big cores, so a 24-tap sample
           is ~100 cycles); then a 2-lane `float64x2_t` wavefront (same anti-diagonal scheme, `vmulq_f64`/
-          `vaddq_f64`/`vsubq_f64`, no `vfmaq`) mirrors the AVX2 one, with `fast_neon.rs`-style test
+          `vaddq_f64`/`vsubq_f64`, no `vfmaq`) mirrors the AVX2 one, with `arch/fast_neon.rs`-style test
           against the scalar loop. Keep `warped_autocorrelation_dyn` as the reference.
           (checked 2026-12-13) done in round 7 and in stock arm64 mode (#86-#88).
     - [x] **7. Per-frame allocation (calloc/memset), measured not assumed.** Already a TODO above (c0-c3
@@ -660,7 +660,7 @@ over the speech corpus:
         search (#71), NSQ loop exits and lane copy ranges (#66, #72 scalar parts), find_best_pitch
         early stop, tonality bins, the pitch front end, CELT FFT radix 3/4/5, IMDCT post-rotation,
         TDAC mirror, comb filter, PVQ scan with replay, spreading rotation (NEON since 2026-12-06),
-        and fast mode's inner products / `lin_rec2` / `rot1` (`fast_neon.rs`).
+        and fast mode's inner products / `lin_rec2` / `rot1` (`arch/fast_neon.rs`).
 
         Missing on NEON (x86 kernel -> where it runs, exact unless noted):
 
@@ -669,17 +669,17 @@ over the speech corpus:
         | `nsq.rs` `quantizer_lanes`, `short_prediction`, `per_state`, `warped_ar`, `copy_lane` | SILK enc | i32 | 4 states = one `int32x4_t`: the AVX2 kernels use 128-bit halves anyway |
         | `shape.rs` `warped_autocorrelation_strided` | SILK enc | f64 | 2 lanes (`float64x2_t`); round 6 item 6 |
         | `resample.rs` `fir_interpol` | SILK enc | i32 | `vmlaq_s32`, 8 taps = 2 vectors |
-        | `enc_bands.rs` `argmax_avx2` (#77) | CELT enc | f32 | `vdivq_f32` is IEEE; `vmaxvq_f32` gives the horizontal max in one op |
+        | `celt/enc_bands.rs` `argmax_avx2` (#77) | CELT enc | f32 | `vdivq_f32` is IEEE; `vmaxvq_f32` gives the horizontal max in one op |
         | `fft_avx2` `mdct_fwd_pre_rotate` / `mdct_fwd_post_rotate` | CELT enc | f32 | mirror of `imdct_neon::mdct_post_rotate` |
         | `fft_avx2` `bfly2`, `bfly4_m1` (first stage, m = 1) | both | f32 | NEON skips m = 1 today |
         | `fft_avx2` `mdct_pre_rotate` | dec | f32 | IMDCT; post-rotation already NEON |
-        | `silk.rs` `lpc_synth`, `fir_batch` | SILK dec | i32 | the 12k decode gap to opus1 |
-        | `flp.rs` `lpc_analysis_filter`, `mathops` `sumsq`, `tone.rs` `tone_sums` | enc | f32 | small, lane-parallel |
+        | `silk/decoder.rs` `lpc_synth`, `silk/resampler.rs` `fir_batch` | SILK dec | i32 | the 12k decode gap to opus1 |
+        | `flp.rs` `lpc_analysis_filter`, `mathops` `sumsq`, `celt/tone.rs` `tone_sums` | enc | f32 | small, lane-parallel |
         | `pred.rs` `burg_modified_fast`, `shape.rs` `warped_autocorrelation_wave_fma`, `deemph_fma` | fast mode | f32 FMA | `vfmaq`; last, no reference |
 
         Rules, as on x86: (a) float NEON lanes do the scalar operations in the scalar order, `vmulq` +
         `vaddq`, never `vfmaq` in exact mode (write the multiply and the add as
-        separate `vmulq_f32` / `vaddq_f32`, as `fft_neon.rs` does); integer kernels may reorder freely as long as
+        separate `vmulq_f32` / `vaddq_f32`, as `celt/mdct/neon.rs` does); integer kernels may reorder freely as long as
         every intermediate is the same wrapped i32. (b) Each kernel gets a `*_matches_scalar` test
         next to the AVX2 one (CI's `ubuntu-24.04-arm` job runs `cargo test` and `OXOPUS_NO_SIMD=1`).
         (c) Keep an item if it gains >= 0.5% wall on the ARM bench below and the arm64 sweep passes.
@@ -753,7 +753,7 @@ over the speech corpus:
       reproduces libopus as clang builds it by default (`-ffp-contract=on`, NEON intrinsics), the
       build opus1 matches: every `a * b + c` clang contracts within one C expression is fused
       (LHS product first; vectorized reductions unfused with a fused scalar tail), the NEON
-      kernels of `pitch_neon_intr.c` / `celt_neon_intr.c` ported (`stock_arm.rs`), FFT butterflies
+      kernels of `pitch_neon_intr.c` / `celt_neon_intr.c` ported (`arch/stock_arm.rs`), FFT butterflies
       on NEON with fused lanes. Reference `references/bin/enc_ref_arm` (`tools/setup_arm_refs.sh`),
       check `enc_sweep.py <kind> --stock-arm` (under qemu: `OXOPUS_SWEEP_EMU`), and on real hardware
       `arm-bench.yml` (clang 18, Neoverse-N2). Exact mode unchanged and not slowed (hot functions
@@ -864,7 +864,7 @@ over the speech corpus:
        of lags share each window load (1,319 ns vs 7,921 ns for 240 x 244 on Apple M4). Exact
        mode needs each lag's sum in serial order: a kernel that computes many lags at once with
        one serial chain per lag is still exact. Stock mode must keep `celt_pitch_xcorr_float_neon`'s
-       lane scheme (`stock_arm.rs`).
+       lane scheme (`arch/stock_arm.rs`).
 
        **Pre-filter, done so far** (cycle profiles, run 48364106466: B exact 6,363 cycle samples,
        opus1 4,683; pre-filter about 580 of the 1,680 gap): #93 fine pass of `pitch_search` as lag
@@ -1004,7 +1004,7 @@ over the speech corpus:
         bytes unchanged (`cargo test --release`, 1.65 GB cmp vs `refdec` on the music set).
         Steps, each measured at 64 and 192 kb/s before keeping it (drop if < 1%):
     1. perf annotate `quant_partition` at 192 kb/s: split time between `alg_unquant`/CWRS
-       (`vq.rs`), `exp_rotation`, `renormalise_vector`, folding and the range decoder. Write the
+       (`celt/vq.rs`), `exp_rotation`, `renormalise_vector`, folding and the range decoder. Write the
        split here before changing code.
     2. Cheap wins first: CWRS `pvq_u/v` row lookups hoisted per band (K and N are fixed within a
        band), `ec_dec_bits`/`uint` fast path when the range has >= 16 bits of headroom,
@@ -1034,7 +1034,7 @@ over the speech corpus:
 
 ## Phase 10: merge the band coders (last)
 
-- [x] (2026-12-07) `quant_partition` is one generic function in `bands.rs` (`PartitionCoder` trait,
+- [x] (2026-12-07) `quant_partition` is one generic function in `celt/bands.rs` (`PartitionCoder` trait,
       implemented by the decoder and encoder `Ctx`). Checked: tests, 300 encoder configs byte-identical to
       main (`appbench` over `corpus/syn`, mono/stereo, cx 5/10, cbr/vbr), decoder speed unchanged
       (stereo64: 1031-1052x realtime before and after). The libopus sweeps need network and were not run here:
@@ -1072,8 +1072,8 @@ Done: #114 (LICENSE, NOTICE, metadata) and #115 (MSRV 1.88, `cargo doc -D warnin
 
 - [x] `LICENSE` file (none exists today although `Cargo.toml` says `BSD-3-Clause`), `NOTICE` with the
       Xiph.Org / Skype / Broadcom / Mozilla copyright notices for the ported libopus code, the
-      libopusenc and speex-resampler parts (`resampler.rs`, `oggopus_enc.rs`), and the generated tables
-      (`modes.rs`, `tables.rs`, `silk_tables.rs`, `pvq_table.rs`, `analysis_tables.rs`). Add a short
+      libopusenc and speex-resampler parts (`opusenc/resampler.rs`, `opusenc/writer.rs`), and the generated tables
+      (`celt/modes.rs`, `celt/tables.rs`, `silk/tables.rs`, `celt/pvq_table.rs`, `analysis/tables.rs`). Add a short
       header to each ported source file naming the libopus file it mirrors.
 - [x] `Cargo.toml`: `repository`, `readme`, `keywords`, `categories` (`multimedia::audio`,
       `multimedia::encoding`), `rust-version`, `documentation` (docs.rs default), better `description`
