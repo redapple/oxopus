@@ -1,9 +1,11 @@
 //! Same output as `dump`, but reads length-prefixed raw packets.
-use oxopus::{celt, packet, range::RangeDecoder};
+use oxopus::celt::decoder as celt;
+use oxopus::opus::packet;
+use oxopus::rangecoder::dec::RangeDecoder;
 use std::io::Write;
 fn main() {
     let data = std::fs::read(std::env::args().nth(1).unwrap()).unwrap();
-    let mut old_e = vec![0f32; 2 * oxopus::tables::NB_EBANDS];
+    let mut old_e = vec![0f32; 2 * oxopus::celt::tables::NB_EBANDS];
     let mut o = std::io::BufWriter::new(std::io::stdout().lock());
     let mut p = 0;
     while p + 4 <= data.len() {

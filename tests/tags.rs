@@ -1,9 +1,9 @@
 //! OpusTags as opusenc builds them, their MP4 form, and tag packets larger than a page.
 
-use oxopus::encoder::RateMode;
-use oxopus::mp4::{from_ogg_opus, Mp4Options};
-use oxopus::oggopus_enc::{OggOpusWriter, WriterConfig};
-use oxopus::tags::Tags;
+use oxopus::container::mp4::{from_ogg_opus, Mp4Options};
+use oxopus::container::tags::Tags;
+use oxopus::opus::encoder::RateMode;
+use oxopus::opusenc::writer::{OggOpusWriter, WriterConfig};
 
 fn vorbis_block(entries: &[&str]) -> Vec<u8> {
     let mut b = 1u32.to_le_bytes().to_vec();
@@ -72,7 +72,7 @@ fn large_picture_spans_pages() {
     w.write_float(&[0.25; 4800]).unwrap();
     w.write_float(&[]).unwrap();
     let ogg = w.finish().unwrap();
-    let stream = oxopus::ogg::parse(&ogg).unwrap();
+    let stream = oxopus::container::ogg::parse(&ogg).unwrap();
     assert!(!stream.packets.is_empty());
 
     for fragment in [None, Some(4800)] {

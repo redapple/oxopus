@@ -5,7 +5,7 @@
 //! stream's final range matching the `.bit` file on every packet, and the 16-bit output
 //! must equal the reference `.dec` to within 1 LSB (the reference is the fixed-point
 //! decoder; ours is bit-exact with float libopus, which differs by at most 1 LSB there).
-use oxopus::decoder::OpusDecoder;
+use oxopus::opus::decoder::OpusDecoder;
 
 fn rint_i16(x: f32) -> i32 {
     // float -> int16 as opus_decode does: scale, clamp, round half to even

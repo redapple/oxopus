@@ -2,7 +2,8 @@
 //! interleaved stereo f32le, including pre-skip, like the libopus harness.
 //! With --wav24 (Ogg input only) the output is a playable 24-bit 48 kHz WAV instead: the
 //! file's channel count, pre-skip and end padding trimmed, header gain applied.
-use oxopus::{decoder::f32_to_i24, decoder::OpusDecoder, ogg};
+use oxopus::container::ogg;
+use oxopus::opus::decoder::{f32_to_i24, OpusDecoder};
 use std::io::Write;
 
 fn main() {
@@ -29,7 +30,7 @@ fn main() {
         let before = pcm.len();
         if let Err(e) = dec.decode_packet(p, &mut pcm) {
             // Match the harness: a failed packet becomes silence.
-            if let Ok((toc, frames)) = oxopus::packet::split(p) {
+            if let Ok((toc, frames)) = oxopus::opus::packet::split(p) {
                 pcm.truncate(before);
                 pcm.resize(before + 2 * toc.frame_size * frames.len(), 0.0);
             }

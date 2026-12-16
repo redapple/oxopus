@@ -1,7 +1,7 @@
 //! `appbench in.f32 ch bitrate cx audio|rld cbr|vbr|cvbr reps [out.pkts]`: encode-only time,
 //! 20 ms frames, best of `reps`. Same arguments and output as `tools/app_bench.c`, so the two
 //! can be timed side by side and their packets compared with `cmp`.
-use oxopus::encoder::{Application, Bitrate, EncoderConfig, OpusEncoder, RateMode};
+use oxopus::opus::encoder::{Application, Bitrate, EncoderConfig, OpusEncoder, RateMode};
 use std::io::Write;
 use std::time::Instant;
 

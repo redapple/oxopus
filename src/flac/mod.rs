@@ -395,7 +395,7 @@ fn decode_frame_fast(br: &mut BitReader, h: &FrameHeader, sc: &mut Scratch, out:
 fn has_avx2_bmi() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        crate::cpu::avx2()
+        crate::arch::cpu::avx2()
             && std::arch::is_x86_feature_detected!("bmi1")
             && std::arch::is_x86_feature_detected!("bmi2")
             && std::arch::is_x86_feature_detected!("lzcnt")

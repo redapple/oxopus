@@ -4,7 +4,9 @@
 //! libopus (`tools/enc_ref.c`, RESTRICTED_LOWDELAY, CBR). Expected `.pkts`
 //! come from libopus, never from this encoder.
 
-use oxopus::encoder::{Application, Bandwidth, Bitrate, EncodeError, EncoderConfig, ForceMode, OpusEncoder, RateMode};
+use oxopus::opus::encoder::{
+    Application, Bandwidth, Bitrate, EncodeError, EncoderConfig, ForceMode, OpusEncoder, RateMode,
+};
 
 fn read_pkts(path: &str) -> Vec<Vec<u8>> {
     let d = std::fs::read(path).unwrap();
@@ -286,7 +288,7 @@ fn reset_restores_a_fresh_encoder_and_final_range_matches_the_decoder() {
         first.push(buf[..n].to_vec());
     }
     enc.reset();
-    let mut dec = oxopus::decoder::OpusDecoder::new();
+    let mut dec = oxopus::opus::decoder::OpusDecoder::new();
     let mut out = Vec::new();
     for (k, want) in first.iter().enumerate() {
         let n = enc.encode_float(&pcm[k * 1920..(k + 1) * 1920], &mut buf).unwrap();
@@ -683,7 +685,7 @@ fn mode_switches_celt_silk_hybrid() {
 /// decoded signal stays close to the exact-mode decode (same input, same settings).
 #[test]
 fn fast_mode_close_to_exact() {
-    use oxopus::decoder::OpusDecoder;
+    use oxopus::opus::decoder::OpusDecoder;
     let pcm = read_f32("tests/data/enc_stereo_60f.f32");
     let bad = read_f32("tests/data/enc_bad_inputs.f32");
     let mut decoded = Vec::new();
@@ -739,7 +741,7 @@ fn fast_mode_close_to_exact() {
 /// against the input (at the codec delay found on the exact decode) within 1 dB of exact mode.
 #[test]
 fn fast_mode_speech_close_to_input() {
-    use oxopus::decoder::OpusDecoder;
+    use oxopus::opus::decoder::OpusDecoder;
     let mut pcm = read_f32("tests/data/enc_mono_40f.f32");
     pcm.extend(read_f32("tests/data/enc_syn_1s.f32"));
     let frames = pcm.len() / 960;

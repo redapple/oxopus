@@ -5,10 +5,12 @@
 #![doc(hidden)]
 #![allow(unknown_lints, clippy::chunks_exact_to_as_chunks)] // keep MSRV low
 
-use crate::decoder::{DecodeError, OpusDecoder};
-use crate::encoder::{Application, Bandwidth, Bitrate, EncodeError, EncoderConfig, ForceMode, OpusEncoder, RateMode};
-use crate::oggopus_enc::{OggOpusWriter, WriteError, WriterConfig};
-use crate::packet;
+use crate::opus::decoder::{DecodeError, OpusDecoder};
+use crate::opus::encoder::{
+    Application, Bandwidth, Bitrate, EncodeError, EncoderConfig, ForceMode, OpusEncoder, RateMode,
+};
+use crate::opus::packet;
+use crate::opusenc::writer::{OggOpusWriter, WriteError, WriterConfig};
 
 /// Byte reader that yields zeros once the input is exhausted.
 struct Bytes<'a>(&'a [u8]);
@@ -87,9 +89,9 @@ pub fn decode_packet(data: &[u8]) {
 /// `ogg_parse`: arbitrary bytes, no panic (MP4 repackaging included); parsed packets decode without panic.
 pub fn ogg_parse(data: &[u8]) {
     for fragment in [None, Some(4800)] {
-        let _ = crate::mp4::from_ogg_opus(data, &crate::mp4::Mp4Options { fragment });
+        let _ = crate::container::mp4::from_ogg_opus(data, &crate::container::mp4::Mp4Options { fragment });
     }
-    if let Ok(f) = crate::ogg::parse(data) {
+    if let Ok(f) = crate::container::ogg::parse(data) {
         let mut dec = OpusDecoder::new();
         let mut out = Vec::new();
         for p in f.packets.iter().take(64) {
@@ -257,7 +259,7 @@ pub fn oggopus(data: &[u8]) {
         Err(WriteError::Encode(EncodeError::Unsupported)) => return,
         Err(e) => panic!("finish: {e}"),
     };
-    let f = crate::ogg::parse(&file).expect("writer output must parse");
+    let f = crate::container::ogg::parse(&file).expect("writer output must parse");
     assert_eq!(f.head.channels as usize, ch);
     let mut dec = OpusDecoder::new();
     let mut out = Vec::new();

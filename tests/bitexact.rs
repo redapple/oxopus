@@ -2,7 +2,8 @@
 //! no FLOAT_APPROX). Hashes are FNV-1a over the f32le output of
 //! `opus_decode_float` on a stereo 48 kHz decoder (tools/refdec.c).
 
-use oxopus::{decoder::OpusDecoder, ogg};
+use oxopus::container::ogg;
+use oxopus::opus::decoder::OpusDecoder;
 
 fn fnv1a(pcm: &[f32]) -> u64 {
     let mut h = 0xcbf29ce484222325u64;
@@ -136,11 +137,11 @@ fn malformed_input_is_rejected() {
         let _ = ogg::parse(&data[..cut]);
     }
     // Implicit-length frames over 1275 bytes (code 0, code 2 second frame).
-    assert!(oxopus::packet::split(&vec![0u8; 1277]).is_err());
+    assert!(oxopus::opus::packet::split(&vec![0u8; 1277]).is_err());
     let mut p = vec![0x02u8, 1];
     p.resize(2 + 1 + 1276, 0);
-    assert!(oxopus::packet::split(&p).is_err());
-    assert!(oxopus::packet::split(&vec![0u8; 1276]).is_ok());
+    assert!(oxopus::opus::packet::split(&p).is_err());
+    assert!(oxopus::opus::packet::split(&vec![0u8; 1276]).is_ok());
 }
 
 /// `decode_packet_into` produces the same samples as `decode_packet`, and
@@ -194,7 +195,7 @@ fn mono_shortcut_matches_two_channel_path() {
 
 #[test]
 fn decode_errors_are_std_errors() {
-    use oxopus::decoder::{DecodeError, OpusDecoder};
+    use oxopus::opus::decoder::{DecodeError, OpusDecoder};
     let mut dec = OpusDecoder::new();
     let e: Box<dyn std::error::Error> = dec.decode_packet(&[], &mut Vec::new()).unwrap_err().into();
     assert_eq!(e.to_string(), "invalid packet: empty packet");
@@ -205,7 +206,7 @@ fn decode_errors_are_std_errors() {
 
 #[test]
 fn ogg_parse_errors() {
-    use oxopus::ogg::{parse, OggWriter, ParseError};
+    use oxopus::container::ogg::{parse, OggWriter, ParseError};
     let err = |data: &[u8]| parse(data).err().unwrap();
     assert_eq!(err(&[]), ParseError::MissingHeaders);
     assert_eq!(err(&[0; 27]), ParseError::BadCapturePattern { offset: 0 });

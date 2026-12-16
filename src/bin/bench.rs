@@ -1,5 +1,6 @@
 //! Decode-only throughput: decodes the file `reps` times from memory.
-use oxopus::{decoder::OpusDecoder, ogg};
+use oxopus::container::ogg;
+use oxopus::opus::decoder::OpusDecoder;
 use std::time::Instant;
 fn main() {
     let args: Vec<String> = std::env::args().collect();

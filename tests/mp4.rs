@@ -1,7 +1,7 @@
-//! `oxopus::mp4`: the MP4 holds the Ogg file's packets unchanged, with the gapless signalling.
+//! `oxopus::container::mp4`: the MP4 holds the Ogg file's packets unchanged, with the gapless signalling.
 
-use oxopus::mp4::{from_ogg_opus, Mp4Options};
-use oxopus::ogg;
+use oxopus::container::mp4::{from_ogg_opus, Mp4Options};
+use oxopus::container::ogg;
 
 /// Body of the first box at `path`, searched through container boxes.
 fn find<'a>(mut data: &'a [u8], path: &[&str]) -> &'a [u8] {
