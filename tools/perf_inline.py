@@ -2,7 +2,7 @@
 """Inline-aware split of a perf profile (PLAN.md phase 9, round 8, step 1).
 
 perf attributes every sample to the out-of-line symbol, so a function that inlines most of
-its callees (`encode_core`) shows up as one opaque number. This symbolizes each sample
+its callees (`encode_frame`) shows up as one opaque number. This symbolizes each sample
 address with its inline chain (llvm-symbolizer, needs line tables) and reports, for the
 samples inside SYMBOL:
 
@@ -44,7 +44,7 @@ def main():
     if len(args) < 2:
         sys.exit(__doc__)
     binary, script = args[0], args[1]
-    pat = re.compile(args[2] if len(args) > 2 else r"encode_core")
+    pat = re.compile(args[2] if len(args) > 2 else r"encode_frame")
 
     # file addresses of all text symbols by (mangled or demangled) name, to turn runtime IPs into
     # file addresses (PIE bias); perf prints either form depending on its demangler. A pattern
