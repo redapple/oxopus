@@ -216,6 +216,111 @@ unsafe fn up2_block_avx2(
     }
 }
 
+/// `up2_block_avx2` in NEON: the same four lanes `[a even, a odd, b even, b odd]` as one
+/// `int32x4_t` per allpass state. `(y * c) >> 16` is `SMULL` (signed 32 x 32 -> 64) and `SHRN #16`
+/// (arithmetic shift, keep the low half: bits 16..47); all additions wrap in 32 bits. Without `b`
+/// the second pair of lanes repeats the first one's work and `xb`/`db` are ignored.
+/// Integer-exact.
+#[cfg(target_arch = "aarch64")]
+fn up2_block_neon(
+    sa: &mut [i32; 6],
+    mut sb: Option<&mut [i32; 6]>,
+    xa: &[i16],
+    xb: &[i16],
+    da: &mut [i16],
+    db: &mut [i16],
+) {
+    use std::arch::aarch64::*;
+    let n = xa.len();
+    assert!(da.len() >= 2 * n);
+    if sb.is_some() {
+        assert!(xb.len() >= n && db.len() >= 2 * n);
+    }
+    let b: [i32; 6] = match &sb {
+        Some(b) => **b,
+        None => *sa,
+    };
+    const C0: [i32; 3] = [1746, 14986, 39083 - 65536];
+    const C1: [i32; 3] = [6854, 25769, 55542 - 65536];
+    // SAFETY: NEON is baseline. Every store writes 4 bytes at `2 * i` with `i < n` and the
+    // asserts above bound `da`/`db` by `2 * n`.
+    unsafe {
+        let lane = |e: i32, o: i32, e2: i32, o2: i32| vld1q_s32([e, o, e2, o2].as_ptr());
+        let mut s0 = lane(sa[0], sa[3], b[0], b[3]);
+        let mut s1 = lane(sa[1], sa[4], b[1], b[4]);
+        let mut s2 = lane(sa[2], sa[5], b[2], b[5]);
+        let k0 = lane(C0[0], C1[0], C0[0], C1[0]);
+        let k1 = lane(C0[1], C1[1], C0[1], C1[1]);
+        let k2 = lane(C0[2], C1[2], C0[2], C1[2]);
+        let mulwb = |y: int32x4_t, k: int32x4_t| {
+            vcombine_s32(
+                vshrn_n_s64::<16>(vmull_s32(vget_low_s32(y), vget_low_s32(k))),
+                vshrn_n_s64::<16>(vmull_high_s32(y, k)),
+            )
+        };
+        let one = vdupq_n_s32(1);
+        for i in 0..n {
+            let ia = (*xa.get_unchecked(i) as i32) << 10;
+            let ib = if sb.is_some() { (*xb.get_unchecked(i) as i32) << 10 } else { ia };
+            let inp = lane(ia, ia, ib, ib);
+            let y = vsubq_s32(inp, s0);
+            let xx = mulwb(y, k0);
+            let out1 = vaddq_s32(s0, xx);
+            s0 = vaddq_s32(inp, xx);
+            let y = vsubq_s32(out1, s1);
+            let xx = mulwb(y, k1);
+            let out2 = vaddq_s32(s1, xx);
+            s1 = vaddq_s32(out1, xx);
+            let y = vsubq_s32(out2, s2);
+            let xx = vaddq_s32(y, mulwb(y, k2)); // smlawb(y, y, C)
+            let res = vaddq_s32(s2, xx);
+            s2 = vaddq_s32(out2, xx);
+            // sat16(rshift_round(res, 10)): ((res >> 9) + 1) >> 1, then the saturating narrow.
+            let r = vshrq_n_s32::<1>(vaddq_s32(vshrq_n_s32::<9>(res), one));
+            let w = vreinterpret_u32_s16(vqmovn_s32(r));
+            (da.as_mut_ptr().add(2 * i) as *mut u32).write_unaligned(vget_lane_u32::<0>(w));
+            if sb.is_some() {
+                (db.as_mut_ptr().add(2 * i) as *mut u32).write_unaligned(vget_lane_u32::<1>(w));
+            }
+        }
+        let mut t = [[0i32; 4]; 3];
+        for (v, o) in [(s0, 0usize), (s1, 1), (s2, 2)] {
+            vst1q_s32(t[o].as_mut_ptr(), v);
+            sa[o] = t[o][0];
+            sa[o + 3] = t[o][1];
+            if let Some(b) = sb.as_deref_mut() {
+                b[o] = t[o][2];
+                b[o + 3] = t[o][3];
+            }
+        }
+    }
+}
+
+/// Runs the SIMD `up2` kernel of this CPU (AVX2 or NEON) and returns true, or returns false
+/// without touching anything when there is none (the caller then runs `up2_step`).
+#[allow(unused_variables)]
+fn up2_block_simd(
+    sa: &mut [i32; 6],
+    sb: Option<&mut [i32; 6]>,
+    xa: &[i16],
+    xb: &[i16],
+    da: &mut [i16],
+    db: &mut [i16],
+) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if crate::arch::cpu::avx2() {
+        // SAFETY: AVX2 was just detected.
+        unsafe { up2_block_avx2(sa, sb, xa, xb, da, db) };
+        return true;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if crate::arch::cpu::neon() {
+        up2_block_neon(sa, sb, xa, xb, da, db);
+        return true;
+    }
+    false
+}
+
 impl Resampler {
     pub(crate) fn new(fs_in_hz: i32, fs_out_hz: i32) -> Self {
         // delay_matrix_dec[in][48 kHz]: 8 -> 0, 12 -> 4, 16 -> 7
@@ -327,31 +432,20 @@ impl Resampler {
         let mut pos = 0usize;
         loop {
             let n_in = (inp.len() - pos).min(self.batch_size);
-            #[cfg(target_arch = "x86_64")]
-            if crate::arch::cpu::avx2() {
-                // SAFETY: AVX2 was just detected.
-                unsafe {
-                    up2_block_avx2(
-                        &mut self.s_iir,
-                        None,
-                        &inp[pos..pos + n_in],
-                        &[],
-                        &mut buf[F..F + 2 * n_in],
-                        &mut [],
-                    )
-                };
-            } else {
+            let done = up2_block_simd(
+                &mut self.s_iir,
+                None,
+                &inp[pos..pos + n_in],
+                &[],
+                &mut buf[F..F + 2 * n_in],
+                &mut [],
+            );
+            if !done {
                 for (k, &x) in inp[pos..pos + n_in].iter().enumerate() {
                     let (e, o) = Self::up2_step(&mut self.s_iir, x);
                     buf[F + 2 * k] = e;
                     buf[F + 2 * k + 1] = o;
                 }
-            }
-            #[cfg(not(target_arch = "x86_64"))]
-            for (k, &x) in inp[pos..pos + n_in].iter().enumerate() {
-                let (e, o) = Self::up2_step(&mut self.s_iir, x);
-                buf[F + 2 * k] = e;
-                buf[F + 2 * k + 1] = o;
             }
             written += Self::fir(&self.coefs, self.inv_ratio_q16, &buf[..], n_in, &mut out[written..]);
             pos += n_in;
@@ -381,25 +475,14 @@ impl Resampler {
         let mut pos = 0usize;
         loop {
             let n_in = (in_a.len() - pos).min(a.batch_size);
-            #[cfg(target_arch = "x86_64")]
-            let done = if crate::arch::cpu::avx2() {
-                // SAFETY: AVX2 was just detected.
-                unsafe {
-                    up2_block_avx2(
-                        &mut a.s_iir,
-                        Some(&mut b.s_iir),
-                        &in_a[pos..pos + n_in],
-                        &in_b[pos..pos + n_in],
-                        &mut a.buf[F..F + 2 * n_in],
-                        &mut b.buf[F..F + 2 * n_in],
-                    )
-                };
-                true
-            } else {
-                false
-            };
-            #[cfg(not(target_arch = "x86_64"))]
-            let done = false;
+            let done = up2_block_simd(
+                &mut a.s_iir,
+                Some(&mut b.s_iir),
+                &in_a[pos..pos + n_in],
+                &in_b[pos..pos + n_in],
+                &mut a.buf[F..F + 2 * n_in],
+                &mut b.buf[F..F + 2 * n_in],
+            );
             if !done {
                 for k in 0..n_in {
                     let (e0, o0) = Self::up2_step(&mut a.s_iir, in_a[pos + k]);
@@ -470,7 +553,7 @@ impl Resampler {
 }
 
 
-#[cfg(all(test, target_arch = "x86_64"))]
+#[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]
 mod up2_tests {
     use super::*;
 
@@ -481,12 +564,12 @@ mod up2_tests {
         (*s >> 16) as u32
     }
 
-    /// `up2_block_avx2` against `up2_step`, mono and stereo, from random and extreme states, on
+    /// The SIMD kernel (`up2_block_avx2` or `up2_block_neon`) against `up2_step`, mono and stereo, from random and extreme states, on
     /// random, full-scale and silent input, over several blocks (the state carries over).
     #[test]
     fn up2_block_matches_scalar() {
-        if !crate::arch::cpu::avx2() {
-            return;
+        if !up2_block_simd(&mut [0; 6], None, &[], &[], &mut [], &mut []) {
+            return; // no SIMD kernel on this CPU (or OXOPUS_NO_SIMD)
         }
         let mut s = 0x5851_f42d_4c95_7f2du64;
         for case in 0..300 {
@@ -530,14 +613,12 @@ mod up2_tests {
             // Stereo.
             let (mut va, mut vb) = (st_a, st_b);
             let (mut ga, mut gb) = (vec![0i16; 2 * n], vec![0i16; 2 * n]);
-            // SAFETY: AVX2 checked above.
-            unsafe { up2_block_avx2(&mut va, Some(&mut vb), &xa, &xb, &mut ga, &mut gb) };
+            assert!(up2_block_simd(&mut va, Some(&mut vb), &xa, &xb, &mut ga, &mut gb));
             assert_eq!((&ga, &gb, va, vb), (&wa, &wb, ra, rb), "stereo case {case} n {n}");
             // Mono (channel a only).
             let mut ma = st_a;
             let mut ha = vec![0i16; 2 * n];
-            // SAFETY: as above.
-            unsafe { up2_block_avx2(&mut ma, None, &xa, &[], &mut ha, &mut []) };
+            assert!(up2_block_simd(&mut ma, None, &xa, &[], &mut ha, &mut []));
             assert_eq!((&ha, ma), (&wa, ra), "mono case {case} n {n}");
         }
     }
