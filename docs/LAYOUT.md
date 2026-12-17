@@ -17,7 +17,7 @@ src/
     dec.rs  enc.rs   entdec.c, entenc.c
   celt/          section 4.3 / 5.3
     decoder.rs     decode_prefix (transient, energy, tf, spread) and CeltDecoder
-    encoder.rs     CeltState, encode_frame (celt_encode_with_ec) and the rate-control helpers
+    encoder.rs     CeltState, FrameParams, encode_frame (celt_encode_with_ec), rate-control helpers
     frontend.rs  tone.rs  transient.rs  pitch.rs  band_decisions.rs   encoder analysis steps
     enc_bands.rs   quant_all_bands, encoder side
     bands.rs  vq.rs  rate.rs  energy.rs   shared by both directions
@@ -45,7 +45,8 @@ Rules of thumb:
 - Modules are `pub(crate)`. Without the `devtools` feature the public API is `opus`, `container`,
   `opusenc` and `flac`; with it `analysis`, `celt`, `rangecoder` and `silk` open up for the dump
   binaries and the fuzz targets.
-- CELT's encoder needs state that belongs to the Opus layer (`Settings`, `OpusLayer`), so
-  `celt::encoder::encode_frame` takes them as arguments; `OpusEncoder::encode_core` is a thin
-  wrapper. Giving the CELT encoder its own input struct would remove that back-reference.
+- Dependencies point down: `opus/` uses `celt/` and `silk/`, never the other way round. The CELT
+  encoder takes a `FrameParams` (channels, end band, complexity, ...) and the conditioned input from
+  `OpusEncoder::encode_core`, which also does the DC rejection, delay compensation and fades
+  (`condition_celt_input`); the CELT decoder reports `CeltError`, which `OpusDecoder` maps.
 - Frames of <= 1 byte (DTX or lost packets) decode as silence; libopus would run PLC.

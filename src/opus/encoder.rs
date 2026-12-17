@@ -4,7 +4,7 @@
 //! decisions live in `opus::layer`.
 
 use crate::analysis::{AnalysisInfo, TonalityAnalysis};
-use crate::celt::encoder::{dc_reject, encode_frame, CeltState, Dbg, DELAY_COMP, ENCODER_BUFFER};
+use crate::celt::encoder::{dc_reject, encode_frame, CeltState, Dbg, FrameParams, HybridIn};
 use crate::celt::modes::WINDOW;
 use crate::celt::tables::OVERLAP;
 pub use crate::opus::config::{Application, Bandwidth, Bitrate, EncodeError, EncoderConfig, ForceMode, RateMode};
@@ -28,7 +28,7 @@ fn compute_redundancy_bytes(max_data: i32, bitrate: i32, frame_rate: i32, channe
 
 /// Mode transition of a frame (`redundancy`, `celt_to_silk`, `to_celt` of `opus_encode_native`).
 #[derive(Clone, Copy, Default)]
-pub(crate) struct Trans {
+struct Trans {
     /// a 5 ms CELT redundancy frame goes with this frame
     on: bool,
     /// the redundancy frame precedes the SILK/hybrid frame (CELT -> SILK/hybrid)
@@ -42,7 +42,7 @@ pub(crate) struct Trans {
 
 /// `st->mode`.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Mode {
+enum Mode {
     Silk,
     Hybrid,
     Celt,
@@ -85,77 +85,81 @@ fn bitrate_to_bits(bitrate: i32, frame: i32) -> i32 {
 }
 
 /// Persistent CELT encoder state (mono or stereo), the equivalent of a libopus
+/// Samples of the Opus-layer delay compensation (`Fs/250`) and of its delay buffer (`Fs/100`).
+pub(crate) const DELAY_COMP: usize = 192;
+pub(crate) const ENCODER_BUFFER: usize = 480;
+
 /// The settings of an encoder (what the setters change). `reset()` keeps them and
 /// rebuilds everything else.
 #[derive(Clone)]
-pub(crate) struct Settings {
-    pub(crate) ch: usize,
+struct Settings {
+    ch: usize,
     /// `OPUS_SET_FORCE_CHANNELS` (stereo input only; `None` = auto, which is stereo until the automatic decision is ported).
-    pub(crate) force_ch: Option<usize>,
+    force_ch: Option<usize>,
     /// `OPUS_SET_FORCE_MODE`: skips the automatic CELT/SILK/hybrid decision.
-    pub(crate) force_mode: Option<ForceMode>,
+    force_mode: Option<ForceMode>,
     /// Float kernel set (see `set_stock_x86_kernels`, `set_fast`).
-    pub(crate) kernels: crate::arch::stock_x86::KernelMode,
-    pub(crate) complexity: i32,
-    pub(crate) bitrate: Bitrate,
-    pub(crate) lsb_depth: i32,
-    pub(crate) application: Application,
-    pub(crate) bandwidth: Bandwidth,
-    pub(crate) rate_mode: RateMode,
-    pub(crate) dbg: Dbg,
+    kernels: crate::arch::stock_x86::KernelMode,
+    complexity: i32,
+    bitrate: Bitrate,
+    lsb_depth: i32,
+    application: Application,
+    bandwidth: Bandwidth,
+    rate_mode: RateMode,
+    dbg: Dbg,
 }
 
 /// State of the Opus layer (`opus_encoder.c`'s `st->`): mode and bandwidth decisions, the stereo
 /// width, the delay buffer, the SILK encoder and the analysis, carried from frame to frame.
-pub(crate) struct OpusLayer {
+struct OpusLayer {
     /// Channels coded in the stream (`st->stream_channels`): 1 or `ch`.
-    pub(crate) stream_ch: usize,
+    stream_ch: usize,
     /// `st->prev_channels`: stream channels of the previous frame.
-    pub(crate) prev_channels: usize,
+    prev_channels: usize,
     /// `st->prev_mode`: the mode the next frame transitions from (CELT after a
     /// delayed switch to CELT, whatever was coded); meaningless while `first`.
-    pub(crate) prev_mode: Mode,
+    prev_mode: Mode,
     /// CELT `force_intra` / `disable_pf` (`CELT_SET_PREDICTION(0)`: the frame after a
     /// mode switch is coded without inter-frame prediction).
-    pub(crate) force_intra: bool,
-    pub(crate) disable_pf: bool,
+    force_intra: bool,
+    disable_pf: bool,
     /// SILK encoder state, created on the first SILK frame.
-    pub(crate) silk: Option<Box<crate::silk::enc::enc_api::SilkEncoder>>,
+    silk: Option<Box<crate::silk::enc::enc_api::SilkEncoder>>,
     /// `st->silk_mode`.
-    pub(crate) silk_ctl: crate::silk::enc::control::EncControl,
+    silk_ctl: crate::silk::enc::control::EncControl,
     /// `st->peak_signal_energy` (only tracked when SILK can be selected).
-    pub(crate) peak_energy: f32,
-    pub(crate) hp_mem: [f32; 2],
+    peak_energy: f32,
+    hp_mem: [f32; 2],
     /// `hybrid_stereo_width_Q14` of the Opus layer (stereo width reduction).
-    pub(crate) width_q14: i32,
-    pub(crate) analysis: TonalityAnalysis,
-    pub(crate) cur_analysis: AnalysisInfo,
+    width_q14: i32,
+    analysis: TonalityAnalysis,
+    cur_analysis: AnalysisInfo,
     /// `st->delay_buffer`: the last `ENCODER_BUFFER` input samples (after DC rejection), interleaved.
-    pub(crate) delay_buf: Vec<f32>,
+    delay_buf: Vec<f32>,
     /// `ec_tell` of the range coder after the last CELT frame
-    pub(crate) last_tell: i32,
+    last_tell: i32,
     /// `prev_HB_gain`: gain applied to the CELT part of the previous frame (hybrid)
-    pub(crate) prev_hb_gain: f32,
+    prev_hb_gain: f32,
     /// `st->bandwidth` after the last full frame (never `Auto`).
-    pub(crate) last_bw: Bandwidth,
+    last_bw: Bandwidth,
     /// `st->bandwidth`: persists between frames (SILK only re-decides when it may switch).
-    pub(crate) st_bw: Bandwidth,
+    st_bw: Bandwidth,
     /// `silk_bw_switch`: the previous SILK frame was the last at its internal rate.
-    pub(crate) silk_bw_switch: bool,
+    silk_bw_switch: bool,
     /// Bandwidth coded in the frame being encoded.
-    pub(crate) cur_bw: Bandwidth,
+    cur_bw: Bandwidth,
     /// `st->auto_bandwidth`.
-    pub(crate) auto_bw: Bandwidth,
+    auto_bw: Bandwidth,
     /// `st->first`: no frame coded yet.
-    pub(crate) first: bool,
+    first: bool,
     /// `st->voice_ratio` (-1 unknown) and `st->detected_bandwidth`.
-    pub(crate) voice_ratio: i32,
-    pub(crate) detected_bw: Option<Bandwidth>,
-    pub(crate) width_mem: crate::opus::layer::StereoWidth,
+    voice_ratio: i32,
+    detected_bw: Option<Bandwidth>,
+    width_mem: crate::opus::layer::StereoWidth,
     /// `st->mode`: the mode of the last full frame (libopus starts in
     /// MODE_HYBRID), which gives the TOC of the "too little space" frames.
-    pub(crate) mode: Mode,
-    pub(crate) final_range: u32,
+    mode: Mode,
+    final_range: u32,
 }
 
 impl OpusLayer {
@@ -1236,20 +1240,70 @@ impl OpusEncoder {
         (out, self.celt.rng)
     }
 
-    /// Appends `n` DC-rejected samples to the delay buffer (the part of
-    /// `opus_encode_frame_native` that updates `st->delay_buffer`).
-    fn push_delay(&mut self, buf: &[f32], n: usize) {
+    /// The `DELAY_COMP` most recent samples of the delay buffer followed by `n` DC-rejected
+    /// samples (`buf`): the input of a frame once delayed (`opus_encode_frame_native`).
+    fn delay_line(&self, buf: &[f32], n: usize) -> Vec<f32> {
         let cc = self.cfg.ch;
         let mut pb = vec![0.0f32; (DELAY_COMP + n) * cc];
         pb[..DELAY_COMP * cc].copy_from_slice(&self.opus.delay_buf[(ENCODER_BUFFER - DELAY_COMP) * cc..]);
         pb[DELAY_COMP * cc..].copy_from_slice(buf);
+        pb
+    }
+
+    /// Makes the last `ENCODER_BUFFER` samples of `delay_line`'s result the new delay buffer.
+    fn store_delay(&mut self, pb: &[f32], n: usize) {
+        let cc = self.cfg.ch;
         if ENCODER_BUFFER > n + DELAY_COMP {
             let keep = (ENCODER_BUFFER - n - DELAY_COMP) * cc;
             self.opus.delay_buf.copy_within(n * cc..n * cc + keep, 0);
-            self.opus.delay_buf[keep..].copy_from_slice(&pb);
+            self.opus.delay_buf[keep..].copy_from_slice(pb);
         } else {
             self.opus.delay_buf.copy_from_slice(&pb[(n + DELAY_COMP - ENCODER_BUFFER) * cc..]);
         }
+    }
+
+    /// Appends `n` DC-rejected samples to the delay buffer (the part of
+    /// `opus_encode_frame_native` that updates `st->delay_buffer`).
+    fn push_delay(&mut self, buf: &[f32], n: usize) {
+        let pb = self.delay_line(buf, n);
+        self.store_delay(&pb, n);
+    }
+
+    /// The input of a CELT-only frame (the part of `opus_encode_native` and
+    /// `opus_encode_frame_native` before `celt_encode_with_ec`): DC rejection, the NaN guard,
+    /// the delay compensation of the `Audio` application, and the gain and stereo-width fades.
+    fn condition_celt_input(&mut self, pcm: &[f32], width_q14: i32) -> Vec<f32> {
+        let cc = self.cfg.ch;
+        let n = pcm.len() / cc;
+        let mut buf = vec![0.0f32; pcm.len()];
+        dc_reject(pcm, &mut buf, &mut self.opus.hp_mem, cc);
+        // opus_encode_native (float API): filters out NaNs and ridiculous signals
+        // by clearing the frame and the high-pass memory.
+        if crate::arch::mathops::sumsq_not_below(&buf, 1e9f32) {
+            buf.fill(0.0);
+            self.opus.hp_mem = [0.0; 2];
+        }
+        if self.cfg.application == Application::Audio {
+            // the CELT frame is the input delayed by `delay_compensation`; the delay buffer
+            // keeps the most recent samples
+            let pb = self.delay_line(&buf, n);
+            self.store_delay(&pb, n);
+            buf.copy_from_slice(&pb[..n * cc]);
+        }
+        // a CELT frame after hybrid frames fades the high band back in
+        if self.opus.prev_hb_gain < 1.0 {
+            gain_fade(&mut buf, self.opus.prev_hb_gain, 1.0, cc);
+        }
+        self.opus.prev_hb_gain = 1.0;
+        if cc == 2 && (self.opus.width_q14 < 16384 || width_q14 < 16384) {
+            stereo_fade(
+                &mut buf,
+                self.opus.width_q14 as f32 * (1.0f32 / 16384.0f32),
+                width_q14 as f32 * (1.0f32 / 16384.0f32),
+            );
+            self.opus.width_q14 = width_q14;
+        }
+        buf
     }
 
     fn build(ch: usize) -> Self {
@@ -1272,7 +1326,9 @@ impl OpusEncoder {
         }
     }
 
-    /// Runs the CELT frame encoder on this encoder's state (see `celt::encoder::encode_frame`).
+    /// Runs the CELT frame encoder (`celt::encoder::encode_frame`) on this encoder's state.
+    /// `prepared`: `pcm` is already conditioned (hybrid and redundancy frames); otherwise it is
+    /// the raw input of a CELT-only frame.
     fn encode_core(
         &mut self,
         pcm: &[f32],
@@ -1282,13 +1338,33 @@ impl OpusEncoder {
         hy: Option<HybridIn>,
         prepared: bool,
     ) -> Vec<u8> {
-        encode_frame(&mut self.celt, &self.cfg, &mut self.opus, pcm, nbytes, width_q14, vbr_bitrate, hy, prepared)
+        let conditioned;
+        let pcm = if prepared || hy.is_some() {
+            pcm
+        } else {
+            conditioned = self.condition_celt_input(pcm, width_q14);
+            &conditioned
+        };
+        let params = FrameParams {
+            input_channels: self.cfg.ch,
+            stream_channels: self.opus.stream_ch,
+            end_band: self.opus.cur_bw.end_band(),
+            complexity: self.cfg.complexity,
+            lsb_depth: self.cfg.lsb_depth,
+            constrained_vbr: self.cfg.rate_mode == RateMode::Cvbr,
+            force_intra: self.opus.force_intra,
+            disable_pf: self.opus.disable_pf,
+            dbg: &self.cfg.dbg,
+        };
+        let (packet, tell) = encode_frame(&mut self.celt, &params, pcm, nbytes, vbr_bitrate, hy);
+        self.opus.last_tell = tell;
+        packet
     }
 }
 
 /// `stereo_fade` (float build, 48 kHz): narrows the stereo image, fading from
 /// width `g1` to `g2` over the overlap and holding `g2` afterwards.
-pub(crate) fn stereo_fade(buf: &mut [f32], g1: f32, g2: f32) {
+fn stereo_fade(buf: &mut [f32], g1: f32, g2: f32) {
     let frame = buf.len() / 2;
     let g1 = 1.0f32 - g1;
     let g2 = 1.0f32 - g2;
@@ -1308,15 +1384,9 @@ pub(crate) fn stereo_fade(buf: &mut [f32], g1: f32, g2: f32) {
     }
 }
 
-/// Hybrid input of `encode_core`: the range coder holds the SILK frame already.
-pub(crate) struct HybridIn {
-    /// `None`: a fresh range coder (CELT prefill frame of a hybrid stream)
-    pub(crate) enc: Option<RangeEncoder>,
-}
-
 /// `gain_fade` of the Opus layer (float build, 48 kHz): crossfades the gain
 /// `g1` -> `g2` over the CELT overlap, then holds `g2`.
-pub(crate) fn gain_fade(buf: &mut [f32], g1: f32, g2: f32, channels: usize) {
+fn gain_fade(buf: &mut [f32], g1: f32, g2: f32, channels: usize) {
     let frame = buf.len() / channels;
     for i in 0..frame {
         let g = if i < OVERLAP {

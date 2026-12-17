@@ -1,7 +1,8 @@
 //! The CELT encoder (RFC 6716 section 5.3; `celt_encoder.c`, float build), byte-identical with
 //! plain-C libopus: the state it carries between frames (`CeltState`), the helpers of its
 //! analysis, allocation and rate-control steps, and `encode_frame` (`celt_encode_with_ec`).
-//! `opus::encoder` drives it with the settings and Opus-layer state it needs.
+//! `opus::encoder` drives it: it conditions the input and passes the per-frame controls as
+//! `FrameParams`.
 
 use crate::analysis::AnalysisInfo;
 use crate::arch::mathops::{celt_sqrt, floor_i32, max32, min32};
@@ -11,8 +12,6 @@ use crate::celt::frontend::{Frontend, PfState};
 use crate::celt::tables::{EBANDS, EMEANS, NB_EBANDS};
 use crate::celt::tables::{PRED_COEF, SMALL_ENERGY_ICDF, SPREAD_ICDF, TF_SELECT_TABLE, TRIM_ICDF};
 use crate::rangecoder::enc::RangeEncoder;
-use crate::opus::config::{Application, RateMode};
-use crate::opus::encoder::{gain_fade, stereo_fade, HybridIn, OpusLayer, Settings};
 
 /// `celt_log2` of the plain float build: `(float)(1.4426950408889634*log(x))`.
 #[inline]
@@ -247,9 +246,6 @@ pub(crate) fn quant_coarse_energy_impl(
     badness
 }
 
-/// Samples of the Opus-layer delay compensation (`Fs/250`) and of its delay buffer (`Fs/100`).
-pub(crate) const DELAY_COMP: usize = 192;
-pub(crate) const ENCODER_BUFFER: usize = 480;
 
 /// State of the CELT encoder proper (`celt_encoder.c`'s `st->`): the energies and decisions it
 /// carries from frame to frame. Reset as a whole on a mode switch (`reset_celt`).
@@ -659,15 +655,43 @@ pub(crate) fn patch_transient_decision(new_e: &[f32], old_e: &[f32], start: usiz
 
 // ---- CELT frame encoder ----
 
+/// What the Opus layer tells the CELT encoder about a frame: the settings of `CELTEncoder` and
+/// the per-frame controls of `celt_encode_with_ec`.
+pub(crate) struct FrameParams<'a> {
+    /// `CC`: channels of the input.
+    pub(crate) input_channels: usize,
+    /// `C`: channels coded in the stream; they differ when a stereo input is coded as mono.
+    pub(crate) stream_channels: usize,
+    /// End band of the coded bandwidth.
+    pub(crate) end_band: usize,
+    pub(crate) complexity: i32,
+    pub(crate) lsb_depth: i32,
+    /// Constrained VBR (`OPUS_SET_VBR_CONSTRAINT`).
+    pub(crate) constrained_vbr: bool,
+    /// Code the frame without inter-frame energy prediction.
+    pub(crate) force_intra: bool,
+    /// `CELT_SET_PREDICTION(0)`-style: no pitch post-filter on this frame.
+    pub(crate) disable_pf: bool,
+    pub(crate) dbg: &'a Dbg,
+}
+
+/// Hybrid input of `encode_frame`: the range coder holds the SILK frame already.
+pub(crate) struct HybridIn {
+    /// `None`: a fresh range coder (CELT prefill frame of a hybrid stream)
+    pub(crate) enc: Option<RangeEncoder>,
+}
+
 /// Frame encoder. CBR: `nbytes` payload bytes. VBR (`vbr_bitrate` set):
 /// `nbytes` is the cap; the size comes from `compute_vbr` and the reservoir.
+/// `pcm` is the conditioned input (DC-rejected, delay-compensated, faded: the Opus layer's job).
+/// Returns the packet and the range coder's `tell` after the frame.
 ///
 /// The body follows `celt_encode_with_ec` and runs in these phases (each starts with a
 /// `// ---- N. ... ----` header below); the order is the bitstream order and must not change:
 ///
 /// 1. Frame setup: geometry, channels, band range
 /// 2. Byte budget
-/// 3. Input conditioning: DC rejection, NaN guard, delay compensation, fades
+/// 3. (Input conditioning happens in the Opus layer: DC rejection, NaN guard, delay compensation, fades)
 /// 4. Time-domain analysis, silence flag, range coder start
 /// 5. Prefilter (pitch search and comb filter)
 /// 6. Transient flag and forward MDCT
@@ -684,26 +708,22 @@ pub(crate) fn patch_transient_decision(new_e: &[f32], old_e: &[f32], start: usiz
 /// 17. State updates and output
 pub(crate) fn encode_frame(
     celt: &mut CeltState,
-    cfg: &Settings,
-    op: &mut OpusLayer,
+    p: &FrameParams,
     pcm: &[f32],
     nbytes: usize,
-    width_q14: i32,
     vbr_bitrate: Option<i32>,
     hy: Option<HybridIn>,
-    prepared: bool,
-) -> Vec<u8> {
+) -> (Vec<u8>, i32) {
     // ---- 1. Frame setup: geometry, channels, band range ----
     let hybrid = hy.is_some();
-    let prepared = prepared || hybrid;
     let (silk_signal_type, silk_offset) = celt.celt_silk;
     // hybrid: the range coder already holds the SILK frame, `pcm` is the
     // dc-rejected, delay-compensated, gain-faded input
     let mut hy_enc = hy.and_then(|h| h.enc);
     // `cc`: channels of the input (CELT `CC`), `ch`: channels coded in the
     // stream (CELT `C`); they differ when a stereo input is coded as mono.
-    let cc = cfg.ch;
-    let ch = op.stream_ch;
+    let cc = p.input_channels;
+    let ch = p.stream_channels;
     let an_info = celt.celt_ai;
     let n = pcm.len() / cc;
     let lm: usize = match n {
@@ -715,7 +735,7 @@ pub(crate) fn encode_frame(
     };
     #[allow(non_snake_case)]
     let LM = lm;
-    let end = op.cur_bw.end_band();
+    let end = p.end_band;
     let start = if hybrid { 17usize } else { 0 };
     let (tell0, tell0_frac) = hy_enc.as_ref().map_or((1, 8), |e| (e.tell(), e.tell_frac() as i32));
     let nb_filled = if hybrid { (tell0 + 4) >> 3 } else { 0 };
@@ -723,7 +743,7 @@ pub(crate) fn encode_frame(
     // Byte budget. VBR starts from the cap the Opus layer hands to CELT
     // (`nbytes`, at most 1275) and is cut down by the CVBR bound, by
     // silence, and finally by the VBR target.
-    let constrained = !hybrid && cfg.rate_mode == RateMode::Cvbr;
+    let constrained = !hybrid && p.constrained_vbr;
     let (mut nb_compressed, storage, vbr_rate, effective_bytes, equiv_rate) = if let Some(bitrate) = vbr_bitrate {
         let vbr_rate = ((bitrate as i64 * 6 / (6 * 48000 / n as i64)) as i32) << 3;
         let nbc = nbytes as i32;
@@ -746,56 +766,14 @@ pub(crate) fn encode_frame(
     }
     let mut total_bits = nb_compressed * 8;
     let mut effective_bytes = effective_bytes;
-    let dbg = &cfg.dbg;
+    let dbg = p.dbg;
     dbg.one("frame", n as i32);
-    // ---- 3. Input conditioning: DC rejection, NaN guard, delay compensation, fades ----
-    let mut buf = vec![0.0f32; pcm.len()];
-    if prepared {
-        buf.copy_from_slice(pcm);
-    } else {
-        dc_reject(pcm, &mut buf, &mut op.hp_mem, cc);
-        // opus_encode_native (float API): filters out NaNs and ridiculous signals
-        // by clearing the frame and the high-pass memory.
-        if crate::arch::mathops::sumsq_not_below(&buf, 1e9f32) {
-            buf.fill(0.0);
-            op.hp_mem = [0.0; 2];
-        }
-    }
-    if !prepared && cfg.application == Application::Audio {
-        // opus_encode_frame_native: the CELT frame is the input delayed by
-        // `delay_compensation`; the delay buffer keeps the most recent samples.
-        let mut pb = vec![0.0f32; (DELAY_COMP + n) * cc];
-        pb[..DELAY_COMP * cc].copy_from_slice(&op.delay_buf[(ENCODER_BUFFER - DELAY_COMP) * cc..]);
-        pb[DELAY_COMP * cc..].copy_from_slice(&buf);
-        if ENCODER_BUFFER > n + DELAY_COMP {
-            let keep = (ENCODER_BUFFER - n - DELAY_COMP) * cc;
-            op.delay_buf.copy_within(n * cc..n * cc + keep, 0);
-            op.delay_buf[keep..].copy_from_slice(&pb);
-        } else {
-            op.delay_buf.copy_from_slice(&pb[(n + DELAY_COMP - ENCODER_BUFFER) * cc..]);
-        }
-        buf.copy_from_slice(&pb[..n * cc]);
-    }
-    if !prepared {
-        // a CELT frame after hybrid frames fades the high band back in
-        if op.prev_hb_gain < 1.0 {
-            gain_fade(&mut buf, op.prev_hb_gain, 1.0, cc);
-        }
-        op.prev_hb_gain = 1.0;
-        if cc == 2 && (op.width_q14 < 16384 || width_q14 < 16384) {
-            stereo_fade(
-                &mut buf,
-                op.width_q14 as f32 * (1.0f32 / 16384.0f32),
-                width_q14 as f32 * (1.0f32 / 16384.0f32),
-            );
-            op.width_q14 = width_q14;
-        }
-    }
+    // ---- 3. Input conditioning: done by the Opus layer, `pcm` is the CELT input ----
     // ---- 4. Time-domain analysis, silence flag, range coder start ----
     // Reduces the likelihood of energy instability on fricatives at low
     // bitrate in hybrid mode, while keeping real transients on vowels.
     let allow_weak = hybrid && effective_bytes < 15 && silk_signal_type != 2;
-    let mut prep = celt.fe.prepare(&buf, cfg.complexity, cfg.lsb_depth, ch, allow_weak, dbg);
+    let mut prep = celt.fe.prepare(pcm, p.complexity, p.lsb_depth, ch, allow_weak, dbg);
     // the silence flag only exists when the range coder is still empty
     let silence = prep.silence && tell0 == 1;
     let mut tf_estimate = prep.tf_estimate;
@@ -823,12 +801,12 @@ pub(crate) fn encode_frame(
         && !hybrid
         && !silence
         && enc.tell() + 16 <= total_bits
-        && !op.disable_pf;
+        && !p.disable_pf;
     let tapset_decision = celt.tapset_decision as usize;
     let pf = celt.fe.run_prefilter(
         &mut prep,
         pf_enabled,
-        cfg.complexity,
+        p.complexity,
         nb_available_bytes,
         &mut celt.pf,
         tapset_decision,
@@ -873,7 +851,7 @@ pub(crate) fn encode_frame(
     // ---- 7. Inputs of the dynalloc analysis: second MDCT, temporal VBR, late transient patch ----
     // Complexity >= 8: on transient frames the dynalloc analysis compares
     // against the energies of a second, long-block MDCT (`secondMdct`).
-    if is_transient && cfg.complexity >= 8 {
+    if is_transient && p.complexity >= 8 {
         let long = celt.fe.transform(&prep.inb, LM, false, end, ch);
         band_log_e2 = long.band_log_e;
         for c in 0..ch {
@@ -909,7 +887,7 @@ pub(crate) fn encode_frame(
     if LM > 0
         && enc.tell() + 3 <= total_bits
         && !is_transient
-        && cfg.complexity >= 5
+        && p.complexity >= 5
         && !hybrid
         && patch_transient_decision(&band_log_e, &celt.old_band_e, start, end, ch)
     {
@@ -943,7 +921,7 @@ pub(crate) fn encode_frame(
         prep.tone_freq,
         prep.toneishness,
         if vbr_rate > 0 { Some(constrained) } else { None },
-        cfg.lsb_depth,
+        p.lsb_depth,
         an_info.valid.then_some(&an_info.leak_boost),
         start,
         end,
@@ -958,7 +936,7 @@ pub(crate) fn encode_frame(
     // CC==2 && C==1: the downmix lives in channel 0
     let tf_chan = if cc == 2 && ch == 1 { 0 } else { prep.tf_chan };
     let enable_tf =
-        effective_bytes >= 15 * ch as i32 && !hybrid && cfg.complexity >= 2 && prep.toneishness < 0.98f32;
+        effective_bytes >= 15 * ch as i32 && !hybrid && p.complexity >= 2 && prep.toneishness < 0.98f32;
     if enable_tf {
         let lambda = 80.max(20480 / effective_bytes + 2);
         tf_select = tf_analysis(
@@ -1005,8 +983,8 @@ pub(crate) fn encode_frame(
     // quant_coarse_energy (optionally two-pass for complexity >= 4)
     let mut error = [0.0f32; 2 * NB_EBANDS];
     {
-        let mut two_pass = cfg.complexity >= 4;
-        let mut intra = op.force_intra
+        let mut two_pass = p.complexity >= 4;
+        let mut intra = p.force_intra
             || (!two_pass
                 && celt.delayed_intra > (2 * ch * (end - start)) as f32
                 && nb_available_bytes > (end - start) as i32 * ch as i32);
@@ -1120,15 +1098,15 @@ pub(crate) fn encode_frame(
     // Spread decision: complexity 0 -> SPREAD_NONE.
     if enc.tell() + 4 <= total_bits {
         celt.spread_decision = if hybrid {
-            if cfg.complexity == 0 {
+            if p.complexity == 0 {
                 0
             } else if is_transient {
                 2
             } else {
                 3
             }
-        } else if is_transient || cfg.complexity < 3 || nb_available_bytes < 10 * ch as i32 {
-            if cfg.complexity == 0 {
+        } else if is_transient || p.complexity < 3 || nb_available_bytes < 10 * ch as i32 {
+            if p.complexity == 0 {
                 0
             } else {
                 2
@@ -1380,7 +1358,7 @@ pub(crate) fn encode_frame(
         &mut enc,
         LM as i32,
         alloc.coded_bands,
-        cfg.complexity,
+        p.complexity,
         &mut celt.rng,
     );
     if anti_collapse_rsv > 0 {
@@ -1446,6 +1424,6 @@ pub(crate) fn encode_frame(
     }
     celt.rng = enc.rng();
     enc.done();
-    op.last_tell = enc.tell();
-    enc.bytes()[..nbytes].to_vec()
+    let last_tell = enc.tell();
+    (enc.bytes()[..nbytes].to_vec(), last_tell)
 }
