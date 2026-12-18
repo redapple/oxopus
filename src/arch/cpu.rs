@@ -22,7 +22,7 @@ pub(crate) fn avx2_fma() -> bool {
 
 /// NEON kernels usable: baseline on aarch64, off when `OXOPUS_NO_SIMD` is set.
 #[cfg(target_arch = "aarch64")]
-#[inline]
+#[inline(always)]
 pub(crate) fn neon() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("OXOPUS_NO_SIMD").is_none())

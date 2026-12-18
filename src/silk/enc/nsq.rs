@@ -999,6 +999,7 @@ fn lane_argmax(v: &[i32; 4], n: usize) -> usize {
     best
 }
 
+#[inline(always)]
 fn lanes_available() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
