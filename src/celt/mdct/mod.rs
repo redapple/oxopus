@@ -436,6 +436,38 @@ pub fn mdct_forward(input: &[f32], out: &mut [f32], shift: usize, stride: usize)
     }
 }
 
+/// First loop of the forward MDCT's window/shuffle/fold, iterations `i0..i1` (the overlap at the
+/// start: `x[xp1 + n2]`, `x[xp2]`, ... with `xp1 = half + 2i`, `xp2 = n2 - 1 + half - 2i`).
+fn fold_head<const F: bool>(x: &[f32], f: &mut [f32], n2: usize, half: usize, i0: usize, i1: usize) {
+    for i in i0..i1 {
+        let (xp1, xp2) = (half + 2 * i, n2 - 1 + half - 2 * i);
+        let (wp1, wp2) = (half + 2 * i, half - 1 - 2 * i);
+        f[2 * i] = mad::<F>(x[xp1 + n2], WINDOW[wp2], x[xp2] * WINDOW[wp1]);
+        f[2 * i + 1] = mad::<F>(x[xp1], WINDOW[wp1], -(x[xp2 - n2] * WINDOW[wp2]));
+    }
+}
+
+/// Middle loop of the fold: no window, `f[2i] = x[xp2]`, `f[2i + 1] = x[xp1]`.
+fn fold_mid(x: &[f32], f: &mut [f32], n2: usize, half: usize, i0: usize, i1: usize) {
+    for i in i0..i1 {
+        f[2 * i] = x[n2 - 1 + half - 2 * i];
+        f[2 * i + 1] = x[half + 2 * i];
+    }
+}
+
+/// Last loop of the fold (the overlap at the end), iterations `i0..i1` where `tail_start` is the
+/// first one (`wp1 = 2 (i - tail_start)`).
+fn fold_tail<const F: bool>(x: &[f32], f: &mut [f32], n2: usize, half: usize, tail_start: usize, i0: usize, i1: usize) {
+    let overlap = WINDOW.len();
+    for i in i0..i1 {
+        let (xp1, xp2) = (half + 2 * i, n2 - 1 + half - 2 * i);
+        let wp1 = 2 * (i - tail_start);
+        let wp2 = overlap - 1 - wp1;
+        f[2 * i] = mad::<F>(-x[xp1 - n2], WINDOW[wp1], x[xp2] * WINDOW[wp2]);
+        f[2 * i + 1] = mad::<F>(x[xp1], WINDOW[wp2], x[xp2 + n2] * WINDOW[wp1]);
+    }
+}
+
 /// `F`: stock arm64 mode, the `a*b +- c*d` of the C source fused as clang contracts them
 /// (`fma(a, b, +-(c*d))`; line 187's `-a*b + c*d` as `fma(-a, b, c*d)`), scalar loops only.
 fn mdct_forward_n<const N2: usize, const N4: usize, const F: bool>(
@@ -463,43 +495,20 @@ fn mdct_forward_n<const N2: usize, const N4: usize, const F: bool>(
     let half = overlap >> 1;
     // Window, shuffle, fold. [a, b, c, d] -> (-d-cR, -b+aR) ...
     {
-        let x = |i: isize| input[i as usize];
-        let mut xp1 = half as isize;
-        let mut xp2 = (n2 - 1 + half) as isize;
-        let (n2i, mut yp) = (n2 as isize, 0usize);
-        let mut wp1 = half;
-        let mut wp2 = half - 1;
-        let mut i = 0usize;
-        while i < (overlap + 3) >> 2 {
-            f[yp] = mad::<F>(x(xp1 + n2i), WINDOW[wp2], x(xp2) * WINDOW[wp1]);
-            f[yp + 1] = mad::<F>(x(xp1), WINDOW[wp1], -(x(xp2 - n2i) * WINDOW[wp2]));
-            yp += 2;
-            xp1 += 2;
-            xp2 -= 2;
-            wp1 += 2;
-            wp2 = wp2.wrapping_sub(2);
-            i += 1;
+        let l1 = (overlap + 3) >> 2;
+        let (mid_end, tail_start) = (n4 - l1, n4 - l1);
+        #[allow(unused_mut)]
+        let (mut i, mut j, mut k) = (0usize, l1, tail_start);
+        #[cfg(target_arch = "aarch64")]
+        if crate::arch::cpu::neon() {
+            use crate::celt::mdct::imdct_neon as v;
+            i = v::fold_head::<F>(input, &mut f, &WINDOW, n2, half, l1);
+            j = v::fold_mid(input, &mut f, n2, half, l1, mid_end);
+            k = v::fold_tail::<F>(input, &mut f, &WINDOW, n2, half, tail_start, n4);
         }
-        let mut wp1 = 0usize;
-        let mut wp2 = overlap - 1;
-        while i < n4 - ((overlap + 3) >> 2) {
-            f[yp] = x(xp2);
-            f[yp + 1] = x(xp1);
-            yp += 2;
-            xp1 += 2;
-            xp2 -= 2;
-            i += 1;
-        }
-        while i < n4 {
-            f[yp] = mad::<F>(-x(xp1 - n2i), WINDOW[wp1], x(xp2) * WINDOW[wp2]);
-            f[yp + 1] = mad::<F>(x(xp1), WINDOW[wp2], x(xp2 + n2i) * WINDOW[wp1]);
-            yp += 2;
-            xp1 += 2;
-            xp2 -= 2;
-            wp1 += 2;
-            wp2 = wp2.wrapping_sub(2);
-            i += 1;
-        }
+        fold_head::<F>(input, &mut f, n2, half, i, l1);
+        fold_mid(input, &mut f, n2, half, j, mid_end);
+        fold_tail::<F>(input, &mut f, n2, half, tail_start, k, n4);
     }
     // Pre-rotation
     #[allow(unused_mut)]

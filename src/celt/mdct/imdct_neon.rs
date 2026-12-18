@@ -30,6 +30,109 @@ unsafe fn fmsub<const F: bool>(acc: float32x4_t, a: float32x4_t, b: float32x4_t)
     }
 }
 
+/// Eight consecutive floats, de-interleaved: `.0` the even positions, `.1` the odd ones.
+#[inline(always)]
+fn ld2(s: &[f32]) -> float32x4x2_t {
+    let s = &s[..8];
+    // SAFETY: NEON is baseline; `s` holds 8 floats.
+    unsafe { vld2q_f32(s.as_ptr()) }
+}
+
+/// The odd positions of eight consecutive floats, last first: `[s7, s5, s3, s1]` (the stream
+/// that the scalar fold walks downwards in steps of 2, ending at `s7`).
+#[inline(always)]
+fn ld2_rev_odd(s: &[f32]) -> float32x4_t {
+    // SAFETY: NEON is baseline.
+    unsafe { rev(ld2(s).1) }
+}
+
+/// `a * b + c`, with `F` fused as `fma(a, b, c)` (`c` is a product or its negation, rounded).
+#[inline(always)]
+unsafe fn mad<const F: bool>(a: float32x4_t, b: float32x4_t, c: float32x4_t) -> float32x4_t {
+    if F {
+        vfmaq_f32(c, a, b)
+    } else {
+        vaddq_f32(vmulq_f32(a, b), c)
+    }
+}
+
+/// Forward MDCT fold, first loop (the window overlap at the start), 4 iterations per step, up to
+/// `i1`. Same operations as `mdct::fold_head`: `f[2i] = x[h+2i+n2]*w[h-1-2i] + x[xp2]*w[h+2i]`,
+/// `f[2i+1] = x[h+2i]*w[h+2i] - x[h-1-2i]*w[h-1-2i]` with `xp2 = n2-1+h-2i`. Returns the first
+/// iteration not done.
+pub fn fold_head<const F: bool>(x: &[f32], f: &mut [f32], w: &[f32], n2: usize, h: usize, i1: usize) -> usize {
+    assert!(f.len() >= 2 * i1 && h >= 2 * i1 && w.len() >= h + 2 * i1);
+    let mut i = 0;
+    // SAFETY: NEON is baseline; the loads and the store are bounds-checked slices.
+    unsafe {
+        while i + 4 <= i1 {
+            let a = ld2(&x[h + n2 + 2 * i..]).0;
+            let c = ld2(&x[h + 2 * i..]).0;
+            let b = ld2_rev_odd(&x[n2 + h - 2 * i - 8..]);
+            let d = ld2_rev_odd(&x[h - 2 * i - 8..]);
+            let p = ld2(&w[h + 2 * i..]).0;
+            let q = ld2_rev_odd(&w[h - 2 * i - 8..]);
+            let even = mad::<F>(a, q, vmulq_f32(b, p));
+            let odd = mad::<F>(c, p, vnegq_f32(vmulq_f32(d, q)));
+            vst2q_f32(f[2 * i..2 * i + 8].as_mut_ptr(), float32x4x2_t(even, odd));
+            i += 4;
+        }
+    }
+    i
+}
+
+/// Forward MDCT fold, middle loop (`f[2i] = x[n2-1+h-2i]`, `f[2i+1] = x[h+2i]`), 4 iterations per
+/// step in `i0..i1`. Returns the first iteration not done.
+pub fn fold_mid(x: &[f32], f: &mut [f32], n2: usize, h: usize, i0: usize, i1: usize) -> usize {
+    assert!(f.len() >= 2 * i1);
+    let mut i = i0;
+    // SAFETY: NEON is baseline; the loads and the store are bounds-checked slices.
+    unsafe {
+        while i + 4 <= i1 {
+            let b = ld2_rev_odd(&x[n2 + h - 2 * i - 8..]);
+            let c = ld2(&x[h + 2 * i..]).0;
+            vst2q_f32(f[2 * i..2 * i + 8].as_mut_ptr(), float32x4x2_t(b, c));
+            i += 4;
+        }
+    }
+    i
+}
+
+/// Forward MDCT fold, last loop (the window overlap at the end), 4 iterations per step in
+/// `tail_start..n4`; `w[2j]` and `w[overlap-1-2j]` with `j = i - tail_start`. Same operations as
+/// `mdct::fold_tail`: `f[2i] = -x[xp1-n2]*w1 + x[xp2]*w2`, `f[2i+1] = x[xp1]*w2 + x[xp2+n2]*w1`.
+/// Returns the first iteration not done.
+pub fn fold_tail<const F: bool>(
+    x: &[f32],
+    f: &mut [f32],
+    w: &[f32],
+    n2: usize,
+    h: usize,
+    tail_start: usize,
+    n4: usize,
+) -> usize {
+    let overlap = w.len();
+    assert!(f.len() >= 2 * n4 && h + 2 * tail_start >= n2);
+    let mut i = tail_start;
+    // SAFETY: NEON is baseline; the loads and the store are bounds-checked slices.
+    unsafe {
+        while i + 4 <= n4 {
+            let j = i - tail_start;
+            let e = ld2(&x[h + 2 * i - n2..]).0;
+            let g = ld2(&x[h + 2 * i..]).0;
+            let fv = ld2_rev_odd(&x[n2 + h - 2 * i - 8..]);
+            let hv = ld2_rev_odd(&x[2 * n2 + h - 2 * i - 8..]);
+            let w1 = ld2(&w[2 * j..]).0;
+            let w2 = ld2_rev_odd(&w[overlap - 2 * j - 8..]);
+            let even = mad::<F>(vnegq_f32(e), w1, vmulq_f32(fv, w2));
+            let odd = mad::<F>(g, w2, vmulq_f32(hv, w1));
+            vst2q_f32(f[2 * i..2 * i + 8].as_mut_ptr(), float32x4x2_t(even, odd));
+            i += 4;
+        }
+    }
+    i
+}
+
 /// MDCT post-rotation from both ends (`F`: decoder fast mode, the sums fused).
 pub fn mdct_post_rotate<const F: bool>(yp: &mut [f32], trig: &[f32], n2: usize, n4: usize) -> usize {
     assert!(yp.len() >= n2 && trig.len() >= n2 && n2 == 2 * n4);
@@ -292,6 +395,45 @@ mod tests {
     fn rnd(seed: &mut u32) -> f32 {
         *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
         (*seed >> 8) as f32 / (1 << 24) as f32 - 0.5
+    }
+
+    /// The fold kernels against the scalar loops of `mdct::mdct_forward_n`, every CELT size,
+    /// fused and not.
+    #[test]
+    fn mdct_fold_matches_scalar() {
+        mdct_fold::<false>();
+        mdct_fold::<true>();
+    }
+
+    fn mdct_fold<const F: bool>() {
+        use crate::celt::mdct::{fold_head, fold_mid, fold_tail};
+        use crate::celt::modes::WINDOW;
+        let mut seed = 11u32;
+        let overlap = WINDOW.len();
+        let (h, l1) = (overlap >> 1, (overlap + 3) >> 2);
+        for n4 in [60usize, 120, 240, 480] {
+            let n2 = 2 * n4;
+            // input as long as the longest caller's: n2 + overlap, plus slack
+            let x: Vec<f32> = (0..2 * n2 + overlap + 16).map(|_| rnd(&mut seed) * 1e3).collect();
+            let (mid_end, tail_start) = (n4 - l1, n4 - l1);
+            let mut want = vec![7f32; n2];
+            fold_head::<F>(&x, &mut want, n2, h, 0, l1);
+            fold_mid(&x, &mut want, n2, h, l1, mid_end);
+            fold_tail::<F>(&x, &mut want, n2, h, tail_start, tail_start, n4);
+            let mut got = vec![7f32; n2];
+            let i = super::fold_head::<F>(&x, &mut got, &WINDOW, n2, h, l1);
+            let j = super::fold_mid(&x, &mut got, n2, h, l1, mid_end);
+            let k = super::fold_tail::<F>(&x, &mut got, &WINDOW, n2, h, tail_start, n4);
+            assert!(i + 4 > l1 && j + 4 > mid_end && k + 4 > n4, "n4 {n4}: {i} {j} {k}");
+            fold_head::<F>(&x, &mut got, n2, h, i, l1);
+            fold_mid(&x, &mut got, n2, h, j, mid_end);
+            fold_tail::<F>(&x, &mut got, n2, h, tail_start, k, n4);
+            assert_eq!(
+                got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "fold n4 {n4} F {F}"
+            );
+        }
     }
 
     /// The forward MDCT rotations against the scalar loops of `mdct::mdct_forward_n`, every CELT
