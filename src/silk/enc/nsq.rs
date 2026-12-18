@@ -1427,13 +1427,15 @@ mod x4 {
     /// `_mm256_mul_epi32` wants, built once per subframe.
     pub(super) fn coef_vectors<const N: usize>(c: &[i16]) -> [[i32; 8]; N] {
         let mut out = [[0i32; 8]; N];
+        // aarch64: the `SQDMULH` multipliers of `smulw4` (`c << 15`), packed one per tap, so the
+        // filters take four taps per vector load and multiply by lane (`coef_at` reads one)
+        #[cfg(target_arch = "aarch64")]
+        for (o, &v) in out.as_flattened_mut().iter_mut().zip(c) {
+            *o = (v as i32) << 15;
+        }
+        #[cfg(not(target_arch = "aarch64"))]
         for (o, &v) in out.iter_mut().zip(c) {
-            // aarch64: the `SQDMULH` multiplier of `smulw4` (`c << 15`), loaded as a scalar per tap
-            #[cfg(target_arch = "aarch64")]
-            let sh = 15;
-            #[cfg(not(target_arch = "aarch64"))]
-            let sh = 16;
-            *o = [(v as i32) << sh; 8];
+            *o = [(v as i32) << 16; 8];
         }
         out
     }
@@ -1474,6 +1476,13 @@ mod x4 {
         high_dwords(acc)
     }
 
+    /// Tap `k` of `coef_vectors` on aarch64 (packed, see there).
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    fn coef_at(cv: &[[i32; 8]], k: usize) -> i32 {
+        cv.as_flattened()[k]
+    }
+
     /// Four independent 2-tap accumulators would reorder wrapping adds, which is exact for
     /// integers, but one chain of `SQDMULH` + add per tap is already short; kept in tap order.
     #[cfg(target_arch = "aarch64")]
@@ -1485,7 +1494,7 @@ mod x4 {
             let top = rows.as_ptr().add(order - 1);
             for j in 0..order {
                 let v = vld1q_s32(top.sub(j) as *const i32);
-                acc = vaddq_s32(acc, vqdmulhq_n_s32(v, cv.get_unchecked(j)[0]));
+                acc = vaddq_s32(acc, vqdmulhq_n_s32(v, coef_at(cv, j)));
             }
             let mut out = [0i32; 4];
             vst1q_s32(out.as_mut_ptr(), acc);
@@ -2063,6 +2072,75 @@ mod x4 {
         _mm_storeu_si128(t1.as_mut_ptr() as *mut __m128i, pack(tmp1));
         (high_dwords(acc), t1)
     }
+    /// `warped_ar_neon` for an order known at compile time (16, 20, 24): every tap written out,
+    /// the taps held in `O / 4` registers and multiplied by lane, the sum of the taps kept as an
+    /// even and an odd part so the adds do not wait for each other (wrapping adds, so the same
+    /// bits). The chain `tmp = s[j-1] + ((s[j] - tmp) * w >> 16)` is the only serial part.
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    fn warped_ar_neon_fixed<const O: usize>(
+        s_ar2: &mut [[i32; 4]],
+        diff: [i32; 4],
+        arv: &[[i32; 8]],
+        w: i32,
+    ) -> ([i32; 4], [i32; 4]) {
+        assert!(O >= 4 && O % 4 == 0 && O <= 24 && s_ar2.len() >= O && arv.as_flattened().len() >= O);
+        // SAFETY: NEON is baseline; rows 0..O of s_ar2 are read and written and the O packed taps
+        // of ar exist (asserted).
+        unsafe {
+            let p = s_ar2.as_mut_ptr() as *mut i32;
+            let ld = |k: usize| vld1q_s32(p.add(4 * k));
+            let st = |k: usize, v: int32x4_t| vst1q_s32(p.add(4 * k), v);
+            let wv = c15(w);
+            let cp = arv.as_ptr() as *const i32;
+            let cq: [int32x4_t; 6] = core::array::from_fn(|i| if 4 * i < O { vld1q_s32(cp.add(4 * i)) } else { vdupq_n_s32(0) });
+            let mut even = vdupq_n_s32((O >> 1) as i32);
+            let mut odd = vdupq_n_s32(0);
+            // old s[m - 1] and t[m - 1]; s[-1] is diff and t[-1] is 0 (so tap 0 is diff + s0 * w)
+            let mut prev = vld1q_s32(diff.as_ptr());
+            let mut t = vdupq_n_s32(0);
+            macro_rules! tap {
+                ($m:expr, $sum:ident, $lane:literal) => {
+                    if $m < O {
+                        let old = ld($m);
+                        t = vaddq_s32(prev, smulw4(vsubq_s32(old, t), wv));
+                        st($m, t);
+                        $sum = vaddq_s32($sum, vqdmulhq_laneq_s32::<$lane>(t, cq[$m / 4]));
+                        prev = old;
+                    }
+                };
+            }
+            tap!(0, even, 0);
+            tap!(1, odd, 1);
+            tap!(2, even, 2);
+            tap!(3, odd, 3);
+            tap!(4, even, 0);
+            tap!(5, odd, 1);
+            tap!(6, even, 2);
+            tap!(7, odd, 3);
+            tap!(8, even, 0);
+            tap!(9, odd, 1);
+            tap!(10, even, 2);
+            tap!(11, odd, 3);
+            tap!(12, even, 0);
+            tap!(13, odd, 1);
+            tap!(14, even, 2);
+            tap!(15, odd, 3);
+            tap!(16, even, 0);
+            tap!(17, odd, 1);
+            tap!(18, even, 2);
+            tap!(19, odd, 3);
+            tap!(20, even, 0);
+            tap!(21, odd, 1);
+            tap!(22, even, 2);
+            tap!(23, odd, 3);
+            let (mut n, mut t1) = ([0i32; 4], [0i32; 4]);
+            vst1q_s32(n.as_mut_ptr(), vaddq_s32(even, odd));
+            vst1q_s32(t1.as_mut_ptr(), t);
+            (n, t1)
+        }
+    }
+
     /// `warped_ar` in NEON: one row is one `int32x4_t`, the chain step is sub, `SQDMULH`, add.
     #[cfg(target_arch = "aarch64")]
     #[inline(always)]
@@ -2082,8 +2160,10 @@ mod x4 {
             let st = |k: usize, v: int32x4_t| vst1q_s32(p.add(4 * k), v);
             let wv = c15(w);
             let smlaw = |a: int32x4_t, b: int32x4_t| vaddq_s32(a, smulw4(b, wv));
-            let mac =
-                |acc: int32x4_t, x: int32x4_t, k: usize| vaddq_s32(acc, vqdmulhq_n_s32(x, arv.get_unchecked(k)[0]));
+            if O > 0 {
+                return warped_ar_neon_fixed::<O>(s_ar2, diff, arv, w);
+            }
+            let mac = |acc: int32x4_t, x: int32x4_t, k: usize| vaddq_s32(acc, vqdmulhq_n_s32(x, coef_at(arv, k)));
             let s0 = ld(0);
             let mut tmp2 = smlaw(vld1q_s32(diff.as_ptr()), s0);
             let mut tmp1 = smlaw(s0, vsubq_s32(ld(1), tmp2));
