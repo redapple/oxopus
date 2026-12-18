@@ -1398,9 +1398,9 @@ fn quantizer_lanes(
     dd.s_lpc.copy_within(len..len + NSQ_LPC_BUF_LENGTH, 0);
 }
 
-/// Lanes below `n_states` (3 or 4), indexed by `n_states & 1`.
+/// Lanes below `n_states` (3 or 4), indexed by `n_states & 1`: 4 -> all four, 3 -> the first three.
 #[cfg(target_arch = "aarch64")]
-const VALID_LANES: [[u32; 4]; 2] = [[u32::MAX, u32::MAX, u32::MAX, 0], [u32::MAX; 4]];
+const VALID_LANES: [[u32; 4]; 2] = [[u32::MAX; 4], [u32::MAX, u32::MAX, u32::MAX, 0]];
 
 /// Byte permutations for `decide_neon`: entry `4 * dst + src` keeps every lane but `dst`, which takes
 /// lane `src` of the first register (`TWO == false`) or of a second one (`TWO == true`, indices 16..).
@@ -2307,6 +2307,17 @@ mod x4 {
 #[cfg(test)]
 mod lane_tests {
     use super::*;
+
+    /// The valid-lane mask of `decide_neon` has exactly `n_states` leading lanes set.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn valid_lanes_match_state_count() {
+        for n in 3..=4usize {
+            let m = VALID_LANES[n & 1];
+            assert_eq!(m.iter().filter(|&&v| v != 0).count(), n);
+            assert!(m[..n].iter().all(|&v| v == u32::MAX));
+        }
+    }
 
     fn rng(seed: &mut u64) -> i32 {
         *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
