@@ -1001,6 +1001,7 @@ fn lane_argmax(v: &[i32; 4], n: usize) -> usize {
     best
 }
 
+#[inline(always)]
 fn lanes_available() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
@@ -1269,6 +1270,11 @@ fn quantizer_lanes(
     // the coefficients are the same for every sample: broadcast them once, not per tap and sample
     let a_cv: [[i32; 8]; 16] = x4::coef_vectors(a);
     let ar_cv: [[i32; 8]; 24] = x4::coef_vectors(ar);
+    #[cfg(target_arch = "aarch64")]
+    let lanes_ok = lanes_available();
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: NEON is baseline on aarch64; the array is 4 lanes.
+    let valid = unsafe { std::arch::aarch64::vld1q_u32(VALID_LANES[n_states & 1].as_ptr()) };
     for i in 0..q.length {
         let ltp_pred_q14 = if q.signal_type == TYPE_VOICED {
             let pl = pred_lag as usize;
@@ -1313,6 +1319,11 @@ fn quantizer_lanes(
             lambda_q10: q.lambda_q10,
             stock: q.stock,
         };
+        #[cfg(target_arch = "aarch64")]
+        if lanes_ok {
+            decide_neon(x4::per_state_regs(&input, &c), dd, nsq, pulses, s_ltp_q15, delayed_gain_q10, q, smpl_buf_idx, i, gain_q10, valid);
+            continue;
+        }
         let x4::PerStateOut {
             seed,
             q: mut ss_q,
@@ -1387,6 +1398,156 @@ fn quantizer_lanes(
     }
     let len = q.length;
     dd.s_lpc.copy_within(len..len + NSQ_LPC_BUF_LENGTH, 0);
+}
+
+/// Lanes below `n_states` (3 or 4), indexed by `n_states & 1`: 4 -> all four, 3 -> the first three.
+#[cfg(target_arch = "aarch64")]
+const VALID_LANES: [[u32; 4]; 2] = [[u32::MAX; 4], [u32::MAX, u32::MAX, u32::MAX, 0]];
+
+/// Byte permutations for `decide_neon`: entry `4 * dst + src` keeps every lane but `dst`, which takes
+/// lane `src` of the first register (`TWO == false`) or of a second one (`TWO == true`, indices 16..).
+#[cfg(target_arch = "aarch64")]
+const fn lane_perms<const TWO: bool>() -> [[u8; 16]; 16] {
+    let mut t = [[0u8; 16]; 16];
+    let mut d = 0;
+    while d < 4 {
+        let mut s = 0;
+        while s < 4 {
+            let mut b = 0;
+            while b < 16 {
+                let mut v = b as u8;
+                if b / 4 == d {
+                    v = (4 * s + b % 4 + if TWO { 16 } else { 0 }) as u8;
+                }
+                t[4 * d + s][b] = v;
+                b += 1;
+            }
+            s += 1;
+        }
+        d += 1;
+    }
+    t
+}
+#[cfg(target_arch = "aarch64")]
+static PERM_ONE: [[u8; 16]; 16] = lane_perms::<false>();
+#[cfg(target_arch = "aarch64")]
+static PERM_TWO: [[u8; 16]; 16] = lane_perms::<true>();
+
+/// The decision step of `quantizer_lanes` with every per-state vector kept in registers: the same
+/// choices as the scalar tail, but no round trip through `[i32; 4]` arrays (the 4-byte stores of the
+/// replacement and the 16-byte reloads that follow them cannot be forwarded).
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn decide_neon(
+    r: x4::PerStateRegs,
+    dd: &mut DdLanes,
+    nsq: &mut NsqState,
+    pulses: &mut [i8],
+    s_ltp_q15: &mut [i32],
+    delayed_gain_q10: &mut [i32; DECISION_DELAY],
+    q: &QuantArgs,
+    smpl_buf_idx: &mut usize,
+    i: usize,
+    gain_q10: i32,
+    valid: std::arch::aarch64::uint32x4_t,
+) {
+    use std::arch::aarch64::*;
+    // First lane whose compare mask is set.
+    #[inline(always)]
+    unsafe fn first_lane(eq: uint32x4_t) -> usize {
+        const BIT: [u32; 4] = [1, 2, 4, 8];
+        vaddvq_u32(vandq_u32(eq, vld1q_u32(BIT.as_ptr()))).trailing_zeros() as usize
+    }
+    // (first lane of the minimum, the minimum) over the valid lanes.
+    #[inline(always)]
+    unsafe fn argmin_v(v: int32x4_t, valid: uint32x4_t) -> (usize, i32) {
+        let m = vbslq_s32(valid, v, vdupq_n_s32(i32::MAX));
+        let mn = vminvq_s32(m);
+        (first_lane(vceqq_s32(m, vdupq_n_s32(mn))), mn)
+    }
+    #[inline(always)]
+    unsafe fn argmax_v(v: int32x4_t, valid: uint32x4_t) -> (usize, i32) {
+        let m = vbslq_s32(valid, v, vdupq_n_s32(i32::MIN));
+        let mx = vmaxvq_s32(m);
+        (first_lane(vceqq_s32(m, vdupq_n_s32(mx))), mx)
+    }
+    // `a` with lane `dst` replaced by lane `src` of `b` (the permutation `idx` of `PERM_TWO`).
+    #[inline(always)]
+    unsafe fn merge(a: int32x4_t, b: int32x4_t, idx: uint8x16_t) -> int32x4_t {
+        let t = uint8x16x2_t(vreinterpretq_u8_s32(a), vreinterpretq_u8_s32(b));
+        vreinterpretq_s32_u8(vqtbl2q_u8(t, idx))
+    }
+    // SAFETY: NEON is baseline on aarch64; the lane indices are below 4 (`first_lane` of a 4-lane mask
+    // with a valid lane set), and every pointer is a local or a row of `dd`.
+    unsafe {
+        let delay = q.delay;
+        *smpl_buf_idx = (*smpl_buf_idx + DECISION_DELAY - 1) % DECISION_DELAY;
+        let last = (*smpl_buf_idx + delay) % DECISION_DELAY;
+        let (mut q0, mut rd0, mut xq0, mut lf0, mut diff0, mut shp0, mut exc0) =
+            (r.q[0], r.rd[0], r.xq[0], r.lf_ar[0], r.diff[0], r.shp[0], r.exc[0]);
+        let mut rd1 = r.rd[1];
+        let mut seed = r.seed;
+        let (winner, _) = argmin_v(rd0, valid);
+        let winner_rand = dd.rand_state[last][dd.col(winner, last)];
+        let row = [
+            dd.rand_state[last][dd.col(0, last)],
+            dd.rand_state[last][dd.col(1, last)],
+            dd.rand_state[last][dd.col(2, last)],
+            dd.rand_state[last][dd.col(3, last)],
+        ];
+        let differs = vandq_u32(vmvnq_u32(vceqq_s32(vld1q_s32(row.as_ptr()), vdupq_n_s32(winner_rand))), valid);
+        let add = vandq_s32(vreinterpretq_s32_u32(differs), vdupq_n_s32(i32::MAX >> 4));
+        rd0 = vaddq_s32(rd0, add);
+        rd1 = vaddq_s32(rd1, add);
+        let (rd_max_ind, rd0_max) = argmax_v(rd0, valid);
+        let (rd_min_ind, rd1_min) = argmin_v(rd1, valid);
+        if rd1_min < rd0_max {
+            let (d, s) = (rd_max_ind, rd_min_ind);
+            x4::copy_lane([&mut dd.s_lpc[i..i + NSQ_LPC_BUF_LENGTH], &mut dd.s_ar2], d, s);
+            dd.column[d] = dd.column[s];
+            dd.seed_init[d] = dd.seed_init[s];
+            let two = vld1q_u8(PERM_TWO[4 * d + s].as_ptr());
+            let one = vld1q_u8(PERM_ONE[4 * d + s].as_ptr());
+            q0 = merge(q0, r.q[1], two);
+            rd0 = merge(rd0, rd1, two);
+            xq0 = merge(xq0, r.xq[1], two);
+            lf0 = merge(lf0, r.lf_ar[1], two);
+            diff0 = merge(diff0, r.diff[1], two);
+            shp0 = merge(shp0, r.shp[1], two);
+            exc0 = merge(exc0, r.exc[1], two);
+            // the state that continues as a copy also continues from the other's seed
+            seed = vreinterpretq_s32_u8(vqtbl1q_u8(vreinterpretq_u8_s32(seed), one));
+        }
+        if q.subfr > 0 || i >= delay {
+            let c = dd.col(winner, last);
+            pulses[q.p_off + i - delay] = round_q10(dd.q_q10[last][c], q.stock) as i8;
+            nsq.xq[q.xq_off + i - delay] = xq_out(dd.xq_q14[last][c], delayed_gain_q10[last], 8, q.stock);
+            let si = nsq.s_ltp_shp_buf_idx as usize;
+            nsq.s_ltp_shp_q14[si - delay] = dd.shape_q14[last][c];
+            s_ltp_q15[nsq.s_ltp_buf_idx as usize - delay] = dd.pred_q15[last][c];
+        }
+        nsq.s_ltp_shp_buf_idx += 1;
+        nsq.s_ltp_buf_idx += 1;
+        let sb = *smpl_buf_idx;
+        // silk_rand's next seed: add the rounded level (`(q + 512) >> 10`, the same for both rounding modes
+        // on these small values)
+        seed = vaddq_s32(seed, vrshrq_n_s32::<10>(q0));
+        vst1q_s32(dd.lf_ar.as_mut_ptr(), lf0);
+        vst1q_s32(dd.diff.as_mut_ptr(), diff0);
+        vst1q_s32(dd.s_lpc[NSQ_LPC_BUF_LENGTH + i].as_mut_ptr(), xq0);
+        vst1q_s32(dd.xq_q14[sb].as_mut_ptr(), xq0);
+        vst1q_s32(dd.q_q10[sb].as_mut_ptr(), q0);
+        vst1q_s32(dd.pred_q15[sb].as_mut_ptr(), vshlq_n_s32::<1>(exc0));
+        vst1q_s32(dd.shape_q14[sb].as_mut_ptr(), shp0);
+        vst1q_s32(dd.rand_state[sb].as_mut_ptr(), seed);
+        vst1q_s32(dd.seed.as_mut_ptr(), seed);
+        vst1q_s32(dd.rd.as_mut_ptr(), rd0);
+        for k in 0..4 {
+            dd.column[k][sb] = k as u8;
+        }
+        delayed_gain_q10[sb] = gain_q10;
+    }
 }
 
 /// Lane kernels for `quantizer_lanes`: four `silk_SMLAWB` at once as in libopus
@@ -1772,14 +1933,47 @@ mod x4 {
     #[cfg(target_arch = "aarch64")]
     #[inline(always)]
     fn per_state_neon(i: &PerStateIn, c: &PerStateConst) -> PerStateOut {
+        let r = per_state_regs(i, c);
         // SAFETY: NEON is baseline on aarch64; every pointer is a local [i32; 4].
         unsafe {
-            let ld = |v: &[i32; 4]| vld1q_s32(v.as_ptr());
             let st = |v: int32x4_t| {
                 let mut o = [0i32; 4];
                 vst1q_s32(o.as_mut_ptr(), v);
                 o
             };
+            PerStateOut {
+                seed: st(r.seed),
+                q: r.q.map(st),
+                rd: r.rd.map(st),
+                diff: r.diff.map(st),
+                shp: r.shp.map(st),
+                lf_ar: r.lf_ar.map(st),
+                exc: r.exc.map(st),
+                xq: r.xq.map(st),
+            }
+        }
+    }
+
+    /// `PerStateOut` kept in registers, for the decision step of `decide_neon`.
+    #[cfg(target_arch = "aarch64")]
+    pub(super) struct PerStateRegs {
+        pub seed: int32x4_t,
+        pub q: [int32x4_t; 2],
+        pub rd: [int32x4_t; 2],
+        pub diff: [int32x4_t; 2],
+        pub shp: [int32x4_t; 2],
+        pub lf_ar: [int32x4_t; 2],
+        pub exc: [int32x4_t; 2],
+        pub xq: [int32x4_t; 2],
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    pub(super) fn per_state_regs(i: &PerStateIn, c: &PerStateConst) -> PerStateRegs {
+        // SAFETY: NEON is baseline on aarch64; every pointer is a local [i32; 4].
+        unsafe {
+            let ld = |v: &[i32; 4]| vld1q_s32(v.as_ptr());
+            let st = |v: int32x4_t| v;
             let set = |x: i32| vdupq_n_s32(x);
             let sel = |m: uint32x4_t, a: int32x4_t, b: int32x4_t| vbslq_s32(m, a, b); // m ? a : b
                                                                                       // seed = silk_rand(seed)
@@ -1861,7 +2055,7 @@ mod x4 {
             };
             let (da, sa, la, ea, xa) = tail(qa);
             let (db, sb, lb, eb, xb) = tail(qb);
-            PerStateOut {
+            PerStateRegs {
                 seed: st(seed),
                 q: [st(qa), st(qb)],
                 rd: [st(rd_a), st(rd_b)],
@@ -2115,6 +2309,17 @@ mod x4 {
 #[cfg(test)]
 mod lane_tests {
     use super::*;
+
+    /// The valid-lane mask of `decide_neon` has exactly `n_states` leading lanes set.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn valid_lanes_match_state_count() {
+        for n in 3..=4usize {
+            let m = VALID_LANES[n & 1];
+            assert_eq!(m.iter().filter(|&&v| v != 0).count(), n);
+            assert!(m[..n].iter().all(|&v| v == u32::MAX));
+        }
+    }
 
     fn rng(seed: &mut u64) -> i32 {
         *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
