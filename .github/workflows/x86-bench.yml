@@ -12,6 +12,7 @@ on:
       a: { description: "baseline ref", default: main }
       b: { description: "ref under test", default: main }
       rounds: { description: "interleaved timing rounds", default: "15" }
+      profile: { description: "also the inline-aware NSQ profile, B vs opus1 (cycles)", type: boolean, default: false }
   push:
     branches: [ ci/x86-bench ]   # first run on the branch itself: A = B = same code, so it shows the noise floor
 permissions:
@@ -31,7 +32,7 @@ jobs:
         with: { fetch-depth: 0 }
       - name: Tools and CPU
         run: |
-          sudo apt-get update -q && sudo apt-get install -y -q linux-tools-common linux-tools-generic zstd cmake >/dev/null
+          sudo apt-get update -q && sudo apt-get install -y -q linux-tools-common linux-tools-generic zstd cmake llvm >/dev/null
           lscpu | grep -E 'Model name|Vendor|Hypervisor|BogoMIPS|^CPU\(s\)|L1d|L2|L3'
           grep -o -w -E 'avx2|fma|avx512f' /proc/cpuinfo | sort -u | tr '\n' ' '; echo
       - name: Corpus
@@ -70,6 +71,13 @@ jobs:
           cp /tmp/w/$sb/target/release/appbench /tmp/bin/B_enc
           # opus1 is bit-exact with libopus on arm64 only: on x86 its packets differ (sizes within ~1.5%), it is a speed reference here
           [ -d tools/cmp_opus1 ] && (cd tools/cmp_opus1 && cargo build -q --release) && cp tools/cmp_opus1/target/release/cmp_opus1 /tmp/bin/opus1
+          # line tables, same codegen as release, for the inline-aware profile (tools/perf_inline.py)
+          if [ "${{ github.event_name == 'push' || inputs.profile }}" = true ]; then
+            (cd /tmp/w/$sb && CARGO_PROFILE_PROFILING_DEBUG=line-tables-only cargo build -q --profile profiling --features devtools --bin appbench)
+            cp /tmp/w/$sb/target/profiling/appbench /tmp/bin/B_enc_lines
+            (cd tools/cmp_opus1 && CARGO_PROFILE_RELEASE_DEBUG=line-tables-only CARGO_PROFILE_RELEASE_STRIP=none \
+              cargo build -q --release --target-dir /tmp/o1lines) && cp /tmp/o1lines/release/cmp_opus1 /tmp/bin/opus1_lines
+          fi
           echo "A=$A ($sa)  B=$B ($sb)" | tee /tmp/bin/refs.txt
       - name: Same packets (A, B, plain-C libopus; B stock vs libopus stock x86)
         run: |
@@ -139,3 +147,27 @@ jobs:
               print(f"  {tag:11} libopus {m['libopus']:7.1f}  libopus_stock {m['libopus_stock']:7.1f}  A {m['A']:7.1f}  B {m['B']:7.1f}  B_stock {m['B_stock']:7.1f}  opus1 {m['opus1']:7.1f}"
                     f"   B/A {m['B']/m['A']:.3f} (spread {spread:.3f})  B/opus1 {m['B']/m['opus1']:.3f}  B_stock/libopus_stock {m['B_stock']/m['libopus_stock']:.3f}")
           PY
+      - name: NSQ and SILK profile, B vs opus1 (speech_24k and speech_12k, inline-aware, cycles and instructions)
+        if: github.event_name == 'push' || inputs.profile
+        continue-on-error: true
+        run: |
+          sudo sysctl -q kernel.perf_event_paranoid=-1
+          PERF=$(ls /usr/lib/linux-tools*/*/perf /usr/lib/linux-tools/*/perf 2>/dev/null | head -1)
+          cd /tmp/c
+          for cfg in "speech_60s_m.f32 1 24000" "speech_60s_m.f32 1 12000"; do
+            set -- $cfg
+            for ev in cycles instructions; do
+              $PERF record -q -e $ev:u -c 100003 -o sb.data /tmp/bin/B_enc_lines $1 $2 $3 10 audio vbr 1 >/dev/null 2>&1
+              $PERF script -i sb.data -F ip,sym,symoff 2>/dev/null > sb.txt
+              $PERF record -q -e $ev:u -c 100003 -o so.data /tmp/bin/opus1_lines enc opus1 $1 $2 $3 10 vbr 1 >/dev/null 2>&1
+              $PERF script -i so.data -F ip,sym,symoff 2>/dev/null > so.txt
+              echo "== B: $3 nsq ($ev)"
+              python3 -I $GITHUB_WORKSPACE/tools/perf_inline.py /tmp/bin/B_enc_lines sb.txt 'nsq|quantizer_lanes' --top 45
+              echo "== opus1: $3 nsq ($ev)"
+              python3 -I $GITHUB_WORKSPACE/tools/perf_inline.py /tmp/bin/opus1_lines so.txt 'nsq_del_dec|quantize_subframe|silk_nsq' --top 45
+              echo "== B: $3 whole SILK frame ($ev)"
+              python3 -I $GITHUB_WORKSPACE/tools/perf_inline.py /tmp/bin/B_enc_lines sb.txt 'encode_silk_frame|SilkEncoder|silk' --top 40
+              echo "== opus1: $3 whole SILK frame ($ev)"
+              python3 -I $GITHUB_WORKSPACE/tools/perf_inline.py /tmp/bin/opus1_lines so.txt 'silk_encode_frame|silk' --top 40
+            done
+          done
