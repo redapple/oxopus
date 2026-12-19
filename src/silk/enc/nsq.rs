@@ -976,25 +976,27 @@ impl DdLanes {
     }
 }
 
-/// First lane `< n` with the smallest value (strict `<`, as the scalar loops).
+/// First lane `< n` with the smallest value (strict `<`, as the scalar loops). Branch-free: the
+/// compares are data dependent and are mispredicted often, so the winner is selected with masks.
 #[inline(always)]
 fn lane_argmin(v: &[i32; 4], n: usize) -> usize {
-    let mut best = 0;
+    let (mut best, mut bv) = (0usize, v[0]);
     for k in 1..n {
-        if v[k] < v[best] {
-            best = k;
-        }
+        let m = ((v[k] < bv) as i32).wrapping_neg();
+        bv = (v[k] & m) | (bv & !m);
+        best = (k & m as usize) | (best & !(m as usize));
     }
     best
 }
 
+/// First lane `< n` with the largest value (strict `>`), branch-free like [`lane_argmin`].
 #[inline(always)]
 fn lane_argmax(v: &[i32; 4], n: usize) -> usize {
-    let mut best = 0;
+    let (mut best, mut bv) = (0usize, v[0]);
     for k in 1..n {
-        if v[k] > v[best] {
-            best = k;
-        }
+        let m = ((v[k] > bv) as i32).wrapping_neg();
+        bv = (v[k] & m) | (bv & !m);
+        best = (k & m as usize) | (best & !(m as usize));
     }
     best
 }
