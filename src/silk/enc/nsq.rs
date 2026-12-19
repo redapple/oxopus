@@ -1795,13 +1795,14 @@ mod x4 {
             let t = if c.stock {
                 vshrq_n_s32::<4>(vaddq_s32(d, set(8)))
             } else {
-                vshrq_n_s32::<1>(vaddq_s32(vshrq_n_s32::<3>(d), set(1)))
+                // `silk_RSHIFT_ROUND(d, 4)` = `((d >> 3) + 1) >> 1` = `(d + 8) >> 4` computed
+                // without overflow, which is what the rounding shift does.
+                vrshrq_n_s32::<4>(d)
             };
             let r = cond_neg(vsubq_s32(set(c.xq10), t));
             let r = vminq_s32(vmaxq_s32(r, set(-(31 << 10))), set(30 << 10));
             // --- quant_candidates, branch-free
             let off = set(c.offset_q10);
-            let lam = set(c.lambda_q10 as i16 as i32);
             let q1_q10 = vsubq_s32(r, off);
             let mut q1_q0 = vshrq_n_s32::<10>(q1_q10);
             if c.lambda_q10 > 2048 {
@@ -1815,37 +1816,32 @@ mod x4 {
                 q1_q0 = sel(up, a, sel(dn, b, mid));
             }
             let zero = set(0);
-            let one = set(1024);
             let adj = set(super::QUANT_LEVEL_ADJUST_Q10);
+            // q1 (level q1_q0 > 0: base - adj, 0: base, < 0: base + adj), then q2 = q1 + 1024, or
+            // q1 + 1024 - adj where q1_q0 is 0 or -1 (the same four cases, in fewer selects)
+            let base = vaddq_s32(vshlq_n_s32::<10>(q1_q0), off);
             let m_pos = vcgtq_s32(q1_q0, zero);
             let m_zero = vceqq_s32(q1_q0, zero);
-            let m_m1 = vceqq_s32(q1_q0, set(-1));
-            let p_q1 = vaddq_s32(vsubq_s32(vshlq_n_s32::<10>(q1_q0), adj), off);
-            let p_q2 = vaddq_s32(p_q1, one);
-            let z_q1 = off;
-            let z_q2 = vsubq_s32(vaddq_s32(off, one), adj);
-            let m_q2 = off;
-            let m_q1 = vsubq_s32(m_q2, vsubq_s32(one, adj));
-            let n_q1 = vaddq_s32(vaddq_s32(vshlq_n_s32::<10>(q1_q0), adj), off);
-            let n_q2 = vaddq_s32(n_q1, one);
-            let pick = |p, z, m, n| sel(m_pos, p, sel(m_zero, z, sel(m_m1, m, n)));
-            let q1 = pick(p_q1, z_q1, m_q1, n_q1);
-            let q2 = pick(p_q2, z_q2, m_q2, n_q2);
-            // rd = smulbb(+-q, lambda): q1 is negated for q1_q0 < 0, q2 only for q1_q0 < -1
+            let q1 = sel(m_pos, vsubq_s32(base, adj), sel(m_zero, base, vaddq_s32(base, adj)));
+            let near_zero = vorrq_u32(m_zero, vceqq_s32(q1_q0, set(-1)));
+            let q2 = vaddq_s32(q1, sel(near_zero, set(1024 - super::QUANT_LEVEL_ADJUST_Q10), set(1024)));
+            // rd = smulbb(+-q, lambda) + smulbb(e, e) with 16x16 -> 32 widening multiplies:
+            // q1 is negated for q1_q0 < 0, q2 only for q1_q0 < -1
             let neg_q1 = vreinterpretq_s32_u32(vcltq_s32(q1_q0, zero));
             let neg_q2 = vreinterpretq_s32_u32(vcltq_s32(q1_q0, set(-1)));
             let flip = |v: int32x4_t, m: int32x4_t| vsubq_s32(veorq_s32(v, m), m);
-            let low16 = |a: int32x4_t| vshrq_n_s32::<16>(vshlq_n_s32::<16>(a));
-            let sq = |e: int32x4_t| {
-                let l = low16(e);
-                vmulq_s32(l, l)
+            let lam = vdup_n_s16(c.lambda_q10 as i16);
+            let rd_of = |q: int32x4_t, neg: int32x4_t| {
+                let e = vmovn_s32(vsubq_s32(r, q));
+                let acc = vmull_s16(vmovn_s32(flip(q, neg)), lam);
+                vshrq_n_s32::<10>(vmlal_s16(acc, e, e))
             };
-            let rd1 = vshrq_n_s32::<10>(vaddq_s32(vmulq_s32(low16(flip(q1, neg_q1)), lam), sq(vsubq_s32(r, q1))));
-            let rd2 = vshrq_n_s32::<10>(vaddq_s32(vmulq_s32(low16(flip(q2, neg_q2)), lam), sq(vsubq_s32(r, q2))));
+            let rd1 = rd_of(q1, neg_q1);
+            let rd2 = rd_of(q2, neg_q2);
             let first = vcgtq_s32(rd2, rd1); // rd1 < rd2
             let rd_in = ld(&i.rd);
-            let rd_a = vaddq_s32(rd_in, sel(first, rd1, rd2));
-            let rd_b = vaddq_s32(rd_in, sel(first, rd2, rd1));
+            let rd_a = vaddq_s32(rd_in, vminq_s32(rd1, rd2));
+            let rd_b = vaddq_s32(rd_in, vmaxq_s32(rd1, rd2));
             let qa = sel(first, q1, q2);
             let qb = sel(first, q2, q1);
             let xq10_16 = set(c.xq10.wrapping_shl(4));
