@@ -25,7 +25,7 @@ pub(crate) fn burg_modified(
         // SAFETY: AVX2 and FMA detected.
         return unsafe { burg_modified_fast(a, x, min_inv_gain, subfr_length, nb_subfr, d) };
     }
-    if crate::arch::stock_x86::arm_fma() {
+    if crate::arch::stock_x86::silk_fused() {
         return burg_modified_arm(a, x, min_inv_gain, subfr_length, nb_subfr, d);
     }
     let mut c0 = flp::energy(x, nb_subfr * subfr_length);
@@ -714,7 +714,7 @@ pub(crate) fn find_pred_coefs(
         1.0f32 / 1e2f32
     } else {
         let m = 2f64.powf((ctrl.ltp_red_cod_gain / 3.0f32) as f64) as f32 / 1e4f32;
-        m / crate::arch::mathops::madd(0.75f32, ctrl.coding_quality, 0.25f32, crate::arch::stock_x86::arm_fma())
+        m / crate::arch::mathops::madd(0.75f32, ctrl.coding_quality, 0.25f32, crate::arch::stock_x86::silk_fused())
     };
     let mut nlsf = [0i16; MAX_LPC_ORDER];
     find_lpc(st, &mut nlsf, &lpc_in_pre, min_inv_gain);

@@ -52,6 +52,20 @@ pub fn fast() -> bool {
     MODE.with(|m| m.get()) == KernelMode::Fast
 }
 
+/// Whether the SILK analysis runs its fused (clang-style FMA) kernels: stock arm64 mode, or the
+/// experimental fast mode on aarch64 (not bit-exact there: the sums are reassociated on top).
+#[inline(always)]
+pub fn silk_fused() -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        matches!(MODE.with(|m| m.get()), KernelMode::Stock | KernelMode::DecFast | KernelMode::Fast)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        false
+    }
+}
+
 /// Fast or stock mode (one read of the mode).
 #[inline(always)]
 #[cfg(target_arch = "aarch64")]
