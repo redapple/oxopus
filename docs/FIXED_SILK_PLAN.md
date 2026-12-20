@@ -124,8 +124,14 @@ Out:
   segmental SNR against the source, float path vs fixed path. Known difference of
   the fixed build (opus1 docs, "SILK quantization gains"): a subframe next to a
   near-silent one can get a gain that is too large at low SNR, heard as a
-  low-frequency burst. Decision (Paul): mirror libopus exactly (default, keeps the
-  reference) or apply opus1's correction behind a second flag.
+  low-frequency burst. Decision (Paul, 2026-12-20): no second public flag.
+  `set_silk_fixed(true)` mirrors libopus exactly, quirk included (it keeps the reference).
+  Fast mode, which has no reference, always applies opus1's correction (residual energies of
+  the unscaled signal; a subframe takes the smaller gain when libopus's energy gives more than
+  twice the unscaled one's; only checked when some gain exceeds 1.5x its noise-shaping gain).
+  A devtools toggle runs the correction alone for tests. F5 adds a stereo stream whose bitrate
+  drops below the stereo threshold (the side channel fades to zero at 0 dB target SNR), where
+  the quirk shows, to check that the correction triggers there.
 - **Fuzz/CI.** The `encode` fuzz target toggles the switch. `ci.yml` runs the
   `silk-fix` quick sweep. `arm-bench.yml`/`x86-bench.yml` time B with the switch on.
 
