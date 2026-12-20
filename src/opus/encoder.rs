@@ -88,6 +88,8 @@ fn bitrate_to_bits(bitrate: i32, frame: i32) -> i32 {
 /// Samples of the Opus-layer delay compensation (`Fs/250`) and of its delay buffer (`Fs/100`).
 pub(crate) const DELAY_COMP: usize = 192;
 pub(crate) const ENCODER_BUFFER: usize = 480;
+/// Whether the fixed-point SILK analysis is complete (docs/FIXED_SILK_PLAN.md, F5).
+const SILK_FIXED_READY: bool = false;
 
 /// The settings of an encoder (what the setters change). `reset()` keeps them and
 /// rebuilds everything else.
@@ -100,6 +102,8 @@ struct Settings {
     force_mode: Option<ForceMode>,
     /// Float kernel set (see `set_stock_x86_kernels`, `set_fast`).
     kernels: crate::arch::stock_x86::KernelMode,
+    /// Fixed-point SILK analysis (`set_silk_fixed`).
+    silk_fixed: bool,
     complexity: i32,
     bitrate: Bitrate,
     lsb_depth: i32,
@@ -342,6 +346,26 @@ impl OpusEncoder {
             self.cfg.kernels = KernelMode::Exact;
         }
         ok
+    }
+
+    /// Runs SILK's **fixed-point analysis** (libopus `silk/fixed`, as in a libopus built with
+    /// `OPUS_FIXED_POINT`) instead of the float one: SILK-only and hybrid frames then match
+    /// that build at the SILK layer (the Opus top level, CELT and the SILK quantiser are
+    /// unchanged). Takes effect when SILK's state is next initialised: before the first SILK
+    /// frame, after [`reset`](Self::reset), or at a switch from CELT to SILK. Returns whether
+    /// the mode is on. Off by default. Not ported yet (docs/FIXED_SILK_PLAN.md): until then
+    /// this returns `false` and changes nothing.
+    pub fn set_silk_fixed(&mut self, on: bool) -> bool {
+        self.cfg.silk_fixed = on && SILK_FIXED_READY;
+        self.cfg.silk_fixed
+    }
+
+    /// `set_silk_fixed` without the readiness check, for the dev tools that test the port
+    /// while it is incomplete (frames reach unported code and panic).
+    #[cfg(feature = "devtools")]
+    #[doc(hidden)]
+    pub fn force_silk_fixed(&mut self, on: bool) {
+        self.cfg.silk_fixed = on;
     }
 
     /// Final range coder state of the last packet (`OPUS_GET_FINAL_RANGE`);
@@ -896,7 +920,10 @@ impl OpusEncoder {
         if prefill == 1 {
             self.opus.silk = None;
         }
-        let silk = self.opus.silk.get_or_insert_with(|| Box::new(crate::silk::enc::enc_api::SilkEncoder::new()));
+        let silk = self
+            .opus
+            .silk
+            .get_or_insert_with(|| Box::new(crate::silk::enc::enc_api::SilkEncoder::new_with(self.cfg.silk_fixed)));
         if prefill != 0 {
             let off = (ENCODER_BUFFER - DELAY_COMP - 120) * cc;
             gain_fade(&mut self.opus.delay_buf[off..off + 120 * cc], 0.0, 1.0, cc);
@@ -1315,6 +1342,7 @@ impl OpusEncoder {
                 force_ch: None,
                 force_mode: None,
                 kernels: crate::arch::stock_x86::KernelMode::Exact,
+                silk_fixed: false,
                 complexity: 9,
                 bitrate: Bitrate::Auto,
                 lsb_depth: 24,

@@ -144,6 +144,34 @@ pub(crate) struct EncState {
     // silk_encoder_state_FLP
     pub x_buf: [f32; 2 * MAX_FRAME_LENGTH + LA_SHAPE_MAX],
     pub ltp_corr: f32,
+    /// The fixed-point analysis (`set_silk_fixed`, docs/FIXED_SILK_PLAN.md): its own
+    /// shape state and `x_buf`. `Some` selects `fix::encode_frame` for every frame; the
+    /// float fields above are then unused. Chosen when the state is created, never mid-stream.
+    pub fix: Option<Box<FixState>>,
+}
+
+/// `silk_shape_state_FIX` (but `LastGainIndex`, shared as `last_gain_index`) and the
+/// fixed-point fields of `silk_encoder_state_FIX`.
+#[derive(Clone)]
+pub(crate) struct FixState {
+    pub harm_boost_smth_q16: i32,
+    pub harm_shape_gain_smth_q16: i32,
+    pub tilt_smth_q16: i32,
+    pub x_buf: [i16; 2 * MAX_FRAME_LENGTH + LA_SHAPE_MAX],
+    #[allow(dead_code)] // pitch analysis and noise shaping (F2-F3)
+    pub ltp_corr_q15: i32,
+}
+
+impl FixState {
+    pub fn new() -> Self {
+        FixState {
+            harm_boost_smth_q16: 0,
+            harm_shape_gain_smth_q16: 0,
+            tilt_smth_q16: 0,
+            x_buf: [0; 2 * MAX_FRAME_LENGTH + LA_SHAPE_MAX],
+            ltp_corr_q15: 0,
+        }
+    }
 }
 
 impl EncState {
@@ -227,6 +255,28 @@ impl EncState {
             tilt_smth: 0.0,
             x_buf: [0.0; 2 * MAX_FRAME_LENGTH + LA_SHAPE_MAX],
             ltp_corr: 0.0,
+            fix: None,
+        }
+    }
+
+    /// `silk_init_encoder` with the float (`fixed == false`) or the fixed-point analysis.
+    pub fn new_with(fixed: bool) -> Self {
+        let mut st = Self::new();
+        if fixed {
+            st.fix = Some(Box::new(FixState::new()));
+        }
+        st
+    }
+
+    /// `silk_memset( &psEnc->sShape, 0, ... )` of either build.
+    pub fn clear_shape(&mut self) {
+        self.last_gain_index = 0;
+        self.harm_shape_gain_smth = 0.0;
+        self.tilt_smth = 0.0;
+        if let Some(f) = &mut self.fix {
+            f.harm_boost_smth_q16 = 0;
+            f.harm_shape_gain_smth_q16 = 0;
+            f.tilt_smth_q16 = 0;
         }
     }
 }

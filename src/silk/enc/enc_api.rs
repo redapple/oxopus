@@ -42,14 +42,17 @@ pub(crate) struct SilkEncoder {
     n_channels_internal: usize,
     n_prev_channels_internal: usize,
     prev_decode_only_middle: i8,
+    /// Fixed-point analysis (`EncState::fix`) for every channel state this encoder creates.
+    fixed: bool,
 }
 
 impl SilkEncoder {
-    /// `silk_InitEncoder`.
-    pub(crate) fn new() -> Self {
+    /// `silk_InitEncoder` of the float build (`fixed == false`) or of the fixed-point one
+    /// (docs/FIXED_SILK_PLAN.md; analysis not ported yet, see `fix`).
+    pub(crate) fn new_with(fixed: bool) -> Self {
         SilkEncoder {
-            st: EncState::new(),
-            st1: Box::new(EncState::new()),
+            st: EncState::new_with(fixed),
+            st1: Box::new(EncState::new_with(fixed)),
             stereo: StereoEncState::default(),
             n_bits_exceeded: 0,
             n_bits_used_lbrr: 0,
@@ -59,6 +62,7 @@ impl SilkEncoder {
             n_channels_internal: 1,
             n_prev_channels_internal: 0,
             prev_decode_only_middle: 0,
+            fixed,
         }
     }
 
@@ -114,7 +118,7 @@ impl SilkEncoder {
         c.switch_ready = false;
         if nch_int > self.n_channels_internal {
             // mono -> stereo: init the second channel and the stereo state
-            *self.st1 = EncState::new();
+            *self.st1 = EncState::new_with(self.fixed);
             let s = &mut self.stereo;
             s.pred_prev_q13 = [0; 2];
             s.s_side = [0; 2];
@@ -139,8 +143,9 @@ impl SilkEncoder {
             }
             let mut save_lp = self.st.s_lp.clone();
             save_lp.saved_fs_khz = self.st.fs_khz as i32;
+            let fixed = self.fixed;
             for n in 0..nch_int {
-                *self.chan(n) = EncState::new();
+                *self.chan(n) = EncState::new_with(fixed);
                 if prefill == 2 {
                     self.chan(n).s_lp = save_lp.clone();
                 }
@@ -308,9 +313,7 @@ impl SilkEncoder {
                         // reset the side channel's memory for the first frame with side coding
                         if self.prev_decode_only_middle == 1 {
                             let s1 = &mut *self.st1;
-                            s1.last_gain_index = 0;
-                            s1.harm_shape_gain_smth = 0.0;
-                            s1.tilt_smth = 0.0;
+                            s1.clear_shape();
                             s1.nsq = NsqState::new();
                             s1.prev_nlsfq_q15 = [0; MAX_LPC_ORDER];
                             s1.s_lp.in_lp_state = [0; 2];

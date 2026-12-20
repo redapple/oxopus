@@ -89,21 +89,33 @@ impl NsqParams {
 
 /// `silk_NSQ_wrapper_FLP`: quantises `x` (frame, float) into `st.pulses` and
 /// updates `st.nsq` (and `st.indices.seed` for the delayed-decision quantiser).
+#[cfg(feature = "devtools")] // the encoder quantises through `frame::rate_loop`
 pub(crate) fn nsq_wrapper(st: &mut EncState, c: &EncCtrl, x: &[f32]) {
     let p = NsqParams::from_ctrl(st, c);
+    nsq_q0(st, &frame_q0(st, x), &p);
+}
+
+/// The frame `x` (float, in `x_buf`) as `silk_NSQ_wrapper_FLP` hands it to the quantiser.
+pub(crate) fn frame_q0(st: &EncState, x: &[f32]) -> [i16; MAX_FRAME_LENGTH] {
     let mut x16 = [0i16; MAX_FRAME_LENGTH];
     for i in 0..st.frame_length {
         x16[i] = float2int(x[i]) as i16;
     }
+    x16
+}
+
+/// `silk_NSQ` / `silk_NSQ_del_dec` on an int16 frame with Q-format parameters: the call of
+/// `silk_encode_frame_FIX`, and the body of `silk_NSQ_wrapper_FLP` after its conversions.
+pub(crate) fn nsq_q0(st: &mut EncState, x16: &[i16], p: &NsqParams) {
     let mut nsq = std::mem::replace(&mut st.nsq, NsqState::new());
     let mut pulses = [0i8; MAX_FRAME_LENGTH];
     if (st.n_states_delayed_decision == 3 || st.n_states_delayed_decision == 4) && (lanes_available() || stock_active())
     {
-        nsq_del_dec_lanes(st, &mut nsq, &x16, &mut pulses, &p);
+        nsq_del_dec_lanes(st, &mut nsq, x16, &mut pulses, p);
     } else if st.n_states_delayed_decision > 1 || st.warping_q16 > 0 {
-        nsq_del_dec(st, &mut nsq, &x16, &mut pulses, &p);
+        nsq_del_dec(st, &mut nsq, x16, &mut pulses, p);
     } else {
-        nsq_plain(st, &mut nsq, &x16, &mut pulses, &p);
+        nsq_plain(st, &mut nsq, x16, &mut pulses, p);
     }
     st.nsq = nsq;
     st.pulses[..st.frame_length].copy_from_slice(&pulses[..st.frame_length]);

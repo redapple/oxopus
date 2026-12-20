@@ -1,6 +1,6 @@
 # Fixed-point SILK analysis (libopus `silk/fixed`): plan
 
-Status: F0 done (harness, see Status at the end); F1 next. Branch names `plan/fixsilk-fN-*`.
+Status: F0 and F1 done (see Status at the end); F2 next. Branch names `plan/fixsilk-fN-*`.
 
 ## Why
 
@@ -165,7 +165,8 @@ much of its integer code is reused here.
 | | State |
 |---|---|
 | F0 | done 2026-12-20 (`plan/fixsilk-f0-harness`). See notes below |
-| F1-F7 | open |
+| F1 | done 2026-12-20 (`plan/fixsilk-f1-switch`). See notes below |
+| F2-F7 | open |
 
 F0 notes:
 
@@ -194,3 +195,31 @@ F0 notes:
 - Moved to F2: `silk_unit.sh --fix`. Its entries are per ported function, so it arrives with
   the first ones (`warped_autocorrelation_FIX`, Burg); a skeleton without entries would
   check nothing.
+
+F1 notes:
+
+- Switch: `OpusEncoder::set_silk_fixed(on) -> bool`. It returns `false` and changes nothing
+  while `SILK_FIXED_READY` (`opus/encoder.rs`) is `false`; F5 flips it. `force_silk_fixed`
+  (devtools, hidden) skips that check for tests. The setting is read when SILK's state is
+  created (`SilkEncoder::new_with`), i.e. before the first SILK frame, after `reset()` or at a
+  CELT -> SILK switch: never mid-stream.
+- State: `EncState::fix: Option<Box<FixState>>` (`HarmBoost_smth_Q16`,
+  `HarmShapeGain_smth_Q16`, `Tilt_smth_Q16`, int16 `x_buf`, `LTPCorr_Q15`; `LastGainIndex` is
+  the shared `last_gain_index`; `resNrgSmth` is declared in 1.6.1 but never used, so left out).
+  Every `EncState` the SILK encoder creates (init, mono -> stereo, prefill) carries the choice;
+  `clear_shape()` replaces the float-only `sShape` memsets (`silk_setup_fs`, the side-channel
+  reset in `silk_Encode`); `setup_resamplers` resamples the int16 `x_buf` in place.
+- Control: `fix::EncCtrlFix` (`silk_encoder_control_FIX`).
+- One rate loop: `frame::rate_loop<C: RateCtrl>` serves both builds. The loops of
+  `encode_frame_FLP.c` and `encode_frame_FIX.c` differ only in what `RateCtrl` abstracts: the
+  NSQ inputs (`silk_NSQ_wrapper_FLP`'s conversions vs the Q fields as they are), the lambda
+  raise (FIX: `Lambda_Q10 += Lambda_Q10 >> 1`, **no 1.5 floor and `quantOffsetType` kept**;
+  FLP: `max(1.5 * Lambda, 1.5)` and `quantOffsetType = 0`) and where the quantised gains go.
+  The float path now converts the frame to int16 once per frame instead of once per loop
+  iteration (same values). `nsq::nsq_q0` is the NSQ entry of both.
+- `fix::encode_frame` / `analyze` / `finish`: staging (seed, LP variable cutoff, int16 copy to
+  `x_buf`, no anti-denormal offsets) and the `x_buf` shift are ported; the analysis calls are
+  `unimplemented!()` until F2-F5.
+- Gates: `enc_sweep.sh quick` and `quick --stock` 0 failures; `silk`, `silk-st`, `hybrid`,
+  `rates` (1500 sampled configs each) and `silk`/`hybrid --stock` (800 each) 0 failures;
+  `silk-fix --ref flt` 5760/5760; `cargo test --release` (SIMD and scalar) green.

@@ -2,6 +2,7 @@
 //! chain; the NSQ/rate loop follows).
 
 use super::entropy::{encode_pulses, CoderState};
+use super::nsq::NsqParams;
 use super::state::{EncCtrl, EncState, LA_SHAPE_MS};
 use crate::rangecoder::enc::{EncSnapshot, RangeEncoder};
 use crate::silk::define::{MAX_FRAME_LENGTH, MAX_NB_SUBFR};
@@ -113,8 +114,45 @@ fn gains_id(ind: &[i8], nb_subfr: usize) -> i32 {
     id
 }
 
-/// `silk_encode_frame_FLP`: analysis, quantisation and the gain/bit-rate
-/// loop. Returns `nBytesOut` (0 for a prefill frame).
+/// What the rate loop of `silk_encode_frame_FLP` / `_FIX` needs from the frame's control
+/// struct (`EncCtrl` or `fix::EncCtrlFix`); the two loops differ only there.
+pub(crate) trait RateCtrl {
+    /// The quantiser inputs (`silk_NSQ_wrapper_FLP`'s conversions, or the Q fields as they are).
+    fn nsq_params(&self, st: &EncState) -> NsqParams;
+    fn gains_unq_q16(&self) -> &[i32; MAX_NB_SUBFR];
+    fn last_gain_index_prev(&self) -> i8;
+    /// Too many bits with no lower bound found after two iterations: raise lambda.
+    fn raise_lambda(&mut self, st: &mut EncState);
+    /// The quantised gains of the next iteration.
+    fn set_gains_q16(&mut self, g_q16: &[i32; MAX_NB_SUBFR], nb_subfr: usize);
+}
+
+impl RateCtrl for EncCtrl {
+    fn nsq_params(&self, st: &EncState) -> NsqParams {
+        NsqParams::from_ctrl(st, self)
+    }
+    fn gains_unq_q16(&self) -> &[i32; MAX_NB_SUBFR] {
+        &self.gains_unq_q16
+    }
+    fn last_gain_index_prev(&self) -> i8 {
+        self.last_gain_index_prev
+    }
+    fn raise_lambda(&mut self, st: &mut EncState) {
+        let l = self.lambda * 1.5f32;
+        self.lambda = if l > 1.5f32 { l } else { 1.5f32 };
+        // reducing dithering can help us hit the target
+        st.indices.quant_offset_type = 0;
+    }
+    fn set_gains_q16(&mut self, g_q16: &[i32; MAX_NB_SUBFR], nb_subfr: usize) {
+        // overwrite unquantized gains with quantized gains, back to Q0
+        for i in 0..nb_subfr {
+            self.gains[i] = g_q16[i] as f32 / 65536.0f32;
+        }
+    }
+}
+
+/// `silk_encode_frame_FLP` (or `_FIX` when `st.fix` is set): analysis, quantisation and the
+/// gain/bit-rate loop. Returns `nBytesOut` (0 for a prefill frame).
 pub(crate) fn encode_frame(
     st: &mut EncState,
     enc: &mut RangeEncoder,
@@ -122,158 +160,171 @@ pub(crate) fn encode_frame(
     max_bits: i32,
     use_cbr: bool,
 ) -> i32 {
+    if st.fix.is_some() {
+        return super::fix::encode_frame(st, enc, cond_coding, max_bits, use_cbr);
+    }
     let mut ctrl = EncCtrl::new();
-    let bits_margin = if use_cbr { 5 } else { max_bits / 4 };
-    let (mut n_bits_lower, mut n_bits_upper, mut gain_mult_lower, mut gain_mult_upper) = (0i32, 0i32, 0i32, 0i32);
-    let mut last_gain_index_copy2 = 0i8;
     analyze(st, &mut ctrl, cond_coding);
-    let xf = st.ltp_mem_length;
     if !st.prefill_flag {
-        assert!(!st.lbrr_enabled, "SILK LBRR not ported yet");
-        let max_iter = 6;
-        let mut gain_mult_q8: i16 = 256;
-        let (mut found_lower, mut found_upper) = (false, false);
-        let mut gid = gains_id(&st.indices.gains, st.nb_subfr);
-        let (mut gid_lower, mut gid_upper) = (-1i32, -1i32);
-        let mut copy = EncSnapshot::default();
-        enc.save_state(&mut copy);
-        let nsq_copy0 = st.nsq.clone();
-        let seed_copy = st.indices.seed;
-        let ec_prev_lag_copy = st.ec_prev_lag_index;
-        let ec_prev_sig_copy = st.ec_prev_signal_type;
-        let mut copy2 = EncSnapshot::default();
-        let mut ec_buf_copy: Vec<u8> = Vec::new();
-        let mut nsq_copy1 = st.nsq.clone();
-        let mut gain_lock = [false; MAX_NB_SUBFR];
-        let mut best_gain_mult = [0i16; MAX_NB_SUBFR];
-        let mut best_sum = [0i32; MAX_NB_SUBFR];
-        let x = st.x_buf;
-        let mut iter = 0;
-        loop {
-            let n_bits;
-            if gid == gid_lower {
-                n_bits = n_bits_lower;
-            } else if gid == gid_upper {
-                n_bits = n_bits_upper;
-            } else {
-                if iter > 0 {
-                    enc.restore(&copy);
-                    st.nsq = nsq_copy0.clone();
-                    st.indices.seed = seed_copy;
-                    st.ec_prev_lag_index = ec_prev_lag_copy;
-                    st.ec_prev_signal_type = ec_prev_sig_copy;
-                }
-                super::nsq::nsq_wrapper(st, &ctrl, &x[xf..]);
-                if iter == max_iter && !found_lower {
-                    enc.save_state(&mut copy2);
-                }
-                encode_payload(st, enc, cond_coding);
-                let mut nb = enc.tell();
-                if iter == max_iter && !found_lower && nb > max_bits {
-                    enc.restore(&copy2);
-                    st.last_gain_index = ctrl.last_gain_index_prev;
-                    for g in &mut st.indices.gains[..st.nb_subfr] {
-                        *g = 4;
-                    }
-                    if cond_coding != 2 {
-                        st.indices.gains[0] = ctrl.last_gain_index_prev;
-                    }
-                    st.ec_prev_lag_index = ec_prev_lag_copy;
-                    st.ec_prev_signal_type = ec_prev_sig_copy;
-                    st.pulses[..st.frame_length].fill(0);
-                    encode_payload(st, enc, cond_coding);
-                    nb = enc.tell();
-                }
-                n_bits = nb;
-                if !use_cbr && iter == 0 && n_bits <= max_bits {
-                    break;
-                }
-            }
-            if iter == max_iter {
-                if found_lower && (gid == gid_lower || n_bits > max_bits) {
-                    enc.restore(&copy2);
-                    enc.write_front(&ec_buf_copy);
-                    st.nsq = nsq_copy1.clone();
-                    st.last_gain_index = last_gain_index_copy2;
-                }
-                break;
-            }
-            if n_bits > max_bits {
-                if !found_lower && iter >= 2 {
-                    let l = ctrl.lambda * 1.5f32;
-                    ctrl.lambda = if l > 1.5f32 { l } else { 1.5f32 };
-                    st.indices.quant_offset_type = 0;
-                    found_upper = false;
-                    gid_upper = -1;
-                } else {
-                    found_upper = true;
-                    n_bits_upper = n_bits;
-                    gain_mult_upper = gain_mult_q8 as i32;
-                    gid_upper = gid;
-                }
-            } else if n_bits < max_bits - bits_margin {
-                found_lower = true;
-                n_bits_lower = n_bits;
-                gain_mult_lower = gain_mult_q8 as i32;
-                if gid != gid_lower {
-                    gid_lower = gid;
-                    enc.save_state(&mut copy2);
-                    ec_buf_copy.clear();
-                    ec_buf_copy.extend_from_slice(enc.front());
-                    nsq_copy1 = st.nsq.clone();
-                    last_gain_index_copy2 = st.last_gain_index;
-                }
-            } else {
-                break;
-            }
-            if !found_lower && n_bits > max_bits {
-                let sl = st.subfr_length;
-                for i in 0..st.nb_subfr {
-                    let sum: i32 = st.pulses[i * sl..(i + 1) * sl].iter().map(|&p| (p as i32).abs()).sum();
-                    if iter == 0 || (sum < best_sum[i] && !gain_lock[i]) {
-                        best_sum[i] = sum;
-                        best_gain_mult[i] = gain_mult_q8;
-                    } else {
-                        gain_lock[i] = true;
-                    }
-                }
-            }
-            if !(found_lower && found_upper) {
-                gain_mult_q8 = if n_bits > max_bits {
-                    1024.min(gain_mult_q8 as i32 * 3 / 2)
-                } else {
-                    64.max(gain_mult_q8 as i32 * 4 / 5)
-                } as i16;
-            } else {
-                let mut g = gain_mult_lower
-                    + ((gain_mult_upper - gain_mult_lower) * (max_bits - n_bits_lower)) / (n_bits_upper - n_bits_lower);
-                let hi = gain_mult_lower + ((gain_mult_upper - gain_mult_lower) >> 2);
-                let lo = gain_mult_upper - ((gain_mult_upper - gain_mult_lower) >> 2);
-                if g > hi {
-                    g = hi;
-                } else if g < lo {
-                    g = lo;
-                }
-                gain_mult_q8 = g as i16;
-            }
-            let mut g_q16 = [0i32; MAX_NB_SUBFR];
-            for i in 0..st.nb_subfr {
-                let tmp = if gain_lock[i] { best_gain_mult[i] } else { gain_mult_q8 };
-                g_q16[i] = lshift_sat32(smulwb(ctrl.gains_unq_q16[i], tmp as i32), 8);
-            }
-            st.last_gain_index = ctrl.last_gain_index_prev;
-            let nb = st.nb_subfr;
-            super::gains::gains_quant(&mut st.indices.gains, &mut g_q16, &mut st.last_gain_index, cond_coding == 2, nb);
-            gid = gains_id(&st.indices.gains, nb);
-            for i in 0..nb {
-                ctrl.gains[i] = g_q16[i] as f32 / 65536.0f32;
-            }
-            iter += 1;
-        }
+        let xf = st.ltp_mem_length;
+        let x16 = super::nsq::frame_q0(st, &st.x_buf[xf..]);
+        rate_loop(st, enc, &mut ctrl, &x16, cond_coding, max_bits, use_cbr);
     }
     finish(st, &ctrl);
     if st.prefill_flag {
         return 0;
     }
     (enc.tell() + 7) >> 3
+}
+
+/// The loop over quantiser and entropy coding of `silk_encode_frame_FLP`/`_FIX` that
+/// brings the frame under `max_bits`; `x16` is the frame as the quantiser takes it.
+pub(crate) fn rate_loop<C: RateCtrl>(
+    st: &mut EncState,
+    enc: &mut RangeEncoder,
+    ctrl: &mut C,
+    x16: &[i16],
+    cond_coding: i32,
+    max_bits: i32,
+    use_cbr: bool,
+) {
+    let bits_margin = if use_cbr { 5 } else { max_bits / 4 };
+    let (mut n_bits_lower, mut n_bits_upper, mut gain_mult_lower, mut gain_mult_upper) = (0i32, 0i32, 0i32, 0i32);
+    let mut last_gain_index_copy2 = 0i8;
+    assert!(!st.lbrr_enabled, "SILK LBRR not ported yet");
+    let max_iter = 6;
+    let mut gain_mult_q8: i16 = 256;
+    let (mut found_lower, mut found_upper) = (false, false);
+    let mut gid = gains_id(&st.indices.gains, st.nb_subfr);
+    let (mut gid_lower, mut gid_upper) = (-1i32, -1i32);
+    let mut copy = EncSnapshot::default();
+    enc.save_state(&mut copy);
+    let nsq_copy0 = st.nsq.clone();
+    let seed_copy = st.indices.seed;
+    let ec_prev_lag_copy = st.ec_prev_lag_index;
+    let ec_prev_sig_copy = st.ec_prev_signal_type;
+    let mut copy2 = EncSnapshot::default();
+    let mut ec_buf_copy: Vec<u8> = Vec::new();
+    let mut nsq_copy1 = st.nsq.clone();
+    let mut gain_lock = [false; MAX_NB_SUBFR];
+    let mut best_gain_mult = [0i16; MAX_NB_SUBFR];
+    let mut best_sum = [0i32; MAX_NB_SUBFR];
+    let mut iter = 0;
+    loop {
+        let n_bits;
+        if gid == gid_lower {
+            n_bits = n_bits_lower;
+        } else if gid == gid_upper {
+            n_bits = n_bits_upper;
+        } else {
+            if iter > 0 {
+                enc.restore(&copy);
+                st.nsq = nsq_copy0.clone();
+                st.indices.seed = seed_copy;
+                st.ec_prev_lag_index = ec_prev_lag_copy;
+                st.ec_prev_signal_type = ec_prev_sig_copy;
+            }
+            super::nsq::nsq_q0(st, x16, &ctrl.nsq_params(st));
+            if iter == max_iter && !found_lower {
+                enc.save_state(&mut copy2);
+            }
+            encode_payload(st, enc, cond_coding);
+            let mut nb = enc.tell();
+            if iter == max_iter && !found_lower && nb > max_bits {
+                enc.restore(&copy2);
+                st.last_gain_index = ctrl.last_gain_index_prev();
+                for g in &mut st.indices.gains[..st.nb_subfr] {
+                    *g = 4;
+                }
+                if cond_coding != 2 {
+                    st.indices.gains[0] = ctrl.last_gain_index_prev();
+                }
+                st.ec_prev_lag_index = ec_prev_lag_copy;
+                st.ec_prev_signal_type = ec_prev_sig_copy;
+                st.pulses[..st.frame_length].fill(0);
+                encode_payload(st, enc, cond_coding);
+                nb = enc.tell();
+            }
+            n_bits = nb;
+            if !use_cbr && iter == 0 && n_bits <= max_bits {
+                break;
+            }
+        }
+        if iter == max_iter {
+            if found_lower && (gid == gid_lower || n_bits > max_bits) {
+                enc.restore(&copy2);
+                enc.write_front(&ec_buf_copy);
+                st.nsq = nsq_copy1.clone();
+                st.last_gain_index = last_gain_index_copy2;
+            }
+            break;
+        }
+        if n_bits > max_bits {
+            if !found_lower && iter >= 2 {
+                ctrl.raise_lambda(st);
+                found_upper = false;
+                gid_upper = -1;
+            } else {
+                found_upper = true;
+                n_bits_upper = n_bits;
+                gain_mult_upper = gain_mult_q8 as i32;
+                gid_upper = gid;
+            }
+        } else if n_bits < max_bits - bits_margin {
+            found_lower = true;
+            n_bits_lower = n_bits;
+            gain_mult_lower = gain_mult_q8 as i32;
+            if gid != gid_lower {
+                gid_lower = gid;
+                enc.save_state(&mut copy2);
+                ec_buf_copy.clear();
+                ec_buf_copy.extend_from_slice(enc.front());
+                nsq_copy1 = st.nsq.clone();
+                last_gain_index_copy2 = st.last_gain_index;
+            }
+        } else {
+            break;
+        }
+        if !found_lower && n_bits > max_bits {
+            let sl = st.subfr_length;
+            for i in 0..st.nb_subfr {
+                let sum: i32 = st.pulses[i * sl..(i + 1) * sl].iter().map(|&p| (p as i32).abs()).sum();
+                if iter == 0 || (sum < best_sum[i] && !gain_lock[i]) {
+                    best_sum[i] = sum;
+                    best_gain_mult[i] = gain_mult_q8;
+                } else {
+                    gain_lock[i] = true;
+                }
+            }
+        }
+        if !(found_lower && found_upper) {
+            gain_mult_q8 = if n_bits > max_bits {
+                1024.min(gain_mult_q8 as i32 * 3 / 2)
+            } else {
+                64.max(gain_mult_q8 as i32 * 4 / 5)
+            } as i16;
+        } else {
+            let mut g = gain_mult_lower
+                + ((gain_mult_upper - gain_mult_lower) * (max_bits - n_bits_lower)) / (n_bits_upper - n_bits_lower);
+            let hi = gain_mult_lower + ((gain_mult_upper - gain_mult_lower) >> 2);
+            let lo = gain_mult_upper - ((gain_mult_upper - gain_mult_lower) >> 2);
+            if g > hi {
+                g = hi;
+            } else if g < lo {
+                g = lo;
+            }
+            gain_mult_q8 = g as i16;
+        }
+        let mut g_q16 = [0i32; MAX_NB_SUBFR];
+        for i in 0..st.nb_subfr {
+            let tmp = if gain_lock[i] { best_gain_mult[i] } else { gain_mult_q8 };
+            g_q16[i] = lshift_sat32(smulwb(ctrl.gains_unq_q16()[i], tmp as i32), 8);
+        }
+        st.last_gain_index = ctrl.last_gain_index_prev();
+        let nb = st.nb_subfr;
+        super::gains::gains_quant(&mut st.indices.gains, &mut g_q16, &mut st.last_gain_index, cond_coding == 2, nb);
+        gid = gains_id(&st.indices.gains, nb);
+        ctrl.set_gains_q16(&g_q16, nb);
+        iter += 1;
+    }
 }
