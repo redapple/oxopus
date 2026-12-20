@@ -92,7 +92,7 @@ jobs:
           done < <(printf '%s\n' "music_128k music_30s_s.f32 2 128000 10 cvbr" "music_64k music_30s_s.f32 2 64000 10 vbr" \
                      "speech_24k speech_60s_m.f32 1 24000 10 vbr" "speech_12k speech_60s_m.f32 1 12000 10 vbr" | tee /tmp/c/configs.txt)
           exit $bad
-      - name: Fast mode error (B exact vs B fast: packet sizes, identical packets, SNR of the decoded audio)
+      - name: Fast mode error (B exact vs B fast - packet sizes, identical packets, SNR of the decoded audio)
         continue-on-error: true
         run: |
           cd /tmp/c
