@@ -10,6 +10,12 @@
 //! analysis itself (pitch, noise shaping, prediction, gains) lands in F2-F5; until then
 //! `set_silk_fixed` refuses to turn the mode on, so `analyze` is unreachable from the API.
 
+#![cfg_attr(not(feature = "devtools"), allow(dead_code))] // F2-F4 kernels, wired in at F5
+
+pub(crate) mod lpc;
+pub(crate) mod shape;
+pub(crate) mod sigproc;
+
 use super::frame::{rate_loop, RateCtrl};
 use super::nsq::NsqParams;
 use super::state::{EncState, LA_SHAPE_MS, MAX_SHAPE_LPC_ORDER};
@@ -136,6 +142,18 @@ pub(crate) fn encode_frame(
 
 /// Input staging and the analysis half of `silk_encode_frame_FIX`.
 pub(crate) fn analyze(st: &mut EncState, _ctrl: &mut EncCtrlFix, _cond_coding: i32) {
+    stage(st);
+    if st.prefill_flag {
+        return;
+    }
+    // F3-F5: find_pitch_lags_FIX, noise_shape_analysis_FIX (`shape`), find_pred_coefs_FIX
+    // (with `lpc::find_lpc`), process_gains_FIX
+    unimplemented!("fixed-point SILK analysis (docs/FIXED_SILK_PLAN.md, F3-F5)");
+}
+
+/// The start of `silk_encode_frame_FIX`: seed, LP variable cutoff, the int16 frame into
+/// `x_buf` (no float conversion and no anti-denormal offsets).
+pub(crate) fn stage(st: &mut EncState) {
     st.indices.seed = (st.frame_counter & 3) as i8;
     st.frame_counter = st.frame_counter.wrapping_add(1);
     let fl = st.frame_length;
@@ -144,14 +162,7 @@ pub(crate) fn analyze(st: &mut EncState, _ctrl: &mut EncCtrlFix, _cond_coding: i
     super::sigproc::lp_variable_cutoff(&mut st.s_lp, &mut st.input_buf[1..1 + fl]);
     let la = LA_SHAPE_MS * st.fs_khz;
     let f = st.fix.as_mut().expect("fixed-point state");
-    // int16 as it is: no float conversion and no anti-denormal offsets
     f.x_buf[xf + la..xf + la + fl].copy_from_slice(&st.input_buf[1..1 + fl]);
-    if st.prefill_flag {
-        return;
-    }
-    // F2-F5: find_pitch_lags_FIX, noise_shape_analysis_FIX, find_pred_coefs_FIX,
-    // process_gains_FIX
-    unimplemented!("fixed-point SILK analysis (docs/FIXED_SILK_PLAN.md, F2-F5)");
 }
 
 /// End of `silk_encode_frame_FIX`: shift `x_buf`, update the frame history.

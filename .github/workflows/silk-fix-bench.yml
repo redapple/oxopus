@@ -1,0 +1,38 @@
+# Kernel timings for the fixed-point SILK analysis (docs/FIXED_SILK_PLAN.md): oxopus's float
+# kernels (exact and fast mode) and its fixed-point ports (`silkunit fix_bench`) against
+# libopus's own fixed-point kernels, plain C and SIMD (`tools/silk_fix_bench.c`), on x86-64
+# and arm64 runners. Three interleaved rounds each; read the medians.
+name: silk-fix-bench
+on:
+  workflow_dispatch:
+    inputs:
+      reps: { description: "calls per kernel and round", default: "20000" }
+  push:
+    branches: ['plan/fixsilk-*']
+    paths: ['src/silk/enc/fix/**', 'src/silk/enc/unit.rs', 'tools/silk_fix_bench.c', '.github/workflows/silk-fix-bench.yml']
+jobs:
+  bench:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04-arm, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: libopus 1.6.1, fixed point, CMake defaults (run-time SIMD)
+        run: |
+          git clone -q --depth 1 --branch v1.6.1 https://github.com/xiph/opus.git /tmp/opus
+          cmake -S /tmp/opus -B /tmp/opus-fix -DCMAKE_BUILD_TYPE=Release -DOPUS_FIXED_POINT=ON -DBUILD_SHARED_LIBS=OFF \
+            -DOPUS_BUILD_PROGRAMS=OFF -DOPUS_BUILD_TESTING=OFF >/dev/null
+          cmake --build /tmp/opus-fix --target opus -j"$(nproc)" >/dev/null
+          gcc -O2 -I/tmp/opus/include tools/silk_fix_bench.c /tmp/opus-fix/libopus.a -lm -o /tmp/silk_fix_bench
+      - run: cargo build --release --features devtools --bin silkunit
+      - name: timings
+        run: |
+          lscpu | grep -E 'Model name|^CPU\(s\)' || true
+          R=${{ github.event.inputs.reps || '20000' }}
+          for i in 1 2 3; do
+            echo "== round $i"
+            /tmp/silk_fix_bench $R
+            ./target/release/silkunit fix_bench $R < /dev/null
+          done

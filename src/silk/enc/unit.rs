@@ -443,6 +443,206 @@ pub fn run(name: &str, args: &[String], input: &[u8]) -> Result<Vec<u8>, String>
                 p += fl;
             }
         }
+        "fix_wac" => {
+            let a: Vec<i32> = args.iter().map(|a| a.parse().unwrap_or(0)).collect();
+            let (warp, order, len) = (a[0], a[1] as usize, a[2] as usize);
+            let x = i16s(input);
+            let mut corr = [0i32; super::state::MAX_SHAPE_LPC_ORDER + 1];
+            for blk in x.chunks_exact(len) {
+                let scale = super::fix::sigproc::warped_autocorrelation(&mut corr, blk, warp, order);
+                for v in &corr[..=order] {
+                    out.extend(v.to_le_bytes());
+                }
+                out.extend(scale.to_le_bytes());
+            }
+        }
+        "fix_autocorr" => {
+            let a: Vec<usize> = args.iter().map(|a| a.parse().unwrap_or(0)).collect();
+            let (len, count) = (a[0], a[1]);
+            let x = i16s(input);
+            let mut r = [0i32; 64];
+            for blk in x.chunks_exact(len) {
+                let scale = super::fix::sigproc::autocorr(&mut r, blk, count);
+                for v in &r[..len.min(count)] {
+                    out.extend(v.to_le_bytes());
+                }
+                out.extend(scale.to_le_bytes());
+            }
+        }
+        "fix_burg" => {
+            let a: Vec<i32> = args.iter().map(|a| a.parse().unwrap_or(0)).collect();
+            let (subfr, nb, d, mininv, sh) = (a[0] as usize, a[1] as usize, a[2] as usize, a[3], a[4]);
+            let x = i16s(input);
+            let mut b = vec![0i16; subfr * nb];
+            let mut aq = [0i32; 24];
+            for blk in x.chunks_exact(subfr * nb) {
+                for (o, &v) in b.iter_mut().zip(blk) {
+                    *o = v >> sh;
+                }
+                let (nrg, q) = super::fix::lpc::burg_modified(&mut aq, &b, mininv, subfr, nb, d);
+                out.extend(nrg.to_le_bytes());
+                out.extend(q.to_le_bytes());
+                for v in &aq[..d] {
+                    out.extend(v.to_le_bytes());
+                }
+            }
+        }
+        "fix_shape" => {
+            let a: Vec<i32> = args.iter().map(|a| a.parse().unwrap_or(0)).collect();
+            if a.len() < 5 {
+                return Err("fix_shape FS_KHZ MS CX RATE CBR".into());
+            }
+            let fs = a[0];
+            let mut st = super::state::EncState::new_with(true);
+            let mut ec = super::control::EncControl {
+                n_channels_api: 1,
+                n_channels_internal: 1,
+                api_sample_rate: 48000,
+                max_internal_sample_rate: fs * 1000,
+                min_internal_sample_rate: fs * 1000,
+                desired_internal_sample_rate: fs * 1000,
+                payload_size_ms: a[1],
+                bit_rate: a[3],
+                complexity: a[2],
+                use_cbr: a[4] != 0,
+                ..Default::default()
+            };
+            super::control::control_encoder(&mut st, &mut ec, false, 0, 0).map_err(|e| format!("{e:?}"))?;
+            super::shape::control_snr(&mut st, a[3]);
+            st.use_cbr = a[4] != 0;
+            let x = i16s(input);
+            let fl = st.frame_length;
+            let pi = |o: &mut Vec<u8>, v: i32| o.extend(v.to_le_bytes());
+            let mut fr = 0i32;
+            let mut p = 0;
+            while p + fl <= x.len() {
+                let mut c = super::fix::EncCtrlFix::new();
+                st.input_buf[1..1 + fl].copy_from_slice(&x[p..p + fl]);
+                super::frame::do_vad(&mut st, -1);
+                super::fix::stage(&mut st);
+                // synthetic pitch analysis outputs (as tools/silk_unit_fix.c)
+                if st.indices.signal_type != 0 {
+                    st.indices.signal_type = if fr % 3 != 0 { 2 } else { 1 };
+                }
+                st.fix.as_mut().unwrap().ltp_corr_q15 = (fr * 7919) % 32768;
+                for k in 0..st.nb_subfr {
+                    c.pitch_l[k] = 2 * fs + (fr * 13 + k as i32 * 5) % (16 * fs);
+                }
+                c.pred_gain_q16 = (1 + fr % 40) << 15;
+                let xf = st.ltp_mem_length;
+                let la = st.la_shape;
+                let xb = st.fix.as_ref().unwrap().x_buf;
+                super::fix::shape::noise_shape_analysis(&mut st, &mut c, &xb[xf..], &xb[xf - la..]);
+                let nb = st.nb_subfr;
+                let o = &mut out;
+                pi(o, st.indices.quant_offset_type as i32);
+                pi(o, c.input_quality_q14);
+                pi(o, c.coding_quality_q14);
+                for k in 0..nb {
+                    pi(o, c.gains_q16[k]);
+                }
+                for v in &c.ar_q13[..nb * super::state::MAX_SHAPE_LPC_ORDER] {
+                    o.extend(v.to_le_bytes());
+                }
+                for k in 0..nb {
+                    pi(o, c.lf_shp_q14[k]);
+                    pi(o, c.tilt_q14[k]);
+                    pi(o, c.harm_shape_gain_q14[k]);
+                }
+                let f = st.fix.as_mut().unwrap();
+                pi(o, f.harm_shape_gain_smth_q16);
+                pi(o, f.tilt_smth_q16);
+                let n = st.ltp_mem_length + super::state::LA_SHAPE_MS * st.fs_khz;
+                f.x_buf.copy_within(fl..fl + n, 0);
+                p += fl;
+                fr += 1;
+            }
+        }
+        "fix_findlpc" => {
+            let a: Vec<i32> = args.iter().map(|a| a.parse().unwrap_or(0)).collect();
+            let (fs, nb, mininv) = (a[0] as usize, a[1] as usize, a[2]);
+            let mut st = super::state::EncState::new_with(true);
+            st.predict_lpc_order = if fs == 16 { 16 } else { 10 };
+            st.subfr_length = 5 * fs;
+            st.nb_subfr = nb;
+            st.use_interpolated_nlsfs = true;
+            st.first_frame_after_reset = true;
+            let order = st.predict_lpc_order;
+            let len = nb * (st.subfr_length + order);
+            let x = i16s(input);
+            for blk in x.chunks_exact(len) {
+                let mut nlsf = [0i16; crate::silk::define::MAX_LPC_ORDER];
+                super::fix::lpc::find_lpc(&mut st, &mut nlsf, blk, mininv);
+                out.extend((st.indices.nlsf_interp_coef_q2 as i32).to_le_bytes());
+                for v in &nlsf[..order] {
+                    out.extend((*v as i32).to_le_bytes());
+                }
+                st.prev_nlsfq_q15 = nlsf;
+                st.first_frame_after_reset = false;
+            }
+        }
+        "fix_bench" => {
+            // Kernel timings for the stop/go of docs/FIXED_SILK_PLAN.md F2: the float warped
+            // autocorrelation and Burg (exact, and fast mode where supported) against the
+            // fixed-point ports, on a synthetic 16 kHz speech-like signal. Text output.
+            use crate::arch::stock_x86::{fast_supported, KernelMode, ModeGuard};
+            use std::hint::black_box;
+            use std::time::Instant;
+            let reps: usize = args.first().and_then(|a| a.parse().ok()).unwrap_or(20000);
+            let n = 16000 * 4;
+            let mut seed = 1u32;
+            let x16: Vec<i16> = (0..n)
+                .map(|i| {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    let noise = ((seed >> 16) as i32 - 32768) as f64 / 32768.0;
+                    let t = i as f64 / 16000.0;
+                    let env = 0.5 + 0.5 * (2.0 * std::f64::consts::PI * 3.0 * t).sin();
+                    let v = env * (6000.0 * (2.0 * std::f64::consts::PI * (120.0 + 40.0 * t) * t).sin() + 1500.0 * noise);
+                    v as i16
+                })
+                .collect();
+            let xf: Vec<f32> = x16.iter().map(|&v| v as f32).collect();
+            let (win, order, warp_q16) = (240usize, 24usize, 15729i32);
+            let blocks = n / win - 1;
+            let mut report = String::new();
+            let mut time = |name: &str, f: &mut dyn FnMut(usize)| {
+                f(0);
+                let t = Instant::now();
+                for r in 0..reps {
+                    f(r % blocks);
+                }
+                let ns = t.elapsed().as_nanos() as f64 / reps as f64;
+                report += &format!("{name:<28} {ns:9.1} ns/call\n");
+            };
+            let mut cf = [0f32; super::state::MAX_SHAPE_LPC_ORDER + 1];
+            let mut ci = [0i32; super::state::MAX_SHAPE_LPC_ORDER + 1];
+            let modes: &[(&str, KernelMode)] =
+                if fast_supported() { &[("exact", KernelMode::Exact), ("fast", KernelMode::Fast)] } else { &[("exact", KernelMode::Exact)] };
+            for &(m, mode) in modes {
+                let _g = ModeGuard::new(mode);
+                time(&format!("wac float {m}"), &mut |b| {
+                    super::shape::warped_autocorrelation(&mut cf, black_box(&xf[b * win..]), warp_q16 as f32 / 65536.0, win, order);
+                    black_box(&cf);
+                });
+            }
+            time("wac fixed", &mut |b| {
+                black_box(super::fix::sigproc::warped_autocorrelation(&mut ci, black_box(&x16[b * win..(b + 1) * win]), warp_q16, order));
+            });
+            // Burg: 16 kHz, 20 ms, order 16: 4 blocks of 80 + 16 samples
+            let (subfr, nb, d) = (96usize, 4usize, 16usize);
+            let mut af = [0f32; 24];
+            let mut aq = [0i32; 24];
+            for &(m, mode) in modes {
+                let _g = ModeGuard::new(mode);
+                time(&format!("burg float {m}"), &mut |b| {
+                    black_box(super::pred::burg_modified(&mut af, black_box(&xf[b * win..]), 1e-4, subfr, nb, d));
+                });
+            }
+            time("burg fixed", &mut |b| {
+                black_box(super::fix::lpc::burg_modified(&mut aq, black_box(&x16[b * win..]), 107_374, subfr, nb, d));
+            });
+            out.extend_from_slice(report.as_bytes());
+        }
         _ => return Err(format!("unknown function {name}")),
     }
     Ok(out)

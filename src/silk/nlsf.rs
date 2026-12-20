@@ -139,7 +139,7 @@ fn bwexpander(ar: &mut [i16], d: usize, mut chirp_q16: i32) {
     ar[d - 1] = rshift_round(chirp_q16.wrapping_mul(ar[d - 1] as i32), 16) as i16;
 }
 
-fn lpc_fit(a_qout: &mut [i16], a_qin: &mut [i32], qout: u32, qin: u32, d: usize) {
+pub(crate) fn lpc_fit(a_qout: &mut [i16], a_qin: &mut [i32], qout: u32, qin: u32, d: usize) {
     let mut idx = 0usize;
     let mut i = 0;
     while i < 10 {
