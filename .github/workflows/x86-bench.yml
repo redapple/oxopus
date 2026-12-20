@@ -1,0 +1,173 @@
+# x86-64 encoder speed: two oxopus refs against opus1 and libopus (plain C and stock AVX2) on GitHub's x86 runner.
+# Counterpart of arm-bench.yml for the AVX2 paths (NSQ quantizer_lanes_avx2, warped autocorrelation, ...), which the arm run never executes.
+# Run from the Actions tab or:
+#   gh workflow run x86-bench.yml -f b=plan/my-branch [-f a=main] [-f rounds=15]
+# Input: the draft release "bench corpus (CI only)" (30 s SQAM stereo, 60 s LibriSpeech mono).
+# The hosted x86 runners are VMs and may not expose a PMU: the perf stat step prints what it gets and never fails the job.
+# Timing is the verdict then: interleaved A/B rounds, medians. Instruction counts do not show latency-chain gains (e.g. the NSQ warped_ar).
+name: x86-bench
+on:
+  workflow_dispatch:
+    inputs:
+      a: { description: "baseline ref", default: main }
+      b: { description: "ref under test", default: main }
+      rounds: { description: "interleaved timing rounds", default: "15" }
+      profile: { description: "also the inline-aware NSQ profile, B vs opus1 (cycles)", type: boolean, default: false }
+  push:
+    branches: [ ci/x86-bench ]   # first run on the branch itself: A = B = same code, so it shows the noise floor
+permissions:
+  contents: write # draft release assets are visible only with write access
+concurrency: { group: x86-bench, cancel-in-progress: false }
+jobs:
+  bench:
+    runs-on: ubuntu-24.04
+    env:
+      A: ${{ inputs.a || 'main' }}
+      B: ${{ inputs.b || github.ref_name }}
+      ROUNDS: ${{ inputs.rounds || '15' }}
+      GH_TOKEN: ${{ github.token }}
+      OPUS_REV: v1.6.1
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - name: Tools and CPU
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q linux-tools-common linux-tools-generic zstd cmake llvm >/dev/null
+          lscpu | grep -E 'Model name|Vendor|Hypervisor|BogoMIPS|^CPU\(s\)|L1d|L2|L3'
+          grep -o -w -E 'avx2|fma|avx512f' /proc/cpuinfo | sort -u | tr '\n' ' '; echo
+      - name: Corpus
+        run: |
+          mkdir -p /tmp/c && cd /tmp/c
+          for n in music_30s_s.f32.zst speech_60s_m.f32.zst; do
+            id=$(gh api "repos/$GITHUB_REPOSITORY/releases" --jq ".[] | select(.name==\"bench corpus (CI only)\") | .assets[] | select(.name==\"$n\") | .id")
+            gh api -H "Accept: application/octet-stream" "repos/$GITHUB_REPOSITORY/releases/assets/$id" > "$n"
+            zstd -dq --rm "$n"
+          done
+          ls -l
+      - name: libopus plain C (the bit-exact reference) and stock x86 (CMake defaults, SIMD on)
+        run: |
+          git clone -q --depth 1 --branch "$OPUS_REV" https://github.com/xiph/opus.git /tmp/opus
+          cmake -S /tmp/opus -B /tmp/opus-c -DCMAKE_BUILD_TYPE=Release -DOPUS_DISABLE_INTRINSICS=ON \
+            -DOPUS_FLOAT_APPROX=OFF -DBUILD_SHARED_LIBS=OFF -DCMAKE_C_FLAGS=-ffp-contract=off \
+            -DOPUS_BUILD_PROGRAMS=OFF -DOPUS_BUILD_TESTING=OFF >/dev/null
+          cmake --build /tmp/opus-c --target opus -j"$(nproc)" >/dev/null
+          cmake -S /tmp/opus -B /tmp/opus-stock -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=OFF -DOPUS_BUILD_PROGRAMS=OFF -DOPUS_BUILD_TESTING=OFF >/dev/null
+          cmake --build /tmp/opus-stock --target opus -j"$(nproc)" >/dev/null
+          mkdir -p /tmp/bin
+          gcc -O2 -I/tmp/opus/include tools/app_bench.c /tmp/opus-c/libopus.a -lm -o /tmp/bin/libopus_enc
+          gcc -O2 -I/tmp/opus/include tools/app_bench.c /tmp/opus-stock/libopus.a -lm -o /tmp/bin/libopus_stock_enc
+      - name: Build oxopus (A, B) and opus1
+        run: |
+          for r in "$A" "$B"; do
+            s=$(git rev-parse --short "origin/$r" 2>/dev/null || git rev-parse --short "$r")
+            d=/tmp/w/$s; [ -d "$d" ] || git worktree add -q "$d" "$s"
+            (cd "$d" && cargo build -q --release --features devtools --bin appbench)
+            echo "$r -> $s"
+          done
+          sa=$(git rev-parse --short "origin/$A" 2>/dev/null || git rev-parse --short "$A")
+          sb=$(git rev-parse --short "origin/$B" 2>/dev/null || git rev-parse --short "$B")
+          cp /tmp/w/$sa/target/release/appbench /tmp/bin/A_enc
+          cp /tmp/w/$sb/target/release/appbench /tmp/bin/B_enc
+          # opus1 is bit-exact with libopus on arm64 only: on x86 its packets differ (sizes within ~1.5%), it is a speed reference here
+          [ -d tools/cmp_opus1 ] && (cd tools/cmp_opus1 && cargo build -q --release) && cp tools/cmp_opus1/target/release/cmp_opus1 /tmp/bin/opus1
+          # line tables, same codegen as release, for the inline-aware profile (tools/perf_inline.py)
+          if [ "${{ github.event_name == 'push' || inputs.profile }}" = true ]; then
+            (cd /tmp/w/$sb && CARGO_PROFILE_PROFILING_DEBUG=line-tables-only cargo build -q --profile profiling --features devtools --bin appbench)
+            cp /tmp/w/$sb/target/profiling/appbench /tmp/bin/B_enc_lines
+            (cd tools/cmp_opus1 && CARGO_PROFILE_RELEASE_DEBUG=line-tables-only CARGO_PROFILE_RELEASE_STRIP=none \
+              cargo build -q --release --target-dir /tmp/o1lines) && cp /tmp/o1lines/release/cmp_opus1 /tmp/bin/opus1_lines
+          fi
+          echo "A=$A ($sa)  B=$B ($sb)" | tee /tmp/bin/refs.txt
+      - name: Same packets (A, B, plain-C libopus; B stock vs libopus stock x86)
+        run: |
+          cd /tmp/c; bad=0
+          while read -r tag in ch br cx mode; do
+            /tmp/bin/libopus_enc "$in" "$ch" "$br" "$cx" audio "$mode" 1 "ref_$tag.pkts" >/dev/null
+            for v in A B; do
+              /tmp/bin/${v}_enc "$in" "$ch" "$br" "$cx" audio "$mode" 1 "$v.pkts" >/dev/null
+              if cmp -s "ref_$tag.pkts" "$v.pkts"; then echo "same: $v $tag"; else echo "DIFFERENT: $v $tag"; bad=1; fi
+            done
+            /tmp/bin/libopus_stock_enc "$in" "$ch" "$br" "$cx" audio "$mode" 1 "stock_$tag.pkts" >/dev/null
+            OXOPUS_STOCK=1 /tmp/bin/B_enc "$in" "$ch" "$br" "$cx" audio "$mode" 1 B_stock.pkts >/dev/null 2>&1
+            if cmp -s "stock_$tag.pkts" B_stock.pkts; then echo "same: B_stock $tag (vs stock libopus)"; else echo "DIFFERENT: B_stock $tag (vs stock libopus)"; bad=1; fi
+          done < <(printf '%s\n' "music_128k music_30s_s.f32 2 128000 10 cvbr" "music_64k music_30s_s.f32 2 64000 10 vbr" \
+                     "speech_24k speech_60s_m.f32 1 24000 10 vbr" "speech_12k speech_60s_m.f32 1 12000 10 vbr" | tee /tmp/c/configs.txt)
+          exit $bad
+      - name: Instructions, cycles, branch misses (perf stat, only if the VM has a PMU)
+        continue-on-error: true
+        run: |
+          sudo sysctl -q kernel.perf_event_paranoid=-1
+          PERF=$(ls /usr/lib/linux-tools*/*/perf /usr/lib/linux-tools/*/perf 2>/dev/null | head -1)
+          cd /tmp/c
+          if ! $PERF stat -e cycles true 2>&1 | grep -q -E '[0-9]+ +cycles'; then echo "no hardware counters on this runner (timing step is the verdict)"; $PERF stat -e cycles true 2>&1 | tail -4; exit 0; fi
+          while read -r tag in ch br cx mode; do
+            for v in libopus_enc A_enc B_enc; do
+              printf '%-12s %-8s ' "$tag" "${v%_enc}"
+              $PERF stat -x, -e instructions,cycles,branch-misses /tmp/bin/$v "$in" "$ch" "$br" "$cx" audio "$mode" 3 2>&1 >/dev/null \
+                | awk -F, '/instructions|cycles|branch-misses/ {printf "%s %.3fG  ", $3, $1/1e9} END {print ""}'
+            done
+            printf '%-12s %-8s ' "$tag" opus1
+            $PERF stat -x, -e instructions,cycles,branch-misses /tmp/bin/opus1 enc opus1 "$in" "$ch" "$br" "$cx" "$mode" 3 2>&1 >/dev/null \
+              | awk -F, '/instructions|cycles|branch-misses/ {printf "%s %.3fG  ", $3, $1/1e9} END {print ""}'
+          done < configs.txt
+      - name: Timing (interleaved rounds, best of 3 reps per run)
+        run: |
+          cd /tmp/c; : > t.log
+          for r in $(seq "$ROUNDS"); do
+            while read -r tag in ch br cx mode; do
+              o() { echo "enc $tag $1 $(grep -oE '[0-9.]+ ms' <<<"$2" | head -1)" >> t.log; }
+              # the order alternates each round so a drifting machine does not favour A or B
+              if [ $((r % 2)) -eq 0 ]; then
+                o A "$(/tmp/bin/A_enc "$in" "$ch" "$br" "$cx" audio "$mode" 3)"
+                o B "$(/tmp/bin/B_enc "$in" "$ch" "$br" "$cx" audio "$mode" 3)"
+              else
+                o B "$(/tmp/bin/B_enc "$in" "$ch" "$br" "$cx" audio "$mode" 3)"
+                o A "$(/tmp/bin/A_enc "$in" "$ch" "$br" "$cx" audio "$mode" 3)"
+              fi
+              o libopus "$(/tmp/bin/libopus_enc "$in" "$ch" "$br" "$cx" audio "$mode" 3)"
+              o libopus_stock "$(/tmp/bin/libopus_stock_enc "$in" "$ch" "$br" "$cx" audio "$mode" 3)"
+              o B_stock "$(OXOPUS_STOCK=1 /tmp/bin/B_enc "$in" "$ch" "$br" "$cx" audio "$mode" 3 2>/dev/null)"
+              o opus1 "$(/tmp/bin/opus1 enc opus1 "$in" "$ch" "$br" "$cx" "$mode" 3)"
+            done < configs.txt
+          done
+          cat /tmp/bin/refs.txt
+          python3 - <<'PY'
+          import collections, statistics as st
+          s = collections.defaultdict(list)
+          for l in open("t.log"):
+              if len(l.split()) != 5: continue
+              op, tag, codec, ms, _ = l.split()
+              s[(op, tag, codec)].append(float(ms))
+          print("\nenc (ms, median of rounds; ratios of medians; spread = (max-min)/median of the A runs, i.e. the noise to compare B/A against)")
+          for tag in dict.fromkeys(k[1] for k in s):
+              m = {c: st.median(s[("enc", tag, c)]) for c in ("libopus", "libopus_stock", "A", "B", "B_stock", "opus1")}
+              a = s[("enc", tag, "A")]
+              spread = (max(a) - min(a)) / st.median(a)
+              print(f"  {tag:11} libopus {m['libopus']:7.1f}  libopus_stock {m['libopus_stock']:7.1f}  A {m['A']:7.1f}  B {m['B']:7.1f}  B_stock {m['B_stock']:7.1f}  opus1 {m['opus1']:7.1f}"
+                    f"   B/A {m['B']/m['A']:.3f} (spread {spread:.3f})  B/opus1 {m['B']/m['opus1']:.3f}  B_stock/libopus_stock {m['B_stock']/m['libopus_stock']:.3f}")
+          PY
+      - name: NSQ and SILK profile, B vs opus1 (speech_24k and speech_12k, inline-aware, cycles and instructions)
+        if: github.event_name == 'push' || inputs.profile
+        continue-on-error: true
+        run: |
+          sudo sysctl -q kernel.perf_event_paranoid=-1
+          PERF=$(ls /usr/lib/linux-tools*/*/perf /usr/lib/linux-tools/*/perf 2>/dev/null | head -1)
+          cd /tmp/c
+          for cfg in "speech_60s_m.f32 1 24000" "speech_60s_m.f32 1 12000"; do
+            set -- $cfg
+            for ev in cycles instructions; do
+              $PERF record -q -e $ev:u -c 100003 -o sb.data /tmp/bin/B_enc_lines $1 $2 $3 10 audio vbr 1 >/dev/null 2>&1
+              $PERF script -i sb.data -F ip,sym,symoff 2>/dev/null > sb.txt
+              $PERF record -q -e $ev:u -c 100003 -o so.data /tmp/bin/opus1_lines enc opus1 $1 $2 $3 10 vbr 1 >/dev/null 2>&1
+              $PERF script -i so.data -F ip,sym,symoff 2>/dev/null > so.txt
+              echo "== B: $3 nsq ($ev)"
+              python3 -I $GITHUB_WORKSPACE/tools/perf_inline.py /tmp/bin/B_enc_lines sb.txt 'nsq|quantizer_lanes' --top 45
+              echo "== opus1: $3 nsq ($ev)"
+              python3 -I $GITHUB_WORKSPACE/tools/perf_inline.py /tmp/bin/opus1_lines so.txt 'nsq_del_dec|quantize_subframe|silk_nsq' --top 45
+              echo "== B: $3 whole SILK frame ($ev)"
+              python3 -I $GITHUB_WORKSPACE/tools/perf_inline.py /tmp/bin/B_enc_lines sb.txt 'encode_silk_frame|SilkEncoder|silk' --top 40
+              echo "== opus1: $3 whole SILK frame ($ev)"
+              python3 -I $GITHUB_WORKSPACE/tools/perf_inline.py /tmp/bin/opus1_lines so.txt 'silk_encode_frame|silk' --top 40
+            done
+          done
