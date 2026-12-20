@@ -3,7 +3,8 @@
  * versions the stock build dispatches to (NEON warped autocorrelation on aarch64, SSE4.1 Burg
  * on x86-64). Same synthetic signal and sizes as `silkunit fix_bench` (16 kHz, window 240,
  * shaping order 24, Burg 4 x (80 + 16) order 16), so the two outputs compare line by line.
- *   silk_fix_bench [REPS]   (link against references/build-opus-fix-stock/libopus.a)
+ *   silk_fix_bench [REPS]   (x86-64: link against references/build-opus-fix-stock/libopus.a; arm64: see
+ *                            .github/workflows/silk-fix-bench.yml)
  */
 #include <math.h>
 #include <stdio.h>

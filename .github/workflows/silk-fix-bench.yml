@@ -19,13 +19,26 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - name: libopus 1.6.1, fixed point, CMake defaults (run-time SIMD)
+      - name: libopus 1.6.1, fixed point
+        # x86-64: CMake defaults (run-time SSE4.1 Burg). arm64: the CMake fixed build fails to link
+        # there (celt_pitch_xcorr_neon is referenced but not built), so plain C plus libopus's
+        # NEON warped autocorrelation compiled on its own.
         run: |
           git clone -q --depth 1 --branch v1.6.1 https://github.com/xiph/opus.git /tmp/opus
-          cmake -S /tmp/opus -B /tmp/opus-fix -DCMAKE_BUILD_TYPE=Release -DOPUS_FIXED_POINT=ON -DBUILD_SHARED_LIBS=OFF \
-            -DOPUS_BUILD_PROGRAMS=OFF -DOPUS_BUILD_TESTING=OFF >/dev/null
-          cmake --build /tmp/opus-fix --target opus -j"$(nproc)" >/dev/null
-          gcc -O2 -I/tmp/opus/include tools/silk_fix_bench.c /tmp/opus-fix/libopus.a -lm -o /tmp/silk_fix_bench
+          O=/tmp/opus
+          if [ "$(uname -m)" = aarch64 ]; then
+            cmake -S $O -B /tmp/opus-fix -DCMAKE_BUILD_TYPE=Release -DOPUS_FIXED_POINT=ON -DOPUS_DISABLE_INTRINSICS=ON \
+              -DBUILD_SHARED_LIBS=OFF -DOPUS_BUILD_PROGRAMS=OFF -DOPUS_BUILD_TESTING=OFF >/dev/null
+            cmake --build /tmp/opus-fix --target opus -j"$(nproc)" >/dev/null
+            gcc -O2 -w -DFIXED_POINT=1 -DUSE_ALLOCA -DOPUS_BUILD -I$O/silk -I$O/silk/fixed -I$O/celt -I$O/include -I$O \
+              -c $O/silk/fixed/arm/warped_autocorrelation_FIX_neon_intr.c -o /tmp/wac_neon.o
+            gcc -O2 -I$O/include tools/silk_fix_bench.c /tmp/wac_neon.o /tmp/opus-fix/libopus.a -lm -o /tmp/silk_fix_bench
+          else
+            cmake -S $O -B /tmp/opus-fix -DCMAKE_BUILD_TYPE=Release -DOPUS_FIXED_POINT=ON -DBUILD_SHARED_LIBS=OFF \
+              -DOPUS_BUILD_PROGRAMS=OFF -DOPUS_BUILD_TESTING=OFF >/dev/null
+            cmake --build /tmp/opus-fix --target opus -j"$(nproc)" >/dev/null
+            gcc -O2 -I$O/include tools/silk_fix_bench.c /tmp/opus-fix/libopus.a -lm -o /tmp/silk_fix_bench
+          fi
       - run: cargo build --release --features devtools --bin silkunit
       - name: timings
         run: |

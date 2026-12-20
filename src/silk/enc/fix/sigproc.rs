@@ -148,9 +148,15 @@ pub(crate) fn autocorr(results: &mut [i32], x: &[i16], count: usize) -> i32 {
 }
 
 /// `silk_warped_autocorrelation_FIX_c`: correlations `corr[..=order]` on a warped frequency
-/// axis; returns the scale. `order` even.
+/// axis; returns the scale. `order` even, at most `MAX_SHAPE_LPC_ORDER`.
 pub(crate) fn warped_autocorrelation(corr: &mut [i32], input: &[i16], warping_q16: i32, order: usize) -> i32 {
     debug_assert!(order & 1 == 0);
+    warped_autocorrelation_body(corr, input, warping_q16, order)
+}
+
+#[inline(always)]
+fn warped_autocorrelation_body(corr: &mut [i32], input: &[i16], warping_q16: i32, order: usize) -> i32 {
+    assert!(order <= super::super::state::MAX_SHAPE_LPC_ORDER);
     let mut state = [0i32; super::super::state::MAX_SHAPE_LPC_ORDER + 1];
     let mut corr_qc = [0i64; super::super::state::MAX_SHAPE_LPC_ORDER + 1];
     const SH: i32 = 2 * QS - QC;
