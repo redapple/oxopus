@@ -100,32 +100,69 @@ pub fn pitch_xcorr(x: &[f32], y: &[f32], xcorr: &mut [f32], len: usize, max_pitc
     assert!(x.len() >= len && xcorr.len() >= max_pitch);
     assert!(max_pitch == 0 || y.len() >= max_pitch - 1 + len);
     let mut i = 0;
-    // SAFETY: NEON is baseline; lags i..i+16 need y[i + j + 15] with j < len,
-    // i + 16 <= max_pitch, so i + j + 15 <= max_pitch - 1 + len - 1.
+    // Eight independent FMA chains in every block (FMA latency 4, two or more FMA pipes): blocks of
+    // 32 lags have one chain per four lags; narrower blocks (the fine pass asks for 8, the LPC
+    // autocorrelation for 5) split `j` between several chains per four lags instead of running one
+    // chain or the scalar sums.
+    // SAFETY: NEON is baseline; a block of 4K lags at i needs y[i + j + 4K - 1] with j < len and
+    // i + 4K <= max_pitch, so the index is at most max_pitch - 1 + len - 1.
     unsafe {
-        let (xp, yp) = (x.as_ptr(), y.as_ptr());
-        while i + 16 <= max_pitch {
-            let z = vdupq_n_f32(0.0);
-            let (mut a0, mut a1, mut a2, mut a3) = (z, z, z, z);
-            for j in 0..len {
-                let xj = *xp.add(j);
-                let q = yp.add(i + j);
-                a0 = vfmaq_n_f32(a0, vld1q_f32(q), xj);
-                a1 = vfmaq_n_f32(a1, vld1q_f32(q.add(4)), xj);
-                a2 = vfmaq_n_f32(a2, vld1q_f32(q.add(8)), xj);
-                a3 = vfmaq_n_f32(a3, vld1q_f32(q.add(12)), xj);
-            }
-            let o = xcorr.as_mut_ptr().add(i);
-            vst1q_f32(o, a0);
-            vst1q_f32(o.add(4), a1);
-            vst1q_f32(o.add(8), a2);
-            vst1q_f32(o.add(12), a3);
+        while i + 32 <= max_pitch {
+            xcorr_block::<8, 1>(x, y, xcorr, len, i);
+            i += 32;
+        }
+        if i + 16 <= max_pitch {
+            xcorr_block::<4, 2>(x, y, xcorr, len, i);
             i += 16;
+        }
+        if i + 8 <= max_pitch {
+            xcorr_block::<2, 4>(x, y, xcorr, len, i);
+            i += 8;
+        }
+        if i + 4 <= max_pitch {
+            xcorr_block::<1, 8>(x, y, xcorr, len, i);
+            i += 4;
         }
     }
     while i < max_pitch {
         xcorr[i] = inner_prod(&x[..len], &y[i..i + len]);
         i += 1;
+    }
+}
+
+/// `xcorr[i..i + 4K]`, `K` vectors of four lags, each summed in `S` chains over `j mod S`.
+#[inline(always)]
+unsafe fn xcorr_block<const K: usize, const S: usize>(x: &[f32], y: &[f32], xcorr: &mut [f32], len: usize, i: usize) {
+    unsafe {
+        let (xp, yp) = (x.as_ptr(), y.as_ptr());
+        let mut acc = [[vdupq_n_f32(0.0); K]; S];
+        let mut j = 0;
+        while j + S <= len {
+            for (s, a) in acc.iter_mut().enumerate() {
+                let xj = *xp.add(j + s);
+                let q = yp.add(i + j + s);
+                for (k, v) in a.iter_mut().enumerate() {
+                    *v = vfmaq_n_f32(*v, vld1q_f32(q.add(4 * k)), xj);
+                }
+            }
+            j += S;
+        }
+        while j < len {
+            let xj = *xp.add(j);
+            let q = yp.add(i + j);
+            for (k, v) in acc[0].iter_mut().enumerate() {
+                *v = vfmaq_n_f32(*v, vld1q_f32(q.add(4 * k)), xj);
+            }
+            j += 1;
+        }
+        let o = xcorr.as_mut_ptr().add(i);
+        for k in 0..K {
+            let mut v = acc[0][k];
+            for a in &acc[1..] {
+                v = vaddq_f32(v, a[k]);
+            }
+            vst1q_f32(o.add(4 * k), v);
+        }
     }
 }
 
@@ -354,17 +391,19 @@ mod tests {
         let mut seed = 7u32;
         for n in [0usize, 1, 3, 4, 15, 16, 17, 33, 240, 961] {
             let x: Vec<f32> = (0..n + 40).map(|_| rng(&mut seed)).collect();
-            let y: Vec<f32> = (0..n + 40).map(|_| rng(&mut seed)).collect();
+            let y: Vec<f32> = (0..n + 70).map(|_| rng(&mut seed)).collect();
             let serial = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(&p, &q)| p as f64 * q as f64).sum::<f64>();
             assert!((super::inner_prod(&x[..n], &y[..n]) as f64 - serial(&x[..n], &y[..n])).abs() < 1e-4);
             let (d1, d2) = super::dual_inner_prod(&x[..n], &y[..n], &y[3..n + 3]);
             assert!((d1 as f64 - serial(&x[..n], &y[..n])).abs() < 1e-4);
             assert!((d2 as f64 - serial(&x[..n], &y[3..n + 3])).abs() < 1e-4);
-            let mp = 37;
-            let mut xc = vec![0.0f32; mp];
-            super::pitch_xcorr(&x, &y, &mut xc, n, mp);
-            for i in 0..mp {
-                assert!((xc[i] as f64 - serial(&x[..n], &y[i..i + n])).abs() < 1e-4, "n {n} lag {i}");
+            // every block width (32, 16, 8, 4 lags) and the scalar tail
+            for mp in [3usize, 5, 8, 13, 29, 37, 61] {
+                let mut xc = vec![0.0f32; mp];
+                super::pitch_xcorr(&x, &y, &mut xc, n, mp);
+                for i in 0..mp {
+                    assert!((xc[i] as f64 - serial(&x[..n], &y[i..i + n])).abs() < 1e-4, "n {n} max_pitch {mp} lag {i}");
+                }
             }
         }
     }
