@@ -17,8 +17,23 @@ pub(crate) fn inner_product(a: &[f32], b: &[f32], n: usize) -> f64 {
         // SAFETY: AVX2 detected; the slices have the same length.
         return unsafe { inner_product_avx2(a, b) };
     }
-    let mut r = 0.0f64;
-    let mut i = 0;
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: NEON is baseline on aarch64; the slices have the same length.
+    return unsafe { inner_product_neon(a, b) };
+    #[cfg(not(target_arch = "aarch64"))]
+    inner_product_scalar(a, b)
+}
+
+/// The plain-C loop of `silk_inner_product_FLP_c`: each group of four is summed in the C order
+/// `((p0 + p1) + p2) + p3` (products exact in f64), then added to `r`.
+#[cfg(any(not(target_arch = "aarch64"), test))]
+fn inner_product_scalar(a: &[f32], b: &[f32]) -> f64 {
+    inner_product_from(a, b, 0, 0.0)
+}
+
+/// [`inner_product_scalar`] continued from element `i` (a multiple of 4) with the sum `r` so far.
+fn inner_product_from(a: &[f32], b: &[f32], mut i: usize, mut r: f64) -> f64 {
+    let n = a.len().min(b.len());
     while i + 3 < n {
         r += a[i] as f64 * b[i] as f64
             + a[i + 1] as f64 * b[i + 1] as f64
@@ -31,6 +46,39 @@ pub(crate) fn inner_product(a: &[f32], b: &[f32], n: usize) -> f64 {
         i += 1;
     }
     r
+}
+
+/// [`inner_product_scalar`] in NEON, eight elements (two groups of four) per step: the products
+/// are exact in f64, two groups are transposed so that each lane sums one group in the C order
+/// `((p0 + p1) + p2) + p3`, and the two group sums are then added to `r` one after the other, so
+/// the bits are unchanged (no fused multiply-add, no reassociation).
+#[cfg(target_arch = "aarch64")]
+unsafe fn inner_product_neon(a: &[f32], b: &[f32]) -> f64 {
+    use std::arch::aarch64::*;
+    let n = a.len().min(b.len());
+    let (pa, pb) = (a.as_ptr(), b.as_ptr());
+    let mut r = 0.0f64;
+    let mut i = 0;
+    // (p0, p1) and (p2, p3) of one group of four
+    let prod = |k: usize| {
+        let x = vld1q_f32(pa.add(k));
+        let y = vld1q_f32(pb.add(k));
+        (
+            vmulq_f64(vcvt_f64_f32(vget_low_f32(x)), vcvt_f64_f32(vget_low_f32(y))),
+            vmulq_f64(vcvt_high_f64_f32(x), vcvt_high_f64_f32(y)),
+        )
+    };
+    while i + 8 <= n {
+        let ((lo0, hi0), (lo1, hi1)) = (prod(i), prod(i + 4));
+        let s = vaddq_f64(
+            vaddq_f64(vaddq_f64(vzip1q_f64(lo0, lo1), vzip2q_f64(lo0, lo1)), vzip1q_f64(hi0, hi1)),
+            vzip2q_f64(hi0, hi1),
+        );
+        r += vgetq_lane_f64::<0>(s);
+        r += vgetq_lane_f64::<1>(s);
+        i += 8;
+    }
+    inner_product_from(a, b, i, r)
 }
 
 /// [`inner_product`], four groups of four per step: the sixteen products (exact in f64) are
@@ -104,20 +152,11 @@ pub(crate) fn energy(a: &[f32], n: usize) -> f64 {
     if crate::arch::stock_x86::arm_fma() {
         return dot4_fma(a, a);
     }
-    let mut r = 0.0f64;
-    let mut i = 0;
-    while i + 3 < n {
-        r += a[i] as f64 * a[i] as f64
-            + a[i + 1] as f64 * a[i + 1] as f64
-            + a[i + 2] as f64 * a[i + 2] as f64
-            + a[i + 3] as f64 * a[i + 3] as f64;
-        i += 4;
-    }
-    while i < n {
-        r += a[i] as f64 * a[i] as f64;
-        i += 1;
-    }
-    r
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: NEON is baseline on aarch64. `a[i] * a[i]` is `inner_product(a, a)` term for term.
+    return unsafe { inner_product_neon(a, a) };
+    #[cfg(not(target_arch = "aarch64"))]
+    inner_product_scalar(a, a)
 }
 
 /// `silk_autocorrelation_FLP`.
@@ -439,6 +478,32 @@ mod tests {
             // SAFETY: AVX2 detected above.
             let got = unsafe { super::inner_product_avx2(&a[..n], &b[..n]) };
             assert_eq!(got.to_bits(), want.to_bits(), "n {n}");
+        }
+    }
+}
+
+#[cfg(all(test, target_arch = "aarch64"))]
+mod tests_neon {
+    /// The NEON kernel keeps the C summation order: same bits as the plain loop, all tail lengths,
+    /// for `inner_product` and for `energy`.
+    #[test]
+    fn inner_product_neon_matches_scalar() {
+        let mut seed = 7u32;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            // Widely spread magnitudes, so that a different summation order shows.
+            ((seed >> 8) as f32 / (1 << 24) as f32 - 0.5) * (1u32 << (seed & 23)) as f32
+        };
+        let a: Vec<f32> = (0..700).map(|_| rnd()).collect();
+        let b: Vec<f32> = (0..700).map(|_| rnd()).collect();
+        for n in (0..80).chain([319, 320, 697]) {
+            let want = super::inner_product_scalar(&a[..n], &b[..n]);
+            // SAFETY: NEON is baseline on aarch64.
+            let got = unsafe { super::inner_product_neon(&a[..n], &b[..n]) };
+            assert_eq!(got.to_bits(), want.to_bits(), "inner_product n {n}");
+            if !crate::arch::stock_x86::arm_fma() {
+                assert_eq!(super::energy(&a, n).to_bits(), super::inner_product_scalar(&a[..n], &a[..n]).to_bits(), "energy n {n}");
+            }
         }
     }
 }
