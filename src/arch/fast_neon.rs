@@ -40,6 +40,34 @@ pub fn inner_prod(x: &[f32], y: &[f32]) -> f32 {
     }
 }
 
+/// `sum x[i] * y[i]` in f64 (the SILK analysis' `silk_inner_product_FLP`), eight FMA lanes: the
+/// f32 products are exact in f64, so only the summation order differs from the serial loop.
+pub fn dot_f64(x: &[f32], y: &[f32]) -> f64 {
+    let n = x.len().min(y.len());
+    // SAFETY: NEON is baseline; every load is within `n`.
+    unsafe {
+        let (xp, yp) = (x.as_ptr(), y.as_ptr());
+        let z = vdupq_n_f64(0.0);
+        let (mut a0, mut a1, mut a2, mut a3) = (z, z, z, z);
+        let mut i = 0;
+        while i + 8 <= n {
+            let (xa, ya) = (vld1q_f32(xp.add(i)), vld1q_f32(yp.add(i)));
+            let (xb, yb) = (vld1q_f32(xp.add(i + 4)), vld1q_f32(yp.add(i + 4)));
+            a0 = vfmaq_f64(a0, vcvt_f64_f32(vget_low_f32(xa)), vcvt_f64_f32(vget_low_f32(ya)));
+            a1 = vfmaq_f64(a1, vcvt_high_f64_f32(xa), vcvt_high_f64_f32(ya));
+            a2 = vfmaq_f64(a2, vcvt_f64_f32(vget_low_f32(xb)), vcvt_f64_f32(vget_low_f32(yb)));
+            a3 = vfmaq_f64(a3, vcvt_high_f64_f32(xb), vcvt_high_f64_f32(yb));
+            i += 8;
+        }
+        let mut s = vaddvq_f64(vaddq_f64(vaddq_f64(a0, a1), vaddq_f64(a2, a3)));
+        while i < n {
+            s = (x[i] as f64).mul_add(y[i] as f64, s);
+            i += 1;
+        }
+        s
+    }
+}
+
 /// `(sum x*y01, sum x*y02)`, eight FMA lanes each.
 pub fn dual_inner_prod(x: &[f32], y01: &[f32], y02: &[f32]) -> (f32, f32) {
     let n = x.len().min(y01.len()).min(y02.len());

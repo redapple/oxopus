@@ -29,7 +29,7 @@ jobs:
         with: { fetch-depth: 0 }
       - name: Tools and CPU
         run: |
-          sudo apt-get update -q && sudo apt-get install -y -q linux-tools-common linux-tools-generic zstd cmake llvm >/dev/null
+          sudo apt-get update -q && sudo apt-get install -y -q linux-tools-common linux-tools-generic zstd cmake llvm python3-numpy >/dev/null
           lscpu | grep -E 'Model name|Vendor|BogoMIPS|^CPU\(s\)|L1d|L2|L3'
       - name: Corpus
         run: |
@@ -62,13 +62,13 @@ jobs:
           for r in "$A" "$B"; do
             s=$(git rev-parse --short "origin/$r" 2>/dev/null || git rev-parse --short "$r")
             d=/tmp/w/$s; [ -d "$d" ] || git worktree add -q "$d" "$s"
-            (cd "$d" && cargo build -q --release --features devtools --bin appbench --bin bench)
+            (cd "$d" && cargo build -q --release --features devtools --bin appbench --bin bench --bin decode)
             echo "$r -> $s"
           done
           sa=$(git rev-parse --short "origin/$A" 2>/dev/null || git rev-parse --short "$A")
           sb=$(git rev-parse --short "origin/$B" 2>/dev/null || git rev-parse --short "$B")
           cp /tmp/w/$sa/target/release/appbench /tmp/bin/A_enc; cp /tmp/w/$sa/target/release/bench /tmp/bin/A_dec
-          cp /tmp/w/$sb/target/release/appbench /tmp/bin/B_enc; cp /tmp/w/$sb/target/release/bench /tmp/bin/B_dec
+          cp /tmp/w/$sb/target/release/appbench /tmp/bin/B_enc; cp /tmp/w/$sb/target/release/bench /tmp/bin/B_dec; cp /tmp/w/$sb/target/release/decode /tmp/bin/B_decode
           # B with line tables (same codegen as release) for the inline-aware split of encode_frame (the CELT frame encoder; encode_core is inlined away)
           (cd /tmp/w/$sb && CARGO_PROFILE_PROFILING_DEBUG=line-tables-only cargo build -q --profile profiling --features devtools --bin appbench)
           cp /tmp/w/$sb/target/profiling/appbench /tmp/bin/B_enc_lines
@@ -92,6 +92,44 @@ jobs:
           done < <(printf '%s\n' "music_128k music_30s_s.f32 2 128000 10 cvbr" "music_64k music_30s_s.f32 2 64000 10 vbr" \
                      "speech_24k speech_60s_m.f32 1 24000 10 vbr" "speech_12k speech_60s_m.f32 1 12000 10 vbr" | tee /tmp/c/configs.txt)
           exit $bad
+      - name: Fast mode error (B exact vs B fast - packet sizes, identical packets, SNR of the decoded audio)
+        continue-on-error: true
+        run: |
+          cd /tmp/c
+          while read -r tag in ch br cx mode; do
+            /tmp/bin/B_enc "$in" "$ch" "$br" "$cx" audio "$mode" 1 ex.pkts >/dev/null
+            OXOPUS_FAST=1 /tmp/bin/B_enc "$in" "$ch" "$br" "$cx" audio "$mode" 1 fa.pkts >/dev/null
+            /tmp/bin/B_decode --raw ex.pkts ex.f32 >/dev/null; /tmp/bin/B_decode --raw fa.pkts fa.f32 >/dev/null
+            python3 -I - "$tag" "$in" "$ch" <<'PY'
+          import sys, struct, numpy as np
+          def pk(f):
+              b = open(f, "rb").read(); o = 0; out = []
+              while o < len(b):
+                  n = struct.unpack_from("<I", b, o)[0]; out.append(b[o+4:o+4+n]); o += 4 + n
+              return out
+          e, f = pk("ex.pkts"), pk("fa.pkts")
+          same = sum(1 for x, y in zip(e, f) if x == y)
+          se, sf = sum(map(len, e)), sum(map(len, f))
+          a = np.fromfile("ex.f32", "<f4").astype(np.float64); b = np.fromfile("fa.f32", "<f4").astype(np.float64)
+          n = min(len(a), len(b)); d = a[:n] - b[:n]
+          snr = 10 * np.log10(np.sum(a[:n] ** 2) / max(np.sum(d ** 2), 1e-300))
+          # worst 1 s window, the average hides a frame that went wrong
+          w = 96000; worst = min(10 * np.log10(np.sum(a[i:i+w] ** 2) / max(np.sum(d[i:i+w] ** 2), 1e-300)) for i in range(0, n - w, w)) if n > 2 * w else snr
+          # quality against the source (what matters): waveform SNR and mean segmental SNR (20 ms, clipped to -10..35 dB) of the first channel
+          ch = int(sys.argv[3]); x = np.fromfile(sys.argv[2], "<f4").astype(np.float64)[::ch]
+          def vs_input(dec):
+              y = dec[0::2]; N = 240000; L = 1 << 19
+              c = np.fft.irfft(np.conj(np.fft.rfft(x[:N], L)) * np.fft.rfft(y[:N + 2000], L), L)
+              lag = int(np.argmax(c[:2000])); m = min(len(x), len(y) - lag); xa, ya = x[:m], y[lag:lag + m]; e = xa - ya
+              snr = 10 * np.log10(np.sum(xa ** 2) / np.sum(e ** 2))
+              k = m // 960; xs = (xa[:k * 960] ** 2).reshape(k, 960).sum(1); es = (e[:k * 960] ** 2).reshape(k, 960).sum(1)
+              ok = xs > 1e-6 * xs.mean(); seg = np.clip(10 * np.log10(xs[ok] / np.maximum(es[ok], 1e-300)), -10, 35).mean()
+              return lag, snr, seg
+          (lx, sx, gx), (lf, sf2, gf) = vs_input(a), vs_input(b)
+          print(f"{sys.argv[1]:11} vs source: exact SNR {sx:.2f} dB seg {gx:.2f} dB (lag {lx})   fast SNR {sf2:.2f} dB seg {gf:.2f} dB (lag {lf})   fast - exact: {sf2-sx:+.2f} dB / seg {gf-gx:+.2f} dB")
+          print(f"{sys.argv[1]:11} packets {len(e)}/{len(f)}  identical {same} ({100*same/len(e):.1f}%)  bytes exact {se} fast {sf} ({100*(sf-se)/se:+.2f}%)  SNR fast vs exact {snr:.1f} dB  worst 1 s {worst:.1f} dB")
+          PY
+          done < configs.txt
       - name: Instructions, cycles, branch misses (perf stat, 3 reps)
         run: |
           sudo sysctl -q kernel.perf_event_paranoid=-1

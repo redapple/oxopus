@@ -72,9 +72,9 @@ fn warped_gain(coefs: &[f32], lambda: f32, order: usize) -> f32 {
     let lambda = -lambda;
     let mut gain = coefs[order - 1];
     for i in (0..order - 1).rev() {
-        gain = crate::arch::mathops::madd(lambda, gain, coefs[i], crate::arch::stock_x86::arm_fma());
+        gain = crate::arch::mathops::madd(lambda, gain, coefs[i], crate::arch::stock_x86::silk_fused());
     }
-    1.0f32 / crate::arch::mathops::madd(-lambda, gain, 1.0f32, crate::arch::stock_x86::arm_fma())
+    1.0f32 / crate::arch::mathops::madd(-lambda, gain, 1.0f32, crate::arch::stock_x86::silk_fused())
 }
 
 fn max_abs(coefs: &[f32], order: usize) -> (f32, usize) {
@@ -92,10 +92,10 @@ fn max_abs(coefs: &[f32], order: usize) -> (f32, usize) {
 
 fn warped_true2monic_coefs(coefs: &mut [f32], lambda: f32, limit: f32, order: usize) {
     for i in (1..order).rev() {
-        coefs[i - 1] = crate::arch::mathops::madd(-lambda, coefs[i], coefs[i - 1], crate::arch::stock_x86::arm_fma());
+        coefs[i - 1] = crate::arch::mathops::madd(-lambda, coefs[i], coefs[i - 1], crate::arch::stock_x86::silk_fused());
     }
-    let mut gain = crate::arch::mathops::madd(-lambda, lambda, 1.0f32, crate::arch::stock_x86::arm_fma())
-        / crate::arch::mathops::madd(lambda, coefs[0], 1.0f32, crate::arch::stock_x86::arm_fma());
+    let mut gain = crate::arch::mathops::madd(-lambda, lambda, 1.0f32, crate::arch::stock_x86::silk_fused())
+        / crate::arch::mathops::madd(lambda, coefs[0], 1.0f32, crate::arch::stock_x86::silk_fused());
     for c in &mut coefs[..order] {
         *c *= gain;
     }
@@ -105,21 +105,21 @@ fn warped_true2monic_coefs(coefs: &mut [f32], lambda: f32, limit: f32, order: us
             return;
         }
         for i in 1..order {
-            coefs[i - 1] = crate::arch::mathops::madd(lambda, coefs[i], coefs[i - 1], crate::arch::stock_x86::arm_fma());
+            coefs[i - 1] = crate::arch::mathops::madd(lambda, coefs[i], coefs[i - 1], crate::arch::stock_x86::silk_fused());
         }
         gain = 1.0f32 / gain;
         for c in &mut coefs[..order] {
             *c *= gain;
         }
         let chirp = 0.99f32
-            - crate::arch::mathops::madd(0.1f32, iter as f32, 0.8f32, crate::arch::stock_x86::arm_fma()) * (maxabs - limit)
+            - crate::arch::mathops::madd(0.1f32, iter as f32, 0.8f32, crate::arch::stock_x86::silk_fused()) * (maxabs - limit)
                 / (maxabs * (ind as f32 + 1.0));
         flp::bwexpander(coefs, order, chirp);
         for i in (1..order).rev() {
-            coefs[i - 1] = crate::arch::mathops::madd(-lambda, coefs[i], coefs[i - 1], crate::arch::stock_x86::arm_fma());
+            coefs[i - 1] = crate::arch::mathops::madd(-lambda, coefs[i], coefs[i - 1], crate::arch::stock_x86::silk_fused());
         }
-        gain = crate::arch::mathops::madd(-lambda, lambda, 1.0f32, crate::arch::stock_x86::arm_fma())
-            / crate::arch::mathops::madd(lambda, coefs[0], 1.0f32, crate::arch::stock_x86::arm_fma());
+        gain = crate::arch::mathops::madd(-lambda, lambda, 1.0f32, crate::arch::stock_x86::silk_fused())
+            / crate::arch::mathops::madd(lambda, coefs[0], 1.0f32, crate::arch::stock_x86::silk_fused());
         for c in &mut coefs[..order] {
             *c *= gain;
         }
@@ -133,7 +133,7 @@ fn limit_coefs(coefs: &mut [f32], limit: f32, order: usize) {
             return;
         }
         let chirp = 0.99f32
-            - crate::arch::mathops::madd(0.1f32, iter as f32, 0.8f32, crate::arch::stock_x86::arm_fma()) * (maxabs - limit)
+            - crate::arch::mathops::madd(0.1f32, iter as f32, 0.8f32, crate::arch::stock_x86::silk_fused()) * (maxabs - limit)
                 / (maxabs * (ind as f32 + 1.0));
         flp::bwexpander(coefs, order, chirp);
     }
@@ -141,7 +141,7 @@ fn limit_coefs(coefs: &mut [f32], limit: f32, order: usize) {
 
 /// `silk_warped_autocorrelation_FLP`.
 fn warped_autocorrelation(corr: &mut [f32], input: &[f32], warping: f32, length: usize, order: usize) {
-    if crate::arch::stock_x86::arm_fma() {
+    if crate::arch::stock_x86::silk_fused() {
         #[cfg(target_arch = "aarch64")]
         if order <= MAX_SHAPE_LPC_ORDER && length <= WAVE_MAX_LEN {
             return warped_autocorrelation_wave_neon::<true>(corr, input, warping, length, order);
@@ -542,7 +542,7 @@ fn warped_autocorrelation_dyn(corr: &mut [f32], input: &[f32], warping: f32, len
 /// pitch residual.
 pub(crate) fn noise_shape_analysis(st: &mut EncState, ctrl: &mut EncCtrl, pitch_res: &[f32], x: &[f32], x_off: usize) {
     // stock arm64: the `a + b*c` of these C expressions are fused as clang builds them
-    let fma = crate::arch::stock_x86::arm_fma();
+    let fma = crate::arch::stock_x86::silk_fused();
     let mad = |a: f32, b: f32, c: f32| crate::arch::mathops::madd(a, b, c, fma);
     let mut snr_adj_db = st.snr_db_q7 as f32 * (1.0f32 / 128.0);
     ctrl.input_quality =
