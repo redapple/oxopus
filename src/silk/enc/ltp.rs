@@ -21,7 +21,7 @@ fn corr_vector(x: &[f32], t: &[f32], l: usize, order: usize, xt: &mut [f32]) {
 
 /// `silk_corrMatrix_FLP`: `X' * X` (order x order).
 fn corr_matrix(x: &[f32], l: usize, order: usize, xx: &mut [f32]) {
-    if crate::arch::stock_x86::silk_fused() {
+    if crate::arch::stock_x86::fused() {
         corr_matrix_f::<true>(x, l, order, xx)
     } else {
         corr_matrix_f::<false>(x, l, order, xx)
@@ -76,7 +76,7 @@ pub(crate) fn find_ltp(
         corr_matrix(&r[lp..], subfr_length, LTP_ORDER, xxk);
         corr_vector(&r[lp..], &r[rp..], subfr_length, LTP_ORDER, xvk);
         let e = flp::energy(&r[rp..], subfr_length + LTP_ORDER) as f32;
-        let m = crate::arch::mathops::madd(LTP_CORR_INV_MAX * 0.5f32, xxk[0] + xxk[24], 1.0f32, crate::arch::stock_x86::silk_fused());
+        let m = crate::arch::mathops::madd(LTP_CORR_INV_MAX * 0.5f32, xxk[0] + xxk[24], 1.0f32, crate::arch::stock_x86::fused());
         let temp = 1.0f32 / if e > m { e } else { m };
         scale_vector(xxk, temp);
         scale_vector(xvk, temp);
@@ -255,7 +255,7 @@ pub(crate) fn ltp_analysis_filter(
     nb_subfr: usize,
     pre_length: usize,
 ) {
-    if crate::arch::stock_x86::silk_fused() {
+    if crate::arch::stock_x86::fused() {
         ltp_analysis_filter_f::<true>(res, x, x_off, b, pitch_l, inv_gains, subfr_length, nb_subfr, pre_length)
     } else {
         ltp_analysis_filter_f::<false>(res, x, x_off, b, pitch_l, inv_gains, subfr_length, nb_subfr, pre_length)

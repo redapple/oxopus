@@ -67,7 +67,7 @@ pub fn dc_reject(input: &[f32], out: &mut [f32], hp_mem: &mut [f32; 2], ch: usiz
     let coef2: f32 = 1.0f32 - coef;
     const VERY_SMALL: f32 = 1e-30;
     // stock arm64: clang fuses `(coef*x + VERY_SMALL) + coef2*m` into two FMAs
-    if crate::arch::stock_x86::arm_fma() {
+    if crate::arch::stock_x86::fused() {
         use crate::arch::mathops::madd;
         if ch == 2 {
             // two independent recurrences in lock-step (a fused add has a four-cycle latency)
@@ -157,7 +157,7 @@ pub(crate) fn loss_distortion(e_bands: &[f32], old: &[f32], start: usize, end: u
     // stock arm64: clang vectorizes each channel's loop 8 wide with the sum unfused, the scalar
     // remainder fused
     let n = end.saturating_sub(start);
-    let fused_from = match (crate::arch::stock_x86::arm_fma(), n >= 8) {
+    let fused_from = match (crate::arch::stock_x86::fused(), n >= 8) {
         (false, _) => n,
         (true, true) => n & !7,
         (true, false) => 0,
@@ -205,7 +205,7 @@ pub(crate) fn quant_coarse_energy_impl(
             let k = i + ch * NB_EBANDS;
             let x = e_bands[k];
             let old_e = max32(-9.0f32, old[k]);
-            let f = crate::arch::mathops::madd(-coef, old_e, x, crate::arch::stock_x86::arm_fma()) - prev[ch];
+            let f = crate::arch::mathops::madd(-coef, old_e, x, crate::arch::stock_x86::fused()) - prev[ch];
             let mut qi = floor_i32(0.5f32 + f);
             let decay_bound = max32(-28.0f32, old[k]) - max_decay;
             if qi < 0 && x < decay_bound {
@@ -372,7 +372,7 @@ pub(crate) fn alloc_trim_analysis(
         trim = 4.0f32;
     } else if equiv_rate < 80000 {
         let frac = (equiv_rate - 64000) >> 10;
-        trim = crate::arch::mathops::madd(1.0f32 / 16.0f32, frac as f32, 4.0f32, crate::arch::stock_x86::arm_fma());
+        trim = crate::arch::mathops::madd(1.0f32 / 16.0f32, frac as f32, 4.0f32, crate::arch::stock_x86::fused());
     }
     if c == 2 {
         let band = |i: usize| {
@@ -391,7 +391,7 @@ pub(crate) fn alloc_trim_analysis(
             min_xc = min32(min_xc, band(i).abs());
         }
         min_xc = min32(1.0f32, min_xc.abs());
-        let fma = crate::arch::stock_x86::arm_fma();
+        let fma = crate::arch::stock_x86::fused();
         let log_xc = celt_log2(crate::arch::mathops::madd(-sum, sum, 1.001f32, fma));
         let log_xc2 = max32(0.5f32 * log_xc, celt_log2(crate::arch::mathops::madd(-min_xc, min_xc, 1.001f32, fma)));
         trim += max32(-4.0f32, 0.75f32 * log_xc);
@@ -400,7 +400,7 @@ pub(crate) fn alloc_trim_analysis(
     let mut diff = 0.0f32;
     // stock arm64: clang vectorizes each channel's loop 8 wide with the sum unfused, the scalar
     // remainder fused
-    let fma = crate::arch::stock_x86::arm_fma();
+    let fma = crate::arch::stock_x86::fused();
     let nb = end - 1;
     let fused_from = if !fma {
         nb
@@ -860,7 +860,7 @@ pub(crate) fn encode_frame(
                     0.5f32,
                     LM as f32,
                     band_log_e2[NB_EBANDS * c + i],
-                    crate::arch::stock_x86::arm_fma(),
+                    crate::arch::stock_x86::fused(),
                 );
             }
         }
@@ -880,7 +880,7 @@ pub(crate) fn encode_frame(
         frame_avg /= (end - start) as f32;
         let tv = min32(3.0f32, max32(-1.5f32, frame_avg - celt.spec_avg));
         celt.spec_avg =
-            crate::arch::mathops::madd(0.02f32, tv, celt.spec_avg, crate::arch::stock_x86::arm_fma());
+            crate::arch::mathops::madd(0.02f32, tv, celt.spec_avg, crate::arch::stock_x86::fused());
         tv
     };
     // Last chance to catch a transient missed by the time-domain analysis.
@@ -900,7 +900,7 @@ pub(crate) fn encode_frame(
                     0.5f32,
                     LM as f32,
                     band_log_e2[NB_EBANDS * c + i],
-                    crate::arch::stock_x86::arm_fma(),
+                    crate::arch::stock_x86::fused(),
                 );
             }
         }
@@ -974,7 +974,7 @@ pub(crate) fn encode_frame(
                     -0.25f32,
                     celt.energy_error[k],
                     band_log_e[k],
-                    crate::arch::stock_x86::arm_fma(),
+                    crate::arch::stock_x86::fused(),
                 );
             }
         }
@@ -1054,7 +1054,7 @@ pub(crate) fn encode_frame(
                 PRED_COEF[LM] * PRED_COEF[LM],
                 celt.delayed_intra,
                 new_distortion,
-                crate::arch::stock_x86::arm_fma(),
+                crate::arch::stock_x86::fused(),
             );
         }
     }

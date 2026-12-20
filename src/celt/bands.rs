@@ -571,7 +571,7 @@ pub(crate) fn stereo_merge(x: &mut [f32], y: &mut [f32], mid: f32) {
     let side = crate::arch::mathops::celt_inner_prod(y, y);
     xp *= mid;
     // stock arm64 (encoder only): `mid*mid + side` fused; `+- 2*xp` is exact either way
-    let mm = crate::arch::mathops::madd(mid, mid, side, crate::arch::stock_x86::arm_fma());
+    let mm = crate::arch::mathops::madd(mid, mid, side, crate::arch::stock_x86::fused());
     let el = mm - 2.0f32 * xp;
     let er = mm + 2.0f32 * xp;
     if er < 6e-4f32 || el < 6e-4f32 {

@@ -264,7 +264,7 @@ impl Frontend {
         let (before, after) = abs_sums(&pre, &outs, max_period, n, ch);
         let cancel_pitch = if ch == 2 {
             let g = 0.25f32 * gain1;
-            let fma = crate::arch::stock_x86::arm_fma();
+            let fma = crate::arch::stock_x86::fused();
             let thresh0 = crate::arch::mathops::madd(g, before[0], 0.01f32 * before[1], fma);
             let thresh1 = crate::arch::mathops::madd(g, before[1], 0.01f32 * before[0], fma);
             let mut cancel = false;
@@ -330,7 +330,7 @@ impl Frontend {
         if ch == 2 && stream_ch == 1 {
             // compute_mdcts: the mono stream codes the average of both channels
             for i in 0..n {
-                freq[i] = crate::arch::mathops::madd(0.5f32, freq[i], 0.5f32 * freq[n + i], crate::arch::stock_x86::arm_fma());
+                freq[i] = crate::arch::mathops::madd(0.5f32, freq[i], 0.5f32 * freq[n + i], crate::arch::stock_x86::fused());
             }
         }
         for c in 0..stream_ch {
@@ -506,7 +506,7 @@ fn comb_filter_oop(
     tapset0: usize,
     tapset1: usize,
 ) {
-    if crate::arch::stock_x86::arm_fma() {
+    if crate::arch::stock_x86::fused() {
         comb_filter_oop_f::<true>(y, x, xoff, t0, t1, n, g0, g1, tapset0, tapset1)
     } else {
         comb_filter_oop_f::<false>(y, x, xoff, t0, t1, n, g0, g1, tapset0, tapset1)

@@ -20,7 +20,7 @@ pub(crate) fn coarse_params(lm: usize, intra: bool) -> (&'static [u8; 42], f32, 
 #[inline]
 pub(crate) fn coarse_update(old_e: f32, prev: &mut f32, q: f32, coef: f32, beta: f32) -> f32 {
     // stock arm64 (encoder only): `coef*oldE + prev` and `(prev + q) - beta*q` fused
-    let fma = crate::arch::stock_x86::arm_fma();
+    let fma = crate::arch::stock_x86::fused();
     let tmp = crate::arch::mathops::madd(coef, old_e, *prev, fma) + q;
     *prev = crate::arch::mathops::madd(-beta, q, *prev + q, fma);
     tmp
@@ -33,7 +33,7 @@ pub(crate) fn fine_offset(q2: i32, bits: i32) -> f32 {
         (q2 as f32 + 0.5f32) * (1i32 << (14 - bits)) as f32,
         1.0f32 / 16384.0f32,
         -0.5f32,
-        crate::arch::stock_x86::arm_fma(),
+        crate::arch::stock_x86::fused(),
     );
     offset * ((1i32 << 14) as f32 * (1.0f32 / 16384.0f32))
 }

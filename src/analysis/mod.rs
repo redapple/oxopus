@@ -118,7 +118,7 @@ fn gemm_accum_f<const F: bool>(
 const WEIGHTS_SCALE: f32 = 1.0 / 128.0;
 
 fn compute_dense(bias: &[i8], w: &[i8], m: usize, n: usize, sigmoid: bool, output: &mut [f32], input: &[f32]) {
-    if crate::arch::stock_x86::arm_fma() {
+    if crate::arch::stock_x86::fused() {
         compute_dense_f::<true>(bias, w, m, n, sigmoid, output, input)
     } else {
         compute_dense_f::<false>(bias, w, m, n, sigmoid, output, input)
@@ -149,7 +149,7 @@ fn compute_dense_f<const F: bool>(
 }
 
 fn compute_gru(state: &mut [f32], input: &[f32]) {
-    if crate::arch::stock_x86::arm_fma() {
+    if crate::arch::stock_x86::fused() {
         compute_gru_f::<true>(state, input)
     } else {
         compute_gru_f::<false>(state, input)
@@ -232,7 +232,7 @@ fn tonality_bins(
     half_over_pi: f32,
     first: usize,
 ) {
-    if crate::arch::stock_x86::arm_fma() {
+    if crate::arch::stock_x86::fused() {
         tonality_bins_f::<true>(
             out,
             angle_st,
@@ -734,7 +734,7 @@ fn downmix_resample_scalar<const C: usize, const F: bool>(src: &[f32], out: &mut
 
 /// `silk_resampler_down2_hp`: returns the high-pass energy.
 fn resampler_down2_hp(s: &mut [f32; 3], out: &mut [f32], input: &[f32], in_len: usize) -> f32 {
-    if crate::arch::stock_x86::arm_fma() {
+    if crate::arch::stock_x86::fused() {
         resampler_down2_hp_f::<true>(s, out, input, in_len)
     } else {
         resampler_down2_hp_f::<false>(s, out, input, in_len)
@@ -823,7 +823,7 @@ fn downmix_and_resample(x: &[f32], y: &mut [f32], s: &mut [f32; 3], subframe: us
     let (subframe, offset) = (subframe * 2, offset * 2);
     if !crate::arch::stock_x86::fast() && (c == 1 || c == 2) {
         let src = &x[offset * c..(offset + subframe) * c];
-        let fma = crate::arch::stock_x86::arm_fma();
+        let fma = crate::arch::stock_x86::fused();
         let ret = match (c, fma) {
             (1, false) => downmix_resample_f::<1, false>(src, y, s),
             (1, true) => downmix_resample_f::<1, true>(src, y, s),
@@ -953,7 +953,7 @@ impl TonalityAnalysis {
     }
 
     fn tonality_analysis(&mut self, x: &[f32], len: usize, offset: usize, c: usize, lsb_depth: i32) {
-        if crate::arch::stock_x86::arm_fma() {
+        if crate::arch::stock_x86::fused() {
             self.tonality_analysis_f::<true>(x, len, offset, c, lsb_depth)
         } else {
             self.tonality_analysis_f::<false>(x, len, offset, c, lsb_depth)
@@ -1375,7 +1375,7 @@ impl TonalityAnalysis {
     }
 
     fn get_info(&mut self, len: usize) -> AnalysisInfo {
-        let fma = crate::arch::stock_x86::arm_fma();
+        let fma = crate::arch::stock_x86::fused();
         let mut pos = self.read_pos as i32;
         let dsz = DETECT_SIZE as i32;
         let write_pos = self.write_pos as i32;

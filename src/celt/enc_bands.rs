@@ -24,7 +24,7 @@ fn celt_atan_norm(x: f32) -> f32 {
     const A11: f32 = -5.7773590087890625000000000000e-02f32;
     const A13: f32 = 2.30401363223791122436523437500e-02f32;
     const A15: f32 = -4.3554059229791164398193359375e-03f32;
-    if crate::arch::stock_x86::arm_fma() {
+    if crate::arch::stock_x86::fused() {
         return celt_atan_norm_fma(x);
     }
     let x_sq = x * x;
@@ -57,7 +57,7 @@ fn celt_atan_norm_fma(x: f32) -> f32 {
 
 #[inline]
 fn celt_atan2p_norm(y: f32, x: f32) -> f32 {
-    let r2 = if crate::arch::stock_x86::arm_fma() { x.mul_add(x, y * y) } else { x * x + y * y };
+    let r2 = if crate::arch::stock_x86::fused() { x.mul_add(x, y * y) } else { x * x + y * y };
     if r2 < 1e-18f32 {
         return 0.0;
     }
@@ -84,7 +84,7 @@ fn stereo_itheta(x: &[f32], y: &[f32]) -> i32 {
     // stock arm64: clang vectorizes this 8 wide (n >= 8) with the sums unfused, the scalar
     // remainder fused
     let n = x.len().min(y.len());
-    let fused_from = match (crate::arch::stock_x86::arm_fma(), n >= 8) {
+    let fused_from = match (crate::arch::stock_x86::fused(), n >= 8) {
         (false, _) => n,
         (true, true) => n & !7,
         (true, false) => 0,
@@ -112,7 +112,7 @@ fn intensity_stereo(band_e: &[f32], band_id: usize, x: &mut [f32], y: &[f32]) {
     const EPSILON: f32 = 1e-15f32;
     let left = band_e[band_id];
     let right = band_e[band_id + NB_EBANDS];
-    let fma = crate::arch::stock_x86::arm_fma();
+    let fma = crate::arch::stock_x86::fused();
     let mad = |a: f32, b: f32, c: f32| crate::arch::mathops::madd(a, b, c, fma);
     let norm = EPSILON + celt_sqrt(mad(right, right, mad(left, left, EPSILON)));
     let a1 = left / norm;
@@ -391,7 +391,7 @@ fn op_pvq_search_impl(
     xa: &mut [f32; PVQ_PAD],
     allow_simd: bool,
 ) -> f32 {
-    if crate::arch::stock_x86::arm_fma() {
+    if crate::arch::stock_x86::fused() {
         op_pvq_search_impl_f::<true>(x, iy, k, pvq_y, signx, xa, allow_simd)
     } else {
         op_pvq_search_impl_f::<false>(x, iy, k, pvq_y, signx, xa, allow_simd)
@@ -1026,7 +1026,7 @@ fn quant_band_stereo(
         let (x2, y2) = if c { (&mut *y, &mut *x) } else { (&mut *x, &mut *y) };
         let mut sign = 0i32;
         if sbits != 0 {
-            let sg = crate::arch::mathops::madd(x2[0], y2[1], -(x2[1] * y2[0]), crate::arch::stock_x86::arm_fma()) < 0.0;
+            let sg = crate::arch::mathops::madd(x2[0], y2[1], -(x2[1] * y2[0]), crate::arch::stock_x86::fused()) < 0.0;
             ctx.enc.bits(sg as u32, 1);
             sign = sg as i32;
         }
@@ -1255,7 +1255,7 @@ pub fn quant_all_bands(
                     Some(&mut lb_scratch),
                     cm as i32,
                 );
-                let fma = crate::arch::stock_x86::arm_fma();
+                let fma = crate::arch::stock_x86::fused();
                 let dist0 = crate::arch::mathops::madd(
                     w[0],
                     celt_inner_prod(&x_save[..nu], xb),

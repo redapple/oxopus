@@ -10,7 +10,7 @@ use crate::arch::mathops::max32;
 /// scalar operation order; running the channels (and the high-pass and energy
 /// stages) side by side only gives the CPU independent recurrences to overlap.
 fn transient_unmask<const C: usize>(chs: [&[f32]; C], forward_decay: f32) -> [i32; C] {
-    if crate::arch::stock_x86::arm_fma() {
+    if crate::arch::stock_x86::fused() {
         transient_unmask_f::<C, true>(chs, forward_decay)
     } else {
         transient_unmask_f::<C, false>(chs, forward_decay)

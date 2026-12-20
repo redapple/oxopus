@@ -468,7 +468,7 @@ fn pitch_downsample_fma(x: &[&[f32]], x_lp: &mut [f32], len: usize) {
 
 /// `pitch_downsample` with factor 2: `x` holds one slice per channel.
 pub fn pitch_downsample(x: &[&[f32]], x_lp: &mut [f32], len: usize) {
-    if crate::arch::stock_x86::arm_fma() {
+    if crate::arch::stock_x86::fused() {
         return pitch_downsample_fma(x, x_lp, len);
     }
     let c = x.len();
@@ -532,7 +532,7 @@ pub fn pitch_downsample(x: &[&[f32]], x_lp: &mut [f32], len: usize) {
 }
 
 fn find_best_pitch(xcorr: &[f32], y: &[f32], len: usize, max_pitch: usize) -> [usize; 2] {
-    if crate::arch::stock_x86::arm_fma() {
+    if crate::arch::stock_x86::fused() {
         find_best_pitch_f::<true>(xcorr, y, len, max_pitch)
     } else {
         find_best_pitch_f::<false>(xcorr, y, len, max_pitch)
@@ -749,7 +749,7 @@ pub fn pitch_search(x_lp: &[f32], y: &[f32], len: usize, max_pitch: usize) -> i3
 }
 
 fn compute_pitch_gain(xy: f32, xx: f32, yy: f32) -> f32 {
-    xy / crate::arch::mathops::celt_sqrt(crate::arch::mathops::madd(xx, yy, 1.0f32, crate::arch::stock_x86::arm_fma()))
+    xy / crate::arch::mathops::celt_sqrt(crate::arch::mathops::madd(xx, yy, 1.0f32, crate::arch::stock_x86::fused()))
 }
 
 const SECOND_CHECK: [i32; 16] = [0, 0, 3, 2, 3, 2, 5, 2, 3, 2, 3, 2, 5, 2, 3, 2];
@@ -832,7 +832,7 @@ pub fn remove_doubling(
     prev_period: i32,
     prev_gain: f32,
 ) -> f32 {
-    let fma = crate::arch::stock_x86::arm_fma();
+    let fma = crate::arch::stock_x86::fused();
     let minperiod0 = minperiod;
     let maxperiod = maxperiod / 2;
     let minperiod = minperiod / 2;

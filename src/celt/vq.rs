@@ -195,7 +195,7 @@ fn exp_rotation1(x: &mut [f32], len: usize, stride: usize, c: f32, s: f32) {
     if len <= stride {
         return;
     }
-    if crate::arch::stock_x86::arm_fma() {
+    if crate::arch::stock_x86::fused() {
         exp_rotation1_f::<true>(x, len, stride, c, s);
     } else {
         exp_rotation1_f::<false>(x, len, stride, c, s);

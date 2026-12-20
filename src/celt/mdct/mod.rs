@@ -205,7 +205,7 @@ fn fft_impl(st: &FftState, fout: &mut [Cpx]) {
     let simd = false;
     #[cfg(target_arch = "aarch64")]
     let neon = crate::arch::cpu::neon();
-    if crate::arch::stock_x86::arm_fma() {
+    if crate::arch::stock_x86::fused() {
         // stock arm64: libopus's C butterflies as clang contracts them (no NEON FFT in that build)
         for i in (0..l).rev() {
             let m2 = if i != 0 { st.factors[2 * i - 1] as usize } else { 1 };
@@ -420,7 +420,7 @@ pub fn mdct_backward(input: &[f32], in_off: usize, out: &mut [f32], shift: usize
 pub fn mdct_forward(input: &[f32], out: &mut [f32], shift: usize, stride: usize) {
     // Scratch is sized to the transform (n2 floats, n4 complex values): the
     // short-block transforms would otherwise zero 7.5 KB per call.
-    if crate::arch::stock_x86::arm_fma() {
+    if crate::arch::stock_x86::fused() {
         return match shift {
             0 => mdct_forward_n::<960, 480, true>(input, out, shift, stride),
             1 => mdct_forward_n::<480, 240, true>(input, out, shift, stride),

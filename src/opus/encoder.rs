@@ -1374,7 +1374,7 @@ fn stereo_fade(buf: &mut [f32], g1: f32, g2: f32) {
             let w = WINDOW[i];
             let w = w * w;
             // MAC16_16(MULT16_16(w, g2), 1 - w, g1): fused in stock arm64 mode
-            crate::arch::mathops::madd(w, g2, (1.0f32 - w) * g1, crate::arch::stock_x86::arm_fma())
+            crate::arch::mathops::madd(w, g2, (1.0f32 - w) * g1, crate::arch::stock_x86::fused())
         } else {
             g2
         };
@@ -1393,7 +1393,7 @@ fn gain_fade(buf: &mut [f32], g1: f32, g2: f32, channels: usize) {
             let w = WINDOW[i];
             let w = w * w;
             // MAC16_16(MULT16_16(w, g2), 1 - w, g1): fused in stock arm64 mode
-            crate::arch::mathops::madd(w, g2, (1.0f32 - w) * g1, crate::arch::stock_x86::arm_fma())
+            crate::arch::mathops::madd(w, g2, (1.0f32 - w) * g1, crate::arch::stock_x86::fused())
         } else {
             g2
         };

@@ -19,7 +19,7 @@ pub struct StereoWidth {
 impl StereoWidth {
     /// `compute_stereo_width` for an interleaved stereo frame at 48 kHz.
     pub fn update(&mut self, pcm: &[f32], frame_size: usize) -> f32 {
-        if crate::arch::stock_x86::arm_fma() {
+        if crate::arch::stock_x86::fused() {
             self.update_f::<true>(pcm, frame_size)
         } else {
             self.update_f::<false>(pcm, frame_size)
@@ -170,7 +170,7 @@ pub fn mode_is_celt(
     frame_size: i32,
 ) -> bool {
     let w = stereo_width;
-    let fma = crate::arch::stock_x86::arm_fma();
+    let fma = crate::arch::stock_x86::fused();
     let mode_voice =
         crate::arch::mathops::madd(1.0f32 - w, MODE_THRESHOLDS[0][0] as f32, w * MODE_THRESHOLDS[1][0] as f32, fma)
             as i32;

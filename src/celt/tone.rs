@@ -198,7 +198,7 @@ fn simd() -> bool {
 
 /// `tone_detect` (float build, mono). Returns (freq, toneishness).
 pub(crate) fn tone_detect(inb: &[f32]) -> (f32, f32) {
-    if crate::arch::stock_x86::arm_fma() {
+    if crate::arch::stock_x86::fused() {
         return tone_detect_fma(inb);
     }
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]

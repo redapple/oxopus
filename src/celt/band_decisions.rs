@@ -82,7 +82,7 @@ pub(crate) fn dynalloc_analysis(
     let mut noise_floor = [0.0f32; NB];
     for i in 0..end {
         let ii = (i + 5) as f32;
-        noise_floor[i] = if crate::arch::stock_x86::arm_fma() {
+        noise_floor[i] = if crate::arch::stock_x86::fused() {
             // clang (arm64): the first and last products fused onto the running sum
             (0.0062f32 * ii)
                 .mul_add(ii, 0.0625f32.mul_add(LOGN[i] as f32, 0.5f32) + ((9 - lsb_depth) as f32) - EMEANS[i])
@@ -176,7 +176,7 @@ pub(crate) fn dynalloc_analysis(
                 13.0f32,
                 crate::arch::mathops::celt_exp2(min32(f[i], 4.0f32)),
                 0.5f32,
-                crate::arch::stock_x86::arm_fma(),
+                crate::arch::stock_x86::fused(),
             ));
         }
         // Non-transient CBR/CVBR frames: halve the dynalloc contribution.
@@ -217,7 +217,7 @@ pub(crate) fn dynalloc_analysis(
         }
         if let Some(lb) = leak_boost {
             for i in start..end.min(19) {
-                f[i] = crate::arch::mathops::madd(1.0f32 / 64.0f32, lb[i] as f32, f[i], crate::arch::stock_x86::arm_fma());
+                f[i] = crate::arch::mathops::madd(1.0f32 / 64.0f32, lb[i] as f32, f[i], crate::arch::stock_x86::fused());
             }
         }
         let mut tot_boost = 0i32;
@@ -300,7 +300,7 @@ pub(crate) fn tf_analysis(
     let bias = 0.04f32 * if m1 > m2 { m1 } else { m2 };
     let lmi = lm as i32;
     let it = is_transient as usize;
-    let fma = crate::arch::stock_x86::arm_fma();
+    let fma = crate::arch::stock_x86::fused();
     // `l1_metric`: when in doubt, prefer good freq resolution (fused in stock arm64 mode, as clang builds it)
     let l1_metric = |sum: f32, b: i32| crate::arch::mathops::madd(b as f32 * bias, sum, sum, fma);
     let mut metric = [0i32; NB_EBANDS];
