@@ -1,0 +1,155 @@
+# Fixed-point SILK analysis (libopus `silk/fixed`): plan
+
+Status: proposal, nothing implemented. Branch names `plan/fixsilk-fN-*`.
+
+## Why
+
+The SILK layer of opus1 is a port of libopus's **fixed-point** SILK encoder
+(`silk/fixed/*.c`), checked against a fixed-point build (`-DOPUS_FIXED_POINT`) of
+libopus 1.6.1. Its own README says so ("The C SILK encoder in a float build of
+libopus is the floating-point one; opus1 ports the fixed-point one"), and its
+`docs/guide/10-differences-from-libopus.md` lists it as a difference by design.
+So opus1 is bit-exact with float libopus on arm64 for CELT-only packets only. Its
+SILK-only and hybrid packets are those of the fixed-point build.
+
+All speech comparisons so far (`arm-bench.yml`, `x86-bench.yml`, BENCHMARKS) put
+oxopus's float SILK analysis (bit-exact with float libopus, f64 sums, no FMA)
+against opus1's integer one. On music (CELT) oxopus is close to opus1 (x86 1.01-1.03,
+arm64 fast mode 1.14-1.18). On speech it is behind (x86 1.07, arm64 exact 1.33,
+arm64 fast 1.25).
+
+The goal is a **second SILK analysis**, a port of `silk/fixed`, bit-exact at the SILK
+layer with libopus 1.6.1 built with `OPUS_FIXED_POINT`. This is not an experimental
+mode: it has a C reference, like the exact and stock modes, and it can be swept.
+
+## Expected gain (an estimate, to be checked at F2 and F5)
+
+arm64 runner, fast mode, speech 24 kb/s, samples of 100,003 cycles
+(`ci/arm-fast-profile` run). The grouping of functions is approximate, because the
+two codes inline differently.
+
+| Stage | oxopus (float) | opus1 (fixed) |
+|---|---|---|
+| warped autocorrelation | 1430 | 1202 |
+| `find_pred_coefs` (LTP, NLSF, residual energies) | 1179 | about 800 (`silk_nlsf_encode`) |
+| Burg + `inner_product` | 589 + 236 | 380 |
+| pitch analysis | 273 + `lpc_analysis_filter` 194 + `schur` 180 | 372 + 262 |
+| `a2nlsf` | 267 | about 220 |
+| NSQ (shared integer code, unchanged here) | 4515 | about 3620 |
+| whole run | 13,564 | 10,845 |
+
+- The SILK analysis accounts for about 600 to 1000 samples of the 2719-sample gap,
+  i.e. **5 to 8 % of the speech encode time** on arm64, before any SIMD of the new
+  integer kernels (F6).
+- The NSQ gap (about 890 samples) is not touched by this plan. The NSQ is the same
+  integer code in both libopus builds.
+- On x86 the gap is smaller (B/opus1 1.07 on speech). The gain there is unknown.
+- The fixed path also drops the float-to-Q conversions of `nsq_wrapper`,
+  `a2nlsf_flp` and `quant_ltp_gains`.
+
+If F2 shows that the ported Burg and warped autocorrelation are not faster than the
+float ones on arm64, stop there: the rest of the port would not change the picture.
+
+## Scope
+
+In: the encoder files of `silk/fixed/` (23 files, 3707 lines of C in 1.6.1):
+
+- frame: `encode_frame_FIX.c` (analysis half, rate-control loop, NSQ call; LBRR stays out, as in the float port)
+- pitch: `find_pitch_lags_FIX.c`, `pitch_analysis_core_FIX.c` (721 lines, the largest; uses the fixed-point `celt_pitch_xcorr`), `apply_sine_window_FIX.c`, `autocorr_FIX.c`, `schur_FIX.c`, `k2a_FIX.c`
+- noise shaping: `noise_shape_analysis_FIX.c`, `warped_autocorrelation_FIX.c` (+ `arm/warped_autocorrelation_FIX_neon_intr.c`), `schur64_FIX.c`, `k2a_Q16_FIX.c`
+- prediction: `find_pred_coefs_FIX.c`, `find_LPC_FIX.c`, `burg_modified_FIX.c` (+ `x86/burg_modified_FIX_sse4_1.c`), `find_LTP_FIX.c`, `corrMatrix_FIX.c`, `regularize_correlations_FIX.c`, `LTP_analysis_filter_FIX.c`, `LTP_scale_ctrl_FIX.c`, `residual_energy_FIX.c`, `residual_energy16_FIX.c`, `vector_ops_FIX.c` (+ SSE4.1)
+- gains: `process_gains_FIX.c`
+
+Already in oxopus and shared by both libopus builds: NSQ (both quantisers),
+`silk_A2NLSF`, `process_NLSFs`/`NLSF_encode`, `quant_LTP_gains`, `gains_quant`, VAD,
+stereo LR->MS, `LPC_analysis_filter`, entropy coding, resampler. They are reused as
+they are.
+
+Out:
+
+- the fixed-point CELT encoder and the fixed-point Opus top level: integer
+  `dc_reject` and `hp_cutoff` on SILK's input, the integer tonality analysis (run at
+  complexity 10 only in the fixed build). Consequence: whole Opus packets can equal
+  the fixed build only where SILK sees the same input. The SILK layer is the
+  contract (see Reference).
+- LBRR/FEC (not ported in the float path either).
+
+## Design
+
+- **Switch.** Off by default: the default output stays float libopus's, byte for
+  byte. Name to decide (Paul): for example `OpusEncoder::set_silk_fixed(true)`,
+  `OXOPUS_SILK_FIXED=1` in `appbench`/`encpkts`. Second decision: whether the
+  experimental fast mode turns it on.
+- **Code layout.** A new module `src/silk/enc/fix/` (one file per C file group as in
+  Scope). `frame.rs::analyze` and `encode_frame` dispatch once per frame. The float
+  path is not edited beyond that dispatch, so exact and stock output cannot move
+  (`tools/enc_sweep.sh quick` and `--stock` before every commit, as usual).
+- **State.** The fixed encoder keeps `x_buf` in `i16` and its own shaping state
+  (`HarmShapeGain_smth_Q16`, `Tilt_smth_Q16`, `HarmBoost_smth_Q16`, `LTPCorr_Q15`).
+  Add these to `EncState` behind the switch (or an enum of the two analysis states).
+  The switch may only change at reset, like the internal sampling rate.
+- **Control.** `EncCtrlFix` with the Q fields of `silk_encoder_control_FIX`
+  (`Gains_Q16`, `PredCoef_Q12`, `LTPCoef_Q14`, `LTP_scale_Q14`, `AR_Q13`, `LF_shp_Q14`,
+  `Tilt_Q14`, `HarmShapeGain_Q14`, `Lambda_Q10`, `input_quality_Q14`,
+  `coding_quality_Q14`, `predGain_Q16`, `LTPredCodGain_Q7`, `ResNrg`/`ResNrgQ`,
+  `GainsUnq_Q16`, `lastGainIndexPrev`). It builds `NsqParams` directly, with no
+  `nsq_wrapper` conversion.
+- **Shared helpers.** Integer helpers used by both paths (`smlawb`, `inner_prod16`,
+  `sum_sqr_shift`, `bwexpander`, ...) stay in one place (`silk/fixed.rs`,
+  `silk/enc/sigproc.rs`), per the shared-code rule of CLAUDE.md.
+
+## Reference and tests
+
+- **C reference.** `setup_references.sh` adds `references/build-opus-fix`: libopus
+  v1.6.1 with `-DOPUS_FIXED_POINT=ON -DOPUS_DISABLE_INTRINSICS=ON`. Also a stock
+  fixed build (intrinsics on) once, to confirm that libopus's integer SSE4.1/NEON
+  kernels give the same bits as the C (they should; if not, the stock mode follows
+  them as it does for float).
+- **Function level.** `tools/silk_unit.c/.sh` get a `--fix` variant built with
+  `-I silk/fixed` against the fixed library. One entry per ported function
+  (`burg_modified_FIX`, `warped_autocorrelation_FIX`, `pitch_analysis_core_FIX`,
+  `find_LPC_FIX`, `find_LTP_FIX`, `noise_shape_analysis_FIX`, `process_gains_FIX`, ...)
+  on noise, chirps and speech. Each milestone lands only when its functions match
+  bit for bit.
+- **SILK layer (the gate).** A new `tools/silk_ref_fix.c` calls `silk_Encode` of the
+  fixed build directly on s16 input (no Opus top level, so no `dc_reject`/`hp_cutoff`
+  mismatch). The Rust side is a `silkunit encode` entry. New sweep kind
+  `enc_sweep.sh silk-fix`: 8/12/16 kHz, mono and stereo, 10/20/40/60 ms, 6-40 kb/s,
+  complexity 0-10, CBR and VBR.
+- **Opus level (report, not a gate).** `enc_silk.c` linked against the fixed build:
+  share of equal packets per stream. opus1 reached 47 of 49 SILK streams equal to
+  the fixed build at this level. The differences came from the top-level filters
+  above.
+- **Quality.** The `arm-bench` step "Fast mode error" generalised: SNR and
+  segmental SNR against the source, float path vs fixed path. Known difference of
+  the fixed build (opus1 docs, "SILK quantization gains"): a subframe next to a
+  near-silent one can get a gain that is too large at low SNR, heard as a
+  low-frequency burst. Decision (Paul): mirror libopus exactly (default, keeps the
+  reference) or apply opus1's correction behind a second flag.
+- **Fuzz/CI.** The `encode` fuzz target toggles the switch. `ci.yml` runs the
+  `silk-fix` quick sweep. `arm-bench.yml`/`x86-bench.yml` time B with the switch on.
+
+## Milestones (each one PR; exact and stock unchanged; `enc_sweep.sh quick` green)
+
+| | Content | Gate | Estimate |
+|---|---|---|---|
+| F0 | fixed reference builds, `silk_unit --fix`, `silk_ref_fix.c`, `silkunit encode` stub, `silk-fix` sweep kind | harness runs; C vs C stock fixed equal | 1 day |
+| F1 | switch, state and `EncCtrlFix`, dispatch in `frame.rs` (fixed path still unimplemented behind it) | exact/stock sweeps unchanged | 1 day |
+| F2 | noise shaping: `warped_autocorrelation_FIX`, `schur64`, `k2a_Q16`, `noise_shape_analysis_FIX`; prediction core: `burg_modified_FIX`, `find_LPC_FIX` | `silk_unit --fix` equal; **micro-bench vs float kernels on arm64 (stop/go)** | 3 days |
+| F3 | pitch: `apply_sine_window`, `autocorr`, `schur`, `k2a`, `pitch_analysis_core_FIX` (+ fixed `celt_pitch_xcorr`), `find_pitch_lags_FIX` | `silk_unit --fix` equal | 3 days |
+| F4 | LTP and residuals: `find_LTP`, `corrMatrix`, `regularize_correlations`, `LTP_analysis_filter`, `LTP_scale_ctrl`, `residual_energy(16)`, `find_pred_coefs_FIX` | `silk_unit --fix` equal | 3 days |
+| F5 | `process_gains_FIX`, `encode_frame_FIX` loop, NSQ from `EncCtrlFix`; stereo | `silk-fix` sweep 0 differences; first speed numbers vs opus1 | 2-3 days |
+| F6 | integer SIMD of the new hot spots (NEON, AVX2): warped autocorrelation, Burg, pitch xcorr; follow libopus's own kernels where they exist | sweeps unchanged (integer: exact by construction) | 3 days |
+| F7 | docs (`ENCODER.md`, BENCHMARKS, README), CI, fuzz | | 1 day |
+
+Total about 3 weeks of sessions. Phase 8 (the float SILK encoder) was planned at 3-4 weeks, and
+much of its integer code is reused here.
+
+## Risks
+
+- The gain is an estimate from one profile (5-8 % on arm64 speech before F6). F2 is
+  the checkpoint.
+- Two SILK analyses to maintain (roughly 2500 more lines of Rust).
+- The output differs from float libopus. It must stay off by default, and the docs
+  must say which libopus build it matches.
+- The NSQ gap to opus1 remains. It is a separate item (Phase 9, round 6 item 1).
