@@ -10,6 +10,7 @@
 pub(crate) mod control;
 pub(crate) mod enc_api;
 pub(crate) mod entropy;
+pub(crate) mod fix;
 pub(crate) mod flp;
 pub(crate) mod frame;
 pub(crate) mod gains;

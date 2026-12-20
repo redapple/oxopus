@@ -112,7 +112,11 @@ fn setup_resamplers(st: &mut EncState, fs_khz: usize) {
             let new_samples = buf_length_ms * fs_khz;
             let api_samples = buf_length_ms * 48;
             let mut x_fix = vec![0i16; old_samples.max(new_samples)];
-            super::flp::float2short(&mut x_fix[..old_samples], &st.x_buf[..old_samples]);
+            match &st.fix {
+                // the fixed-point build resamples its int16 x_buf in place
+                Some(f) => x_fix[..old_samples].copy_from_slice(&f.x_buf[..old_samples]),
+                None => super::flp::float2short(&mut x_fix[..old_samples], &st.x_buf[..old_samples]),
+            }
             // temporary resampling of the buffered data to the API rate
             let mut up = crate::silk::resampler::Resampler::new(st.fs_khz as i32 * 1000, st.api_fs_hz);
             let mut x_api = vec![0i16; api_samples];
@@ -121,8 +125,13 @@ fn setup_resamplers(st: &mut EncState, fs_khz: usize) {
             let mut down = DownResampler::new(fs_khz as i32 * 1000);
             down.process(&mut x_fix[..new_samples], &x_api);
             st.resampler = Some(down);
-            for (d, s) in st.x_buf[..new_samples].iter_mut().zip(&x_fix[..new_samples]) {
-                *d = *s as f32;
+            match &mut st.fix {
+                Some(f) => f.x_buf[..new_samples].copy_from_slice(&x_fix[..new_samples]),
+                None => {
+                    for (d, s) in st.x_buf[..new_samples].iter_mut().zip(&x_fix[..new_samples]) {
+                        *d = *s as f32;
+                    }
+                }
             }
         }
     }
@@ -151,9 +160,7 @@ fn setup_fs(st: &mut EncState, fs_khz: usize, packet_size_ms: i32) -> Result<(),
         st.target_rate_bps = 0;
     }
     if st.fs_khz != fs_khz {
-        st.last_gain_index = 0;
-        st.harm_shape_gain_smth = 0.0;
-        st.tilt_smth = 0.0;
+        st.clear_shape();
         st.nsq = NsqState::new();
         st.prev_nlsfq_q15 = [0; MAX_LPC_ORDER];
         st.s_lp.in_lp_state = [0; 2];
