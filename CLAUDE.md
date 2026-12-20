@@ -34,6 +34,7 @@ tools/enc_sweep.sh quick --both      # SIMD then OXOPUS_NO_SIMD=1
 tools/enc_sweep.sh api [--both]      # ~13.5k API edge configs (tiny/huge max_data_bytes, bitrate auto/max/clamped, lsb_depth); run when touching encode_float
 tools/enc_sweep.sh full [--sample N] # release gate, ~75k configs (hours); one IN CH BR CX MS [mode] for a single config
 tools/enc_sweep.sh robust [--long]   # NaN/Inf/huge inputs (+11 h stream): no panic, sane sizes, decodable
+tools/enc_sweep.sh silk-fix --ref flt|fix|stock [--quick]   # SILK layer alone (silk_Encode) vs tools/silk_ref.c; docs/FIXED_SILK_PLAN.md
 tools/opusenc_sweep.sh quick|full     # oxenc vs opusenc files (full: 1800 files, ~10 min; opusenc output cached)
 tools/trace_cmp.py c.trace r.trace   # first differing tag between libopus-trace and oxopus dumps
 ```

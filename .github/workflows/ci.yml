@@ -72,6 +72,10 @@ jobs:
       - run: python3 -I tools/gen_signals.py corpus/syn
       # synthetic inputs only; the real corpus (LibriSpeech, SQAM) is not in CI
       - run: tools/enc_sweep.sh quick --both
+      # SILK layer alone (docs/FIXED_SILK_PLAN.md): the harness vs the float analysis, and the
+      # fixed-point libopus with its integer SIMD vs plain C (pink only without the corpus)
+      - run: tools/enc_sweep.sh silk-fix --ref flt --quick
+      - run: tools/enc_sweep.sh silk-fix --ref stock --quick
 
   # RFC 8251 conformance vectors: final range of every packet and output within 1 LSB of the reference.
   rfc8251:
