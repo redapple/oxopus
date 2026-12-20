@@ -1,6 +1,6 @@
 # Fixed-point SILK analysis (libopus `silk/fixed`): plan
 
-Status: F0 and F1 done (see Status at the end); F2 next. Branch names `plan/fixsilk-fN-*`.
+Status: F0-F2 done (see Status at the end); F2 stop/go measured, decision pending. Branch names `plan/fixsilk-fN-*`.
 
 ## Why
 
@@ -166,7 +166,8 @@ much of its integer code is reused here.
 |---|---|
 | F0 | done 2026-12-20 (`plan/fixsilk-f0-harness`). See notes below |
 | F1 | done 2026-12-20 (`plan/fixsilk-f1-switch`). See notes below |
-| F2-F7 | open |
+| F2 | done 2026-12-21 (`plan/fixsilk-f2-shape-burg`). Stop/go numbers below |
+| F3-F7 | open |
 
 F0 notes:
 
@@ -223,3 +224,39 @@ F1 notes:
 - Gates: `enc_sweep.sh quick` and `quick --stock` 0 failures; `silk`, `silk-st`, `hybrid`,
   `rates` (1500 sampled configs each) and `silk`/`hybrid --stock` (800 each) 0 failures;
   `silk-fix --ref flt` 5760/5760; `cargo test --release` (SIMD and scalar) green.
+
+F2 notes:
+
+- Ported (`src/silk/enc/fix/`): `sigproc.rs` (warped autocorrelation, `schur64`, `k2a_Q16`,
+  fixed sine window, `silk_autocorr` = fixed `_celt_autocorr` + integer `celt_pitch_xcorr`,
+  `inner_prod16`/`_aligned`), `shape.rs` (`noise_shape_analysis_FIX` with `warped_gain` and
+  `limit_warped_coefs`), `lpc.rs` (`burg_modified_FIX`, `find_LPC_FIX`). `silk_autocorr` and the
+  sine window were planned for F3 but noise shaping needs them below complexity 4 (no warping).
+- `tools/silk_unit.sh --fix` (`tools/silk_unit_fix.c` vs `silkunit fix_*`): `fix_wac`,
+  `fix_autocorr`, `fix_burg` (both `rshifts` branches, max-gain clamp), `fix_shape` (8/12/16 kHz,
+  10/20 ms, c0-c10, CBR/VBR; synthetic pitch outputs), `fix_findlpc`: 450/450 equal on noise
+  + chirps and on speech.
+- Stop/go: `.github/workflows/silk-fix-bench.yml` (`silkunit fix_bench` and
+  `tools/silk_fix_bench.c`, 16 kHz, window 240, order 24; Burg 4 x 96, order 16), medians of 3
+  rounds, ns per call:
+
+  | | arm64 Neoverse-N2 | x86-64 EPYC 9V74 |
+  |---|---:|---:|
+  | warped autocorrelation, float exact | 4340 | 2000 |
+  | warped autocorrelation, float fast | 3680 | 1290 |
+  | warped autocorrelation, fixed (this port, scalar) | 6915 | 15200 |
+  | warped autocorrelation, libopus fixed C | 6495 | 9350 |
+  | warped autocorrelation, libopus fixed NEON | 3570 | - |
+  | Burg, float exact | 5550 | 2710 |
+  | Burg, float fast | 3815 | 1800 |
+  | Burg, fixed (this port) | 3525 | 4680 |
+  | Burg, libopus fixed C (SSE4.1 on x86) | 3180 | 3680 (3420) |
+
+  - arm64: Burg is already 36 % faster than float exact (8 % faster than fast). The warped
+    autocorrelation needs libopus's NEON kernel ported (F6) to win: 3570 vs 4340 exact (-18 %),
+    about equal to fast mode. Per 20 ms frame at 16 kHz (4 shaping windows, 1.5 Burg calls)
+    that is about 6-7 us less than exact mode, in line with the 5-8 % estimate above; against
+    fast mode about 1 us.
+  - x86-64: the fixed kernels are 2-7x slower than the AVX2 float ones and libopus has no x86
+    SIMD warped autocorrelation. The fixed path would be slower on x86 unless we write an AVX2
+    one (not in libopus, so no stock reference to follow).
