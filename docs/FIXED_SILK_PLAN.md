@@ -1,6 +1,6 @@
 # Fixed-point SILK analysis (libopus `silk/fixed`): plan
 
-Status: proposal, nothing implemented. Branch names `plan/fixsilk-fN-*`.
+Status: F0 done (harness, see Status at the end); F1 next. Branch names `plan/fixsilk-fN-*`.
 
 ## Why
 
@@ -153,3 +153,38 @@ much of its integer code is reused here.
 - The output differs from float libopus. It must stay off by default, and the docs
   must say which libopus build it matches.
 - The NSQ gap to opus1 remains. It is a separate item (Phase 9, round 6 item 1).
+
+## Status
+
+| | State |
+|---|---|
+| F0 | done 2026-12-20 (`plan/fixsilk-f0-harness`). See notes below |
+| F1-F7 | open |
+
+F0 notes:
+
+- One harness, `tools/silk_ref.c` (not `silk_ref_fix.c`), built three times by
+  `setup_references.sh`: `silk_ref_fix` (plain-C fixed build, `build-opus-fix`, the contract),
+  `silk_ref_fix_stock` (fixed build with CMake defaults, `build-opus-fix-stock`) and
+  `silk_ref_flt` (the plain-C float build). Input int16 at 48 kHz, mono or stereo; output per
+  packet `nBytesOut`, length, range-coder bytes. CMake fixed builds have no `ENABLE_RES24`, so
+  `opus_res` is `opus_int16` and `silk_Encode` takes the samples as they are.
+- Rust side: `silkunit encode FS_KHZ MS CX RATE CBR CH [API_HZ]` (`silk::enc::unit`), same
+  arguments and output. `OXOPUS_SILK_FIXED=1` selects the fixed analysis and returns an error
+  until F1-F5 land.
+- Sweep: `tools/enc_sweep.sh silk-fix [--ref fix|flt|stock] [--quick|--sample N]`
+  (`tools/silk_sweep.py`): speech_01-04, castanets, pink (first 3 s) x mono/stereo x 8/12/16 kHz
+  x 10-60 ms x 6-40 kb/s x c0/2/5/8/10 x CBR/VBR = 5760 configs, about 2.5 min on 2 cores.
+  Results on x86-64 (SSE4.1 + AVX2):
+  - `--ref stock`: 5760/5760 equal. libopus's integer SSE4.1/AVX2 kernels (Burg,
+    `inner_prod16`, ...) give the plain-C bits, so one reference serves exact and stock mode.
+    Still to confirm on arm64 (NEON warped autocorrelation) when F2 runs there.
+  - `--ref flt`: 5760/5760 equal (oxopus's float analysis vs `silk_ref_flt`), which validates
+    the harness end to end.
+  - The two libopus builds really differ at this layer: on speech, only 62 of 2400 packets of
+    the float build equal those of the fixed build (mostly the first, silent ones).
+  - `--ref fix`: every config fails ("not implemented"), as expected until F5.
+- CI (`sweep-quick`) runs `--ref flt --quick` and `--ref stock --quick` (pink only there).
+- Moved to F2: `silk_unit.sh --fix`. Its entries are per ported function, so it arrives with
+  the first ones (`warped_autocorrelation_FIX`, Burg); a skeleton without entries would
+  check nothing.

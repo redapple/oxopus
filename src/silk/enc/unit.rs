@@ -396,6 +396,51 @@ pub fn run(name: &str, args: &[String], input: &[u8]) -> Result<Vec<u8>, String>
                 p += fl;
             }
         }
+        "encode" => {
+            // Same arguments and output as tools/silk_ref.c: the SILK layer alone on int16 input.
+            let a: Vec<i32> = args.iter().map(|a| a.parse().unwrap_or(0)).collect();
+            if a.len() < 6 {
+                return Err("encode FS_KHZ MS CX RATE CBR CH [API_HZ]".into());
+            }
+            let (fs, ms, cx, rate, cbr, ch) = (a[0], a[1], a[2], a[3], a[4] != 0, a[5]);
+            let api = a.get(6).copied().unwrap_or(48000);
+            if !matches!(ch, 1 | 2) || !matches!(ms, 10 | 20 | 40 | 60) {
+                return Err("bad args".into());
+            }
+            if std::env::var_os("OXOPUS_SILK_FIXED").is_some_and(|v| v != "0") {
+                // The fixed-point analysis (docs/FIXED_SILK_PLAN.md) lands in F1-F5.
+                return Err("fixed-point SILK analysis not implemented yet".into());
+            }
+            // INT16TORES of the float build: k/32768 is exact and converts back to k
+            let x: Vec<f32> = i16s(input).iter().map(|&v| v as f32 * (1.0 / 32768.0)).collect();
+            let (ch, fl) = (ch as usize, (api / 1000 * ms) as usize);
+            let mut e = super::enc_api::SilkEncoder::new();
+            let mut c = super::control::EncControl::default();
+            let mut p = 0;
+            while (p + fl) * ch <= x.len() {
+                c.n_channels_api = ch;
+                c.n_channels_internal = ch;
+                c.api_sample_rate = api;
+                c.max_internal_sample_rate = fs * 1000;
+                c.min_internal_sample_rate = fs * 1000;
+                c.desired_internal_sample_rate = fs * 1000;
+                c.payload_size_ms = ms;
+                c.bit_rate = rate;
+                c.complexity = cx;
+                c.use_cbr = cbr;
+                c.max_bits = if cbr { rate * ms / 1000 } else { 1275 * 8 };
+                let mut enc = crate::rangecoder::enc::RangeEncoder::new(1275);
+                let nb = e
+                    .encode(&mut c, &x[p * ch..(p + fl) * ch], fl, &mut enc, 0, -1)
+                    .map_err(|e| format!("silk_Encode {e:?} at sample {p}"))?;
+                enc.done();
+                let front = enc.front();
+                out.extend(nb.to_le_bytes());
+                out.extend((front.len() as i32).to_le_bytes());
+                out.extend_from_slice(front);
+                p += fl;
+            }
+        }
         _ => return Err(format!("unknown function {name}")),
     }
     Ok(out)

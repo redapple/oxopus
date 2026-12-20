@@ -10,6 +10,8 @@
 #                     statically against the SAME plain-C libopus, so that
 #                     `opusenc` output is the byte-for-byte reference.
 #   enc_ref, enc_bench: encoder harnesses over the plain-C libopus
+#   silk_ref_flt, silk_ref_fix, silk_ref_fix_stock: silk_Encode alone (tools/silk_ref.c) over
+#             the float build and the fixed-point builds (docs/FIXED_SILK_PLAN.md)
 #
 # Pinned versions: libopus v1.6.1 (22244de5a79b), opus-tools 0.2,
 # libopusenc 0.3, opusfile 0.12, libogg 1.3.5. Re-running is cheap: every
@@ -62,6 +64,22 @@ if [ "$(cat "$REF/build-opus-stock/.stamp" 2>/dev/null)" != "$OPUS_REV" ]; then
   echo "$OPUS_REV" > "$REF/build-opus-stock/.stamp"
 fi
 LIBOPUS_STOCK="$REF/build-opus-stock/libopus.a"
+# the same revision built fixed-point (OPUS_FIXED_POINT, no ENABLE_RES24 under CMake, so
+# opus_res is int16): the reference of the fixed SILK analysis (docs/FIXED_SILK_PLAN.md),
+# plain C (build-opus-fix, the contract) and with CMake defaults (build-opus-fix-stock: its
+# integer SSE4.1/AVX2/NEON kernels, which give the same bits; silk_sweep.py --ref stock)
+for v in "fix:-DOPUS_DISABLE_INTRINSICS=ON -DCMAKE_C_FLAGS=-ffp-contract=off" "fix-stock:"; do
+  n="${v%%:*}"; read -r -a extra <<< "${v#*:}"
+  if [ -f "$REF/build-opus-$n/CMakeCache.txt" ] && ! grep -q "^CMAKE_HOME_DIRECTORY:INTERNAL=$REF/opus\$" "$REF/build-opus-$n/CMakeCache.txt"; then
+    rm -rf "$REF/build-opus-$n"
+  fi
+  if [ "$(cat "$REF/build-opus-$n/.stamp" 2>/dev/null)" != "$OPUS_REV" ]; then
+    cmake -S "$REF/opus" -B "$REF/build-opus-$n" -DCMAKE_BUILD_TYPE=Release -DOPUS_FIXED_POINT=ON \
+      -DBUILD_SHARED_LIBS=OFF -DOPUS_BUILD_PROGRAMS=OFF -DOPUS_BUILD_TESTING=OFF "${extra[@]}" >/dev/null
+    cmake --build "$REF/build-opus-$n" --target opus -j"$(nproc)" >/dev/null
+    echo "$OPUS_REV" > "$REF/build-opus-$n/.stamp"
+  fi
+done
 
 # xiph release tarballs: name url sha256, built static into $PFX
 tarball() {
@@ -112,6 +130,11 @@ gcc "${CFLAGS[@]}" "$ROOT/tools/enc_ref.c"       "$LIBOPUS_STOCK" -lm -o "$BIN/e
 gcc "${CFLAGS[@]}" "$ROOT/tools/enc_ref.c"       "$LIBOPUS_TRACE" -lm -o "$BIN/enc_ref_trace"
 gcc "${CFLAGS[@]}" "$ROOT/tools/enc_bench.c"     "$LIBOPUS" -lm -o "$BIN/enc_bench"
 gcc -O2 "$ROOT/tools/snr.c" -lm -o "$BIN/snr"
+# SILK layer alone (silk_Encode, no Opus top level): tools/silk_ref.c, tools/silk_sweep.py
+O="$REF/opus"; SILK_INC=(-O2 -w -DUSE_ALLOCA -I"$O/silk" -I"$O/celt" -I"$O/include" -I"$O")
+gcc "${SILK_INC[@]}" -I"$O/silk/float" "$ROOT/tools/silk_ref.c" "$LIBOPUS" -lm -o "$BIN/silk_ref_flt"
+gcc "${SILK_INC[@]}" -I"$O/silk/fixed" -DFIXED_POINT=1 "$ROOT/tools/silk_ref.c" "$REF/build-opus-fix/libopus.a" -lm -o "$BIN/silk_ref_fix"
+gcc "${SILK_INC[@]}" -I"$O/silk/fixed" -DFIXED_POINT=1 -DSTOCK "$ROOT/tools/silk_ref.c" "$REF/build-opus-fix-stock/libopus.a" -lm -o "$BIN/silk_ref_fix_stock"
 
 if pkg-config --exists libavcodec libavutil 2>/dev/null; then
   gcc -O2 "$ROOT/tools/bench_ffmpeg.c" $(pkg-config --cflags --libs libavcodec libavutil) -o "$BIN/bench_ffmpeg"
