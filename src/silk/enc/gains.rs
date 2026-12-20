@@ -66,7 +66,7 @@ pub(crate) fn gains_quant(
 pub(crate) fn process_gains(st: &mut EncState, ctrl: &mut EncCtrl, cond_coding: i32) {
     let nb = st.nb_subfr;
     // stock arm64: the `a + b*c` of these C expressions are fused as clang builds them
-    let fma = crate::arch::stock_x86::arm_fma();
+    let fma = crate::arch::stock_x86::silk_fused();
     let mad = |a: f32, b: f32, c: f32| crate::arch::mathops::madd(a, b, c, fma);
     if st.indices.signal_type == 2 {
         let s = mad(-0.5f32, sigmoid(0.25f32 * (ctrl.ltp_red_cod_gain - 12.0f32)), 1.0f32);
