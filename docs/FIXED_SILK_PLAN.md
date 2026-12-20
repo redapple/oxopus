@@ -77,9 +77,9 @@ Out:
 ## Design
 
 - **Switch.** Off by default: the default output stays float libopus's, byte for
-  byte. Name to decide (Paul): for example `OpusEncoder::set_silk_fixed(true)`,
-  `OXOPUS_SILK_FIXED=1` in `appbench`/`encpkts`. Second decision: whether the
-  experimental fast mode turns it on.
+  byte. `OpusEncoder::set_silk_fixed(true)`, `OXOPUS_SILK_FIXED=1` in
+  `appbench`/`encpkts`/`silkunit` (decided 2026-12-20). The experimental fast mode turns it
+  on too, if the measurements at F5/F6 show the fixed path is faster.
 - **Code layout.** A new module `src/silk/enc/fix/` (one file per C file group as in
   Scope). `frame.rs::analyze` and `encode_frame` dispatch once per frame. The float
   path is not edited beyond that dispatch, so exact and stock output cannot move
