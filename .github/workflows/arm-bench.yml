@@ -257,6 +257,23 @@ jobs:
               python3 -I $GITHUB_WORKSPACE/tools/perf_inline.py /tmp/bin/opus1_lines lo.txt "$f" --top 40
             done
           done
+      - name: Whole SILK frame, B vs opus1 (speech_24k and speech_12k, inline-aware, cycles and instructions)
+        run: |
+          PERF=$(ls /usr/lib/linux-tools*/*/perf /usr/lib/linux-tools/*/perf 2>/dev/null | head -1)
+          cd /tmp/c
+          for cfg in "speech_60s_m.f32 1 24000" "speech_60s_m.f32 1 12000"; do
+            set -- $cfg
+            for ev in cycles instructions; do
+              $PERF record -q -e $ev:u -c 100003 -o sb.data /tmp/bin/B_enc_lines $1 $2 $3 10 audio vbr 1 >/dev/null 2>&1
+              $PERF script -i sb.data -F ip,sym,symoff 2>/dev/null > sb.txt
+              $PERF record -q -e $ev:u -c 100003 -o so.data /tmp/bin/opus1_lines enc opus1 $1 $2 $3 10 vbr 1 >/dev/null 2>&1
+              $PERF script -i so.data -F ip,sym,symoff 2>/dev/null > so.txt
+              echo "== B: $3 whole SILK frame ($ev)"
+              python3 -I $GITHUB_WORKSPACE/tools/perf_inline.py /tmp/bin/B_enc_lines sb.txt 'encode_silk_frame|SilkEncoder|silk' --top 45
+              echo "== opus1: $3 whole SILK frame ($ev)"
+              python3 -I $GITHUB_WORKSPACE/tools/perf_inline.py /tmp/bin/opus1_lines so.txt 'silk_encode_frame|silk' --top 45
+            done
+          done
       - name: Profile of B in stock mode (speech_24k, music_128k)
         run: |
           PERF=$(ls /usr/lib/linux-tools*/*/perf /usr/lib/linux-tools/*/perf 2>/dev/null | head -1)
