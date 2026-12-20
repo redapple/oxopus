@@ -256,6 +256,22 @@ jobs:
             awk '{s+=$2} END {print "total samples:", s}' $v.txt
             sort -k2 -rn $v.txt | head -60 | awk '{printf "%7d  %s\n", $2, $4}'
           done
+      - name: Function-level cycles, B fast vs opus1 (speech_24k, music_128k)
+        continue-on-error: true
+        run: |
+          PERF=$(ls /usr/lib/linux-tools*/*/perf /usr/lib/linux-tools/*/perf 2>/dev/null | head -1)
+          cd /tmp/c
+          for cfg in "speech_24k speech_60s_m.f32 1 24000 vbr" "music_128k music_30s_s.f32 2 128000 cvbr"; do
+            set -- $cfg
+            OXOPUS_FAST=1 $PERF record -q -e cycles:u -c 100003 -o fb.data /tmp/bin/B_enc $2 $3 $4 10 audio $5 1 >/dev/null 2>&1
+            $PERF record -q -e cycles:u -c 100003 -o fo.data /tmp/bin/opus1 enc opus1 $2 $3 $4 10 $5 1 >/dev/null 2>&1
+            for v in fb fo; do
+              case $v in fb) echo "== B fast: $1 (samples of 100003 cycles)";; *) echo "== opus1: $1 (samples of 100003 cycles)";; esac
+              $PERF report -i $v.data --no-children --sort symbol --stdio -F overhead,sample,symbol 2>/dev/null | grep '%' > $v.txt
+              awk '{s+=$2} END {print "total samples:", s}' $v.txt
+              sort -k2 -rn $v.txt | head -45 | awk '{printf "%7d  %s\n", $2, $4}'
+            done
+          done
       - name: Inside encode_frame, B exact and stock, and opus1's encode (music_128k, inline-aware, PLAN.md round 8 step 1)
         run: |
           PERF=$(ls /usr/lib/linux-tools*/*/perf /usr/lib/linux-tools/*/perf 2>/dev/null | head -1)
