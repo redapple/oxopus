@@ -174,6 +174,28 @@ pub(crate) fn quant_ltp_gains(
     for i in 0..nb_subfr * LTP_ORDER {
         xv_q17[i] = flp::float2int(x_x[i] * 131072.0f32);
     }
+    let mut b_q14 = [0i16; MAX_NB_SUBFR * LTP_ORDER];
+    let pred_gain_db_q7 =
+        quant_ltp_gains_q17(&mut b_q14, cbk_index, periodicity_index, sum_log_gain_q7, &xx_q17, &xv_q17, subfr_len, nb_subfr);
+    for (d, &q) in b.iter_mut().zip(&b_q14[..nb_subfr * LTP_ORDER]) {
+        *d = q as f32 * (1.0f32 / 16384.0);
+    }
+    pred_gain_db_q7 as f32 * (1.0f32 / 128.0)
+}
+
+/// `silk_quant_LTP_gains`: the integer core shared by both builds (the fixed-point one calls
+/// it directly). Returns `LTPredCodGain_Q7`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn quant_ltp_gains_q17(
+    b_q14: &mut [i16],
+    cbk_index: &mut [i8; MAX_NB_SUBFR],
+    periodicity_index: &mut i8,
+    sum_log_gain_q7: &mut i32,
+    xx_q17: &[i32],
+    xv_q17: &[i32],
+    subfr_len: usize,
+    nb_subfr: usize,
+) -> i32 {
     let mut min_rate_dist = i32::MAX;
     let mut best_sum_log_gain = 0;
     let mut res_nrg_last = 0i32;
@@ -213,14 +235,12 @@ pub(crate) fn quant_ltp_gains(
     let (cbk, _, _) = ltp_tables(*periodicity_index as usize);
     for j in 0..nb_subfr {
         for k in 0..LTP_ORDER {
-            let q14 = ((cbk[cbk_index[j] as usize * LTP_ORDER + k] as i32) << 7) as i16;
-            b[j * LTP_ORDER + k] = q14 as f32 * (1.0f32 / 16384.0);
+            b_q14[j * LTP_ORDER + k] = ((cbk[cbk_index[j] as usize * LTP_ORDER + k] as i32) << 7) as i16;
         }
     }
     let res = if nb_subfr == 2 { res_nrg_last >> 1 } else { res_nrg_last >> 2 };
     *sum_log_gain_q7 = best_sum_log_gain;
-    let pred_gain_db_q7 = smulbb(-3, lin2log(res) - (15 << 7));
-    pred_gain_db_q7 as f32 * (1.0f32 / 128.0)
+    smulbb(-3, lin2log(res) - (15 << 7))
 }
 
 /// `silk_LTP_scale_ctrl_FLP`.
