@@ -5,33 +5,33 @@ use super::flp;
 use crate::silk::fixed::{rshift_round, sat16, smlawb, smulwb};
 use crate::silk::tables::{CB_LAGS_STAGE2, CB_LAGS_STAGE2_10MS, CB_LAGS_STAGE3, CB_LAGS_STAGE3_10MS};
 
-const PE_MAX_NB_SUBFR: usize = 4;
-const PE_SUBFR_LENGTH_MS: usize = 5;
-const PE_LTP_MEM_LENGTH_MS: usize = 4 * PE_SUBFR_LENGTH_MS;
-const PE_MAX_FRAME_LENGTH_MS: usize = PE_LTP_MEM_LENGTH_MS + PE_MAX_NB_SUBFR * PE_SUBFR_LENGTH_MS;
-const PE_MAX_LAG_MS: usize = 18;
-const PE_MIN_LAG_MS: usize = 2;
+pub(crate) const PE_MAX_NB_SUBFR: usize = 4;
+pub(crate) const PE_SUBFR_LENGTH_MS: usize = 5;
+pub(crate) const PE_LTP_MEM_LENGTH_MS: usize = 4 * PE_SUBFR_LENGTH_MS;
+pub(crate) const PE_MAX_FRAME_LENGTH_MS: usize = PE_LTP_MEM_LENGTH_MS + PE_MAX_NB_SUBFR * PE_SUBFR_LENGTH_MS;
+pub(crate) const PE_MAX_LAG_MS: usize = 18;
+pub(crate) const PE_MIN_LAG_MS: usize = 2;
 const PE_MAX_LAG: usize = PE_MAX_LAG_MS * 16;
-const PE_D_SRCH_LENGTH: usize = 24;
-const PE_NB_STAGE3_LAGS: usize = 5;
-const PE_NB_CBKS_STAGE2: usize = 3;
-const PE_NB_CBKS_STAGE2_EXT: usize = 11;
-const PE_NB_CBKS_STAGE3_MAX: usize = 34;
-const PE_NB_CBKS_STAGE3_10MS: usize = 12;
-const PE_NB_CBKS_STAGE2_10MS: usize = 3;
+pub(crate) const PE_D_SRCH_LENGTH: usize = 24;
+pub(crate) const PE_NB_STAGE3_LAGS: usize = 5;
+pub(crate) const PE_NB_CBKS_STAGE2: usize = 3;
+pub(crate) const PE_NB_CBKS_STAGE2_EXT: usize = 11;
+pub(crate) const PE_NB_CBKS_STAGE3_MAX: usize = 34;
+pub(crate) const PE_NB_CBKS_STAGE3_10MS: usize = 12;
+pub(crate) const PE_NB_CBKS_STAGE2_10MS: usize = 3;
 const PE_SHORTLAG_BIAS: f32 = 0.2;
 const PE_PREVLAG_BIAS: f32 = 0.2;
 const PE_FLATCONTOUR_BIAS: f32 = 0.05;
 pub(crate) const SILK_PE_MIN_COMPLEX: usize = 0;
-const SCRATCH_SIZE: usize = 22;
+pub(crate) const SCRATCH_SIZE: usize = 22;
 
-const LAG_RANGE_STAGE3: [[[i8; 2]; 4]; 3] = [
+pub(crate) const LAG_RANGE_STAGE3: [[[i8; 2]; 4]; 3] = [
     [[-5, 8], [-1, 6], [-1, 6], [-4, 10]],
     [[-6, 10], [-2, 6], [-1, 6], [-5, 10]],
     [[-9, 12], [-3, 7], [-2, 7], [-7, 13]],
 ];
-const LAG_RANGE_STAGE3_10MS: [[i8; 2]; 2] = [[-3, 7], [-2, 7]];
-const NB_CBK_SEARCHS_STAGE3: [usize; 3] = [16, 24, 34];
+pub(crate) const LAG_RANGE_STAGE3_10MS: [[i8; 2]; 2] = [[-3, 7], [-2, 7]];
+pub(crate) const NB_CBK_SEARCHS_STAGE3: [usize; 3] = [16, 24, 34];
 
 /// `silk_resampler_down2`.
 pub(crate) fn resampler_down2(s: &mut [i32; 2], out: &mut [i16], inp: &[i16], in_len: usize) {

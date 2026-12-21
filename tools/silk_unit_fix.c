@@ -13,6 +13,10 @@
  *       pitchL, predGain_Q16; see code) and silk_noise_shape_analysis_FIX with the frame as
  *       pitch residual -> quantOffsetType, input/coding quality, Gains_Q16, AR_Q13 (int16),
  *       LF_shp_Q14, Tilt_Q14, HarmShapeGain_Q14, shape state
+ *   fix_pitch FS_KHZ MS CX RATE   control_encoder, then per frame: VAD, staging and
+ *       silk_find_pitch_lags_FIX on x_buf -> predGain_Q16, signal type, lag/contour index,
+ *       LTPCorr_Q15, pitchL, the residual (int16); then the frame history updates and x_buf
+ *       shift of silk_encode_frame_FIX
  *   fix_findlpc FS_KHZ NB_SUBFR MININV_Q30   frames of NB_SUBFR * (5 * FS_KHZ + order) ->
  *       per frame interp coef, NLSF_Q15[order] (silk_find_LPC_FIX; interpolation on, first
  *       frame flagged after reset, prev_NLSFq_Q15 = previous output)
@@ -97,6 +101,35 @@ int main(int argc, char **argv) {
       fwrite(C.AR_Q13, 2, nb * MAX_SHAPE_LPC_ORDER, stdout);
       for (int k = 0; k < nb; k++) { P(C.LF_shp_Q14[k]); P(C.Tilt_Q14[k]); P(C.HarmShapeGain_Q14[k]); }
       P(E->sShape.HarmShapeGain_smth_Q16); P(E->sShape.Tilt_smth_Q16);
+      memmove(E->x_buf, &E->x_buf[fl], (st->ltp_mem_length + LA_SHAPE_MS * fs) * sizeof(opus_int16));
+    }
+    return 0;
+  }
+  if (argc >= 6 && !strcmp(argv[1], "fix_pitch")) {
+    int fs = atoi(argv[2]), ms = atoi(argv[3]), cx = atoi(argv[4]), rate = atoi(argv[5]);
+    silk_encoder_state_FIX *E = calloc(1, sizeof(*E)); silk_encoder_state *st = &E->sCmn;
+    silk_init_encoder(E, 0);
+    silk_EncControlStruct ec; memset(&ec, 0, sizeof(ec));
+    ec.nChannelsAPI = ec.nChannelsInternal = 1; ec.API_sampleRate = 48000;
+    ec.maxInternalSampleRate = ec.minInternalSampleRate = ec.desiredInternalSampleRate = fs * 1000;
+    ec.payloadSize_ms = ms; ec.bitRate = rate; ec.complexity = cx;
+    if (silk_control_encoder(E, &ec, 0, 0, 0)) { fprintf(stderr, "control failed\n"); return 1; }
+    int fl = st->frame_length;
+    int buf_len = st->la_pitch + fl + st->ltp_mem_length;
+    for (size_t p = 0; p + fl <= ns; p += fl) {
+      silk_encoder_control_FIX C; memset(&C, 0, sizeof(C));
+      opus_int16 res[3 * MAX_FRAME_LENGTH];
+      memcpy(st->inputBuf + 1, x + p, fl * 2);
+      silk_encode_do_VAD_FIX(E, -1);
+      st->indices.Seed = st->frameCounter++ & 3;
+      silk_LP_variable_cutoff(&st->sLP, st->inputBuf + 1, fl);
+      memcpy(E->x_buf + st->ltp_mem_length + LA_SHAPE_MS * fs, st->inputBuf + 1, fl * 2);
+      silk_find_pitch_lags_FIX(E, &C, res, E->x_buf, 0);
+      P(C.predGain_Q16); P(st->indices.signalType); P(st->indices.lagIndex); P(st->indices.contourIndex);
+      P(E->LTPCorr_Q15); for (int k = 0; k < st->nb_subfr; k++) P(C.pitchL[k]);
+      fwrite(res, 2, buf_len, stdout);
+      st->prevLag = C.pitchL[st->nb_subfr - 1]; st->prevSignalType = st->indices.signalType;
+      st->first_frame_after_reset = 0;
       memmove(E->x_buf, &E->x_buf[fl], (st->ltp_mem_length + LA_SHAPE_MS * fs) * sizeof(opus_int16));
     }
     return 0;

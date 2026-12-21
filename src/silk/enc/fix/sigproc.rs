@@ -232,3 +232,53 @@ pub(crate) fn k2a_q16(a_q24: &mut [i32], rc_q16: &[i32], order: usize) {
         a_q24[k] = rc.wrapping_shl(8).wrapping_neg();
     }
 }
+
+/// `silk_schur`: reflection coefficients (Q15) from `c[..=order]`; returns the residual
+/// energy.
+pub(crate) fn schur(rc_q15: &mut [i16], c: &[i32], order: usize) -> i32 {
+    let mut cc = [[0i32; 2]; SILK_MAX_ORDER_LPC + 1];
+    let lz = crate::silk::fixed::clz32(c[0]);
+    for k in 0..=order {
+        let v = if lz < 2 {
+            c[k] >> 1
+        } else if lz > 2 {
+            c[k].wrapping_shl((lz - 2) as u32)
+        } else {
+            c[k]
+        };
+        cc[k] = [v, v];
+    }
+    let mut k = 0;
+    while k < order {
+        if cc[k + 1][0].wrapping_abs() >= cc[0][1] {
+            rc_q15[k] = if cc[k + 1][0] > 0 { -32440 } else { 32440 }; // SILK_FIX_CONST(.99f, 15)
+            k += 1;
+            break;
+        }
+        let rc_tmp_q15 = crate::silk::fixed::sat16(-(cc[k + 1][0] / (cc[0][1] >> 15).max(1)));
+        rc_q15[k] = rc_tmp_q15 as i16;
+        for n in 0..order - k {
+            let t1 = cc[n + k + 1][0];
+            let t2 = cc[n][1];
+            cc[n + k + 1][0] = smlawb(t1, t2.wrapping_shl(1), rc_tmp_q15);
+            cc[n][1] = smlawb(t2, t1.wrapping_shl(1), rc_tmp_q15);
+        }
+        k += 1;
+    }
+    rc_q15[k..order].fill(0);
+    cc[0][1].max(1)
+}
+
+/// `silk_k2a`: step-up from reflection (Q15) to prediction coefficients (Q24).
+pub(crate) fn k2a(a_q24: &mut [i32], rc_q15: &[i16], order: usize) {
+    for k in 0..order {
+        let rc = rc_q15[k] as i32;
+        for n in 0..(k + 1) >> 1 {
+            let t1 = a_q24[n];
+            let t2 = a_q24[k - n - 1];
+            a_q24[n] = smlawb(t1, t2.wrapping_shl(1), rc);
+            a_q24[k - n - 1] = smlawb(t2, t1.wrapping_shl(1), rc);
+        }
+        a_q24[k] = -(rc << 9);
+    }
+}

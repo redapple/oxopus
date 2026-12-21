@@ -16,6 +16,9 @@ void silk_warped_autocorrelation_FIX_c(opus_int32 *corr, int *scale, const opus_
                                        const int length, const int order);
 void silk_burg_modified_c(opus_int32 *res_nrg, int *res_nrg_Q, opus_int32 A_Q16[], const opus_int16 x[],
                           const opus_int32 minInvGain_Q30, const int subfr_length, const int nb_subfr, const int D, int arch);
+int silk_pitch_analysis_core(const opus_int16 *frame_unscaled, int *pitch_out, opus_int16 *lagIndex, opus_int8 *contourIndex,
+                             int *LTPCorr_Q15, int prevLag, const opus_int32 search_thres1_Q16, const int search_thres2_Q13,
+                             const int Fs_kHz, const int complexity, const int nb_subfr, int arch);
 #if defined(__aarch64__)
 void silk_warped_autocorrelation_FIX_neon(opus_int32 *corr, int *scale, const opus_int16 *input, const int warping_Q16,
                                           const int length, const int order);
@@ -54,6 +57,10 @@ int main(int argc, char **argv) {
     TIME("burg libopus SSE4.1", silk_burg_modified_sse4_1(&nrg, &q, a, x + b * win, 107374, 96, 4, 16, 0))
   }
 #endif
+  { /* pitch core: 16 kHz, 20 ms (640-sample buffer), complexity 2, plain C kernels (arch 0) */
+    int pitch[4], lc; opus_int16 li; opus_int8 ci; int pb = n / 640 - 1;
+    TIME("pitch libopus C", (lc = 16384, silk_pitch_analysis_core(x + (b % pb) * 640, pitch, &li, &ci, &lc, 100, 52429, 2458, 16, 2, 4, 0)))
+  }
   (void)b;
   return 0;
 }

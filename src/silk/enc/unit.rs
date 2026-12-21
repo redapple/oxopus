@@ -558,6 +558,59 @@ pub fn run(name: &str, args: &[String], input: &[u8]) -> Result<Vec<u8>, String>
                 fr += 1;
             }
         }
+        "fix_pitch" => {
+            let a: Vec<i32> = args.iter().map(|a| a.parse().unwrap_or(0)).collect();
+            if a.len() < 4 {
+                return Err("fix_pitch FS_KHZ MS CX RATE".into());
+            }
+            let fs = a[0];
+            let mut st = super::state::EncState::new_with(true);
+            let mut ec = super::control::EncControl {
+                n_channels_api: 1,
+                n_channels_internal: 1,
+                api_sample_rate: 48000,
+                max_internal_sample_rate: fs * 1000,
+                min_internal_sample_rate: fs * 1000,
+                desired_internal_sample_rate: fs * 1000,
+                payload_size_ms: a[1],
+                bit_rate: a[3],
+                complexity: a[2],
+                ..Default::default()
+            };
+            super::control::control_encoder(&mut st, &mut ec, false, 0, 0).map_err(|e| format!("{e:?}"))?;
+            let x = i16s(input);
+            let fl = st.frame_length;
+            let buf_len = st.la_pitch + fl + st.ltp_mem_length;
+            let pi = |o: &mut Vec<u8>, v: i32| o.extend(v.to_le_bytes());
+            let mut p = 0;
+            while p + fl <= x.len() {
+                let mut c = super::fix::EncCtrlFix::new();
+                let mut res = [0i16; 3 * crate::silk::define::MAX_FRAME_LENGTH];
+                st.input_buf[1..1 + fl].copy_from_slice(&x[p..p + fl]);
+                super::frame::do_vad(&mut st, -1);
+                super::fix::stage(&mut st);
+                let xb = st.fix.as_ref().unwrap().x_buf;
+                super::fix::pitch::find_pitch_lags(&mut st, &mut c, &mut res, &xb);
+                let o = &mut out;
+                pi(o, c.pred_gain_q16);
+                pi(o, st.indices.signal_type as i32);
+                pi(o, st.indices.lag_index as i32);
+                pi(o, st.indices.contour_index as i32);
+                pi(o, st.fix.as_ref().unwrap().ltp_corr_q15);
+                for k in 0..st.nb_subfr {
+                    pi(o, c.pitch_l[k]);
+                }
+                for v in &res[..buf_len] {
+                    o.extend(v.to_le_bytes());
+                }
+                st.prev_lag = c.pitch_l[st.nb_subfr - 1];
+                st.prev_signal_type = st.indices.signal_type;
+                st.first_frame_after_reset = false;
+                let n = st.ltp_mem_length + super::state::LA_SHAPE_MS * st.fs_khz;
+                st.fix.as_mut().unwrap().x_buf.copy_within(fl..fl + n, 0);
+                p += fl;
+            }
+        }
         "fix_findlpc" => {
             let a: Vec<i32> = args.iter().map(|a| a.parse().unwrap_or(0)).collect();
             let (fs, nb, mininv) = (a[0] as usize, a[1] as usize, a[2]);
@@ -640,6 +693,40 @@ pub fn run(name: &str, args: &[String], input: &[u8]) -> Result<Vec<u8>, String>
             }
             time("burg fixed", &mut |b| {
                 black_box(super::fix::lpc::burg_modified(&mut aq, black_box(&x16[b * win..]), 107_374, subfr, nb, d));
+            });
+            // pitch core: 16 kHz, 20 ms (640-sample buffer), complexity 2
+            let plen = 640usize;
+            let pblocks = n / plen - 1;
+            for &(m, mode) in modes {
+                let _g = ModeGuard::new(mode);
+                time(&format!("pitch float {m}"), &mut |b| {
+                    let mut lc = 0.5f32;
+                    let b = b % pblocks;
+                    black_box(super::pitch::pitch_analysis_core(
+                        black_box(&xf[b * plen..(b + 1) * plen]),
+                        &mut lc,
+                        100,
+                        0.8,
+                        0.3,
+                        16,
+                        2,
+                        4,
+                    ));
+                });
+            }
+            time("pitch fixed", &mut |b| {
+                let mut lc = 16384i32;
+                let b = b % pblocks;
+                black_box(super::fix::pitch::pitch_analysis_core(
+                    black_box(&x16[b * plen..(b + 1) * plen]),
+                    &mut lc,
+                    100,
+                    52429,
+                    2458,
+                    16,
+                    2,
+                    4,
+                ));
             });
             out.extend_from_slice(report.as_bytes());
         }

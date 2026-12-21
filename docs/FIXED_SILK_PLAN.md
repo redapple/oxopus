@@ -1,6 +1,6 @@
 # Fixed-point SILK analysis (libopus `silk/fixed`): plan
 
-Status: F0-F2 done (see Status at the end); F2 stop/go measured, decision pending. Branch names `plan/fixsilk-fN-*`.
+Status: F0-F3 done (see Status at the end); F4 next. F2 stop/go: go (arm64 voice apps). Branch names `plan/fixsilk-fN-*`.
 
 ## Why
 
@@ -167,7 +167,8 @@ much of its integer code is reused here.
 | F0 | done 2026-12-20 (`plan/fixsilk-f0-harness`). See notes below |
 | F1 | done 2026-12-20 (`plan/fixsilk-f1-switch`). See notes below |
 | F2 | done 2026-12-21 (`plan/fixsilk-f2-shape-burg`). Stop/go numbers below |
-| F3-F7 | open |
+| F3 | done 2026-12-21 (`plan/fixsilk-f3-pitch`). See notes below |
+| F4-F7 | open |
 
 F0 notes:
 
@@ -260,3 +261,21 @@ F2 notes:
   - x86-64: the fixed kernels are 2-7x slower than the AVX2 float ones and libopus has no x86
     SIMD warped autocorrelation. The fixed path would be slower on x86 unless we write an AVX2
     one (not in libopus, so no stock reference to follow).
+
+Decision after F2 (Paul, 2026-12-21): go on. The target is speech encoding on phones (voice
+apps), where arm64 exact-mode speed matters.
+
+F3 notes:
+
+- Ported (`fix/pitch.rs`): `silk_pitch_analysis_core` (fixed: scaling for headroom, 8/4 kHz
+  decimation with the shared int16 resamplers, Q13 normalised correlations, integer short-lag and
+  previous-lag biases, stage 3 with integer energies), `silk_find_pitch_lags_FIX`, with
+  `silk_schur` and `silk_k2a` (`fix/sigproc.rs`), `silk_insertion_sort_decreasing_int16`, and
+  the int16 `silk_bwexpander` (`nlsf.rs`, was unused). The fixed core also keeps libopus's
+  `silk_CB_lags_stage2[0][CBimax_new] <= MIN_LAG_8KHZ` check, which the float core lacks.
+- `silk_unit.sh --fix pitch` (`fix_pitch`: 8/12/16 kHz, 10/20 ms, c0-c10, staging + VAD +
+  `find_pitch_lags_FIX` over frames, with the frame history updates): all equal; whole
+  `--fix` suite 522/522. Speech gives voiced frames at every rate (stages 2 and 3 exercised).
+- `fix_bench` / `silk_fix_bench.c` time the pitch core too (16 kHz, 20 ms, complexity 2). On
+  the dev x86 box: float exact 7390 ns, fast 6290, this fixed port 6100, libopus fixed C 8020:
+  the fixed pitch search is already faster than the float one there.
