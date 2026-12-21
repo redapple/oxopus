@@ -1349,7 +1349,7 @@ fn quantizer_lanes(
         };
         #[cfg(target_arch = "aarch64")]
         if lanes_ok {
-            decide_neon::<true>(x4::per_state_regs(&input, &c), dd, nsq, pulses, s_ltp_q15, delayed_gain_q10, q, smpl_buf_idx, i, gain_q10, valid);
+            decide_neon(x4::per_state_regs(&input, &c), dd, nsq, pulses, s_ltp_q15, delayed_gain_q10, q, smpl_buf_idx, i, gain_q10, valid);
             continue;
         }
         let x4::PerStateOut {
@@ -1476,7 +1476,7 @@ const IDENTITY_PERM: usize = 16;
 #[cfg(target_arch = "aarch64")]
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn decide_neon<const AR2: bool>(
+fn decide_neon(
     r: x4::PerStateRegs,
     dd: &mut DdLanes,
     nsq: &mut NsqState,
@@ -1488,7 +1488,7 @@ fn decide_neon<const AR2: bool>(
     i: usize,
     gain_q10: i32,
     valid: std::arch::aarch64::uint32x4_t,
-) -> usize {
+) {
     use std::arch::aarch64::*;
     // First lane whose compare mask is set.
     #[inline(always)]
@@ -1541,32 +1541,7 @@ fn decide_neon<const AR2: bool>(
         rd1 = vaddq_s32(rd1, add);
         let (rd_max_ind, rd0_max) = argmax_v(rd0, valid);
         let (rd_min_ind, rd1_min) = argmin_v(rd1, valid);
-        let mut copied = IDENTITY_PERM;
-        if !AR2 {
-            // Branch-free: the replacement is data dependent and mispredicted often. Without one,
-            // `s == d` makes every copy a no-op and the permutations the identity.
-            let replace = rd1_min < rd0_max;
-            let d = rd_max_ind & 3;
-            let s = std::hint::select_unpredictable(replace, rd_min_ind & 3, d);
-            let k = 4 * d + s;
-            // the only memory copy keeps its branch: 16 rows are worth skipping without a copy
-            if replace {
-                x4::copy_lane_neon([&mut dd.s_lpc[i..i + NSQ_LPC_BUF_LENGTH]], d, s);
-            }
-            dd.column[d] = dd.column[s];
-            dd.seed_init[d] = dd.seed_init[s];
-            let two = vld1q_u8(PERM_TWO[std::hint::select_unpredictable(replace, k, IDENTITY_PERM)].as_ptr());
-            let one = vld1q_u8(PERM_ONE[k].as_ptr());
-            q0 = merge(q0, r.q[1], two);
-            rd0 = merge(rd0, rd1, two);
-            xq0 = merge(xq0, r.xq[1], two);
-            lf0 = merge(lf0, r.lf_ar[1], two);
-            diff0 = merge(diff0, r.diff[1], two);
-            shp0 = merge(shp0, r.shp[1], two);
-            exc0 = merge(exc0, r.exc[1], two);
-            seed = vreinterpretq_s32_u8(vqtbl1q_u8(vreinterpretq_u8_s32(seed), one));
-            copied = k;
-        } else if rd1_min < rd0_max {
+        if rd1_min < rd0_max {
             let (d, s) = (rd_max_ind, rd_min_ind);
             x4::copy_lane([&mut dd.s_lpc[i..i + NSQ_LPC_BUF_LENGTH], &mut dd.s_ar2], d, s);
             dd.column[d] = dd.column[s];
@@ -1610,7 +1585,6 @@ fn decide_neon<const AR2: bool>(
             dd.column[k][sb] = k as u8;
         }
         delayed_gain_q10[sb] = gain_q10;
-        copied
     }
 }
 
@@ -1635,7 +1609,7 @@ fn quantizer_lanes_neon<const O: usize>(
     smpl_buf_idx: &mut usize,
 ) {
     use std::arch::aarch64::*;
-    assert!(q.predict_order <= 16 && q.shaping_order == O && ar_shp_q13.len() >= O && O % 2 == 0 && O <= MAX_SHAPE_LPC_ORDER);
+    assert!(q.predict_order <= 16 && q.shaping_order == O && ar_shp_q13.len() >= O && O.is_multiple_of(2) && O <= MAX_SHAPE_LPC_ORDER);
     let n_states = q.n_states;
     let predict_order = q.predict_order;
     let mut shp_lag = nsq.s_ltp_shp_buf_idx as isize - q.lag as isize + 1;
@@ -1748,7 +1722,7 @@ fn quantizer_lanes_neon<const O: usize>(
     dd.s_lpc.copy_within(len..len + NSQ_LPC_BUF_LENGTH, 0);
 }
 
-/// `decide_neon::<false>` with the survivor choice kept in vector registers: minimum, maximum
+/// `decide_neon` for the register loop, with the survivor choice kept in vector registers: minimum, maximum
 /// and the lane values they select are broadcast with pairwise ops, the first lane of a mask is
 /// isolated with lane shifts, and the lane permutations are built from the masks, so the chain
 /// from the candidates' values to the next sample's state has no vector-to-GPR round trip and no
