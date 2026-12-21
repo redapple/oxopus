@@ -221,3 +221,12 @@ silk-fix sweeps under qemu-aarch64).
   1.27x); NLSF encode about 1.08k against 0.78k (`del_dec_quant_group`, `prune_step`, `prune`: the
   next target); whole encoder B_silkfix/opus1 about 1.16-1.18 (was 1.23). Runner noise between runs is
   several percent, so compare ratios within one run.
+- NLSF (round 10, follow-up): the delayed-decision search on packed `i64` keys (value, place, index,
+  output), with the survivor selection as two-lowest / two-highest of four keys and at most two
+  whole-word path moves (opus1's approach; the old grouped search stays as the fallback for
+  overflowed, negative values). Speech 24k arm64: `process_nlsfs` instructions -17% (3.74k to 3.11k
+  samples), cycles -6% (1.08k to 1.02k), whole encoder within noise (B/A 1.002). x86 callgrind:
+  -15% instructions in `process_nlsfs`. The search itself is now at opus1's instruction count
+  (about 2.18k against 2.09k); the profile pattern 'nlsf_encode' leaves opus1's separate `nlsf_vq`
+  and `div32_varq_batch` out, so compare all NLSF symbols: about 1.47k cycles (with `a2nlsf`,
+  `nlsf2a`, inverse prediction gain) against about 1.30k for opus1.
