@@ -205,7 +205,7 @@ jobs:
             $PERF record -q -e $ev:u -c 100003 -o o1.data /tmp/bin/opus1_lines enc opus1 "$1" "$2" "$3" "$4" "$5" 1 >/dev/null 2>&1
             for v in bf o1; do
               echo "== $v speech_24k ($ev), top 30 symbols"
-              $PERF report -i $v.data --no-children --sort symbol --stdio -F overhead,sample,symbol 2>/dev/null | grep '%' | head -30 | cut -c1-150
+              $PERF report -i $v.data --no-children --sort symbol --stdio -F overhead,sample,symbol 2>/dev/null | grep '%' | sort -k2 -rn | head -40 | cut -c1-150
             done
             $PERF script -i bf.data -F ip,sym,symoff 2>/dev/null > bf.txt
             for f in 'nsq_del_dec' 'SilkEncoder.*encode|encode_frame|rate_loop'; do
