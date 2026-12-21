@@ -140,7 +140,7 @@ fn limit_coefs(coefs: &mut [f32], limit: f32, order: usize) {
 }
 
 /// `silk_warped_autocorrelation_FLP`.
-fn warped_autocorrelation(corr: &mut [f32], input: &[f32], warping: f32, length: usize, order: usize) {
+pub(crate) fn warped_autocorrelation(corr: &mut [f32], input: &[f32], warping: f32, length: usize, order: usize) {
     if crate::arch::stock_x86::silk_fused() {
         #[cfg(target_arch = "aarch64")]
         if order <= MAX_SHAPE_LPC_ORDER && length <= WAVE_MAX_LEN {
