@@ -476,6 +476,205 @@ fn prune(
     }
 }
 
+// The fast search below packs each candidate into one `i64` key:
+//   bits 63..32  rate-distortion value (Q25, signed)
+//   bits 31..30  place (the state it was made from)
+//   bits 23..16  residual index + 10 ("slot")
+//   bits 15..0   output (Q10, as the 16 bits the reference keeps)
+// Ordering keys as signed integers orders by value, then place, then index: the order in which
+// the reference scans the candidates, so on ties the smallest key is the one it picks first.
+// (Opus1's `silk_nlsf_del_dec_quant_group` uses the same packing.)
+const KEY_PLACE: u32 = 30;
+const KEY_SLOT: u32 = 16;
+/// Flips the place bits, so that among equal values the largest key has the lowest place.
+const KEY_FLIP: i64 = 3 << KEY_PLACE;
+
+#[inline(always)]
+fn key(rd_q25: i32, place: usize, slot: usize, out_q10: i16) -> i64 {
+    ((rd_q25 as i64) << 32) | ((place as i64) << KEY_PLACE) | ((slot as i64) << KEY_SLOT) | out_q10 as u16 as i64
+}
+
+#[inline(always)]
+fn key_rd(k: i64) -> i32 {
+    (k >> 32) as i32
+}
+
+#[inline(always)]
+fn key_place(k: i64) -> usize {
+    (k >> KEY_PLACE) as usize & (DD_STATES - 1)
+}
+
+/// Lowest and second lowest of four distinct keys.
+#[inline(always)]
+fn two_lowest(k: &[i64; DD_STATES]) -> (i64, i64) {
+    let (lo01, hi01) = (k[0].min(k[1]), k[0].max(k[1]));
+    let (lo23, hi23) = (k[2].min(k[3]), k[2].max(k[3]));
+    let other = std::hint::select_unpredictable(lo01 < lo23, hi01, hi23);
+    (lo01.min(lo23), lo01.max(lo23).min(other))
+}
+
+/// Highest and second highest of four distinct keys.
+#[inline(always)]
+fn two_highest(k: &[i64; DD_STATES]) -> (i64, i64) {
+    let (lo01, hi01) = (k[0].min(k[1]), k[0].max(k[1]));
+    let (lo23, hi23) = (k[2].min(k[3]), k[2].max(k[3]));
+    let other = std::hint::select_unpredictable(hi01 > hi23, lo01, lo23);
+    (hi01.max(hi23), hi01.min(hi23).max(other))
+}
+
+/// Index paths of the four places, one byte (slot) per coefficient: `[half][place]`, half 0 for
+/// coefficients 0..8. Whole-word moves only.
+type Paths = [[u64; DD_STATES]; 2];
+
+/// The survivor selection of `silk_NLSF_del_dec_quant` on keys, without branches. `better[j]` and
+/// `worse[j]` are the ordered candidates of state `j`. The reference replaces, while it lowers
+/// the value, the worst state still in place by the best worse candidate not yet moved. With no
+/// negative value that happens at most twice (a state giving its worse candidate keeps an even
+/// better one, and a replaced state has nothing better to give), pairing the lowest worse key
+/// with the highest better key, then the second ones.
+#[inline(always)]
+fn prune_keys(better: &[i64; DD_STATES], worse: &[i64; DD_STATES], paths: &mut Paths) -> [i64; DD_STATES] {
+    use std::hint::select_unpredictable as sel;
+    let (mv1, mv2) = two_lowest(worse);
+    let (lv1, lv2) = two_highest(&better.map(|k| k ^ KEY_FLIP));
+    let rep1 = key_rd(mv1) < key_rd(lv1);
+    let rep2 = rep1 & (key_rd(mv2) < key_rd(lv2));
+    let (to1, to2) = (key_place(lv1 ^ KEY_FLIP), key_place(lv2 ^ KEY_FLIP));
+    // without a replacement the target is 4 or more and matches no place
+    let t1 = to1 | ((!rep1 as usize) << DD_STATES_LOG2);
+    let t2 = to2 | ((!rep2 as usize) << DD_STATES_LOG2);
+    let mut out = [0i64; DD_STATES];
+    for j in 0..DD_STATES {
+        out[j] = sel(t1 == j, mv1, sel(t2 == j, mv2, better[j]));
+    }
+    let from1 = sel(rep1, key_place(mv1), to1);
+    let from2 = sel(rep2, key_place(mv2), to2);
+    for half in paths.iter_mut() {
+        half[to1] = half[from1];
+        half[to2] = half[from2];
+    }
+    out
+}
+
+/// `silk_NLSF_del_dec_quant` for `K` searches at once on keys (see `prune_keys`), same results
+/// as [`del_dec_quant_group`], which redoes any search that meets a negative value (only an
+/// overflowed sum gives one).
+fn del_dec_quant_keys<const K: usize>(
+    out: &mut [[i8; MAX_LPC_ORDER]],
+    inp: &[DdInput],
+    sh: &DdShared,
+    order: usize,
+) -> [i32; K] {
+    assert!((3..=MAX_LPC_ORDER).contains(&order) && inp.len() >= K && out.len() >= K);
+    // first two coefficients: one state becomes two, then four (no pruning)
+    let mut state = [[0i64; DD_STATES]; K];
+    let mut worse = [[0i64; DD_STATES]; K];
+    let mut paths = [[[0u64; DD_STATES]; 2]; K];
+    let mut bad = [false; K];
+    for k in 0..K {
+        let d = &inp[k];
+        let mut po = [0i16; 2 * DD_STATES];
+        let mut rd = [0i32; 2 * DD_STATES];
+        let mut slots = [[0u8; MAX_LPC_ORDER]; DD_STATES];
+        let mut n = 1;
+        for i in [order - 1, order - 2] {
+            let in_q10 = d.x_q10[i] as i32;
+            let (c0, c1) = (&sh.cost0[d.row[i] as usize], &sh.cost1[d.row[i] as usize]);
+            for j in 0..n {
+                let pred_q10 = smulbb(d.pred_q8[i] as i32, po[j] as i32) >> 8;
+                let res_q10 = add16(in_q10, -pred_q10) as i32;
+                let it = (smulbb(sh.inv_step_q6, res_q10) >> 16).clamp(-MAX_AMP_EXT, MAX_AMP_EXT - 1);
+                let t = (it + MAX_AMP_EXT) as usize;
+                let (o0, o1) = (add16(sh.out0[t], pred_q10), add16(sh.out1[t], pred_q10));
+                let (d0, d1) = (add16(in_q10, -(o0 as i32)) as i32, add16(in_q10, -(o1 as i32)) as i32);
+                let w = d.w_q5[i] as i32;
+                slots[j][i] = t as u8;
+                slots[j + n][i] = t as u8 + 1;
+                po[j] = o0;
+                po[j + n] = o1;
+                let r = rd[j];
+                rd[j] = r.wrapping_add(smulbb(d0, d0).wrapping_mul(w)).wrapping_add(c0[t]);
+                rd[j + n] = r.wrapping_add(smulbb(d1, d1).wrapping_mul(w)).wrapping_add(c1[t]);
+            }
+            if n == 1 {
+                // the reference then copies states 0 and 1 into 2 and 3
+                slots[2][i] = slots[0][i];
+                slots[3][i] = slots[1][i];
+                n = 2;
+            } else {
+                n = 4;
+            }
+        }
+        for j in 0..DD_STATES {
+            paths[k][0][j] = u64::from_le_bytes(slots[j][..8].try_into().unwrap());
+            paths[k][1][j] = u64::from_le_bytes(slots[j][8..16].try_into().unwrap());
+            state[k][j] = key(rd[j], j, 0, po[j]);
+            worse[k][j] = key(rd[j + DD_STATES], j, 0, 0);
+        }
+    }
+    for i in (0..order - 2).rev() {
+        for k in 0..K {
+            let d = &inp[k];
+            let in_q10 = d.x_q10[i] as i32;
+            let pc = d.pred_q8[i] as i32;
+            let w = d.w_q5[i] as i32;
+            let (c0, c1) = (&sh.cost0[d.row[i] as usize], &sh.cost1[d.row[i] as usize]);
+            let mut better = [0i64; DD_STATES];
+            for j in 0..DD_STATES {
+                let s = state[k][j];
+                let pred_q10 = smulbb(pc, s as i16 as i32) >> 8;
+                let res_q10 = add16(in_q10, -pred_q10) as i32;
+                let it = (smulbb(sh.inv_step_q6, res_q10) >> 16).clamp(-MAX_AMP_EXT, MAX_AMP_EXT - 1);
+                let t = (it + MAX_AMP_EXT) as usize;
+                let (o0, o1) = (add16(sh.out0[t], pred_q10), add16(sh.out1[t], pred_q10));
+                let (d0, d1) = (add16(in_q10, -(o0 as i32)) as i32, add16(in_q10, -(o1 as i32)) as i32);
+                let r = key_rd(s);
+                let k0 = key(r.wrapping_add(smulbb(d0, d0).wrapping_mul(w)).wrapping_add(c0[t]), j, t, o0);
+                let k1 = key(r.wrapping_add(smulbb(d1, d1).wrapping_mul(w)).wrapping_add(c1[t]), j, t + 1, o1);
+                better[j] = k0.min(k1);
+                worse[k][j] = k0.max(k1);
+            }
+            // two tests, not one over all four: one lets LLVM vectorise the four candidate
+            // computations, and the round trips through vector registers lengthen the chain
+            if (better[0] | better[1]) < 0 || (better[2] | better[3]) < 0 {
+                bad[k] = true;
+            }
+            state[k] = prune_keys(&better, &worse[k], &mut paths[k]);
+            let half = &mut paths[k][i / 8];
+            let sh8 = 8 * (i % 8);
+            for j in 0..DD_STATES {
+                half[j] |= ((state[k][j] >> KEY_SLOT) as u8 as u64) << sh8;
+            }
+        }
+    }
+    let mut res = [0i32; K];
+    for k in 0..K {
+        if bad[k] {
+            res[k] = del_dec_quant_group::<1>(&mut out[k..], &inp[k..], sh, order)[0];
+            continue;
+        }
+        let mut best = 0usize;
+        let mut min_q25 = i32::MAX;
+        for j in 0..2 * DD_STATES {
+            let r = key_rd(if j < DD_STATES { state[k][j] } else { worse[k][j - DD_STATES] });
+            if min_q25 > r {
+                min_q25 = r;
+                best = j;
+            }
+        }
+        let p = best & (DD_STATES - 1);
+        let mut bytes = [0u8; 16];
+        bytes[..8].copy_from_slice(&paths[k][0][p].to_le_bytes());
+        bytes[8..].copy_from_slice(&paths[k][1][p].to_le_bytes());
+        for i in 0..order {
+            out[k][i] = (bytes[i] as i32 - MAX_AMP_EXT) as i8;
+        }
+        out[k][0] = out[k][0].wrapping_add((best >> DD_STATES_LOG2) as i8);
+        res[k] = min_q25;
+    }
+    res
+}
+
 /// `silk_NLSF_encode`: quantises `nlsf_q15` in place (to the decoded NLSFs)
 /// and writes `indices[0..=order]`; returns the RD value.
 pub(crate) fn nlsf_encode(
@@ -517,12 +716,12 @@ pub(crate) fn nlsf_encode(
     }
     let mut s = 0;
     while s + 4 <= n_survivors {
-        let r = del_dec_quant_group::<4>(&mut temp2[s..], &inp[s..], &sh, o);
+        let r = del_dec_quant_keys::<4>(&mut temp2[s..], &inp[s..], &sh, o);
         rd_q25[s..s + 4].copy_from_slice(&r);
         s += 4;
     }
     while s < n_survivors {
-        rd_q25[s] = del_dec_quant_group::<1>(&mut temp2[s..], &inp[s..], &sh, o)[0];
+        rd_q25[s] = del_dec_quant_keys::<1>(&mut temp2[s..], &inp[s..], &sh, o)[0];
         s += 1;
     }
     for s in 0..n_survivors {
@@ -606,12 +805,17 @@ mod group_tests {
                     let amp = if trial % 3 == 0 { 30000 } else { 3000 };
                     for i in 0..o {
                         inp[d].x_q10[i] = ((rnd() % (2 * amp) as u32) as i32 - amp) as i16;
-                        inp[d].w_q5[i] = (rnd() % 30000) as i16 + 1;
+                        // small weights too, so that most searches stay on the fast path of the keys version
+                        let wmax = if trial % 3 == 2 { 600 } else { 30000 };
+                        inp[d].w_q5[i] = (rnd() % wmax) as i16 + 1;
                         inp[d].row[i] = (ec[d][i] / (2 * MAX_AMP + 1) as i16) as u8;
                     }
                 }
                 let mut got = [[0i8; MAX_LPC_ORDER]; 4];
                 let r = del_dec_quant_group::<4>(&mut got, &inp, &sh, o);
+                let mut got_k = [[0i8; MAX_LPC_ORDER]; 4];
+                let rk = del_dec_quant_keys::<4>(&mut got_k, &inp, &sh, o);
+                assert_eq!((rk, got_k), (r, got), "keys, trial {trial}");
                 for d in 0..4 {
                     let mut want = [0i8; MAX_LPC_ORDER];
                     let w = del_dec_quant(
