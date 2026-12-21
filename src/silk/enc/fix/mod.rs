@@ -227,7 +227,7 @@ mod tests {
         e.set_gain_correction(correction);
         let mut c = EncControl::default();
         let mut out = Vec::new();
-        for f in x.chunks_exact(960) {
+        for f in x.as_chunks::<960>().0 {
             c.n_channels_api = 1;
             c.n_channels_internal = 1;
             c.api_sample_rate = 48000;
