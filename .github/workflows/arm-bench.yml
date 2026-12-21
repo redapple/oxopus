@@ -194,34 +194,28 @@ jobs:
                   print(f"  {tag:11} libopus {m['libopus']:7.1f}  A {m['A']:7.1f}  B {m['B']:7.1f}  B_fast {m['B_fast']:7.1f}  opus1 {m['opus1']:7.1f}"
                         f"   B/A {m['B']/m['A']:.3f}  B/opus1 {m['B']/m['opus1']:.3f}  B_fast/opus1 {m['B_fast']/m['opus1']:.3f}  B/libopus {m['B']/m['libopus']:.3f}")
           PY
-      - name: Decoder profile, B and opus1 (speech_12k, speech_24k, music_128k; PLAN.md round 9)
+      - name: Speech encoder profile, B (exact and fixed SILK) and opus1 (speech_24k)
         continue-on-error: true
         run: |
           PERF=$(ls /usr/lib/linux-tools*/*/perf /usr/lib/linux-tools/*/perf 2>/dev/null | head -1)
-          sb=$(git rev-parse --short "origin/$B" 2>/dev/null || git rev-parse --short "$B")
-          (cd /tmp/w/$sb && CARGO_PROFILE_PROFILING_DEBUG=line-tables-only cargo build -q --profile profiling --features devtools --bin bench)
-          cp /tmp/w/$sb/target/profiling/bench /tmp/bin/B_dec_lines
           cd /tmp/c
-          for tag in speech_12k speech_24k music_128k; do
-            for ev in instructions cycles; do
-              $PERF record -q -e $ev:u -c 100003 -o db.data /tmp/bin/B_dec_lines ref_$tag.pkts 20 >/dev/null 2>&1
-              $PERF report -i db.data --no-children --sort symbol --stdio -F overhead,sample,symbol 2>/dev/null | grep '%' | head -25 | cut -c1-140 > db.txt
-              echo "== B decode $tag ($ev)"; cat db.txt
-              $PERF record -q -e $ev:u -c 100003 -o do.data /tmp/bin/opus1_lines dec opus1 ref_$tag.pkts 20 >/dev/null 2>&1
-              $PERF report -i do.data --no-children --sort symbol --stdio -F overhead,sample,symbol 2>/dev/null | grep '%' | head -25 | cut -c1-140 > do.txt
-              echo "== opus1 decode $tag ($ev)"; cat do.txt
-              if [ $tag = music_128k ]; then
-                $PERF script -i db.data -F ip,sym,symoff 2>/dev/null > dbm.txt
-                for f in 'mdct_backward' 'decode_frame_ec' 'quant_partition'; do
-                  echo "== B inline-aware $f $tag ($ev)"
-                  python3 -I $GITHUB_WORKSPACE/tools/perf_inline.py /tmp/bin/B_dec_lines dbm.txt "$f" --top 30
-                done
-                $PERF script -i do.data -F ip,sym,symoff 2>/dev/null > dom.txt
-                for f in 'synthesis' 'alg_unquant' 'comb_filter|deemphasis|mdct'; do
-                  echo "== opus1 inline-aware $f $tag ($ev)"
-                  python3 -I $GITHUB_WORKSPACE/tools/perf_inline.py /tmp/bin/opus1_lines dom.txt "$f" --top 30
-                done
-              fi
+          set -- speech_60s_m.f32 1 24000 10 vbr
+          for ev in cycles instructions; do
+            OXOPUS_SILK_FIXED=1 $PERF record -q -e $ev:u -c 100003 -o bf.data /tmp/bin/B_enc_lines "$1" "$2" "$3" "$4" audio "$5" 1 >/dev/null 2>&1
+            $PERF record -q -e $ev:u -c 100003 -o o1.data /tmp/bin/opus1_lines enc opus1 "$1" "$2" "$3" "$4" "$5" 1 >/dev/null 2>&1
+            for v in bf o1; do
+              echo "== $v speech_24k ($ev), top 30 symbols"
+              $PERF report -i $v.data --no-children --sort symbol --stdio -F overhead,sample,symbol 2>/dev/null | grep '%' | head -30 | cut -c1-150
+            done
+            $PERF script -i bf.data -F ip,sym,symoff 2>/dev/null > bf.txt
+            for f in 'nsq_del_dec' 'SilkEncoder.*encode|encode_frame|rate_loop'; do
+              echo "== B (fixed SILK) inline-aware '$f' speech_24k ($ev)"
+              python3 -I $GITHUB_WORKSPACE/tools/perf_inline.py /tmp/bin/B_enc_lines bf.txt "$f" --top 40
+            done
+            $PERF script -i o1.data -F ip,sym,symoff 2>/dev/null > o1.txt
+            for f in 'nsq|NSQ|quantize|del_dec|survivor'; do
+              echo "== opus1 inline-aware '$f' speech_24k ($ev)"
+              python3 -I $GITHUB_WORKSPACE/tools/perf_inline.py /tmp/bin/opus1_lines o1.txt "$f" --top 40
             done
           done
       - name: Instructions per function, A vs B (music_128k, user space)
