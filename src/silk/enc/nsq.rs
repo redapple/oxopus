@@ -1641,8 +1641,9 @@ fn quantizer_lanes_neon<const O: usize>(
     let mut shp_lag = nsq.s_ltp_shp_buf_idx as isize - q.lag as isize + 1;
     let mut pred_lag = nsq.s_ltp_buf_idx as isize - q.lag as isize + 2;
     let gain_q10 = q.gain_q16 >> 6;
-    let a = &a_q12[..predict_order];
-    let a_cv: [[i32; 8]; 16] = x4::coef_vectors(a);
+    // `a[j] << 15`, the SQDMULH multiplier of tap j (zero past the order: no contribution)
+    let lpc_cv: [i32; NSQ_LPC_BUF_LENGTH] =
+        std::array::from_fn(|j| if j < predict_order { (a_q12[j] as i32) << 15 } else { 0 });
     // `(c as i16) << 15`: the SQDMULH multipliers of the shaping taps
     let ar: [i32; O] = std::array::from_fn(|k| (ar_shp_q13[k] as i32) << 15);
     // SAFETY: NEON is baseline on aarch64; every pointer is a row of `dd` or a local array of 4 lanes.
@@ -1650,6 +1651,8 @@ fn quantizer_lanes_neon<const O: usize>(
         let valid = vld1q_u32(VALID_LANES[n_states & 1].as_ptr());
         let wv = vdupq_n_s32(((q.warping_q16 as i16) as i32) << 15);
         let mut rows: [int32x4_t; O] = std::array::from_fn(|k| vld1q_s32(dd.s_ar2[k].as_ptr()));
+        // the last sample's survivor permutation, pending on the s_lpc rows (none at the start)
+        let mut one = vld1q_u8(PERM_ONE[IDENTITY_PERM].as_ptr());
         for i in 0..q.length {
             let ltp_pred_q14 = if q.signal_type == TYPE_VOICED {
                 let pl = pred_lag as usize;
@@ -1671,8 +1674,21 @@ fn quantizer_lanes_neon<const O: usize>(
             } else {
                 0
             };
-            let base = NSQ_LPC_BUF_LENGTH - 1 + i;
-            let lpc_pred = x4::short_prediction_neon(&dd.s_lpc[base + 1 - predict_order..=base], &a_cv, predict_order);
+            // Short prediction over rows i..=i+15 (row i+15-j against a[j]), applying the last
+            // sample's survivor permutation to rows i..i+15 on the way (written back; row i+15 is
+            // the newest, already in its final lanes): no separate copy and no branch.
+            let mut lpc_pred = vdupq_n_s32((predict_order >> 1) as i32);
+            {
+                let rows_lpc = dd.s_lpc[i..i + NSQ_LPC_BUF_LENGTH].as_mut_ptr() as *mut i32;
+                for t in 0..NSQ_LPC_BUF_LENGTH - 1 {
+                    let p = rows_lpc.add(4 * t);
+                    let v = vreinterpretq_s32_u8(vqtbl1q_u8(vreinterpretq_u8_s32(vld1q_s32(p)), one));
+                    vst1q_s32(p, v);
+                    lpc_pred = vaddq_s32(lpc_pred, vqdmulhq_n_s32(v, lpc_cv[NSQ_LPC_BUF_LENGTH - 1 - t]));
+                }
+                let v = vld1q_s32(rows_lpc.add(4 * (NSQ_LPC_BUF_LENGTH - 1)));
+                lpc_pred = vaddq_s32(lpc_pred, vqdmulhq_n_s32(v, lpc_cv[0]));
+            }
             // warped AR on the register rows (`warped_ar_neon`'s steps, same order)
             let smlaw = |a: int32x4_t, b: int32x4_t| vaddq_s32(a, vqdmulhq_s32(b, wv));
             let mac = |acc: int32x4_t, x: int32x4_t, k: usize| vaddq_s32(acc, vqdmulhq_n_s32(x, ar[k]));
@@ -1706,28 +1722,15 @@ fn quantizer_lanes_neon<const O: usize>(
             };
             let r = x4::per_state_v(
                 vld1q_s32(dd.seed.as_ptr()),
-                vld1q_s32(lpc_pred.as_ptr()),
+                lpc_pred,
                 n_ar,
                 vld1q_s32(dd.lf_ar.as_ptr()),
                 vld1q_s32(dd.shape_q14[*smpl_buf_idx].as_ptr()),
                 vld1q_s32(dd.rd.as_ptr()),
                 &c,
             );
-            let k = decide_neon::<false>(
-                r,
-                dd,
-                nsq,
-                pulses,
-                s_ltp_q15,
-                delayed_gain_q10,
-                q,
-                smpl_buf_idx,
-                i,
-                gain_q10,
-                valid,
-            );
+            one = decide_vec(r, dd, nsq, pulses, s_ltp_q15, delayed_gain_q10, q, smpl_buf_idx, i, gain_q10, valid);
             // the replaced state continues from the copied state's rows (identity without a copy)
-            let one = vld1q_u8(PERM_ONE[k.min(IDENTITY_PERM)].as_ptr());
             for row in rows.iter_mut() {
                 *row = vreinterpretq_s32_u8(vqtbl1q_u8(vreinterpretq_u8_s32(*row), one));
             }
@@ -1735,9 +1738,147 @@ fn quantizer_lanes_neon<const O: usize>(
         for (k, row) in rows.iter().enumerate() {
             vst1q_s32(dd.s_ar2[k].as_mut_ptr(), *row);
         }
+        // the last sample's pending permutation on its rows len-1..len+15 (the newest is final)
+        for row in &mut dd.s_lpc[q.length - 1..q.length + NSQ_LPC_BUF_LENGTH - 1] {
+            let v = vqtbl1q_u8(vreinterpretq_u8_s32(vld1q_s32(row.as_ptr())), one);
+            vst1q_s32(row.as_mut_ptr(), vreinterpretq_s32_u8(v));
+        }
     }
     let len = q.length;
     dd.s_lpc.copy_within(len..len + NSQ_LPC_BUF_LENGTH, 0);
+}
+
+/// `decide_neon::<false>` with the survivor choice kept in vector registers: minimum, maximum
+/// and the lane values they select are broadcast with pairwise ops, the first lane of a mask is
+/// isolated with lane shifts, and the lane permutations are built from the masks, so the chain
+/// from the candidates' values to the next sample's state has no vector-to-GPR round trip and no
+/// table load. Lane indices go to GPRs only for the delay-line bookkeeping and the outputs, off
+/// that chain. Returns the `PERM_ONE`-style permutation of the survivor copy (the identity
+/// without one) for the caller's shaping rows and the pending `s_lpc` rows; same choices as
+/// `decide_neon`, which takes the first lane on ties.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn decide_vec(
+    r: x4::PerStateRegs,
+    dd: &mut DdLanes,
+    nsq: &mut NsqState,
+    pulses: &mut [i8],
+    s_ltp_q15: &mut [i32],
+    delayed_gain_q10: &mut [i32; DECISION_DELAY],
+    q: &QuantArgs,
+    smpl_buf_idx: &mut usize,
+    i: usize,
+    gain_q10: i32,
+    valid: std::arch::aarch64::uint32x4_t,
+) -> std::arch::aarch64::uint8x16_t {
+    use std::arch::aarch64::*;
+    // SAFETY: NEON is baseline on aarch64; lane indices are masked to 0..4 and every pointer is a
+    // local or a row of `dd`.
+    unsafe {
+        let bmin = |v: int32x4_t| {
+            let p = vpminq_s32(v, v);
+            vpminq_s32(p, p)
+        };
+        let bmax = |v: int32x4_t| {
+            let p = vpmaxq_s32(v, v);
+            vpmaxq_s32(p, p)
+        };
+        let bsum = |v: int32x4_t| {
+            let p = vpaddq_s32(v, v);
+            vpaddq_s32(p, p)
+        };
+        // the first set lane of a lane mask, alone
+        let first = |m: uint32x4_t| {
+            let z = vdupq_n_u32(0);
+            let before = vorrq_u32(vextq_u32::<3>(z, m), vorrq_u32(vextq_u32::<2>(z, m), vextq_u32::<1>(z, m)));
+            vbicq_u32(m, before)
+        };
+        let lanes = vld1q_s32([0, 1, 2, 3].as_ptr());
+        let lane_of = |m: uint32x4_t| (vgetq_lane_s32::<0>(bsum(vandq_s32(lanes, vreinterpretq_s32_u32(m)))) & 3) as usize;
+        let delay = q.delay;
+        let sb = if *smpl_buf_idx == 0 { DECISION_DELAY - 1 } else { *smpl_buf_idx - 1 };
+        *smpl_buf_idx = sb;
+        let last = if sb + delay >= DECISION_DELAY { sb + delay - DECISION_DELAY } else { sb + delay };
+        // each state's random state in the oldest slot (independent of this sample's values)
+        let rand = [
+            dd.rand_state[last][dd.col(0, last)],
+            dd.rand_state[last][dd.col(1, last)],
+            dd.rand_state[last][dd.col(2, last)],
+            dd.rand_state[last][dd.col(3, last)],
+        ];
+        let rand = vld1q_s32(rand.as_ptr());
+        let mut rd0 = r.rd[0];
+        let mut rd1 = r.rd[1];
+        // winner: first valid lane of the lowest rd0
+        let m0 = vbslq_s32(valid, rd0, vdupq_n_s32(i32::MAX));
+        let win = first(vceqq_s32(m0, bmin(m0)));
+        let win_rand = bsum(vandq_s32(rand, vreinterpretq_s32_u32(win)));
+        let differs = vandq_u32(vmvnq_u32(vceqq_s32(rand, win_rand)), valid);
+        let add = vandq_s32(vreinterpretq_s32_u32(differs), vdupq_n_s32(i32::MAX >> 4));
+        rd0 = vaddq_s32(rd0, add);
+        rd1 = vaddq_s32(rd1, add);
+        // replace the worst state (first valid lane of the highest rd0) by the best second
+        // candidate (first valid lane of the lowest rd1) when that is lower
+        let mx = vbslq_s32(valid, rd0, vdupq_n_s32(i32::MIN));
+        let mx0 = bmax(mx);
+        let dmask = first(vceqq_s32(mx, mx0));
+        let mn = vbslq_s32(valid, rd1, vdupq_n_s32(i32::MAX));
+        let mn1 = bmin(mn);
+        let smask = first(vceqq_s32(mn, mn1));
+        let replace = vcltq_s32(mn1, mx0);
+        let dm = vandq_u32(dmask, replace);
+        // byte indices: lane d reads lane s (`one`), or lane s of the second register (`two`)
+        let s4 = vmulq_n_u32(vreinterpretq_u32_s32(bsum(vandq_s32(lanes, vreinterpretq_s32_u32(smask)))), 4 * 0x0101_0101);
+        let src = vaddq_u32(s4, vdupq_n_u32(0x0302_0100));
+        let id = vld1q_u32([0x0302_0100, 0x0706_0504, 0x0b0a_0908, 0x0f0e_0d0c].as_ptr());
+        let one = vreinterpretq_u8_u32(vbslq_u32(dm, src, id));
+        let two = vreinterpretq_u8_u32(vbslq_u32(dm, vaddq_u32(src, vdupq_n_u32(0x1010_1010)), id));
+        let merge = |a: int32x4_t, b: int32x4_t| {
+            vreinterpretq_s32_u8(vqtbl2q_u8(uint8x16x2_t(vreinterpretq_u8_s32(a), vreinterpretq_u8_s32(b)), two))
+        };
+        let q0 = merge(r.q[0], r.q[1]);
+        let rd0 = merge(rd0, rd1);
+        let xq0 = merge(r.xq[0], r.xq[1]);
+        let lf0 = merge(r.lf_ar[0], r.lf_ar[1]);
+        let diff0 = merge(r.diff[0], r.diff[1]);
+        let shp0 = merge(r.shp[0], r.shp[1]);
+        let exc0 = merge(r.exc[0], r.exc[1]);
+        // the state that continues as a copy also continues from the other's seed; silk_rand's
+        // next seed adds the rounded level (`(q + 512) >> 10`, the same in both rounding modes)
+        let seed = vaddq_s32(vreinterpretq_s32_u8(vqtbl1q_u8(vreinterpretq_u8_s32(r.seed), one)), vrshrq_n_s32::<10>(q0));
+        // GPR bookkeeping (a copy onto itself without a replacement); the outputs read the oldest
+        // slot before this sample's stores, which reuse it when the delay is DECISION_DELAY
+        let d = lane_of(dmask);
+        let s = lane_of(vbslq_u32(replace, smask, dmask));
+        dd.column[d] = dd.column[s];
+        dd.seed_init[d] = dd.seed_init[s];
+        if q.subfr > 0 || i >= delay {
+            let c = dd.col(lane_of(win), last);
+            pulses[q.p_off + i - delay] = round_q10(dd.q_q10[last][c], q.stock) as i8;
+            nsq.xq[q.xq_off + i - delay] = xq_out(dd.xq_q14[last][c], delayed_gain_q10[last], 8, q.stock);
+            let si = nsq.s_ltp_shp_buf_idx as usize;
+            nsq.s_ltp_shp_q14[si - delay] = dd.shape_q14[last][c];
+            s_ltp_q15[nsq.s_ltp_buf_idx as usize - delay] = dd.pred_q15[last][c];
+        }
+        nsq.s_ltp_shp_buf_idx += 1;
+        nsq.s_ltp_buf_idx += 1;
+        vst1q_s32(dd.lf_ar.as_mut_ptr(), lf0);
+        vst1q_s32(dd.diff.as_mut_ptr(), diff0);
+        vst1q_s32(dd.s_lpc[NSQ_LPC_BUF_LENGTH + i].as_mut_ptr(), xq0);
+        vst1q_s32(dd.xq_q14[sb].as_mut_ptr(), xq0);
+        vst1q_s32(dd.q_q10[sb].as_mut_ptr(), q0);
+        vst1q_s32(dd.pred_q15[sb].as_mut_ptr(), vshlq_n_s32::<1>(exc0));
+        vst1q_s32(dd.shape_q14[sb].as_mut_ptr(), shp0);
+        vst1q_s32(dd.rand_state[sb].as_mut_ptr(), seed);
+        vst1q_s32(dd.seed.as_mut_ptr(), seed);
+        vst1q_s32(dd.rd.as_mut_ptr(), rd0);
+        for k in 0..4 {
+            dd.column[k][sb] = k as u8;
+        }
+        delayed_gain_q10[sb] = gain_q10;
+        one
+    }
 }
 
 /// Lane kernels for `quantizer_lanes`: four `silk_SMLAWB` at once as in libopus
