@@ -230,3 +230,27 @@ silk-fix sweeps under qemu-aarch64).
   (about 2.18k against 2.09k); the profile pattern 'nlsf_encode' leaves opus1's separate `nlsf_vq`
   and `div32_varq_batch` out, so compare all NLSF symbols: about 1.47k cycles (with `a2nlsf`,
   `nlsf2a`, inverse prediction gain) against about 1.30k for opus1.
+
+## ARM speech encoder, NSQ round 11 (2026-12-21, Neoverse-N2 arm-bench)
+
+`tools/perf_asm.py` (per-instruction samples of one function from `perf script`; arm-bench prints the
+NSQ sample loop) showed 13% of the NSQ cycles on the first load after the winner's lane index
+reached a general register (`SMINV`, `ADDV`, `FMOV`, `RBIT`/`CLZ`, bounds check), and about 6% on
+the mispredicted branch of the conditional `s_lpc` copy.
+
+- Kept, `decide_vec`: the survivor choice stays in NEON registers. Broadcast min, max and sum use
+  pairwise ops, the first lane of a mask is isolated with `EXT` shifts, and both `TBL`
+  permutations are built from the masks, with no table load. Lane indices reach GPRs only for the
+  delay-line bookkeeping and the outputs. The `s_lpc` rows take the pending permutation when the
+  next sample's prediction loads them (written back), so the 16-row copy and its branch are gone.
+  Speech B/A 0.977-0.988, NSQ 4.13k to 3.88k cycle samples. Mind the outputs: with a delay of
+  `DECISION_DELAY` (8 kHz, unvoiced) the oldest slot is this sample's slot, so the outputs must
+  read it before the stores (a first version got that wrong; only the 8/12 kHz SILK sweeps showed
+  it, the quick encoder sweep did not).
+- Tried, reverted: slot-major delay-line columns permuted in place (10 `TBL`) plus `seed_init`
+  by `TBL`, to remove the 40-byte column store at an address known only at the end of the
+  decision. The stall moved to the next instruction that uses the winner's lane in a GPR (the
+  output reads), and the NSQ was not faster (4.02k). What is left is the vector-to-GPR latency of
+  the winner index before the delayed outputs; moving the outputs one sample later conflicts with
+  the LTP prediction, which can read the `s_ltp_q15` value written by the previous sample when
+  the delay is `lag - 3`.

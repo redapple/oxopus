@@ -208,6 +208,10 @@ jobs:
               $PERF report -i $v.data --no-children --sort symbol --stdio -F overhead,sample,symbol 2>/dev/null | grep '%' | sort -k2 -rn | head -40 | cut -c1-150
             done
             $PERF script -i bf.data -F ip,sym,symoff 2>/dev/null > bf.txt
+            if [ $ev = cycles ]; then
+              echo "== B (fixed SILK) per instruction, NSQ sample loop, speech_24k ($ev)"
+              python3 -I $GITHUB_WORKSPACE/tools/perf_asm.py /tmp/bin/B_enc_lines bf.txt 'quantizer_lanes_neonKj18_' --min 2
+            fi
             for f in 'quantizer_lanes|nsq_del_dec' 'process_nlsfs' 'SilkEncoder.*6encode$'; do
               echo "== B (fixed SILK) inline-aware '$f' speech_24k ($ev)"
               python3 -I $GITHUB_WORKSPACE/tools/perf_inline.py /tmp/bin/B_enc_lines bf.txt "$f" --top 40
