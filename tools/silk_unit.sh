@@ -4,7 +4,8 @@
 #   tools/silk_unit.sh --fix [NAME...]   fixed-point analysis (docs/FIXED_SILK_PLAN.md) vs the
 #                                        OPUS_FIXED_POINT build (references/build-opus-fix)
 # C side: tools/silk_unit.c / tools/silk_unit_fix.c (built here);
-# Rust side: target/release/silkunit.
+# Rust side: target/release/silkunit, or $OXOPUS_SILKUNIT (e.g. an aarch64 build run under qemu:
+#   OXOPUS_SILKUNIT="qemu-aarch64 -L /usr/aarch64-linux-gnu target/aarch64-unknown-linux-gnu/release/silkunit")
 set -e
 cd "$(dirname "$0")/.."
 R=references/opus
@@ -17,7 +18,8 @@ else
 gcc -O2 -w -DUSE_ALLOCA -I$R/silk -I$R/silk/float -I$R/celt -I$R/include -I$R tools/silk_unit.c \
   references/build-opus-c/libopus.a -lm -o /tmp/silk_unit_c
 fi
-cargo build --release --features devtools --bin silkunit >/dev/null 2>&1 || cargo build --release --features devtools --bin silkunit
+RUST=${OXOPUS_SILKUNIT:-./target/release/silkunit}
+[ -n "${OXOPUS_SILKUNIT:-}" ] || cargo build --release --features devtools --bin silkunit >/dev/null 2>&1 || cargo build --release --features devtools --bin silkunit
 T=$(mktemp -d); trap 'rm -rf $T' EXIT
 python3 - "$T" <<'PY'
 import sys, struct, random, os
@@ -58,7 +60,7 @@ for name, src in (("s16", "s16"), ("speech", "speech")):
 PY
 fail=0
 check() { # name args... ; input file in $IN
-  if /tmp/silk_unit_c "$@" < "$IN" > $T/c && ./target/release/silkunit "$@" < "$IN" > $T/r && cmp -s $T/c $T/r; then
+  if /tmp/silk_unit_c "$@" < "$IN" > $T/c && $RUST "$@" < "$IN" > $T/r && cmp -s $T/c $T/r; then
     echo "ok   $* ($(basename $IN), $(stat -c %s $T/c) bytes)"
   else
     echo "FAIL $* ($(basename $IN)): $(cmp $T/c $T/r 2>&1 | head -1)"; fail=1

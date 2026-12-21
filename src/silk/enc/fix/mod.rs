@@ -12,6 +12,8 @@
 pub(crate) mod gains;
 pub(crate) mod lpc;
 pub(crate) mod ltp;
+#[cfg(target_arch = "aarch64")]
+pub(crate) mod neon;
 pub(crate) mod pitch;
 pub(crate) mod shape;
 pub(crate) mod sigproc;
