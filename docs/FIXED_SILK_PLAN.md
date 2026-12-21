@@ -1,6 +1,6 @@
 # Fixed-point SILK analysis (libopus `silk/fixed`): plan
 
-Status: F0-F3 done (see Status at the end); F4 next. F2 stop/go: go (arm64 voice apps). Branch names `plan/fixsilk-fN-*`.
+Status: F0-F4 done (see Status at the end); F5 next. F2 stop/go: go (arm64 voice apps). Branch names `plan/fixsilk-fN-*`.
 
 ## Why
 
@@ -168,7 +168,8 @@ much of its integer code is reused here.
 | F1 | done 2026-12-20 (`plan/fixsilk-f1-switch`). See notes below |
 | F2 | done 2026-12-21 (`plan/fixsilk-f2-shape-burg`). Stop/go numbers below |
 | F3 | done 2026-12-21 (`plan/fixsilk-f3-pitch`). See notes below |
-| F4-F7 | open |
+| F4 | done 2026-12-21 (`plan/fixsilk-f4-ltp`). See notes below |
+| F5-F7 | open |
 
 F0 notes:
 
@@ -290,3 +291,20 @@ F3 notes:
 
   On arm64 the fixed pitch search is 31 % faster than float exact and 10 % faster than fast
   mode, with no SIMD yet.
+
+F4 notes:
+
+- Ported (`fix/ltp.rs`): `silk_find_LTP_FIX` with `silk_corrMatrix_FIX` / `silk_corrVector_FIX`,
+  `silk_LTP_analysis_filter_FIX`, `silk_LTP_scale_ctrl_FIX` (Q7 gain against
+  `log2lin(896 + ...)`, where the float build compares whole dB against `log2lin(...)`),
+  `silk_residual_energy_FIX`, `silk_scale_copy_vector16`, and `silk_find_pred_coefs_FIX`.
+  `silk_quant_LTP_gains` is now one integer core (`ltp::quant_ltp_gains_q17`) that the float
+  wrapper calls after its Q17 conversion and the fixed path calls directly.
+- Not ported, because libopus 1.6.1's fixed encoder never calls them:
+  `silk_regularize_correlations_FIX` and `silk_residual_energy16_covar_FIX`.
+- `silk_unit.sh --fix`: `fix_ltp` (synthetic lags, both shift branches) and `fix_predcoefs`
+  (the analysis chain of `silk_encode_frame_FIX` up to `find_pred_coefs_FIX`: VAD, staging,
+  pitch, noise shaping, LTP, LPC/NLSF quantisation, residual energies; 8/12/16 kHz, 10/20 ms,
+  c0-c10, 8 and 24 kb/s, independent then conditional coding): all equal. Whole suite 650/650.
+- Float/stock unchanged after the `quant_LTP_gains` split: `enc_sweep.sh quick`, `silk`
+  (1000 sampled), `silk --stock` (600), `silk-fix --ref flt --quick`: 0 differences.

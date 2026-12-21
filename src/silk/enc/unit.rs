@@ -611,6 +611,100 @@ pub fn run(name: &str, args: &[String], input: &[u8]) -> Result<Vec<u8>, String>
                 p += fl;
             }
         }
+        "fix_ltp" => {
+            let a: Vec<usize> = args.iter().map(|a| a.parse().unwrap_or(0)).collect();
+            let (subfr, nb) = (a[0], a[1]);
+            let len = 300 + nb * subfr + 5;
+            let x = i16s(input);
+            for (blk, b) in x.chunks_exact(len).enumerate() {
+                let mut xx = [0i32; 4 * 25];
+                let mut xv = [0i32; 4 * 5];
+                let mut lag = [0i32; 4];
+                for k in 0..nb {
+                    lag[k] = 32 + ((blk * 37 + k * 11) % 250) as i32;
+                }
+                super::fix::ltp::find_ltp(&mut xx, &mut xv, b, 300, &lag, subfr, nb);
+                for v in xx[..nb * 25].iter().chain(&xv[..nb * 5]) {
+                    out.extend(v.to_le_bytes());
+                }
+            }
+        }
+        "fix_predcoefs" => {
+            let a: Vec<i32> = args.iter().map(|a| a.parse().unwrap_or(0)).collect();
+            if a.len() < 4 {
+                return Err("fix_predcoefs FS_KHZ MS CX RATE".into());
+            }
+            let fs = a[0];
+            let mut st = super::state::EncState::new_with(true);
+            let mut ec = super::control::EncControl {
+                n_channels_api: 1,
+                n_channels_internal: 1,
+                api_sample_rate: 48000,
+                max_internal_sample_rate: fs * 1000,
+                min_internal_sample_rate: fs * 1000,
+                desired_internal_sample_rate: fs * 1000,
+                payload_size_ms: a[1],
+                bit_rate: a[3],
+                complexity: a[2],
+                ..Default::default()
+            };
+            super::control::control_encoder(&mut st, &mut ec, false, 0, 0).map_err(|e| format!("{e:?}"))?;
+            super::shape::control_snr(&mut st, a[3]);
+            let x = i16s(input);
+            let fl = st.frame_length;
+            let nb = st.nb_subfr;
+            let pi = |o: &mut Vec<u8>, v: i32| o.extend(v.to_le_bytes());
+            let mut p = 0;
+            let mut fr = 0;
+            while p + fl <= x.len() {
+                let mut c = super::fix::EncCtrlFix::new();
+                let mut res_pitch = [0i16; 3 * crate::silk::define::MAX_FRAME_LENGTH];
+                st.input_buf[1..1 + fl].copy_from_slice(&x[p..p + fl]);
+                super::frame::do_vad(&mut st, -1);
+                super::fix::stage(&mut st);
+                let xb = st.fix.as_ref().unwrap().x_buf;
+                let (xf, la, lm) = (st.ltp_mem_length, st.la_shape, st.ltp_mem_length);
+                super::fix::pitch::find_pitch_lags(&mut st, &mut c, &mut res_pitch, &xb);
+                super::fix::shape::noise_shape_analysis(&mut st, &mut c, &res_pitch[lm..], &xb[xf - la..]);
+                let cond = if fr == 0 { 0 } else { 2 };
+                super::fix::ltp::find_pred_coefs(&mut st, &mut c, &res_pitch, lm, &xb, xf, cond);
+                let o = &mut out;
+                for &v in &c.ltp_coef_q14[..nb * 5] {
+                    pi(o, v as i32);
+                }
+                for k in 0..nb {
+                    pi(o, st.indices.ltp_index[k] as i32);
+                }
+                pi(o, st.indices.per_index as i32);
+                pi(o, st.sum_log_gain_q7);
+                pi(o, c.ltp_red_cod_gain_q7);
+                pi(o, c.ltp_scale_q14);
+                pi(o, st.indices.ltp_scale_index as i32);
+                for row in &c.pred_coef_q12 {
+                    for v in row {
+                        o.extend(v.to_le_bytes());
+                    }
+                }
+                for i in 0..=st.predict_lpc_order {
+                    pi(o, st.indices.nlsf[i] as i32);
+                }
+                pi(o, st.indices.nlsf_interp_coef_q2 as i32);
+                for k in 0..nb {
+                    pi(o, c.res_nrg[k]);
+                    pi(o, c.res_nrg_q[k]);
+                }
+                for &v in &st.prev_nlsfq_q15 {
+                    pi(o, v as i32);
+                }
+                st.prev_lag = c.pitch_l[nb - 1];
+                st.prev_signal_type = st.indices.signal_type;
+                st.first_frame_after_reset = false;
+                let n = st.ltp_mem_length + super::state::LA_SHAPE_MS * st.fs_khz;
+                st.fix.as_mut().unwrap().x_buf.copy_within(fl..fl + n, 0);
+                p += fl;
+                fr += 1;
+            }
+        }
         "fix_findlpc" => {
             let a: Vec<i32> = args.iter().map(|a| a.parse().unwrap_or(0)).collect();
             let (fs, nb, mininv) = (a[0] as usize, a[1] as usize, a[2]);
