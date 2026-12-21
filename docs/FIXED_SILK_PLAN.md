@@ -278,4 +278,15 @@ F3 notes:
   `--fix` suite 522/522. Speech gives voiced frames at every rate (stages 2 and 3 exercised).
 - `fix_bench` / `silk_fix_bench.c` time the pitch core too (16 kHz, 20 ms, complexity 2). On
   the dev x86 box: float exact 7390 ns, fast 6290, this fixed port 6100, libopus fixed C 8020:
-  the fixed pitch search is already faster than the float one there.
+  the fixed pitch search is already faster than the float one there. On the CI runners
+  (`silk-fix-bench.yml`, medians, ns per call):
+
+  | pitch core | arm64 Neoverse-N2 | x86-64 EPYC 9V74 |
+  |---|---:|---:|
+  | float exact | 9680 | 7300 |
+  | float fast | 7425 | 6580 |
+  | fixed (this port, scalar) | 6675 | 6270 |
+  | libopus fixed C | 8400 | 8720 |
+
+  On arm64 the fixed pitch search is 31 % faster than float exact and 10 % faster than fast
+  mode, with no SIMD yet.
