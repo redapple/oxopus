@@ -333,7 +333,11 @@ impl OpusEncoder {
     /// whether it is on): on x86 the stock x86 kernels, on aarch64 reassociated NEON FMA
     /// sums (inner products, pitch cross-correlation), plus on both FMA on the stride-1
     /// spreading rotation and blocked linear-recurrence scans for the IIR chains
-    /// (transient analysis, analysis downsampler). Packets are valid Opus but match no libopus build and have no
+    /// (transient analysis, analysis downsampler). On aarch64 it also runs SILK's fixed-point analysis
+    /// (`set_silk_fixed`, faster there than the float one) with a gain correction no libopus build has: a
+    /// subframe next to near digital silence keeps the gain of the unscaled signal's residual energy
+    /// when the fixed-point energy gives more than twice that (it would play a burst below 200 Hz).
+    /// Packets are valid Opus but match no libopus build and have no
     /// reference to be checked against; the mode may change or be removed.
     pub fn set_fast(&mut self, on: bool) -> bool {
         use crate::arch::stock_x86::KernelMode;
@@ -909,10 +913,15 @@ impl OpusEncoder {
         if prefill == 1 {
             self.opus.silk = None;
         }
-        let silk = self
-            .opus
-            .silk
-            .get_or_insert_with(|| Box::new(crate::silk::enc::enc_api::SilkEncoder::new_with(self.cfg.silk_fixed)));
+        let silk = self.opus.silk.get_or_insert_with(|| {
+            // fast mode on aarch64 takes the fixed-point analysis (faster there, see
+            // docs/FIXED_SILK_PLAN.md F6) with its gain correction
+            let fast = self.cfg.kernels == crate::arch::stock_x86::KernelMode::Fast;
+            let fixed = self.cfg.silk_fixed || (fast && cfg!(target_arch = "aarch64"));
+            let mut e = crate::silk::enc::enc_api::SilkEncoder::new_with(fixed);
+            e.set_gain_correction(fast);
+            Box::new(e)
+        });
         if prefill != 0 {
             let off = (ENCODER_BUFFER - DELAY_COMP - 120) * cc;
             gain_fade(&mut self.opus.delay_buf[off..off + 120 * cc], 0.0, 1.0, cc);

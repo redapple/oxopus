@@ -44,9 +44,36 @@ pub(crate) struct SilkEncoder {
     prev_decode_only_middle: i8,
     /// Fixed-point analysis (`EncState::fix`) for every channel state this encoder creates.
     fixed: bool,
+    /// Fast mode's gain correction in that analysis (`FixState::gain_correction`).
+    gain_correction: bool,
 }
 
 impl SilkEncoder {
+    /// A fresh channel state of this encoder's analysis.
+    fn new_state(&self) -> EncState {
+        let mut st = EncState::new_with(self.fixed);
+        if let Some(f) = st.fix.as_mut() {
+            f.gain_correction = self.gain_correction;
+        }
+        st
+    }
+
+    /// Fast mode's gain correction in the fixed-point analysis (no-op with the float one).
+    pub(crate) fn set_gain_correction(&mut self, on: bool) {
+        self.gain_correction = on;
+        for st in [&mut self.st, &mut *self.st1] {
+            if let Some(f) = st.fix.as_mut() {
+                f.gain_correction = on;
+            }
+        }
+    }
+
+    /// Subframes whose gain the correction lowered, over both channels (dev tools, tests).
+    #[allow(dead_code)]
+    pub(crate) fn gains_corrected(&self) -> u32 {
+        [&self.st, &*self.st1].iter().filter_map(|s| s.fix.as_ref()).map(|f| f.gains_corrected).sum()
+    }
+
     /// `silk_InitEncoder` of the float build (`fixed == false`) or of the fixed-point one
     /// (docs/FIXED_SILK_PLAN.md; analysis not ported yet, see `fix`).
     pub(crate) fn new_with(fixed: bool) -> Self {
@@ -63,6 +90,7 @@ impl SilkEncoder {
             n_prev_channels_internal: 0,
             prev_decode_only_middle: 0,
             fixed,
+            gain_correction: false,
         }
     }
 
@@ -118,7 +146,7 @@ impl SilkEncoder {
         c.switch_ready = false;
         if nch_int > self.n_channels_internal {
             // mono -> stereo: init the second channel and the stereo state
-            *self.st1 = EncState::new_with(self.fixed);
+            *self.st1 = self.new_state();
             let s = &mut self.stereo;
             s.pred_prev_q13 = [0; 2];
             s.s_side = [0; 2];
@@ -143,9 +171,8 @@ impl SilkEncoder {
             }
             let mut save_lp = self.st.s_lp.clone();
             save_lp.saved_fs_khz = self.st.fs_khz as i32;
-            let fixed = self.fixed;
             for n in 0..nch_int {
-                *self.chan(n) = EncState::new_with(fixed);
+                *self.chan(n) = self.new_state();
                 if prefill == 2 {
                     self.chan(n).s_lp = save_lp.clone();
                 }

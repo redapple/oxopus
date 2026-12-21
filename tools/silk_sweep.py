@@ -14,6 +14,9 @@ Use through `tools/enc_sweep.sh silk-fix [options]` (it builds first), or direct
                SSE4.1/AVX2/NEON integer kernels); 0 differences means one reference serves both
   --quick      a ~300-config subset (CI), the same one every run
 
+OXOPUS_SILKUNIT picks the silkunit binary and OXOPUS_SWEEP_EMU a runner for it (e.g. an aarch64
+build under "qemu-aarch64 -L /usr/aarch64-linux-gnu", for the NEON kernels).
+
 Matrix: speech_01-04, sqam_27_castanets, pink (first S s, default 3), int16 at 48 kHz,
 mono and stereo, internal 8/12/16 kHz, 10/20/40/60 ms, 6/12/24/40 kb/s, complexity
 0/2/5/8/10, CBR and VBR. Inputs are converted once to int16 under corpus/s16.
@@ -58,9 +61,9 @@ def s16_input(name, ch, secs):
     return out
 
 
-def run(cmd, inp, env=None):
+def run(cmd, inp, env=None, emu=()):
     with open(inp, "rb") as f:
-        p = subprocess.run(EMU + cmd, stdin=f, capture_output=True, env=env)
+        p = subprocess.run(list(emu) + cmd, stdin=f, capture_output=True, env=env)
     return p.returncode, p.stdout, p.stderr.decode(errors="replace").strip()
 
 
@@ -83,7 +86,8 @@ def check(job):
         right = [SILKUNIT, "encode"]
         env = dict(os.environ, OXOPUS_SILK_FIXED="1" if ref == "fix" else "0")
     rc1, c, e1 = run(left + a, inp)
-    rc2, r, e2 = run(right + a, inp, env)
+    # OXOPUS_SWEEP_EMU (e.g. qemu-aarch64) runs only oxopus; the C references are native
+    rc2, r, e2 = run(right + a, inp, env, EMU if ref != "stock" else ())
     tag = f"{os.path.basename(inp)} {' '.join(a)}"
     if rc1 or rc2:
         return False, f"FAIL {tag}: exit {rc1}/{rc2} {e1} {e2}".strip()

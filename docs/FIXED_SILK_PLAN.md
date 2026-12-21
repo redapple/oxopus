@@ -1,6 +1,6 @@
 # Fixed-point SILK analysis (libopus `silk/fixed`): plan
 
-Status: F0-F5 done (see Status at the end); F6 next. `set_silk_fixed(true)` works. F2 stop/go: go (arm64 voice apps). Branch names `plan/fixsilk-fN-*`.
+Status: F0-F6 done (see Status at the end); F7 (docs) next. `set_silk_fixed(true)` works; fast mode uses it on aarch64. F2 stop/go: go (arm64 voice apps). Branch names `plan/fixsilk-fN-*`.
 
 ## Why
 
@@ -170,7 +170,8 @@ much of its integer code is reused here.
 | F3 | done 2026-12-21 (`plan/fixsilk-f3-pitch`). See notes below |
 | F4 | done 2026-12-21 (`plan/fixsilk-f4-ltp`). See notes below |
 | F5 | done 2026-12-21 (`plan/fixsilk-f5-wire`). See notes below |
-| F6-F7 | open |
+| F6 | done 2026-12-21 (`plan/fixsilk-f6-simd`). See notes below |
+| F7 | open |
 
 F0 notes:
 
@@ -332,3 +333,34 @@ F5 notes:
   kernels). arm64 numbers: `arm-bench.yml` now has a `B_silkfix` column.
 - Deferred to F6/F7, with the fast-mode decision it depends on: opus1's gain correction for
   fast mode, and its test stream (stereo with a bitrate drop below the stereo threshold).
+
+F6 notes:
+
+- NEON warped autocorrelation (`fix/neon.rs`), ported from libopus's
+  `warped_autocorrelation_FIX_neon_intr.c`, with one change: libopus adds two squares in int32
+  (`vmlal_s16`) before widening its energy sum, which wraps when both are -32768 and then
+  differs from its own C version (found by `silk_unit --fix wac` on clipped input). This port
+  widens each square, so it equals the C version on every input. Checked under qemu-aarch64:
+  `silk_unit --fix` 650/650, `silk-fix --ref fix` 5760/5760 (`OXOPUS_SILKUNIT`,
+  `OXOPUS_SWEEP_EMU`, which now runs only oxopus).
+- Kernels on the arm64 runner (ns per call): warped autocorrelation 3083 (float exact 4349, fast
+  3693, libopus NEON 3573), Burg 3532 (5485 / 3816), pitch 6693 (9695 / 7430).
+- Whole encoder (arm-bench, arm64 N2, 60 s speech, c10, ms):
+
+  | | exact | fixed SILK | fast (before) | fast (now: + fixed SILK) | opus1 |
+  |---|---:|---:|---:|---:|---:|
+  | speech 24k | 430.7 | 393.3 (-8.7 %) | 396.9 | 392.5 | 319.6 |
+  | speech 12k | 376.4 | 338.7 (-10.0 %) | 346.6 | 341.6 | 284.5 |
+
+  Music is unchanged (CELT).
+- Fast mode on aarch64 now creates its SILK encoder with the fixed-point analysis (decision
+  above: it is faster there) and opus1's gain correction (`fix::gains::process_gains` with the
+  unscaled energies of `fix::ltp::res_nrg_unscaled`, computed only when some gain exceeds 1.5x
+  its noise-shaping gain). x86 fast mode keeps the float analysis (the fixed one is slower there).
+  The correction is rare: on our corpus it never changed a quantised gain (the first gain index
+  of a frame may fall only 4 steps from the previous frame's); `fix::tests::gain_correction_triggers`
+  (tone + noise with digital-silence gaps, 8 kHz, 5 kb/s) checks that it triggers and that off
+  it changes nothing. opus1 saw it on stereo streams whose bitrate drops below the stereo
+  threshold (TSP items, not in our corpus).
+- Not done: AVX2 kernels for x86 (libopus has none for the warped autocorrelation, and the target
+  is phones); pitch xcorr and the inner products are left to LLVM's autovectorisation.
