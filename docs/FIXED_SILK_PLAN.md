@@ -1,6 +1,6 @@
 # Fixed-point SILK analysis (libopus `silk/fixed`): plan
 
-Status: F0-F6 done (see Status at the end); F7 (docs) next. `set_silk_fixed(true)` works; fast mode uses it on aarch64. F2 stop/go: go (arm64 voice apps). Branch names `plan/fixsilk-fN-*`.
+Status: done (F0-F7, see Status at the end). `set_silk_fixed(true)` works; fast mode uses it on aarch64. F2 stop/go: go (arm64 voice apps). Branch names `plan/fixsilk-fN-*`.
 
 ## Why
 
@@ -171,7 +171,7 @@ much of its integer code is reused here.
 | F4 | done 2026-12-21 (`plan/fixsilk-f4-ltp`). See notes below |
 | F5 | done 2026-12-21 (`plan/fixsilk-f5-wire`). See notes below |
 | F6 | done 2026-12-21 (`plan/fixsilk-f6-simd`). See notes below |
-| F7 | open |
+| F7 | done 2026-12-21 (`plan/fixsilk-f7-docs`): ENCODER.md, README, BENCHMARKS, TESTING, HANDOFF, CLAUDE.md. CI and the fuzz target were done in F0-F5 |
 
 F0 notes:
 

@@ -20,7 +20,10 @@ grew into a full encoder whose Ogg Opus files match `opusenc` byte for byte.
 
 **Bit-exact** is the contract: the reference is libopus built as plain C
 (`-DOPUS_DISABLE_INTRINSICS=ON`, no `FLOAT_APPROX`), and anything that would
-change a bit sits behind an explicit opt-in (`set_fast`). The SIMD code keeps
+change a bit sits behind an explicit opt-in (`set_fast`). `set_silk_fixed(true)`
+switches SILK's analysis to that of the fixed-point libopus build, still bit-exact
+with it at the SILK layer and about 10% faster on arm64 speech
+([docs/ENCODER.md](docs/ENCODER.md)). The SIMD code keeps
 each vector lane doing the same float operations, in the same order, as the
 scalar code.
 
