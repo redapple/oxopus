@@ -1413,19 +1413,21 @@ fn stereo_fade(buf: &mut [f32], g1: f32, g2: f32) {
 /// `gain_fade` of the Opus layer (float build, 48 kHz): crossfades the gain
 /// `g1` -> `g2` over the CELT overlap, then holds `g2`.
 fn gain_fade(buf: &mut [f32], g1: f32, g2: f32, channels: usize) {
+    let fma = crate::arch::stock_x86::arm_fma();
     let frame = buf.len() / channels;
-    for i in 0..frame {
-        let g = if i < OVERLAP {
-            let w = WINDOW[i];
-            let w = w * w;
-            // MAC16_16(MULT16_16(w, g2), 1 - w, g1): fused in stock arm64 mode
-            crate::arch::mathops::madd(w, g2, (1.0f32 - w) * g1, crate::arch::stock_x86::arm_fma())
-        } else {
-            g2
-        };
-        for c in 0..channels {
-            buf[i * channels + c] *= g;
+    let overlap = OVERLAP.min(frame);
+    let (head, tail) = buf.split_at_mut(overlap * channels);
+    for (i, s) in head.chunks_exact_mut(channels).enumerate() {
+        let w = WINDOW[i];
+        let w = w * w;
+        // MAC16_16(MULT16_16(w, g2), 1 - w, g1): fused in stock arm64 mode
+        let g = crate::arch::mathops::madd(w, g2, (1.0f32 - w) * g1, fma);
+        for v in s {
+            *v *= g;
         }
+    }
+    for v in &mut tail[..(frame - overlap) * channels] {
+        *v *= g2;
     }
 }
 

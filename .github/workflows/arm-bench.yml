@@ -208,12 +208,12 @@ jobs:
               $PERF report -i $v.data --no-children --sort symbol --stdio -F overhead,sample,symbol 2>/dev/null | grep '%' | sort -k2 -rn | head -40 | cut -c1-150
             done
             $PERF script -i bf.data -F ip,sym,symoff 2>/dev/null > bf.txt
-            for f in 'nsq_del_dec' 'SilkEncoder.*encode|encode_frame|rate_loop'; do
+            for f in 'quantizer_lanes|nsq_del_dec' 'process_nlsfs' 'SilkEncoder.*6encode$'; do
               echo "== B (fixed SILK) inline-aware '$f' speech_24k ($ev)"
               python3 -I $GITHUB_WORKSPACE/tools/perf_inline.py /tmp/bin/B_enc_lines bf.txt "$f" --top 40
             done
             $PERF script -i o1.data -F ip,sym,symoff 2>/dev/null > o1.txt
-            for f in 'nsq|NSQ|quantize|del_dec|survivor'; do
+            for f in 'nsq|NSQ|quantize|del_dec|survivor' 'nlsf_encode' 'silk_encode_frame$'; do
               echo "== opus1 inline-aware '$f' speech_24k ($ev)"
               python3 -I $GITHUB_WORKSPACE/tools/perf_inline.py /tmp/bin/opus1_lines o1.txt "$f" --top 40
             done
