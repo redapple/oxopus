@@ -16,7 +16,11 @@ Encoder modes (`CLAUDE.md`, "Invariants"):
 - **stock arm64** (same call on aarch64, #86-#88): libopus as clang builds it for arm64 by default
   (`-ffp-contract=on`, NEON intrinsics), the build opus1 matches: every `a * b + c` clang fuses
   is a `mul_add`, hot functions take a `const F: bool` chosen once per call;
-- **fast** (experimental, no reference).
+- **fast** (experimental, no reference);
+- orthogonal to these, **fixed-point SILK analysis** (`set_silk_fixed(true)`, #152-#160,
+  `docs/FIXED_SILK_PLAN.md`): SILK's analysis as libopus built `OPUS_FIXED_POINT`, bit-exact with
+  it at the SILK layer (`enc_sweep.sh silk-fix --ref fix`); about 10% faster on arm64 speech.
+  Fast mode on aarch64 uses it, with opus1's gain correction.
 
 Done since the last handoff: phase 9 rounds 5-7 (AVX2 and then NEON kernels; ARM: #79-#84,
 #89 FFT, #90 down-mix), stock arm64 mode, the `arm-bench.yml` workflow (packets, timing,

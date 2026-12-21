@@ -72,6 +72,26 @@ tools/enc_sweep.sh robust [--long]  # bad_* inputs (and an 11 h stream): no pani
 tools/opusenc_sweep.sh quick|full  # oxenc vs opusenc, whole files (full: 1800 files, ~10 min)
 ```
 
+### Fixed-point SILK analysis (`set_silk_fixed`)
+
+```
+tools/enc_sweep.sh silk-fix --ref fix [--quick]   # SILK layer vs libopus OPUS_FIXED_POINT, 5760 configs (~2.5 min)
+tools/enc_sweep.sh silk-fix --ref flt [--quick]   # same harness vs the float build (checks the harness)
+tools/enc_sweep.sh silk-fix --ref stock [--quick] # C vs C: fixed build with its SIMD vs plain C
+tools/silk_unit.sh --fix [NAME...]                # per function (tools/silk_unit_fix.c), 650 checks
+```
+
+`setup_references.sh` builds libopus fixed-point twice (`build-opus-fix`, plain C;
+`build-opus-fix-stock`, CMake defaults) and `tools/silk_ref.c` against both and
+the float build. The NEON kernels run under qemu on an x86 box
+(`apt install qemu-user gcc-aarch64-linux-gnu`, `rustup target add
+aarch64-unknown-linux-gnu`, build `silkunit` for that target):
+`OXOPUS_SILKUNIT="qemu-aarch64 -L /usr/aarch64-linux-gnu target/aarch64-unknown-linux-gnu/release/silkunit" tools/silk_unit.sh --fix`,
+and `OXOPUS_SILKUNIT=<that binary> OXOPUS_SWEEP_EMU="qemu-aarch64 -L /usr/aarch64-linux-gnu"
+tools/enc_sweep.sh silk-fix --ref fix` (only oxopus runs under qemu). Kernel
+timings: `.github/workflows/silk-fix-bench.yml` (`silkunit fix_bench` and
+`tools/silk_fix_bench.c`, x86-64 and arm64 runners).
+
 `oxopus encpkts` and `references/bin/enc_ref` take the same arguments and write
 the same `.pkts` format; the sweep runs both in parallel and compares bytes. A
 failure prints the config, the first differing packet and byte, and the
@@ -92,7 +112,8 @@ pins the LibriSpeech archive and every `orig/*.wav`.
 `.github/workflows/ci.yml` runs on every PR: clippy (`-D warnings`), `cargo test
 --release` with and without `OXOPUS_NO_SIMD=1` on Linux x86-64, `cargo test` on
 Linux arm64 (scalar paths on real hardware), `cargo check` for aarch64, the
-quick encoder sweep against libopus (synthetic inputs), and `cargo test` on
+quick encoder sweep against libopus (synthetic inputs), the quick SILK-layer
+sweeps (`silk-fix --ref flt|stock|fix --quick`), and `cargo test` on
 Windows; macOS (Apple silicon) has its own workflow (`macos.yml`: pushes to `main`, weekly, and by hand), kept
 apart from `ci.yml` because GitHub's macOS runners are sometimes unavailable and
 would turn the main result red.

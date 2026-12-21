@@ -10,6 +10,26 @@ holds for every oxopus row that is not marked fast mode.
 For the short version see the [README](../README.md); for how the code got
 there, [HISTORY.md](HISTORY.md).
 
+## Fixed-point SILK analysis (arm64 runner, 2026-12-21)
+
+`set_silk_fixed(true)` (docs/ENCODER.md): bit-exact with libopus built
+`OPUS_FIXED_POINT` at the SILK layer instead of with the float build. GitHub's
+arm64 runner (Neoverse-N2), `arm-bench.yml`, 60 s LibriSpeech mono, complexity
+10, VBR, encode, ms (median of 5 interleaved rounds):
+
+| | exact | fixed SILK | fast | fast (with fixed SILK) | opus1 |
+|---|---:|---:|---:|---:|---:|
+| speech 24 kb/s | 430.7 | 393.3 (-8.7 %) | 396.9 | 392.5 | 319.6 |
+| speech 12 kb/s | 376.4 | 338.7 (-10.0 %) | 346.6 | 341.6 | 284.5 |
+
+"fast" is the run before fast mode took the fixed analysis on aarch64. Music
+(CELT) does not change. Kernels (`silk-fix-bench.yml`, ns per call, 16 kHz,
+20 ms): warped autocorrelation, order 24: fixed NEON 3083, float exact 4349,
+float fast 3693, libopus fixed NEON 3573; Burg, order 16: 3532 / 5485 / 3816;
+pitch search, complexity 2: 6693 / 9695 / 7430. On x86-64 (EPYC 9V74) the
+float AVX2 kernels win (warped autocorrelation 1927 ns float vs 11726 fixed
+scalar), so the fixed analysis is slower there and fast mode does not use it.
+
 ## Galaxy S10e (arm64, 2026-12-06)
 
 Phone: Samsung Galaxy S10e, pinned to its two fastest cores, an Android app
