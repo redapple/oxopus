@@ -29,10 +29,9 @@ pub(crate) fn inner_prod16(a: &[i16], b: &[i16], len: usize) -> i64 {
     // integer sums: any order gives the same value; i32 products, i64 lanes
     let (a, b) = (&a[..len], &b[..len]);
     let mut acc = [0i64; 8];
-    let ca = a.chunks_exact(8);
-    let cb = b.chunks_exact(8);
-    let (ra, rb) = (ca.remainder(), cb.remainder());
-    for (x, y) in ca.zip(cb) {
+    let (ca, ra) = a.as_chunks::<8>();
+    let (cb, rb) = b.as_chunks::<8>();
+    for (x, y) in ca.iter().zip(cb) {
         for l in 0..8 {
             acc[l] += (x[l] as i32 * y[l] as i32) as i64;
         }
