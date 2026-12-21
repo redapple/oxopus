@@ -1433,10 +1433,16 @@ fn quantizer_lanes(
 const VALID_LANES: [[u32; 4]; 2] = [[u32::MAX; 4], [u32::MAX, u32::MAX, u32::MAX, 0]];
 
 /// Byte permutations for `decide_neon`: entry `4 * dst + src` keeps every lane but `dst`, which takes
-/// lane `src` of the first register (`TWO == false`) or of a second one (`TWO == true`, indices 16..).
+/// lane `src` of the first register (`TWO == false`) or of a second one (`TWO == true`, indices 16..);
+/// entry `IDENTITY_PERM` (16) keeps every lane.
 #[cfg(target_arch = "aarch64")]
-const fn lane_perms<const TWO: bool>() -> [[u8; 16]; 16] {
-    let mut t = [[0u8; 16]; 16];
+const fn lane_perms<const TWO: bool>() -> [[u8; 16]; 17] {
+    let mut t = [[0u8; 16]; 17];
+    let mut b = 0;
+    while b < 16 {
+        t[IDENTITY_PERM][b] = b as u8;
+        b += 1;
+    }
     let mut d = 0;
     while d < 4 {
         let mut s = 0;
@@ -1457,9 +1463,12 @@ const fn lane_perms<const TWO: bool>() -> [[u8; 16]; 16] {
     t
 }
 #[cfg(target_arch = "aarch64")]
-static PERM_ONE: [[u8; 16]; 16] = lane_perms::<false>();
+static PERM_ONE: [[u8; 16]; 17] = lane_perms::<false>();
 #[cfg(target_arch = "aarch64")]
-static PERM_TWO: [[u8; 16]; 16] = lane_perms::<true>();
+static PERM_TWO: [[u8; 16]; 17] = lane_perms::<true>();
+/// The entry of `PERM_ONE` / `PERM_TWO` that keeps every lane.
+#[cfg(target_arch = "aarch64")]
+const IDENTITY_PERM: usize = 16;
 
 /// The decision step of `quantizer_lanes` with every per-state vector kept in registers: the same
 /// choices as the scalar tail, but no round trip through `[i32; 4]` arrays (the 4-byte stores of the
@@ -1479,7 +1488,7 @@ fn decide_neon<const AR2: bool>(
     i: usize,
     gain_q10: i32,
     valid: std::arch::aarch64::uint32x4_t,
-) -> Option<usize> {
+) -> usize {
     use std::arch::aarch64::*;
     // First lane whose compare mask is set.
     #[inline(always)]
@@ -1510,8 +1519,10 @@ fn decide_neon<const AR2: bool>(
     // with a valid lane set), and every pointer is a local or a row of `dd`.
     unsafe {
         let delay = q.delay;
-        *smpl_buf_idx = (*smpl_buf_idx + DECISION_DELAY - 1) % DECISION_DELAY;
-        let last = (*smpl_buf_idx + delay) % DECISION_DELAY;
+        // the `% DECISION_DELAY` of the scalar code as compares: both sums are below 2 * DECISION_DELAY
+        let sb = if *smpl_buf_idx == 0 { DECISION_DELAY - 1 } else { *smpl_buf_idx - 1 };
+        *smpl_buf_idx = sb;
+        let last = if sb + delay >= DECISION_DELAY { sb + delay - DECISION_DELAY } else { sb + delay };
         let (mut q0, mut rd0, mut xq0, mut lf0, mut diff0, mut shp0, mut exc0) =
             (r.q[0], r.rd[0], r.xq[0], r.lf_ar[0], r.diff[0], r.shp[0], r.exc[0]);
         let mut rd1 = r.rd[1];
@@ -1530,15 +1541,31 @@ fn decide_neon<const AR2: bool>(
         rd1 = vaddq_s32(rd1, add);
         let (rd_max_ind, rd0_max) = argmax_v(rd0, valid);
         let (rd_min_ind, rd1_min) = argmin_v(rd1, valid);
-        let mut copied = None;
-        if rd1_min < rd0_max {
+        let mut copied = IDENTITY_PERM;
+        if !AR2 {
+            // Branch-free: the replacement is data dependent and mispredicted often. Without one,
+            // `s == d` makes every copy a no-op and the permutations the identity.
+            let replace = rd1_min < rd0_max;
+            let d = rd_max_ind & 3;
+            let s = std::hint::select_unpredictable(replace, rd_min_ind & 3, d);
+            let k = 4 * d + s;
+            x4::copy_lane_neon([&mut dd.s_lpc[i..i + NSQ_LPC_BUF_LENGTH]], d, s);
+            dd.column[d] = dd.column[s];
+            dd.seed_init[d] = dd.seed_init[s];
+            let two = vld1q_u8(PERM_TWO[std::hint::select_unpredictable(replace, k, IDENTITY_PERM)].as_ptr());
+            let one = vld1q_u8(PERM_ONE[k].as_ptr());
+            q0 = merge(q0, r.q[1], two);
+            rd0 = merge(rd0, rd1, two);
+            xq0 = merge(xq0, r.xq[1], two);
+            lf0 = merge(lf0, r.lf_ar[1], two);
+            diff0 = merge(diff0, r.diff[1], two);
+            shp0 = merge(shp0, r.shp[1], two);
+            exc0 = merge(exc0, r.exc[1], two);
+            seed = vreinterpretq_s32_u8(vqtbl1q_u8(vreinterpretq_u8_s32(seed), one));
+            copied = k;
+        } else if rd1_min < rd0_max {
             let (d, s) = (rd_max_ind, rd_min_ind);
-            if AR2 {
-                x4::copy_lane([&mut dd.s_lpc[i..i + NSQ_LPC_BUF_LENGTH], &mut dd.s_ar2], d, s);
-            } else {
-                x4::copy_lane([&mut dd.s_lpc[i..i + NSQ_LPC_BUF_LENGTH]], d, s);
-                copied = Some(4 * d + s);
-            }
+            x4::copy_lane([&mut dd.s_lpc[i..i + NSQ_LPC_BUF_LENGTH], &mut dd.s_ar2], d, s);
             dd.column[d] = dd.column[s];
             dd.seed_init[d] = dd.seed_init[s];
             let two = vld1q_u8(PERM_TWO[4 * d + s].as_ptr());
@@ -1563,7 +1590,6 @@ fn decide_neon<const AR2: bool>(
         }
         nsq.s_ltp_shp_buf_idx += 1;
         nsq.s_ltp_buf_idx += 1;
-        let sb = *smpl_buf_idx;
         // silk_rand's next seed: add the rounded level (`(q + 512) >> 10`, the same for both rounding modes
         // on these small values)
         seed = vaddq_s32(seed, vrshrq_n_s32::<10>(q0));
@@ -1606,7 +1632,7 @@ fn quantizer_lanes_neon<const O: usize>(
     smpl_buf_idx: &mut usize,
 ) {
     use std::arch::aarch64::*;
-    assert!(q.shaping_order == O && ar_shp_q13.len() >= O && O % 2 == 0 && O <= MAX_SHAPE_LPC_ORDER);
+    assert!(q.predict_order <= 16 && q.shaping_order == O && ar_shp_q13.len() >= O && O % 2 == 0 && O <= MAX_SHAPE_LPC_ORDER);
     let n_states = q.n_states;
     let predict_order = q.predict_order;
     let mut shp_lag = nsq.s_ltp_shp_buf_idx as isize - q.lag as isize + 1;
@@ -1643,7 +1669,7 @@ fn quantizer_lanes_neon<const O: usize>(
                 0
             };
             let base = NSQ_LPC_BUF_LENGTH - 1 + i;
-            let lpc_pred = x4::short_prediction(&dd.s_lpc[base + 1 - predict_order..=base], a, &a_cv, predict_order);
+            let lpc_pred = x4::short_prediction_neon(&dd.s_lpc[base + 1 - predict_order..=base], &a_cv, predict_order);
             // warped AR on the register rows (`warped_ar_neon`'s steps, same order)
             let smlaw = |a: int32x4_t, b: int32x4_t| vaddq_s32(a, vqdmulhq_s32(b, wv));
             let mac = |acc: int32x4_t, x: int32x4_t, k: usize| vaddq_s32(acc, vqdmulhq_n_s32(x, ar[k]));
@@ -1684,7 +1710,7 @@ fn quantizer_lanes_neon<const O: usize>(
                 vld1q_s32(dd.rd.as_ptr()),
                 &c,
             );
-            if let Some(k) = decide_neon::<false>(
+            let k = decide_neon::<false>(
                 r,
                 dd,
                 nsq,
@@ -1696,11 +1722,11 @@ fn quantizer_lanes_neon<const O: usize>(
                 i,
                 gain_q10,
                 valid,
-            ) {
-                let one = vld1q_u8(PERM_ONE[k & 15].as_ptr());
-                for row in rows.iter_mut() {
-                    *row = vreinterpretq_s32_u8(vqtbl1q_u8(vreinterpretq_u8_s32(*row), one));
-                }
+            );
+            // the replaced state continues from the copied state's rows (identity without a copy)
+            let one = vld1q_u8(PERM_ONE[k.min(IDENTITY_PERM)].as_ptr());
+            for row in rows.iter_mut() {
+                *row = vreinterpretq_s32_u8(vqtbl1q_u8(vreinterpretq_u8_s32(*row), one));
             }
         }
         for (k, row) in rows.iter().enumerate() {
@@ -1802,7 +1828,7 @@ mod x4 {
     /// integers, but one chain of `SQDMULH` + add per tap is already short; kept in tap order.
     #[cfg(target_arch = "aarch64")]
     #[inline(always)]
-    fn short_prediction_neon(rows: &[[i32; 4]], cv: &[[i32; 8]], order: usize) -> [i32; 4] {
+    pub(super) fn short_prediction_neon(rows: &[[i32; 4]], cv: &[[i32; 8]], order: usize) -> [i32; 4] {
         // SAFETY: NEON is baseline; rows.len() == order and coef.len() >= order (asserted by the caller).
         unsafe {
             let mut acc = vdupq_n_s32((order >> 1) as i32);
@@ -2272,7 +2298,7 @@ mod x4 {
     /// A whole-row load and store, so the next whole-row load (the state kernels') forwards from it,
     /// where the scalar copy's 4-byte stores would stall it.
     #[cfg(target_arch = "aarch64")]
-    unsafe fn copy_lane_neon<const N: usize>(arrays: [&mut [[i32; 4]]; N], dst: usize, src: usize) {
+    pub(super) unsafe fn copy_lane_neon<const N: usize>(arrays: [&mut [[i32; 4]]; N], dst: usize, src: usize) {
         let mut idx: [u8; 16] = std::array::from_fn(|b| b as u8);
         for b in 0..4 {
             idx[4 * dst + b] = (4 * src + b) as u8;
