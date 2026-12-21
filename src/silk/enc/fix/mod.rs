@@ -13,6 +13,7 @@
 #![cfg_attr(not(feature = "devtools"), allow(dead_code))] // F2-F4 kernels, wired in at F5
 
 pub(crate) mod lpc;
+pub(crate) mod pitch;
 pub(crate) mod shape;
 pub(crate) mod sigproc;
 

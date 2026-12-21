@@ -73,6 +73,7 @@ if [ $FIX = 1 ]; then
     if want autocorr; then for l in 96 120 180 240; do for c in 13 17 25; do check fix_autocorr $l $c; done; done; fi
     if want burg; then for cfg in "96 4 16" "96 2 16" "70 4 10" "50 2 10" "56 4 16"; do for mi in 1074 107374 10737418; do for sh in 0 6 12; do check fix_burg $cfg $mi $sh; done; done; done; fi
     if want shape; then for fs in 16 12 8; do for ms in 10 20; do for cx in 0 2 5 8 10; do for r in 24000 10000; do for cbr in 0 1; do check fix_shape $fs $ms $cx $r $cbr; done; done; done; done; done; fi
+    if want pitch; then for fs in 16 12 8; do for ms in 10 20; do for cx in 0 2 4 6 8 10; do check fix_pitch $fs $ms $cx 24000; done; done; done; fi
     if want findlpc; then for fs in 16 12 8; do for nb in 4 2; do for mi in 107374 10737418; do check fix_findlpc $fs $nb $mi; done; done; done; fi
   done
   exit $fail

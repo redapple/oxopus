@@ -129,8 +129,8 @@ pub(crate) fn bwexpander_32(ar: &mut [i32], d: usize, mut chirp_q16: i32) {
     ar[d - 1] = smulww(chirp_q16, ar[d - 1]);
 }
 
-#[allow(dead_code)]
-fn bwexpander(ar: &mut [i16], d: usize, mut chirp_q16: i32) {
+/// `silk_bwexpander` (int16 coefficients).
+pub(crate) fn bwexpander(ar: &mut [i16], d: usize, mut chirp_q16: i32) {
     let chirp_minus_one = chirp_q16.wrapping_sub(65536);
     for a in ar.iter_mut().take(d - 1) {
         *a = rshift_round(chirp_q16.wrapping_mul(*a as i32), 16) as i16;
