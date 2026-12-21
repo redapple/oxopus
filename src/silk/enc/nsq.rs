@@ -1549,7 +1549,10 @@ fn decide_neon<const AR2: bool>(
             let d = rd_max_ind & 3;
             let s = std::hint::select_unpredictable(replace, rd_min_ind & 3, d);
             let k = 4 * d + s;
-            x4::copy_lane_neon([&mut dd.s_lpc[i..i + NSQ_LPC_BUF_LENGTH]], d, s);
+            // the only memory copy keeps its branch: 16 rows are worth skipping without a copy
+            if replace {
+                x4::copy_lane_neon([&mut dd.s_lpc[i..i + NSQ_LPC_BUF_LENGTH]], d, s);
+            }
             dd.column[d] = dd.column[s];
             dd.seed_init[d] = dd.seed_init[s];
             let two = vld1q_u8(PERM_TWO[std::hint::select_unpredictable(replace, k, IDENTITY_PERM)].as_ptr());
