@@ -955,19 +955,35 @@ struct DdLanes {
     seed: [i32; 4],
     seed_init: [i32; 4],
     rd: [i32; 4],
-    /// `column[k][slot]`: the lane of the delay-line rows (`rand_state`, `q_q10`, `xq_q14`,
+    /// `column.0[slot][k]`: the lane of the delay-line rows (`rand_state`, `q_q10`, `xq_q14`,
     /// `pred_q15`, `shape_q14`) that holds the history of state `k` in `slot`. A state that
-    /// continues as a copy of another takes over that state's row of 40 bytes instead of
+    /// continues as a copy of another takes over that state's column of 40 bytes instead of
     /// copying five delay lines (libopus copies them all, for about every second sample). The
-    /// newest slot always has `column[k][slot] == k`: every sample writes lane `k` for state `k`.
-    column: [[u8; DECISION_DELAY]; 4],
+    /// newest slot always has `column.0[slot][k] == k`: every sample writes lane `k` for state
+    /// `k`. Slot-major, four states to a word, so that the aarch64 survivor copy permutes the
+    /// bytes in place (fixed addresses) instead of storing to a state's row picked late.
+    column: Columns,
 }
+
+#[derive(Clone, Copy)]
+#[repr(C, align(16))]
+struct Columns([[u8; 4]; DECISION_DELAY]);
+
+const IDENTITY_COLUMN: [u8; 4] = [0, 1, 2, 3];
 
 impl DdLanes {
     /// The lane of the delay-line row `slot` that holds the history of `state`.
     #[inline(always)]
     fn col(&self, state: usize, slot: usize) -> usize {
-        (self.column[state][slot] & 3) as usize
+        (self.column.0[slot][state] & 3) as usize
+    }
+
+    /// State `dst` takes over the delay-line history of state `src`.
+    #[inline(always)]
+    fn copy_column(&mut self, dst: usize, src: usize) {
+        for c in self.column.0.iter_mut() {
+            c[dst] = c[src];
+        }
     }
 
     /// `dd[dst].copy_from(&dd[src], i)`: the whole state except `s_lpc[..i]`; the delay lines
@@ -979,7 +995,7 @@ impl DdLanes {
     /// count also keeps the copy loop's exit predictable.
     fn copy_lane(&mut self, dst: usize, src: usize, i: usize) {
         x4::copy_lane([&mut self.s_lpc[i..i + NSQ_LPC_BUF_LENGTH], &mut self.s_ar2], dst, src);
-        self.column[dst] = self.column[src];
+        self.copy_column(dst, src);
         self.lf_ar[dst] = self.lf_ar[src];
         self.diff[dst] = self.diff[src];
         self.seed[dst] = self.seed[src];
@@ -1049,7 +1065,7 @@ fn nsq_del_dec_lanes(st: &mut EncState, nsq: &mut NsqState, x16: &[i16], pulses:
         seed: [0; 4],
         seed_init: [0; 4],
         rd: [0; 4],
-        column: std::array::from_fn(|k| [k as u8; DECISION_DELAY]),
+        column: Columns([IDENTITY_COLUMN; DECISION_DELAY]),
     });
     for k in 0..4 {
         dd.seed[k] = (k as i32 + st.indices.seed as i32) & 3;
@@ -1418,9 +1434,7 @@ fn quantizer_lanes(
         dd.seed = seed;
         dd.shape_q14[sb] = ss_shp[0];
         dd.rand_state[sb] = seed;
-        for k in 0..4 {
-            dd.column[k][sb] = k as u8;
-        }
+        dd.column.0[sb] = IDENTITY_COLUMN;
         dd.rd = ss_rd[0];
         delayed_gain_q10[sb] = gain_q10;
     }
@@ -1553,7 +1567,7 @@ fn decide_neon<const AR2: bool>(
             if replace {
                 x4::copy_lane_neon([&mut dd.s_lpc[i..i + NSQ_LPC_BUF_LENGTH]], d, s);
             }
-            dd.column[d] = dd.column[s];
+            dd.copy_column(d, s);
             dd.seed_init[d] = dd.seed_init[s];
             let two = vld1q_u8(PERM_TWO[std::hint::select_unpredictable(replace, k, IDENTITY_PERM)].as_ptr());
             let one = vld1q_u8(PERM_ONE[k].as_ptr());
@@ -1569,7 +1583,7 @@ fn decide_neon<const AR2: bool>(
         } else if rd1_min < rd0_max {
             let (d, s) = (rd_max_ind, rd_min_ind);
             x4::copy_lane([&mut dd.s_lpc[i..i + NSQ_LPC_BUF_LENGTH], &mut dd.s_ar2], d, s);
-            dd.column[d] = dd.column[s];
+            dd.copy_column(d, s);
             dd.seed_init[d] = dd.seed_init[s];
             let two = vld1q_u8(PERM_TWO[4 * d + s].as_ptr());
             let one = vld1q_u8(PERM_ONE[4 * d + s].as_ptr());
@@ -1606,9 +1620,7 @@ fn decide_neon<const AR2: bool>(
         vst1q_s32(dd.rand_state[sb].as_mut_ptr(), seed);
         vst1q_s32(dd.seed.as_mut_ptr(), seed);
         vst1q_s32(dd.rd.as_mut_ptr(), rd0);
-        for k in 0..4 {
-            dd.column[k][sb] = k as u8;
-        }
+        dd.column.0[sb] = IDENTITY_COLUMN;
         delayed_gain_q10[sb] = gain_q10;
         copied
     }
@@ -1849,10 +1861,21 @@ fn decide_vec(
         let seed = vaddq_s32(vreinterpretq_s32_u8(vqtbl1q_u8(vreinterpretq_u8_s32(r.seed), one)), vrshrq_n_s32::<10>(q0));
         // GPR bookkeeping (a copy onto itself without a replacement); the outputs read the oldest
         // slot before this sample's stores, which reuse it when the delay is DECISION_DELAY
-        let d = lane_of(dmask);
-        let s = lane_of(vbslq_u32(replace, smask, dmask));
-        dd.column[d] = dd.column[s];
-        dd.seed_init[d] = dd.seed_init[s];
+        // seed_init and the columns by the same permutation, in place
+        let si = vld1q_s32(dd.seed_init.as_ptr());
+        vst1q_s32(dd.seed_init.as_mut_ptr(), vreinterpretq_s32_u8(vqtbl1q_u8(vreinterpretq_u8_s32(si), one)));
+        // column bytes: in each group of four (one slot), byte d takes byte s
+        let byte_in_group = vld1q_u8([0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3].as_ptr());
+        let group = vld1q_u8([0, 0, 0, 0, 4, 4, 4, 4, 8, 8, 8, 8, 12, 12, 12, 12].as_ptr());
+        let d_b = vdupq_laneq_u8::<0>(vreinterpretq_u8_s32(bsum(vandq_s32(lanes, vreinterpretq_s32_u32(dmask)))));
+        let s_b = vdupq_laneq_u8::<0>(vreinterpretq_u8_s32(bsum(vandq_s32(lanes, vreinterpretq_s32_u32(smask)))));
+        let at_d = vandq_u8(vceqq_u8(byte_in_group, d_b), vreinterpretq_u8_u32(replace));
+        let col_perm = vbslq_u8(at_d, vaddq_u8(group, s_b), vaddq_u8(group, byte_in_group));
+        let cols = dd.column.0.as_mut_ptr() as *mut u8;
+        for g in 0..DECISION_DELAY / 4 {
+            let p = cols.add(16 * g);
+            vst1q_u8(p, vqtbl1q_u8(vld1q_u8(p), col_perm));
+        }
         if q.subfr > 0 || i >= delay {
             let c = dd.col(lane_of(win), last);
             pulses[q.p_off + i - delay] = round_q10(dd.q_q10[last][c], q.stock) as i8;
@@ -1873,9 +1896,7 @@ fn decide_vec(
         vst1q_s32(dd.rand_state[sb].as_mut_ptr(), seed);
         vst1q_s32(dd.seed.as_mut_ptr(), seed);
         vst1q_s32(dd.rd.as_mut_ptr(), rd0);
-        for k in 0..4 {
-            dd.column[k][sb] = k as u8;
-        }
+        dd.column.0[sb] = IDENTITY_COLUMN;
         delayed_gain_q10[sb] = gain_q10;
         one
     }
