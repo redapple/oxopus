@@ -254,3 +254,15 @@ the mispredicted branch of the conditional `s_lpc` copy.
   the winner index before the delayed outputs; moving the outputs one sample later conflicts with
   the LTP prediction, which can read the `s_ltp_q15` value written by the previous sample when
   the delay is `lag - 3`.
+
+## ARM speech encoder, fixed SILK Burg (2026-12-21, Neoverse-N2)
+
+- Kept, NEON `burg_modified` update step (both the `rshifts > -2` and the low-level branch): four
+  elements `k` per vector, subframes one after the other, each product as the scalar
+  `silk_SMLAWB` / 32-bit product / `silk_SMLAWW`; only the order of the wrapping sums changes.
+  Each subframe sits between zeros, so blocks past either end add nothing (no masks). Plus NEON
+  `inner_prod16` (`SMULL`, `SADALP` into 64-bit lanes) and `inner_prod_aligned` (`SMLAL`, wrapping
+  in 32 bits). Burg kernel 3532 to 2147 ns per call (libopus C 3185); in the speech-24k profile
+  533 to 350 cycle samples, at opus1's 354. B_silkfix/B 0.912 to 0.903.
+- The first NEON step alone (`rshifts > -2` only) left the encoder profile unchanged: speech has
+  enough quiet frames that the low-level branch mattered as much.

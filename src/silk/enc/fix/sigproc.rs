@@ -28,25 +28,64 @@ fn ec_ilog(x: i32) -> i32 {
 pub(crate) fn inner_prod16(a: &[i16], b: &[i16], len: usize) -> i64 {
     // integer sums: any order gives the same value; i32 products, i64 lanes
     let (a, b) = (&a[..len], &b[..len]);
-    let mut acc = [0i64; 8];
-    let (ca, ra) = a.as_chunks::<8>();
-    let (cb, rb) = b.as_chunks::<8>();
-    for (x, y) in ca.iter().zip(cb) {
-        for l in 0..8 {
-            acc[l] += (x[l] as i32 * y[l] as i32) as i64;
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: NEON is baseline on aarch64; the chunks are 8 samples of `a` and `b`.
+    unsafe {
+        use std::arch::aarch64::*;
+        let (ca, ra) = a.as_chunks::<8>();
+        let (cb, rb) = b.as_chunks::<8>();
+        let (mut lo, mut hi) = (vdupq_n_s64(0), vdupq_n_s64(0));
+        for (x, y) in ca.iter().zip(cb) {
+            let (x, y) = (vld1q_s16(x.as_ptr()), vld1q_s16(y.as_ptr()));
+            lo = vpadalq_s32(lo, vmull_s16(vget_low_s16(x), vget_low_s16(y)));
+            hi = vpadalq_s32(hi, vmull_high_s16(x, y));
         }
+        let mut s = vaddvq_s64(vaddq_s64(lo, hi));
+        for (x, y) in ra.iter().zip(rb) {
+            s += (*x as i32 * *y as i32) as i64;
+        }
+        s
     }
-    let mut s: i64 = acc.iter().sum();
-    for (x, y) in ra.iter().zip(rb) {
-        s += (*x as i32 * *y as i32) as i64;
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let mut acc = [0i64; 8];
+        let (ca, ra) = a.as_chunks::<8>();
+        let (cb, rb) = b.as_chunks::<8>();
+        for (x, y) in ca.iter().zip(cb) {
+            for l in 0..8 {
+                acc[l] += (x[l] as i32 * y[l] as i32) as i64;
+            }
+        }
+        let mut s: i64 = acc.iter().sum();
+        for (x, y) in ra.iter().zip(rb) {
+            s += (*x as i32 * *y as i32) as i64;
+        }
+        s
     }
-    s
 }
 
 /// `silk_inner_prod_aligned`: 32-bit (wrapping) sum of products.
 #[inline]
 pub(crate) fn inner_prod_aligned(a: &[i16], b: &[i16], len: usize) -> i32 {
-    a[..len].iter().zip(&b[..len]).fold(0i32, |s, (&x, &y)| s.wrapping_add(x as i32 * y as i32))
+    let (a, b) = (&a[..len], &b[..len]);
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: NEON is baseline on aarch64; the chunks are 8 samples of `a` and `b`. SMLAL wraps
+    // in 32 bits like the scalar sum.
+    unsafe {
+        use std::arch::aarch64::*;
+        let (ca, ra) = a.as_chunks::<8>();
+        let (cb, rb) = b.as_chunks::<8>();
+        let (mut lo, mut hi) = (vdupq_n_s32(0), vdupq_n_s32(0));
+        for (x, y) in ca.iter().zip(cb) {
+            let (x, y) = (vld1q_s16(x.as_ptr()), vld1q_s16(y.as_ptr()));
+            lo = vmlal_s16(lo, vget_low_s16(x), vget_low_s16(y));
+            hi = vmlal_high_s16(hi, x, y);
+        }
+        let s = vaddvq_s32(vaddq_s32(lo, hi));
+        ra.iter().zip(rb).fold(s, |s, (&x, &y)| s.wrapping_add(x as i32 * y as i32))
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    a.iter().zip(b).fold(0i32, |s, (&x, &y)| s.wrapping_add(x as i32 * y as i32))
 }
 
 /// Fixed-point `celt_pitch_xcorr_c`: `xcorr[i] = sum_j x[j] * y[i + j]` for `i < max_pitch`,
