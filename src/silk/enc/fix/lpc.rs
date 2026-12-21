@@ -87,7 +87,7 @@ pub(crate) fn burg_modified(
     for n in 0..d {
         // update the first and last rows of the correlation matrix, C * Af and C * flipud(Af)
         #[cfg(target_arch = "aarch64")]
-        let vector_step = rshifts > -2 && padded.is_some();
+        let vector_step = padded.is_some();
         #[cfg(not(target_arch = "aarch64"))]
         let vector_step = false;
         if vector_step {
@@ -380,7 +380,10 @@ mod neon {
                 // samples << 15, the SQDMULH operand of `silk_SMLAWB`
                 let down = |p: *const i16| vshll_n_s16::<15>(vrev64_s16(vld1_s16(p)));
                 let up = |p: *const i16| vshll_n_s16::<15>(vld1_s16(p));
-                for s in 0..self.nb_subfr {
+                if rshifts <= -2 {
+                    self.step_low(&mut cf, &mut cl, &mut f, &mut b, &afv, n, rows, cols, rshifts);
+                }
+                for s in 0..self.nb_subfr * (rshifts > -2) as usize {
                     let xp = self.buf[s].as_ptr().add(PAD);
                     let xn = *xp.add(n) as i32;
                     let xe = *xp.add(len - n - 1) as i32;
@@ -420,6 +423,64 @@ mod neon {
                     vst1q_s32(p, vaddq_s32(vld1q_s32(p), f[j]));
                     let p = cab.as_mut_ptr().add(4 * j);
                     vst1q_s32(p, vaddq_s32(vld1q_s32(p), b[j]));
+                }
+            }
+        }
+
+        /// The `rshifts <= -2` step (low-level signals): 32-bit products instead of
+        /// `silk_SMLAWB`, the coefficients rounded to Q17, and `silk_SMLAWW` for C*Af and C*Ab.
+        #[allow(clippy::too_many_arguments)]
+        #[inline(always)]
+        unsafe fn step_low(
+            &self,
+            cf: &mut [int32x4_t; SILK_MAX_ORDER_LPC / 4],
+            cl: &mut [int32x4_t; SILK_MAX_ORDER_LPC / 4],
+            f: &mut [int32x4_t; SILK_MAX_ORDER_LPC / 4],
+            b: &mut [int32x4_t; SILK_MAX_ORDER_LPC / 4],
+            afv: &[int32x4_t; SILK_MAX_ORDER_LPC / 4],
+            n: usize,
+            rows: usize,
+            cols: usize,
+            rshifts: i32,
+        ) {
+            let len = self.subfr_length;
+            // SAFETY: as in `step`.
+            unsafe {
+                let down = |p: *const i16| vmovl_s16(vrev64_s16(vld1_s16(p)));
+                let up = |p: *const i16| vmovl_s16(vld1_s16(p));
+                // `silk_RSHIFT_ROUND(Af_QA[k], QA - 17)`
+                let atmp: [int32x4_t; SILK_MAX_ORDER_LPC / 4] = std::array::from_fn(|j| vrshrq_n_s32::<{ QA - 17 }>(afv[j]));
+                let sh = vdupq_n_s32(-rshifts - 1);
+                // `silk_SMLAWW(a, b, c)`: a + (b * c) >> 16 with a 64-bit product
+                let smulww = |b: i32, c: int32x4_t| {
+                    let lo = vmull_n_s32(vget_low_s32(c), b);
+                    let hi = vmull_high_n_s32(c, b);
+                    vcombine_s32(vshrn_n_s64::<16>(lo), vshrn_n_s64::<16>(hi))
+                };
+                for s in 0..self.nb_subfr {
+                    let xp = self.buf[s].as_ptr().add(PAD);
+                    let xn = *xp.add(n) as i32;
+                    let xe = *xp.add(len - n - 1) as i32;
+                    let x1 = xn.wrapping_shl((-rshifts) as u32).wrapping_neg();
+                    let x2 = xe.wrapping_shl((-rshifts) as u32).wrapping_neg();
+                    let mut t1 = vdupq_n_s32(0);
+                    let mut t2 = vdupq_n_s32(0);
+                    for j in 0..rows {
+                        let h = down(xp.add(n).wrapping_sub(4 * j + 4));
+                        let t = up(xp.add(len - n + 4 * j));
+                        cf[j] = vmlaq_n_s32(cf[j], h, x1);
+                        cl[j] = vmlaq_n_s32(cl[j], t, x2);
+                        t1 = vmlaq_s32(t1, h, atmp[j]);
+                        t2 = vmlaq_s32(t2, t, atmp[j]);
+                    }
+                    let tmp1 = xn.wrapping_shl(17).wrapping_add(vaddvq_s32(t1)).wrapping_neg();
+                    let tmp2 = xe.wrapping_shl(17).wrapping_add(vaddvq_s32(t2)).wrapping_neg();
+                    for j in 0..cols {
+                        let h = vshlq_s32(down(xp.add(n + 1).wrapping_sub(4 * j + 4)), sh);
+                        let t = vshlq_s32(up(xp.add(len - n - 1 + 4 * j)), sh);
+                        f[j] = vaddq_s32(f[j], smulww(tmp1, h));
+                        b[j] = vaddq_s32(b[j], smulww(tmp2, t));
+                    }
                 }
             }
         }
