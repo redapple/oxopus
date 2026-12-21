@@ -158,8 +158,11 @@ pub(crate) struct FixState {
     pub harm_shape_gain_smth_q16: i32,
     pub tilt_smth_q16: i32,
     pub x_buf: [i16; 2 * MAX_FRAME_LENGTH + LA_SHAPE_MAX],
-    #[allow(dead_code)] // pitch analysis and noise shaping (F2-F3)
     pub ltp_corr_q15: i32,
+    /// Fast mode: the gain correction of `fix::gains::process_gains` (not in libopus).
+    pub gain_correction: bool,
+    /// Subframes whose gain that correction lowered (tests and dev tools).
+    pub gains_corrected: u32,
 }
 
 impl FixState {
@@ -170,6 +173,8 @@ impl FixState {
             tilt_smth_q16: 0,
             x_buf: [0; 2 * MAX_FRAME_LENGTH + LA_SHAPE_MAX],
             ltp_corr_q15: 0,
+            gain_correction: false,
+            gains_corrected: 0,
         }
     }
 }

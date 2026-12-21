@@ -155,7 +155,15 @@ pub(crate) fn analyze(st: &mut EncState, ctrl: &mut EncCtrlFix, cond_coding: i32
     pitch::find_pitch_lags(st, ctrl, &mut res_pitch, &x);
     shape::noise_shape_analysis(st, ctrl, &res_pitch[lm..], &x[lm - la..]);
     ltp::find_pred_coefs(st, ctrl, &res_pitch, lm, &x, lm, cond_coding);
-    gains::process_gains(st, ctrl, cond_coding);
+    let unscaled = if st.fix.as_ref().is_some_and(|f| f.gain_correction) && gains::may_need_correction(st, ctrl) {
+        Some(ltp::res_nrg_unscaled(st, ctrl, &x, lm))
+    } else {
+        None
+    };
+    let n = gains::process_gains(st, ctrl, cond_coding, unscaled.as_ref());
+    if let Some(f) = st.fix.as_mut() {
+        f.gains_corrected += n;
+    }
 }
 
 /// The start of `silk_encode_frame_FIX`: seed, LP variable cutoff, the int16 frame into
@@ -184,4 +192,72 @@ pub(crate) fn finish(st: &mut EncState, ctrl: &EncCtrlFix) {
     st.prev_lag = ctrl.pitch_l[st.nb_subfr - 1];
     st.prev_signal_type = st.indices.signal_type;
     st.first_frame_after_reset = false;
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::rangecoder::enc::RangeEncoder;
+    use crate::silk::enc::control::EncControl;
+    use crate::silk::enc::enc_api::SilkEncoder;
+
+    /// Tone + noise at 48 kHz with 25 ms of digital silence from 10 ms into the 3rd of every
+    /// 4 frames (20 ms), int16 values as f32 / 32768.
+    fn gap_signal() -> Vec<f32> {
+        let mut seed = 3u32;
+        (0..48000 * 6)
+            .map(|n| {
+                if (2400..3600).contains(&(n % 3840)) {
+                    return 0.0;
+                }
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let noise = ((seed >> 16) as f64 / 65536.0 - 0.5) * 8000.0;
+                let t = n as f64 / 48000.0;
+                let tone = 8000.0
+                    * (2.0 * std::f64::consts::PI * 180.0 * t).sin()
+                    * (0.6 + 0.4 * (6.0 * std::f64::consts::PI * t).sin());
+                (tone + noise).clamp(-32768.0, 32767.0).round() as f32 / 32768.0
+            })
+            .collect()
+    }
+
+    /// SILK-layer encode (8 kHz internal, 20 ms, c10, 5 kb/s VBR, mono): payloads and the
+    /// number of corrected gains.
+    fn encode(x: &[f32], fixed: bool, correction: bool) -> (Vec<u8>, u32) {
+        let mut e = SilkEncoder::new_with(fixed);
+        e.set_gain_correction(correction);
+        let mut c = EncControl::default();
+        let mut out = Vec::new();
+        for f in x.chunks_exact(960) {
+            c.n_channels_api = 1;
+            c.n_channels_internal = 1;
+            c.api_sample_rate = 48000;
+            c.max_internal_sample_rate = 8000;
+            c.min_internal_sample_rate = 8000;
+            c.desired_internal_sample_rate = 8000;
+            c.payload_size_ms = 20;
+            c.bit_rate = 5000;
+            c.complexity = 10;
+            c.max_bits = 1275 * 8;
+            let mut enc = RangeEncoder::new(1275);
+            e.encode(&mut c, f, 960, &mut enc, 0, -1).unwrap();
+            enc.done();
+            out.extend_from_slice(enc.front());
+        }
+        (out, e.gains_corrected())
+    }
+
+    /// Fast mode's gain correction (no libopus build has it): it triggers on loud subframes
+    /// next to digital silence at a low SNR, and does nothing when off or with the float
+    /// analysis.
+    #[test]
+    fn gain_correction_triggers() {
+        let x = gap_signal();
+        let (plain, n0) = encode(&x, true, false);
+        let (_, n1) = encode(&x, true, true);
+        assert_eq!(n0, 0);
+        assert!(n1 > 0, "the correction never triggered");
+        // off: the packets of the fixed analysis alone, whatever the flag history
+        assert_eq!(encode(&x, true, false).0, plain);
+        assert_eq!(encode(&x, false, true).1, 0);
+    }
 }

@@ -308,3 +308,32 @@ pub(crate) fn find_pred_coefs(
     );
     st.prev_nlsfq_q15 = nlsf;
 }
+
+/// Residual energies of the frame before its scaling by the inverse gains, for the gain
+/// correction of fast mode (`gains::process_gains`): the same LTP and LPC filters as
+/// `find_pred_coefs`, with unit gains. Returns `(energies, Q)`.
+pub(crate) fn res_nrg_unscaled(
+    st: &EncState,
+    ctrl: &EncCtrlFix,
+    x: &[i16],
+    x_off: usize,
+) -> ([i32; MAX_NB_SUBFR], [i32; MAX_NB_SUBFR]) {
+    let nb = st.nb_subfr;
+    let sub = st.subfr_length;
+    let order = st.predict_lpc_order;
+    let mut x_pre = [0i16; MAX_NB_SUBFR * MAX_LPC_ORDER + 320];
+    if st.indices.signal_type == 2 {
+        // an inverse gain of 1.0 (Q16) leaves the LTP residual as it is
+        ltp_analysis_filter(&mut x_pre, x, x_off - order, &ctrl.ltp_coef_q14, &ctrl.pitch_l, &[1 << 16; MAX_NB_SUBFR], sub, nb, order);
+    } else {
+        let n = sub + order;
+        for i in 0..nb {
+            let s = x_off - order + i * sub;
+            x_pre[i * n..(i + 1) * n].copy_from_slice(&x[s..s + n]);
+        }
+    }
+    let (mut nrg, mut q) = ([0i32; MAX_NB_SUBFR], [0i32; MAX_NB_SUBFR]);
+    // gains of 1 (Q0) leave the energies unscaled
+    residual_energy(&mut nrg, &mut q, &x_pre, &ctrl.pred_coef_q12, &[1; MAX_NB_SUBFR], sub, nb, order);
+    (nrg, q)
+}

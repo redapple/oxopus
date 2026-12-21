@@ -412,6 +412,9 @@ pub fn run(name: &str, args: &[String], input: &[u8]) -> Result<Vec<u8>, String>
             let x: Vec<f32> = i16s(input).iter().map(|&v| v as f32 * (1.0 / 32768.0)).collect();
             let (ch, fl) = (ch as usize, (api / 1000 * ms) as usize);
             let mut e = super::enc_api::SilkEncoder::new_with(fixed);
+            // fast mode's gain correction (not in libopus: no reference; count on stderr)
+            let gainfix = std::env::var_os("OXOPUS_SILK_GAINFIX").is_some_and(|v| v != "0");
+            e.set_gain_correction(gainfix);
             let mut c = super::control::EncControl::default();
             let mut p = 0;
             while (p + fl) * ch <= x.len() {
@@ -436,6 +439,9 @@ pub fn run(name: &str, args: &[String], input: &[u8]) -> Result<Vec<u8>, String>
                 out.extend((front.len() as i32).to_le_bytes());
                 out.extend_from_slice(front);
                 p += fl;
+            }
+            if gainfix {
+                eprintln!("gains corrected: {}", e.gains_corrected());
             }
         }
         "fix_wac" => {
