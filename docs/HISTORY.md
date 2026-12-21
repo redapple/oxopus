@@ -197,3 +197,27 @@ one pinned core, best of 8: 0.66 s -> 0.40 s (wide LPC) -> 0.30 s (Rice window);
 - Where the time goes now (cello file, callgrind): Rice decoding about 44% of instructions,
   narrow LPC about 35%, output zero-fill about 6%, CRC about 3%. Prediction is 40-45% of the time
   (`So What` 0.323 s, 0.175 s with the prediction step skipped).
+
+## ARM speech encoder, NSQ round 10 (2026-12-21, Neoverse-N2 arm-bench)
+
+Speech 24k, exact SILK and fixed SILK (`OXOPUS_SILK_FIXED=1`) against opus1; `perf record` with
+inline-aware breakdown (`tools/perf_inline.py`). Packets identical on every step (enc_sweep quick and
+silk-fix sweeps under qemu-aarch64).
+
+- Kept, `quantizer_lanes_neon::<20|24>` (the shaping orders with 3 or 4 states): the 24 `s_ar2` rows
+  stay in registers for the subframe; the survivor copy permutes them with one `TBL` each. Speech
+  instructions -2.8% (11.26G to 10.95G), cycles -0.9%.
+- Kept, branch-free survivor choice in `decide_neon` (source lane via `select_unpredictable`, an
+  identity entry in the lane tables), no `% 40` on the delay-line slots, the NEON short prediction and
+  lane copy called directly (no `OnceLock` read per sample). Only the 16-row `s_lpc` copy keeps its
+  branch: copying it every sample took 13% of the NSQ cycles; under the branch, about 4% fewer NSQ
+  instructions and B/A 0.996.
+- Kept, `gain_fade` (opus encoder): read the kernel mode once and split the overlap from the flat part.
+  It was 1.4% of speech-24k cycles (186 samples against 27 for opus1), now 19.
+- Tried, not kept: opus1's speculative first taps (the first 8 shaping taps for both candidates of
+  every state, taken once the choice is known, so they overlap with the decision). Same cycles, 12%
+  more NSQ instructions: the per-sample work is not bound by the chain plus decision latency here.
+- Where it stands (speech 24k, fixed SILK, cycles samples): NSQ 4.1k against opus1 3.6k (1.13x, was
+  1.27x); NLSF encode about 1.08k against 0.78k (`del_dec_quant_group`, `prune_step`, `prune`: the
+  next target); whole encoder B_silkfix/opus1 about 1.16-1.18 (was 1.23). Runner noise between runs is
+  several percent, so compare ratios within one run.
