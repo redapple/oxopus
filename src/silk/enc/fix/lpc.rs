@@ -82,9 +82,18 @@ pub(crate) fn burg_modified(
     let mut inv_gain_q30 = 1i32 << 30;
     let mut reached_max_gain = false;
     let mut rc_q31;
+    #[cfg(target_arch = "aarch64")]
+    let padded = neon::Padded::new(x, subfr_length, nb_subfr);
     for n in 0..d {
         // update the first and last rows of the correlation matrix, C * Af and C * flipud(Af)
-        if rshifts > -2 {
+        #[cfg(target_arch = "aarch64")]
+        let vector_step = rshifts > -2 && padded.is_some();
+        #[cfg(not(target_arch = "aarch64"))]
+        let vector_step = false;
+        if vector_step {
+            #[cfg(target_arch = "aarch64")]
+            padded.as_ref().unwrap().step(&mut c_first_row, &mut c_last_row, &mut caf, &mut cab, &af_qa, n, rshifts);
+        } else if rshifts > -2 {
             for s in 0..nb_subfr {
                 let xp = &x[s * subfr_length..];
                 let x1 = (xp[n] as i32).wrapping_shl((16 - rshifts) as u32).wrapping_neg();
@@ -300,5 +309,119 @@ pub(crate) fn find_lpc(st: &mut EncState, nlsf_q15: &mut [i16], x: &[i16], min_i
     }
     if st.indices.nlsf_interp_coef_q2 == 4 {
         a2nlsf(nlsf_q15, &mut a_q16, order);
+    }
+}
+
+/// The `rshifts > -2` update step of `burg_modified` with NEON, four `k` per vector: lane `j` of
+/// a block holds element `k = 4 * block + j`. The scalar code adds the subframes one after the
+/// other into the same elements and sums `tmp1` / `tmp2` over `k`; here each product is computed
+/// as there (`silk_SMLAWB` is `SQDMULH` against the sample shifted left by 15) and the wrapping
+/// sums are taken in another order, which gives the same values. Each subframe is copied between
+/// zeros, so the samples past either end read as 0 and the lanes past `n` add nothing.
+#[cfg(target_arch = "aarch64")]
+mod neon {
+    use super::{QA, SILK_MAX_ORDER_LPC};
+    use crate::silk::define::{MAX_LPC_ORDER, MAX_NB_SUBFR, MAX_SUB_FRAME_LENGTH};
+    use std::arch::aarch64::*;
+
+    /// Zeros on each side of a subframe, at least the 4 samples a block reads past an end.
+    const PAD: usize = 4;
+    /// Room for the longest subframe of `find_lpc` (80 + 16 samples).
+    const STRIDE: usize = MAX_SUB_FRAME_LENGTH + MAX_LPC_ORDER + 2 * PAD;
+
+    pub(super) struct Padded {
+        buf: [[i16; STRIDE]; MAX_NB_SUBFR],
+        subfr_length: usize,
+        nb_subfr: usize,
+    }
+
+    impl Padded {
+        /// `None` for shapes `find_lpc` does not use (the scalar step takes them).
+        pub(super) fn new(x: &[i16], subfr_length: usize, nb_subfr: usize) -> Option<Self> {
+            if nb_subfr > MAX_NB_SUBFR || subfr_length + 2 * PAD > STRIDE {
+                return None;
+            }
+            let mut buf = [[0i16; STRIDE]; MAX_NB_SUBFR];
+            for (s, b) in buf.iter_mut().enumerate().take(nb_subfr) {
+                b[PAD..PAD + subfr_length].copy_from_slice(&x[s * subfr_length..(s + 1) * subfr_length]);
+            }
+            Some(Padded { buf, subfr_length, nb_subfr })
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        #[inline(always)]
+        pub(super) fn step(
+            &self,
+            c_first_row: &mut [i32; SILK_MAX_ORDER_LPC],
+            c_last_row: &mut [i32; SILK_MAX_ORDER_LPC],
+            caf: &mut [i32; SILK_MAX_ORDER_LPC + 1],
+            cab: &mut [i32; SILK_MAX_ORDER_LPC + 1],
+            af_qa: &[i32; SILK_MAX_ORDER_LPC],
+            n: usize,
+            rshifts: i32,
+        ) {
+            let len = self.subfr_length;
+            assert!(n < len && n < SILK_MAX_ORDER_LPC);
+            // blocks covering k < n (rows) and k <= n (caf, cab)
+            let rows = n.div_ceil(4);
+            let cols = (n + 1).div_ceil(4);
+            assert!(4 * cols <= SILK_MAX_ORDER_LPC);
+            // SAFETY: NEON is baseline on aarch64. Sample reads stay within `buf[s]`: a block
+            // starts at least at `PAD + n + 1 - 4 * cols >= PAD - 3` and ends at most at
+            // `PAD + len - n - 1 + 4 * cols - 1 <= PAD + len + 2 < STRIDE`; the arrays hold at
+            // least `4 * cols` elements (asserted).
+            unsafe {
+                let mut cf = [vdupq_n_s32(0); SILK_MAX_ORDER_LPC / 4];
+                let mut cl = cf;
+                let mut f = cf;
+                let mut b = cf;
+                let afv: [int32x4_t; SILK_MAX_ORDER_LPC / 4] =
+                    std::array::from_fn(|j| vld1q_s32(af_qa.as_ptr().add(4 * j)));
+                // samples << 15, the SQDMULH operand of `silk_SMLAWB`
+                let down = |p: *const i16| vshll_n_s16::<15>(vrev64_s16(vld1_s16(p)));
+                let up = |p: *const i16| vshll_n_s16::<15>(vld1_s16(p));
+                for s in 0..self.nb_subfr {
+                    let xp = self.buf[s].as_ptr().add(PAD);
+                    let xn = *xp.add(n) as i32;
+                    let xe = *xp.add(len - n - 1) as i32;
+                    let x1 = xn.wrapping_shl((16 - rshifts) as u32).wrapping_neg();
+                    let x2 = xe.wrapping_shl((16 - rshifts) as u32).wrapping_neg();
+                    let mut t1 = vdupq_n_s32(0);
+                    let mut t2 = vdupq_n_s32(0);
+                    for j in 0..rows {
+                        // k = 4j..4j+4: xp[n - k - 1] (read down), xp[len - n + k] (read up)
+                        let h = down(xp.add(n).wrapping_sub(4 * j + 4));
+                        let t = up(xp.add(len - n + 4 * j));
+                        cf[j] = vaddq_s32(cf[j], vqdmulhq_n_s32(h, x1));
+                        cl[j] = vaddq_s32(cl[j], vqdmulhq_n_s32(t, x2));
+                        t1 = vaddq_s32(t1, vqdmulhq_s32(afv[j], h));
+                        t2 = vaddq_s32(t2, vqdmulhq_s32(afv[j], t));
+                    }
+                    let tmp1 = (xn << (QA - 16)).wrapping_add(vaddvq_s32(t1));
+                    let tmp2 = (xe << (QA - 16)).wrapping_add(vaddvq_s32(t2));
+                    let tmp1 = tmp1.wrapping_neg().wrapping_shl((32 - QA - rshifts) as u32);
+                    let tmp2 = tmp2.wrapping_neg().wrapping_shl((32 - QA - rshifts) as u32);
+                    for j in 0..cols {
+                        // k = 4j..4j+4: xp[n - k] (down), xp[len - n + k - 1] (up)
+                        let h = down(xp.add(n + 1).wrapping_sub(4 * j + 4));
+                        let t = up(xp.add(len - n - 1 + 4 * j));
+                        f[j] = vaddq_s32(f[j], vqdmulhq_n_s32(h, tmp1));
+                        b[j] = vaddq_s32(b[j], vqdmulhq_n_s32(t, tmp2));
+                    }
+                }
+                for j in 0..rows {
+                    let p = c_first_row.as_mut_ptr().add(4 * j);
+                    vst1q_s32(p, vaddq_s32(vld1q_s32(p), cf[j]));
+                    let p = c_last_row.as_mut_ptr().add(4 * j);
+                    vst1q_s32(p, vaddq_s32(vld1q_s32(p), cl[j]));
+                }
+                for j in 0..cols {
+                    let p = caf.as_mut_ptr().add(4 * j);
+                    vst1q_s32(p, vaddq_s32(vld1q_s32(p), f[j]));
+                    let p = cab.as_mut_ptr().add(4 * j);
+                    vst1q_s32(p, vaddq_s32(vld1q_s32(p), b[j]));
+                }
+            }
+        }
     }
 }
