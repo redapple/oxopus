@@ -88,8 +88,6 @@ fn bitrate_to_bits(bitrate: i32, frame: i32) -> i32 {
 /// Samples of the Opus-layer delay compensation (`Fs/250`) and of its delay buffer (`Fs/100`).
 pub(crate) const DELAY_COMP: usize = 192;
 pub(crate) const ENCODER_BUFFER: usize = 480;
-/// Whether the fixed-point SILK analysis is complete (docs/FIXED_SILK_PLAN.md, F5).
-const SILK_FIXED_READY: bool = false;
 
 /// The settings of an encoder (what the setters change). `reset()` keeps them and
 /// rebuilds everything else.
@@ -352,19 +350,10 @@ impl OpusEncoder {
     /// `OPUS_FIXED_POINT`) instead of the float one: SILK-only and hybrid frames then match
     /// that build at the SILK layer (the Opus top level, CELT and the SILK quantiser are
     /// unchanged). Takes effect when SILK's state is next initialised: before the first SILK
-    /// frame, after [`reset`](Self::reset), or at a switch from CELT to SILK. Returns whether
-    /// the mode is on. Off by default. Not ported yet (docs/FIXED_SILK_PLAN.md): until then
-    /// this returns `false` and changes nothing.
-    pub fn set_silk_fixed(&mut self, on: bool) -> bool {
-        self.cfg.silk_fixed = on && SILK_FIXED_READY;
-        self.cfg.silk_fixed
-    }
-
-    /// `set_silk_fixed` without the readiness check, for the dev tools that test the port
-    /// while it is incomplete (frames reach unported code and panic).
-    #[cfg(feature = "devtools")]
-    #[doc(hidden)]
-    pub fn force_silk_fixed(&mut self, on: bool) {
+    /// frame, after [`reset`](Self::reset), or at a switch from CELT to SILK. Off by default;
+    /// available on every target (integer code). Reference: `tools/silk_ref.c` over libopus built with
+    /// `OPUS_FIXED_POINT` (`enc_sweep.sh silk-fix`); see docs/FIXED_SILK_PLAN.md.
+    pub fn set_silk_fixed(&mut self, on: bool) {
         self.cfg.silk_fixed = on;
     }
 

@@ -139,6 +139,10 @@ pub fn encode(data: &[u8]) {
         }
         _ => {}
     }
+    // SILK analysis: fixed-point in about half the cases
+    if c0.wrapping_add(c2) & 4 != 0 {
+        enc.set_silk_fixed(true);
+    }
     if audio {
         enc.set_application(Application::Audio);
         enc.set_bandwidth(bw);

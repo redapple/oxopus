@@ -408,11 +408,6 @@ pub fn run(name: &str, args: &[String], input: &[u8]) -> Result<Vec<u8>, String>
                 return Err("bad args".into());
             }
             let fixed = std::env::var_os("OXOPUS_SILK_FIXED").is_some_and(|v| v != "0");
-            if fixed {
-                // The fixed-point analysis (docs/FIXED_SILK_PLAN.md) lands in F2-F5; until then
-                // `fix::analyze` would panic on the first frame.
-                return Err("fixed-point SILK analysis not implemented yet".into());
-            }
             // INT16TORES of the float build: k/32768 is exact and converts back to k
             let x: Vec<f32> = i16s(input).iter().map(|&v| v as f32 * (1.0 / 32768.0)).collect();
             let (ch, fl) = (ch as usize, (api / 1000 * ms) as usize);

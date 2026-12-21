@@ -1,6 +1,6 @@
 # Fixed-point SILK analysis (libopus `silk/fixed`): plan
 
-Status: F0-F4 done (see Status at the end); F5 next. F2 stop/go: go (arm64 voice apps). Branch names `plan/fixsilk-fN-*`.
+Status: F0-F5 done (see Status at the end); F6 next. `set_silk_fixed(true)` works. F2 stop/go: go (arm64 voice apps). Branch names `plan/fixsilk-fN-*`.
 
 ## Why
 
@@ -169,7 +169,8 @@ much of its integer code is reused here.
 | F2 | done 2026-12-21 (`plan/fixsilk-f2-shape-burg`). Stop/go numbers below |
 | F3 | done 2026-12-21 (`plan/fixsilk-f3-pitch`). See notes below |
 | F4 | done 2026-12-21 (`plan/fixsilk-f4-ltp`). See notes below |
-| F5-F7 | open |
+| F5 | done 2026-12-21 (`plan/fixsilk-f5-wire`). See notes below |
+| F6-F7 | open |
 
 F0 notes:
 
@@ -308,3 +309,26 @@ F4 notes:
   c0-c10, 8 and 24 kb/s, independent then conditional coding): all equal. Whole suite 650/650.
 - Float/stock unchanged after the `quant_LTP_gains` split: `enc_sweep.sh quick`, `silk`
   (1000 sampled), `silk --stock` (600), `silk-fix --ref flt --quick`: 0 differences.
+
+F5 notes:
+
+- Ported: `silk_process_gains_FIX` (`fix/gains.rs`). `fix::analyze` now runs the chain of
+  `silk_encode_frame_FIX` (pitch, noise shaping, `find_pred_coefs`, `process_gains`), and the
+  shared rate loop (F1) does the rest. Stereo needed nothing more: `silk_Encode`'s stereo code is
+  common to both builds and was already ported.
+- `OpusEncoder::set_silk_fixed(on)` works (no return value: integer code, available on every
+  target). `OXOPUS_SILK_FIXED=1` in `appbench` / `encpkts` / `silkunit encode`.
+- **`enc_sweep.sh silk-fix --ref fix`: 5760/5760 configs equal** to libopus 1.6.1 built
+  `OPUS_FIXED_POINT` (mono and stereo, 8/12/16 kHz, 10-60 ms, 6-40 kb/s, c0-c10, CBR/VBR).
+  CI runs the `--quick` subset.
+- Opus level: `tests/encoder.rs::silk_fixed_speech_close_to_input` (SILK and hybrid, mono and
+  stereo, NB to FB, 8-48 kb/s; NaN/Inf/huge input): decodes, SNR against the input within
+  1 dB of the float analysis (measured: -0.4 to +0.1 dB). Robustness: 72 `encpkts` runs on the
+  bad inputs and stereo speech (SILK, hybrid, auto) decodable; the `encode` fuzz target turns
+  the mode on in about half its runs (`fuzzlite encode`: 3 x 300 s, no panic after one fix: a
+  `n - k + 1` index in Burg that underflowed before the `+ 1` under overflow checks).
+- First speed number, x86 dev box, speech 24 kb/s c10 mono: exact 34.8 ms, fixed 39.2 ms
+  (slower on x86, as F2 predicted: the warped autocorrelation and Burg lose to the AVX2 float
+  kernels). arm64 numbers: `arm-bench.yml` now has a `B_silkfix` column.
+- Deferred to F6/F7, with the fast-mode decision it depends on: opus1's gain correction for
+  fast mode, and its test stream (stereo with a bitrate drop below the stereo threshold).

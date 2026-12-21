@@ -789,3 +789,69 @@ fn fast_mode_speech_close_to_input() {
         eprintln!("{mode:?} {br}: lag {lag}, exact {exact:.2} dB, fast {fast:.2} dB");
     }
 }
+
+/// The fixed-point SILK analysis (`set_silk_fixed`, docs/FIXED_SILK_PLAN.md) has its own
+/// reference at the SILK layer (`enc_sweep.sh silk-fix`); here, at the Opus level: SILK and
+/// hybrid frames decode, stay as close to the input as the float analysis (within 1 dB), mono
+/// and stereo, and NaN / Inf / huge input neither panics nor breaks the stream. Under the
+/// overflow-checked `fuzz` profile (CI) this also runs every integer kernel with checks on.
+#[test]
+fn silk_fixed_speech_close_to_input() {
+    use oxopus::opus::decoder::OpusDecoder;
+    let mut mono = read_f32("tests/data/enc_mono_40f.f32");
+    mono.extend(read_f32("tests/data/enc_syn_1s.f32"));
+    let stereo = read_f32("tests/data/enc_stereo_60f.f32");
+    let bad = read_f32("tests/data/enc_bad_inputs.f32");
+    for (ch, mode, bw, br) in [
+        (1, ForceMode::Silk, Bandwidth::Narrowband, 8000),
+        (1, ForceMode::Silk, Bandwidth::Wideband, 12000),
+        (1, ForceMode::Silk, Bandwidth::Wideband, 24000),
+        (1, ForceMode::Hybrid, Bandwidth::Fullband, 24000),
+        (2, ForceMode::Silk, Bandwidth::Wideband, 32000),
+        (2, ForceMode::Hybrid, Bandwidth::Fullband, 48000),
+    ] {
+        let pcm = if ch == 1 { &mono } else { &stereo };
+        let fl = 960 * ch;
+        let mut dec_out = Vec::new();
+        for fixed in [false, true] {
+            let cfg = EncoderConfig {
+                channels: ch,
+                bitrate: Bitrate::Bits(br),
+                complexity: 10,
+                rate_mode: RateMode::Vbr,
+                lsb_depth: 24,
+            };
+            let mut enc = OpusEncoder::new(cfg).unwrap();
+            enc.set_application(Application::Audio);
+            enc.set_force_mode(Some(mode));
+            enc.set_bandwidth(bw);
+            enc.set_silk_fixed(fixed);
+            let mut dec = OpusDecoder::new();
+            let (mut buf, mut out) = ([0u8; 4000], Vec::new());
+            for f in pcm.chunks_exact(fl) {
+                let n = enc.encode_float(f, &mut buf).unwrap();
+                dec.decode_packet(&buf[..n], &mut out).unwrap();
+            }
+            // channel 0 of the interleaved stereo output
+            dec_out.push(out.iter().step_by(2).map(|&v| v as f64).collect::<Vec<_>>());
+            if fixed && ch == 1 {
+                for f in bad.chunks_exact(960) {
+                    let n = enc.encode_float(f, &mut buf).unwrap();
+                    dec.decode_packet(&buf[..n], &mut Vec::new()).unwrap();
+                }
+            }
+        }
+        let x: Vec<f64> = pcm.iter().step_by(ch).map(|&v| v as f64).collect();
+        let snr = |y: &[f64], lag: usize| {
+            let n = (x.len()).min(y.len() - lag);
+            let sig: f64 = x[..n].iter().map(|v| v * v).sum();
+            let err: f64 = x[..n].iter().zip(&y[lag..lag + n]).map(|(a, b)| (a - b).powi(2)).sum();
+            10.0 * (sig / err.max(1e-30)).log10()
+        };
+        let lag = (0..1200).max_by(|&a, &b| snr(&dec_out[0], a).total_cmp(&snr(&dec_out[0], b))).unwrap();
+        let (flt, fix) = (snr(&dec_out[0], lag), snr(&dec_out[1], lag));
+        assert!(flt > 3.0, "{ch}ch {mode:?} {br}: float SNR vs input only {flt:.2} dB (lag {lag})");
+        assert!(fix > flt - 1.0, "{ch}ch {mode:?} {br}: fixed {fix:.2} dB vs float {flt:.2} dB against the input");
+        eprintln!("{ch}ch {mode:?} {br}: lag {lag}, float {flt:.2} dB, fixed {fix:.2} dB");
+    }
+}

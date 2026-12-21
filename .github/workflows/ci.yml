@@ -76,6 +76,7 @@ jobs:
       # fixed-point libopus with its integer SIMD vs plain C (pink only without the corpus)
       - run: tools/enc_sweep.sh silk-fix --ref flt --quick
       - run: tools/enc_sweep.sh silk-fix --ref stock --quick
+      - run: tools/enc_sweep.sh silk-fix --ref fix --quick
 
   # RFC 8251 conformance vectors: final range of every packet and output within 1 LSB of the reference.
   rfc8251:

@@ -34,6 +34,9 @@ fn main() {
             eprintln!("OXOPUS_STOCK: stock mode is not available on this CPU (x86-64 needs AVX2+FMA)");
             std::process::exit(2);
         }
+        if std::env::var("OXOPUS_SILK_FIXED").is_ok_and(|v| !v.is_empty() && v != "0") {
+            enc.set_silk_fixed(true);
+        }
         if std::env::var("OXOPUS_FAST").is_ok_and(|v| !v.is_empty() && v != "0") && !enc.set_fast(true) {
             eprintln!("OXOPUS_FAST: fast mode needs AVX2+FMA (x86-64) or NEON (aarch64)");
             std::process::exit(2);
