@@ -6,12 +6,10 @@
 //! float analysis: VAD, NSQ, NLSF and LTP quantisation, gain quantisation, entropy coding,
 //! stereo and the resampler; `frame::rate_loop` is the one rate loop of both builds.
 //!
-//! F1 (this state): the control struct, the frame driver and the `x_buf` staging. The
-//! analysis itself (pitch, noise shaping, prediction, gains) lands in F2-F5; until then
-//! `set_silk_fixed` refuses to turn the mode on, so `analyze` is unreachable from the API.
+//! Files: `pitch` (pitch analysis), `shape` (noise shaping), `lpc` (Burg, `find_LPC`), `ltp`
+//! (LTP, `find_pred_coefs`), `gains` (`process_gains`), `sigproc` (integer kernels).
 
-#![cfg_attr(not(feature = "devtools"), allow(dead_code))] // F2-F4 kernels, wired in at F5
-
+pub(crate) mod gains;
 pub(crate) mod lpc;
 pub(crate) mod ltp;
 pub(crate) mod pitch;
@@ -143,14 +141,19 @@ pub(crate) fn encode_frame(
 }
 
 /// Input staging and the analysis half of `silk_encode_frame_FIX`.
-pub(crate) fn analyze(st: &mut EncState, _ctrl: &mut EncCtrlFix, _cond_coding: i32) {
+pub(crate) fn analyze(st: &mut EncState, ctrl: &mut EncCtrlFix, cond_coding: i32) {
     stage(st);
     if st.prefill_flag {
         return;
     }
-    // F3-F5: find_pitch_lags_FIX, noise_shape_analysis_FIX (`shape`), find_pred_coefs_FIX
-    // (with `lpc::find_lpc`), process_gains_FIX
-    unimplemented!("fixed-point SILK analysis (docs/FIXED_SILK_PLAN.md, F3-F5)");
+    let lm = st.ltp_mem_length; // x_frame offset in x_buf
+    let la = st.la_shape;
+    let x = st.fix.as_ref().expect("fixed-point state").x_buf;
+    let mut res_pitch = [0i16; 2 * crate::silk::define::MAX_FRAME_LENGTH + 32];
+    pitch::find_pitch_lags(st, ctrl, &mut res_pitch, &x);
+    shape::noise_shape_analysis(st, ctrl, &res_pitch[lm..], &x[lm - la..]);
+    ltp::find_pred_coefs(st, ctrl, &res_pitch, lm, &x, lm, cond_coding);
+    gains::process_gains(st, ctrl, cond_coding);
 }
 
 /// The start of `silk_encode_frame_FIX`: seed, LP variable cutoff, the int16 frame into

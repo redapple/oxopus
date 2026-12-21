@@ -205,9 +205,9 @@ pub(crate) fn burg_modified(
         // C * Af and C * Ab
         for k in 0..=n + 1 {
             let t1 = caf[k];
-            let t2 = cab[n - k + 1];
+            let t2 = cab[n + 1 - k];
             caf[k] = add_lshift(t1, smmul(t2, rc_q31), 1);
-            cab[n - k + 1] = add_lshift(t2, smmul(t1, rc_q31), 1);
+            cab[n + 1 - k] = add_lshift(t2, smmul(t1, rc_q31), 1);
         }
     }
 

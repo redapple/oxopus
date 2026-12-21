@@ -156,6 +156,8 @@ jobs:
               o B "$(/tmp/bin/B_enc "$in" "$ch" "$br" "$cx" audio "$mode" 3)"
               o B_fast "$(OXOPUS_FAST=1 /tmp/bin/B_enc "$in" "$ch" "$br" "$cx" audio "$mode" 3)"
               o B_stock "$(OXOPUS_STOCK=1 /tmp/bin/B_enc "$in" "$ch" "$br" "$cx" audio "$mode" 3 2>/dev/null)"
+              # fixed-point SILK analysis (docs/FIXED_SILK_PLAN.md); a ref without it prints the B time
+              o B_silkfix "$(OXOPUS_SILK_FIXED=1 /tmp/bin/B_enc "$in" "$ch" "$br" "$cx" audio "$mode" 3)"
               o libopus_stock "$(/tmp/bin/libopus_stock_enc "$in" "$ch" "$br" "$cx" audio "$mode" 3)"
               o opus1 "$(/tmp/bin/opus1 enc opus1 "$in" "$ch" "$br" "$cx" "$mode" 3)"
               d() { echo "dec $tag $1 $(grep -oE '[0-9.]+ ms' <<<"$2" | head -1)" >> t.log; }
@@ -177,6 +179,11 @@ jobs:
           for op in ("enc", "dec"):
               print(f"\n{op} (ms, median of rounds; ratios of medians)")
               if op == "enc":
+                  for tag in dict.fromkeys(k[1] for k in s if k[0] == op):
+                      if s.get((op, tag, "B_silkfix")):
+                          m = {c: st.median(s[(op, tag, c)]) for c in ("B", "B_silkfix", "B_fast", "opus1")}
+                          print(f"  {tag:11} SILK fixed: B {m['B']:7.1f}  B_silkfix {m['B_silkfix']:7.1f}"
+                                f"   B_silkfix/B {m['B_silkfix']/m['B']:.3f}  B_silkfix/B_fast {m['B_silkfix']/m['B_fast']:.3f}  B_silkfix/opus1 {m['B_silkfix']/m['opus1']:.3f}")
                   for tag in dict.fromkeys(k[1] for k in s if k[0] == op):
                       if s.get((op, tag, "B_stock")):
                           m = {c: st.median(s[(op, tag, c)]) for c in ("libopus_stock", "B_stock", "opus1")}
