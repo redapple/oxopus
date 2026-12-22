@@ -518,6 +518,23 @@ impl CeltDecoder {
         let coef0 = PREEMPH;
         let (x0, x1) = (&self.decode_mem[0][out_off..out_off + n], &self.decode_mem[1][out_off..out_off + n]);
         if accum {
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            if n >= crate::celt::deemph::MIN_N && crate::arch::cpu::baseline_simd() {
+                // Same samples as the loop below, eight filters at once.
+                let x = [&self.decode_mem[0][..], &self.decode_mem[1][..]];
+                self.preemph_mem = crate::celt::deemph::deemph_accum(
+                    x,
+                    out_off,
+                    &mut pcm[..2 * n],
+                    coef0,
+                    self.preemph_mem,
+                    mono_once,
+                );
+                if dec.tell() > 8 * len {
+                    return Err(CeltError::Corrupt);
+                }
+                return Ok(());
+            }
             // deemphasis() accumulate path: note the different add order.
             let (mut m0, mut m1) = (self.preemph_mem[0], self.preemph_mem[1]);
             for j in 0..n {
