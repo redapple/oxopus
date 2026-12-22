@@ -552,6 +552,17 @@ impl CeltDecoder {
             }
             return Ok(());
         }
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        if n >= crate::celt::deemph::MIN_N && crate::arch::cpu::baseline_simd() {
+            // Same samples as the loop below, eight filters at once.
+            let x = [&self.decode_mem[0][..], &self.decode_mem[1][..]];
+            self.preemph_mem =
+                crate::celt::deemph::deemph(x, out_off, &mut pcm[..2 * n], coef0, self.preemph_mem, mono_once);
+            if dec.tell() > 8 * len {
+                return Err(CeltError::Corrupt);
+            }
+            return Ok(());
+        }
         let (mut m0, mut m1) = (self.preemph_mem[0], self.preemph_mem[1]);
         for j in 0..n {
             let t0 = x0[j] + 1e-30f32 + m0;

@@ -27,3 +27,11 @@ pub(crate) fn neon() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("OXOPUS_NO_SIMD").is_none())
 }
+
+/// The target's baseline SIMD (SSE2, NEON) usable: off when `OXOPUS_NO_SIMD` is set.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[inline]
+pub(crate) fn baseline_simd() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("OXOPUS_NO_SIMD").is_none())
+}
