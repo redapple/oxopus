@@ -316,10 +316,9 @@ Exact mode has to reproduce libopus's serial sums, but several of them are only 
 are now summed in SIMD lanes with a bound on the distance to the serial sum (`arch/bound.rs`); the serial sum is
 computed only when the bound does not settle the comparison. Packets are unchanged.
 
-`arm-bench` 51164771137 / 51166852868 (before -> after, best of 3 reps, 9 and 15 rounds; includes the angle
-step below, since removed): music 128k 0.956, 64k 0.946, speech 24k 0.991, 12k 0.993. Against opus1, exact
-mode went from 1.23 / 1.27 to 1.18 / 1.20 on music and stays at 1.26 on speech (opus1 runs the fixed-point SILK
-analysis). Stock arm64 mode: 1.134 / 1.160 -> 1.112 / 1.130 on music. x86-64 (noisy VM): music about -3 to -5%.
+`arm-bench` 51171049790 (after / before, 9 rounds): music 128k 0.960, 64k 0.949, speech 24k 0.988, 12k 0.992.
+Against opus1, exact mode went from 1.23 / 1.27 to 1.18 / 1.21 on music and is at 1.26 on speech (opus1 runs the
+fixed-point SILK analysis). Stock arm64 mode: 1.134 / 1.160 -> 1.112 / 1.131 on music. x86-64 (noisy VM): music about -3 to -5%.
 
 - Kept: prefilter cancel (|x| sums), pitch-doubling candidates (last one to pass, from the end), coarse pitch
   search (fused kernel ranks 244 lags, serial sums only for the blocks holding a candidate), theta RDO
