@@ -109,8 +109,10 @@ struct Settings {
     force_ch: Option<usize>,
     /// `OPUS_SET_FORCE_MODE`: skips the automatic CELT/SILK/hybrid decision.
     force_mode: Option<ForceMode>,
-    /// Float kernel set (see `set_stock_x86_kernels`, `set_fast`).
+    /// Float kernel set (see `set_stock_x86_kernels`).
     kernels: crate::arch::stock_x86::KernelMode,
+    /// The `set_fast` preset: overrides `kernels` with the stock set and, on aarch64, `silk_fixed`.
+    fast: bool,
     /// Fixed-point SILK analysis (`set_silk_fixed`).
     silk_fixed: bool,
     complexity: i32,
@@ -331,34 +333,22 @@ impl OpusEncoder {
     pub fn set_stock_x86_kernels(&mut self, on: bool) -> bool {
         use crate::arch::stock_x86::KernelMode;
         let ok = on && crate::arch::stock_x86::supported();
-        // Fast mode already runs the stock kernels, so it stays on.
-        if ok && self.cfg.kernels == KernelMode::Exact {
-            self.cfg.kernels = KernelMode::Stock;
-        } else if !on && self.cfg.kernels == KernelMode::Stock {
-            self.cfg.kernels = KernelMode::Exact;
-        }
+        self.cfg.kernels = if ok { KernelMode::Stock } else { KernelMode::Exact };
         ok
     }
 
-    /// **EXPERIMENTAL** fast mode (x86-64 with AVX2+FMA, or aarch64 with NEON; returns
-    /// whether it is on): on x86 the stock x86 kernels, on aarch64 reassociated NEON FMA
-    /// sums (inner products, pitch cross-correlation), plus on both FMA on the stride-1
-    /// spreading rotation and blocked linear-recurrence scans for the IIR chains
-    /// (transient analysis, analysis downsampler). On aarch64 it also runs SILK's fixed-point analysis
-    /// (`set_silk_fixed`, faster there than the float one) with a gain correction no libopus build has: a
-    /// subframe next to near digital silence keeps the gain of the unscaled signal's residual energy
-    /// when the fixed-point energy gives more than twice that (it would play a burst below 200 Hz).
-    /// Packets are valid Opus but match no libopus build and have no
-    /// reference to be checked against; the mode may change or be removed.
+    /// Fast preset, the quickest settings that do not lower the complexity; returns whether it is
+    /// on (it needs what [`set_stock_x86_kernels`](Self::set_stock_x86_kernels) needs).
+    ///
+    /// On x86-64 it is stock mode, packet for packet. On aarch64 it is stock arm64 mode (CELT-only
+    /// packets are those of a stock arm64 libopus) with SILK's fixed-point analysis
+    /// ([`set_silk_fixed`](Self::set_silk_fixed), faster there than the float one) and a gain
+    /// correction no libopus build has: a subframe next to near digital silence keeps the gain of
+    /// the unscaled signal's residual energy when the fixed-point energy gives more than twice that
+    /// (it would play a burst below 200 Hz). SILK and hybrid packets there match no libopus build.
     pub fn set_fast(&mut self, on: bool) -> bool {
-        use crate::arch::stock_x86::KernelMode;
-        let ok = on && crate::arch::stock_x86::fast_supported();
-        if ok {
-            self.cfg.kernels = KernelMode::Fast;
-        } else if self.cfg.kernels == KernelMode::Fast {
-            self.cfg.kernels = KernelMode::Exact;
-        }
-        ok
+        self.cfg.fast = on && crate::arch::stock_x86::supported();
+        self.cfg.fast
     }
 
     /// Runs SILK's **fixed-point analysis** (libopus `silk/fixed`, as in a libopus built with
@@ -410,7 +400,11 @@ impl OpusEncoder {
         frame_size: usize,
         out: &mut [u8],
     ) -> Result<usize, EncodeError> {
-        let _kernels = crate::arch::stock_x86::ModeGuard::new(self.cfg.kernels);
+        let _kernels = crate::arch::stock_x86::ModeGuard::new(if self.cfg.fast {
+            crate::arch::stock_x86::KernelMode::Stock
+        } else {
+            self.cfg.kernels
+        });
         let ch = self.cfg.ch;
         if !pcm_ahead.len().is_multiple_of(ch) || pcm_ahead.len() < frame_size * ch {
             return Err(EncodeError::InvalidPcmLength);
@@ -933,10 +927,10 @@ impl OpusEncoder {
             self.opus.silk = None;
         }
         let silk = self.opus.silk.get_or_insert_with(|| {
-            // fast mode on aarch64 takes the fixed-point analysis (faster there, see
+            // the fast preset on aarch64 takes the fixed-point analysis (faster there, see
             // docs/FIXED_SILK_PLAN.md F6) with its gain correction
-            let fast = self.cfg.kernels == crate::arch::stock_x86::KernelMode::Fast;
-            let fixed = self.cfg.silk_fixed || (fast && cfg!(target_arch = "aarch64"));
+            let fast = self.cfg.fast && cfg!(target_arch = "aarch64");
+            let fixed = self.cfg.silk_fixed || fast;
             let mut e = crate::silk::enc::enc_api::SilkEncoder::new_with(fixed);
             e.set_gain_correction(fast);
             Box::new(e)
@@ -1359,6 +1353,7 @@ impl OpusEncoder {
                 force_ch: None,
                 force_mode: None,
                 kernels: crate::arch::stock_x86::KernelMode::Exact,
+                fast: false,
                 silk_fixed: false,
                 complexity: 9,
                 bitrate: Bitrate::Auto,
