@@ -280,3 +280,30 @@ the mispredicted branch of the conditional `s_lpc` copy.
 - arm64 decode, both together (Neoverse-N2, run 51008448396, main -> branch): music_128k 44.2 ->
   43.2 ms, music_64k 34.0 -> 33.0, speech_24k 48.7 -> 48.2, speech_12k 23.9 -> 23.5. Against
   opus1: 1.035, 1.061, 1.008, 1.059 (before: 1.060, 1.094, 1.020, 1.082).
+
+## Review round: SILK decoder, encoder set-up costs, streaming tools (2026-12-22, x86-64)
+
+Shared Sapphire Rapids VM (2.3 GHz Xeon), best of 20-60 interleaved runs, all outputs identical. ARM was
+only checked for correctness (qemu); no ARM timing yet.
+
+- Kept, SILK/hybrid decoder: hybrid (accumulating) de-emphasis in checked segments; LTP, history scaling and
+  mid/side prediction in blocks of 8 (`kernels` in `silk/decoder.rs`; the shortest lag is 16); AVX2 LPC
+  synthesis with the history in registers and the saturations as never-taken branches; 16 -> 48 kHz FIR one
+  table row at a time (only rows 0, 8, 4 occur). Decode speech 12k -10 to -13%, 24k -16%, hybrid stereo -14%.
+- Kept, SILK encoder: the anti-diagonal warped autocorrelation zero-filled 15 KB and built its input table lane
+  by lane, four times a frame. Speech and hybrid encode about -8%.
+- Kept, per-frame buffers from a per-thread pool: 30 -> 9 allocations and 89 -> 5 KB per music frame, time
+  about -0.5 to -1% on music.
+- Kept, `f32_to_i24` without libm: the 24-bit output costs 6-7% over f32 instead of 21-34% (64k, speech).
+- Kept, `oxenc` and `decode` stream: peak RSS 72-74 -> 13.5 MB and 56-127 -> 13.4 MB on a 133 s track, now
+  independent of the length; `decode` 20% (f32) and 38% (`--wav24`) less CPU.
+- Kept, x86 decoder fast mode takes the segmented de-emphasis: 1.6% faster than exact mode; with its own fused
+  recurrence it had become level with it.
+- Tried, slower: the stride-1 spreading rotation solved four elements at a time and accepted only if one more
+  step of the recurrence changes no bit (exact by induction). Bit-exact, but CELT decode +3.5 to +5% from 16
+  elements up, +1.6 to +2.4% from 32, level from 64: the serial chains of successive bands already overlap.
+- Tried, no gain: IMDCT pre-rotation without gathers (again), `target-cpu=x86-64-v3`, `panic=abort`, a 4x larger
+  look-ahead buffer in `opusenc/writer.rs`.
+- Measured, not done: `transient_analysis` (3.9 us) and the analysis 2:1 downsampler (1.9 us) of a 107 us
+  stereo frame. Checked segments fit only the high-pass, the backward mask and the allpass chains; the
+  sums and the 0.9375 forward mask stay serial. Estimated 0.5-0.6% each.
