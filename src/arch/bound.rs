@@ -165,28 +165,6 @@ macro_rules! kernels {
             );
             (total(a), total(b))
         }
-
-        /// # Safety
-        /// The target features; `x.len() == y.len()`.
-        #[target_feature(enable = $features)]
-        pub(super) unsafe fn energies<const MS: bool>(x: &[f32], y: &[f32]) -> (f32, f32) {
-            let (mut a, mut b) = ([$v::zero(); $u2], [$v::zero(); $u2]);
-            macro_rules! step {
-                ($x:expr, $y:expr, $k:expr) => {{
-                    let (x, y) = ($x, $y);
-                    let (u, v) = if MS { ($v::add(x, y), $v::sub(x, y)) } else { (x, y) };
-                    a[$k] = $v::mul_add(u, u, a[$k]);
-                    b[$k] = $v::mul_add(v, v, b[$k]);
-                }};
-            }
-            drive!(
-                x.len(),
-                $u2,
-                |i, k| step!($v::load(x.as_ptr().add(i)), $v::load(y.as_ptr().add(i)), k),
-                |r| step!(rest(x, r), rest(y, r), 0)
-            );
-            (total(a), total(b))
-        }
     };
 }
 
@@ -210,7 +188,6 @@ mod avx2 {
         ops! { "avx2",
             zero() = _mm256_setzero_ps();
             add(a, b) = _mm256_add_ps(a, b);
-            sub(a, b) = _mm256_sub_ps(a, b);
             mul(a, b) = _mm256_mul_ps(a, b);
             mul_add(a, b, c) = _mm256_add_ps(_mm256_mul_ps(a, b), c);
             abs(a) = _mm256_andnot_ps(_mm256_set1_ps(-0.0), a);
@@ -241,7 +218,6 @@ mod neon {
         ops! { "neon",
             zero() = vdupq_n_f32(0.0);
             add(a, b) = vaddq_f32(a, b);
-            sub(a, b) = vsubq_f32(a, b);
             mul(a, b) = vmulq_f32(a, b);
             mul_add(a, b, c) = vfmaq_f32(c, a, b);
             abs(a) = vabsq_f32(a);
@@ -264,16 +240,16 @@ mod neon {
 
 /// Calls the kernel this CPU has, or evaluates the plain serial sum.
 macro_rules! dispatch {
-    ($kernel:ident $(::<$g:ident>)? ($($arg:expr),*), $plain:expr) => {{
+    ($kernel:ident ($($arg:expr),*), $plain:expr) => {{
         #[cfg(target_arch = "x86_64")]
         if cpu::avx2() {
             // SAFETY: AVX2 checked; equal lengths asserted by the caller.
-            return unsafe { avx2::$kernel$(::<$g>)?($($arg),*) };
+            return unsafe { avx2::$kernel($($arg),*) };
         }
         #[cfg(target_arch = "aarch64")]
         if cpu::neon() {
             // SAFETY: NEON is baseline; equal lengths asserted by the caller.
-            return unsafe { neon::$kernel$(::<$g>)?($($arg),*) };
+            return unsafe { neon::$kernel($($arg),*) };
         }
         $plain
     }};
@@ -299,19 +275,6 @@ pub(crate) fn sum_abs(x: &[f32]) -> f32 {
 pub(crate) fn dot_abs(x: &[f32], y: &[f32]) -> (f32, f32) {
     assert!(x.len() == y.len() && x.len() <= MAX_N);
     dispatch!(dot_abs(x, y), x.iter().zip(y).fold((0.0, 0.0), |(s, t), (x, y)| (s + x * y, t + (x * y).abs())))
-}
-
-/// The energies of `x` and `y`, or of `x + y` and `x - y` if `MS`, summed in lanes.
-#[inline]
-pub(crate) fn energies<const MS: bool>(x: &[f32], y: &[f32]) -> (f32, f32) {
-    assert!(x.len() == y.len() && x.len() <= MAX_N);
-    dispatch!(
-        energies::<MS>(x, y),
-        x.iter().zip(y).fold((0.0, 0.0), |(s, t), (&x, &y)| {
-            let (u, v) = if MS { (x + y, x - y) } else { (x, y) };
-            (s + u * u, t + v * v)
-        })
-    )
 }
 
 /// Whether [`xcorr`] has a kernel here that beats the serial sums run side by side.

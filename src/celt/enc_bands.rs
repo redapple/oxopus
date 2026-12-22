@@ -94,9 +94,6 @@ fn first_trial_wins(w: [f32; 2], target: [&[f32]; 2], trial0: [&[f32]; 2], trial
 
 /// `stereo_itheta` (Q14) with `stereo == 0` (split of one channel into two halves).
 fn split_itheta(x: &[f32], y: &[f32]) -> i32 {
-    if let Some(itheta) = bounded_itheta::<false>(x, y) {
-        return itheta;
-    }
     // libopus: celt_inner_prod_norm_shift(X, X) and (Y, Y)
     let emid = celt_inner_prod(x, x);
     let eside = celt_inner_prod(y, y);
@@ -111,36 +108,8 @@ fn itheta_q30(emid: f32, eside: f32) -> i32 {
     floor_i32(0.5f32 + 65536.0f32 * 16384.0f32 * celt_atan2p_norm(side, mid))
 }
 
-/// The Q14 angle from energies summed in lanes (`arch::bound`), `None` when the serial sums could
-/// round to the next one.
-///
-/// Each energy is within `(n + 1) * 2^-23` of its serial sum, relative; the angle
-/// `2/pi * atan(sqrt(eside / emid))` moves by at most `1/pi` of the mean of the two, in steps of
-/// `2^-14` that is `6.3e-4 * (n + 1)`. The 0.01 covers the rounding of the evaluation itself
-/// (`atan` polynomial, square roots, Q30 value: a few `2^-24` of the full scale of 16384 steps).
-#[inline]
-fn bounded_itheta<const STEREO: bool>(x: &[f32], y: &[f32]) -> Option<i32> {
-    use crate::arch::bound;
-    let n = x.len();
-    if !(16..=256).contains(&n) || y.len() != n || !bound::enabled() {
-        return None;
-    }
-    let (emid, eside) = bound::energies::<STEREO>(x, y);
-    // away from the `r2 < 1e-18` cut and from overflow (NaN fails too)
-    if !(emid + eside > 1e-9 && emid + eside < 1e30) {
-        return None;
-    }
-    let q30 = itheta_q30(emid, eside);
-    let margin = 656 + 46 * (n as i32 + 1);
-    let frac = q30 & 0xffff;
-    (frac >= margin && frac < 0x10000 - margin).then_some(q30 >> 16)
-}
-
 /// `stereo_itheta` (Q14) with `stereo == 1` (L/R -> mid/side angle).
 fn stereo_itheta(x: &[f32], y: &[f32]) -> i32 {
-    if let Some(itheta) = bounded_itheta::<true>(x, y) {
-        return itheta;
-    }
     let (mut emid, mut eside) = (0.0f32, 0.0f32);
     // stock arm64: clang vectorizes this 8 wide (n >= 8) with the sums unfused, the scalar
     // remainder fused
@@ -1393,34 +1362,6 @@ pub fn quant_all_bands(
 #[cfg(test)]
 mod simd_tests {
     use super::*;
-
-    /// Angles from bounded energies are those of the serial sums, over the whole range of ratios,
-    /// and many are decided without (0, 45 and 90 degrees sit on a rounding boundary, and the
-    /// ratios here favour them).
-    #[test]
-    fn bounded_itheta_matches_serial() {
-        let mut seed = 21u32;
-        let (mut some, mut all) = (0, 0);
-        for trial in 0..60000usize {
-            let n = [16usize, 24, 44, 88, 176][trial % 5];
-            let side = [1.0f32, 0.999, 1e-3, 30.0, 0.3, 0.0, 1e-6][trial % 7];
-            let amp = [1.0f32, 1e-5, 1e4][trial % 3];
-            let x: Vec<f32> = (0..n).map(|_| amp * lcg(&mut seed)).collect();
-            let y: Vec<f32> = if trial % 2 == 0 {
-                (0..n).map(|_| side * amp * lcg(&mut seed)).collect()
-            } else {
-                x.iter().map(|v| v * side).collect()
-            };
-            all += 1;
-            let ms = |f: fn(&[f32], &[f32]) -> i32| {
-                assert_eq!(f(&x, &y), crate::arch::bound::without(|| f(&x, &y)), "trial {trial} n {n} side {side}");
-            };
-            ms(split_itheta);
-            ms(stereo_itheta);
-            some += bounded_itheta::<false>(&x, &y).is_some() as u32;
-        }
-        assert!(!crate::arch::bound::enabled() || some > all / 3, "{some} of {all}");
-    }
 
     #[test]
     fn first_trial_wins_matches_serial() {
