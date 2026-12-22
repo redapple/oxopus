@@ -22,27 +22,39 @@ fn dec(a: &[String]) {
     let mut pcm: Vec<f32> = Vec::new();
     let mut errs = 0usize;
     let mut buf = vec![0f32; 5760 * 2];
+    // collect the PCM only when it is written out: the timed loop matches `bench` and bench_libopus.c
+    let keep = a.get(5).is_some();
+    let mut samples = 0usize;
     for _ in 0..reps {
         pcm.clear();
         errs = 0;
+        samples = 0;
         let t = Instant::now();
         match which.as_str() {
             "oxopus" => {
                 let mut d = oxopus::opus::decoder::OpusDecoder::new();
                 d.set_fast(std::env::var_os("OXOPUS_FAST").is_some());
-                for p in &pk { if d.decode_packet(p, &mut pcm).is_err() { errs += 1; } }
+                for p in &pk {
+                    match d.decode_packet_into(p, &mut buf) {
+                        Ok(n) => { samples += n; if keep { pcm.extend_from_slice(&buf[..2 * n]) } }
+                        Err(_) => errs += 1,
+                    }
+                }
             }
             "opus1" => {
                 let mut d = opus1::OpusDecoder::new(opus1::SampleRate::Hz48000, opus1::Channels::Stereo).unwrap();
                 for p in &pk {
-                    match d.decode(p, 5760, &mut buf) { Ok(n) => pcm.extend_from_slice(&buf[..2 * n]), Err(_) => errs += 1 }
+                    match d.decode(p, 5760, &mut buf) {
+                        Ok(n) => { samples += n; if keep { pcm.extend_from_slice(&buf[..2 * n]) } }
+                        Err(_) => errs += 1,
+                    }
                 }
             }
             _ => panic!("unknown decoder"),
         }
         best = best.min(t.elapsed().as_secs_f64());
     }
-    println!("{:8} {:9.3} ms  ({:.0}x realtime) errs={}", which, best * 1e3, pcm.len() as f64 / 2.0 / 48000.0 / best, errs);
+    println!("{:8} {:9.3} ms  ({:.0}x realtime) errs={}", which, best * 1e3, samples as f64 / 48000.0 / best, errs);
     if let Some(o) = a.get(5) {
         let mut f = std::io::BufWriter::new(std::fs::File::create(o).unwrap());
         for s in &pcm { f.write_all(&s.to_le_bytes()).unwrap(); }

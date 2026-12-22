@@ -9,6 +9,8 @@ on:
       a: { description: "baseline ref", default: main }
       b: { description: "ref under test", default: main }
       rounds: { description: "interleaved timing rounds", default: "7" }
+      what: { description: "what to time", type: choice, options: [both, enc, dec], default: both }
+      profile: { description: "perf profiles to add (slow)", type: choice, options: [none, enc, dec, both], default: none }
       sweep: { description: "also run enc_sweep.sh quick --both (needs setup_references.sh, ~15 min)", type: boolean, default: false }
   push:
     branches: [ci/arm-bench]
@@ -22,6 +24,8 @@ jobs:
       A: ${{ inputs.a || 'main' }}
       B: ${{ inputs.b || github.ref_name }}
       ROUNDS: ${{ inputs.rounds || '7' }}
+      WHAT: ${{ inputs.what || 'both' }}
+      PROFILE: ${{ inputs.profile || (github.event_name == 'push' && 'enc') || 'none' }}
       GH_TOKEN: ${{ github.token }}
       OPUS_REV: v1.6.1
     steps:
@@ -73,6 +77,8 @@ jobs:
           (cd /tmp/w/$sb && CARGO_PROFILE_PROFILING_DEBUG=line-tables-only cargo build -q --profile profiling --features devtools --bin appbench)
           cp /tmp/w/$sb/target/profiling/appbench /tmp/bin/B_enc_lines
           (cd tools/cmp_opus1 && cargo build -q --release) && cp tools/cmp_opus1/target/release/cmp_opus1 /tmp/bin/opus1
+          (cd /tmp/w/$sb && CARGO_PROFILE_PROFILING_DEBUG=line-tables-only cargo build -q --profile profiling --bin bench)
+          cp /tmp/w/$sb/target/profiling/bench /tmp/bin/B_dec_lines
           (cd tools/cmp_opus1 && CARGO_PROFILE_RELEASE_DEBUG=line-tables-only CARGO_PROFILE_RELEASE_STRIP=none \
             cargo build -q --release --target-dir /tmp/o1lines) && cp /tmp/o1lines/release/cmp_opus1 /tmp/bin/opus1_lines
           echo "A=$A ($sa)  B=$B ($sb)" | tee /tmp/bin/refs.txt
@@ -151,21 +157,25 @@ jobs:
           for r in $(seq "$ROUNDS"); do
             while read -r tag in ch br cx mode; do
               o() { echo "enc $tag $1 $(grep -oE '[0-9.]+ ms' <<<"$2" | head -1)" >> t.log; }
-              o libopus "$(/tmp/bin/libopus_enc "$in" "$ch" "$br" "$cx" audio "$mode" 3)"
-              o A "$(/tmp/bin/A_enc "$in" "$ch" "$br" "$cx" audio "$mode" 3)"
-              o B "$(/tmp/bin/B_enc "$in" "$ch" "$br" "$cx" audio "$mode" 3)"
-              o B_fast "$(OXOPUS_FAST=1 /tmp/bin/B_enc "$in" "$ch" "$br" "$cx" audio "$mode" 3)"
-              o B_stock "$(OXOPUS_STOCK=1 /tmp/bin/B_enc "$in" "$ch" "$br" "$cx" audio "$mode" 3 2>/dev/null)"
-              # fixed-point SILK analysis (docs/FIXED_SILK_PLAN.md); a ref without it prints the B time
-              o B_silkfix "$(OXOPUS_SILK_FIXED=1 /tmp/bin/B_enc "$in" "$ch" "$br" "$cx" audio "$mode" 3)"
-              o libopus_stock "$(/tmp/bin/libopus_stock_enc "$in" "$ch" "$br" "$cx" audio "$mode" 3)"
-              o opus1 "$(/tmp/bin/opus1 enc opus1 "$in" "$ch" "$br" "$cx" "$mode" 3)"
+              if [ "$WHAT" != dec ]; then
+                o libopus "$(/tmp/bin/libopus_enc "$in" "$ch" "$br" "$cx" audio "$mode" 3)"
+                o A "$(/tmp/bin/A_enc "$in" "$ch" "$br" "$cx" audio "$mode" 3)"
+                o B "$(/tmp/bin/B_enc "$in" "$ch" "$br" "$cx" audio "$mode" 3)"
+                o B_fast "$(OXOPUS_FAST=1 /tmp/bin/B_enc "$in" "$ch" "$br" "$cx" audio "$mode" 3)"
+                o B_stock "$(OXOPUS_STOCK=1 /tmp/bin/B_enc "$in" "$ch" "$br" "$cx" audio "$mode" 3 2>/dev/null)"
+                # fixed-point SILK analysis (docs/FIXED_SILK_PLAN.md); a ref without it prints the B time
+                o B_silkfix "$(OXOPUS_SILK_FIXED=1 /tmp/bin/B_enc "$in" "$ch" "$br" "$cx" audio "$mode" 3)"
+                o libopus_stock "$(/tmp/bin/libopus_stock_enc "$in" "$ch" "$br" "$cx" audio "$mode" 3)"
+                o opus1 "$(/tmp/bin/opus1 enc opus1 "$in" "$ch" "$br" "$cx" "$mode" 3)"
+              fi
               d() { echo "dec $tag $1 $(grep -oE '[0-9.]+ ms' <<<"$2" | head -1)" >> t.log; }
-              d libopus "$(/tmp/bin/libopus_dec "ref_$tag.pkts" 5)"
-              d A "$(/tmp/bin/A_dec "ref_$tag.pkts" 5)"
-              d B "$(/tmp/bin/B_dec "ref_$tag.pkts" 5)"
-              d B_fast "$(OXOPUS_FAST=1 /tmp/bin/B_dec "ref_$tag.pkts" 5)"
-              d opus1 "$(/tmp/bin/opus1 dec opus1 "ref_$tag.pkts" 5)"
+              if [ "$WHAT" != enc ]; then
+                d libopus "$(/tmp/bin/libopus_dec "ref_$tag.pkts" 5)"
+                d A "$(/tmp/bin/A_dec "ref_$tag.pkts" 5)"
+                d B "$(/tmp/bin/B_dec "ref_$tag.pkts" 5)"
+                d B_fast "$(OXOPUS_FAST=1 /tmp/bin/B_dec "ref_$tag.pkts" 5)"
+                d opus1 "$(/tmp/bin/opus1 dec opus1 "ref_$tag.pkts" 5)"
+              fi
             done < configs.txt
           done
           cat /tmp/bin/refs.txt
@@ -177,6 +187,7 @@ jobs:
               op, tag, codec, ms, _ = l.split()
               s[(op, tag, codec)].append(float(ms))
           for op in ("enc", "dec"):
+              if not any(k[0] == op for k in s): continue
               print(f"\n{op} (ms, median of rounds; ratios of medians)")
               if op == "enc":
                   for tag in dict.fromkeys(k[1] for k in s if k[0] == op):
@@ -195,6 +206,7 @@ jobs:
                         f"   B/A {m['B']/m['A']:.3f}  B/opus1 {m['B']/m['opus1']:.3f}  B_fast/opus1 {m['B_fast']/m['opus1']:.3f}  B/libopus {m['B']/m['libopus']:.3f}")
           PY
       - name: Speech encoder profile, B (exact and fixed SILK) and opus1 (speech_24k)
+        if: contains(fromJSON('["enc","both"]'), env.PROFILE)
         continue-on-error: true
         run: |
           PERF=$(ls /usr/lib/linux-tools*/*/perf /usr/lib/linux-tools/*/perf 2>/dev/null | head -1)
@@ -223,6 +235,7 @@ jobs:
             done
           done
       - name: Instructions per function, A vs B (music_128k, user space)
+        if: contains(fromJSON('["enc","both"]'), env.PROFILE)
         run: |
           PERF=$(ls /usr/lib/linux-tools*/*/perf /usr/lib/linux-tools/*/perf 2>/dev/null | head -1)
           cd /tmp/c
@@ -246,6 +259,7 @@ jobs:
               print(f"  {b.get(k,0)-a.get(k,0):+7d}  A {a.get(k,0):6d}  B {b.get(k,0):6d}  {k[:110]}")
           PY
       - name: Instructions per function, opus1 and B (music_128k, user space)
+        if: contains(fromJSON('["enc","both"]'), env.PROFILE)
         run: |
           PERF=$(ls /usr/lib/linux-tools*/*/perf /usr/lib/linux-tools/*/perf 2>/dev/null | head -1)
           cd /tmp/c
@@ -262,6 +276,7 @@ jobs:
             sort -k2 -rn $v.txt | head -60 | awk '{printf "%7d  %s\n", $2, $4}'
           done
       - name: Inside encode_frame, B exact and stock, and opus1's encode (music_128k, inline-aware, PLAN.md round 8 step 1)
+        if: contains(fromJSON('["enc","both"]'), env.PROFILE)
         run: |
           PERF=$(ls /usr/lib/linux-tools*/*/perf /usr/lib/linux-tools/*/perf 2>/dev/null | head -1)
           cd /tmp/c
@@ -301,6 +316,7 @@ jobs:
             done
           done
       - name: Profile of B in stock mode (speech_24k, music_128k)
+        if: contains(fromJSON('["enc","both"]'), env.PROFILE)
         run: |
           PERF=$(ls /usr/lib/linux-tools*/*/perf /usr/lib/linux-tools/*/perf 2>/dev/null | head -1)
           cd /tmp/c
@@ -310,6 +326,7 @@ jobs:
             $PERF report -i ps.data --no-children --percent-limit 1 --stdio 2>/dev/null | grep -v '^#' | grep -v '^$' | head -25
           done
       - name: Profile of B (perf record, top 25 per config)
+        if: contains(fromJSON('["enc","both"]'), env.PROFILE)
         run: |
           PERF=$(ls /usr/lib/linux-tools*/*/perf /usr/lib/linux-tools/*/perf 2>/dev/null | head -1)
           cd /tmp/c
@@ -319,7 +336,29 @@ jobs:
             $PERF report -i p.data --no-children --percent-limit 1 --stdio 2>/dev/null | grep -v '^#' | grep -v '^$' | head -25
           done < configs.txt
 
+      - name: Decoder profile, B and opus1 (all four configs; top symbols and inline-aware split)
+        if: contains(fromJSON('["dec","both"]'), env.PROFILE)
+        continue-on-error: true
+        run: |
+          sudo sysctl -q kernel.perf_event_paranoid=-1
+          PERF=$(ls /usr/lib/linux-tools*/*/perf /usr/lib/linux-tools/*/perf 2>/dev/null | head -1)
+          cd /tmp/c
+          while read -r tag in ch br cx mode; do
+            for ev in cycles instructions; do
+              $PERF record -q -e $ev:u -c 100003 -o db.data /tmp/bin/B_dec_lines "ref_$tag.pkts" 20 >/dev/null 2>&1
+              $PERF record -q -e $ev:u -c 100003 -o do.data /tmp/bin/opus1_lines dec opus1 "ref_$tag.pkts" 20 >/dev/null 2>&1
+              for v in b o; do
+                [ $v = b ] && { bin=/tmp/bin/B_dec_lines; pat=oxopus; who=B; } || { bin=/tmp/bin/opus1_lines; pat=opus1; who=opus1; }
+                echo "== $who decode $tag ($ev, 20 reps), symbols"
+                $PERF report -i d$v.data --no-children --sort symbol --stdio -F overhead,sample,symbol 2>/dev/null | grep '%' | head -30 | cut -c1-150
+                $PERF script -i d$v.data -F ip,sym,symoff 2>/dev/null > d$v.txt
+                echo "== $who decode $tag ($ev), inline-aware"
+                python3 -I $GITHUB_WORKSPACE/tools/perf_inline.py $bin d$v.txt $pat --top 45
+              done
+            done
+          done < configs.txt
       - name: Resampler cost in oxenc (44.1 kHz vs 48 kHz input, same samples)
+        if: contains(fromJSON('["enc","both"]'), env.PROFILE)
         run: |
           PERF=$(ls /usr/lib/linux-tools*/*/perf /usr/lib/linux-tools/*/perf 2>/dev/null | head -1)
           sb=$(git rev-parse --short "origin/$B" 2>/dev/null || git rev-parse --short "$B")
