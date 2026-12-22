@@ -170,3 +170,18 @@ Checked by hand on 2026-12-13 against opusenc 0.2 (distro build): for tagged FLA
 variants, JPEG/PNG/GIF pictures up to 600 KB, command-line tags and discard options) the OpusTags comment
 list, apart from `ENCODER`/`ENCODER_OPTIONS`, and the OpusHead gain are identical. One deliberate
 difference: an unreadable `REPLAYGAIN_TRACK_GAIN` is skipped (opusenc takes it as 0).
+
+## Speed benchmarks on GitHub runners
+
+`arm-bench.yml` (arm64) and `x86-bench.yml` (x86-64) are run by hand, not on PRs. Both time
+ref `b` against ref `a`, libopus and opus1, for the encoder and the decoder:
+
+```bash
+gh workflow run arm-bench.yml --ref BRANCH -f b=BRANCH -f a=main                  # timing, enc + dec
+gh workflow run arm-bench.yml --ref BRANCH -f b=BRANCH -f what=dec -f profile=dec # decoder only, with perf profiles
+```
+
+`what` (`both`, `enc`, `dec`) selects what is timed; `profile` (`none`, `enc`, `dec`, `both`;
+default `none`) adds the slow perf profiles. `what` does not limit the profiles. The packet
+identity checks always run.
+
