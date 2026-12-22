@@ -2,6 +2,7 @@
 //! it, the fast mode, and the stock x86-64 / arm64 float kernels. The MDCT kernels live with the
 //! MDCT, in `celt/mdct/`.
 
+pub(crate) mod bound;
 pub(crate) mod cpu;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(crate) mod fast;

@@ -69,6 +69,11 @@ pub fn dc_reject(input: &[f32], out: &mut [f32], hp_mem: &mut [f32; 2], ch: usiz
     // stock arm64: clang fuses `(coef*x + VERY_SMALL) + coef2*m` into two FMAs
     if crate::arch::stock_x86::arm_fma() {
         use crate::arch::mathops::madd;
+        #[cfg(target_arch = "aarch64")]
+        if ch == 2 && input.len().is_multiple_of(4) {
+            dc_reject_fused2(input, out, hp_mem, coef, coef2, VERY_SMALL);
+            return;
+        }
         if ch == 2 {
             // two independent recurrences in lock-step (a fused add has a four-cycle latency)
             let (mut m0, mut m1) = (hp_mem[0], hp_mem[1]);
@@ -118,6 +123,27 @@ pub fn dc_reject(input: &[f32], out: &mut [f32], hp_mem: &mut [f32; 2], ch: usiz
             k += ch;
         }
         hp_mem[c] = m0;
+    }
+}
+
+/// The stereo recurrence of [`dc_reject`] in stock arm64 mode, two samples a turn. NEON's `fmla`
+/// overwrites the addend, and the state here is a factor: one step a turn needs a register copy
+/// on the recurrence, two steps need none.
+#[cfg(target_arch = "aarch64")]
+fn dc_reject_fused2(input: &[f32], out: &mut [f32], hp_mem: &mut [f32; 2], coef: f32, coef2: f32, tiny: f32) {
+    use std::arch::aarch64::*;
+    // SAFETY: NEON is baseline; every access is to an array of the length it reads or writes.
+    unsafe {
+        let (tiny, c2) = (vdupq_n_f32(tiny), vdup_n_f32(coef2));
+        let mut m = vld1_f32(hp_mem.as_ptr());
+        for (o, x) in out.as_chunks_mut::<4>().0.iter_mut().zip(input.as_chunks::<4>().0) {
+            let x = vld1q_f32(x.as_ptr());
+            let u = vfmaq_n_f32(tiny, x, coef);
+            let m1 = vfma_f32(vget_low_f32(u), c2, m);
+            vst1q_f32(o.as_mut_ptr(), vsubq_f32(x, vcombine_f32(m, m1)));
+            m = vfma_f32(vget_high_f32(u), c2, m1);
+        }
+        vst1_f32(hp_mem.as_mut_ptr(), m);
     }
 }
 
@@ -1426,4 +1452,23 @@ pub(crate) fn encode_frame(
     enc.done();
     let last_tell = enc.tell();
     (enc.bytes()[..nbytes].to_vec(), last_tell)
+}
+
+#[cfg(all(test, target_arch = "aarch64"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dc_reject_fused2_matches_scalar() {
+        let (coef, tiny) = (6.3f32 * 3.0 / 48000.0, 1e-30f32);
+        let x: Vec<f32> = (0..1920).map(|i| ((i * 7919) % 2003) as f32 * 7.3 - 7000.0).collect();
+        let (mut out, mut mem) = (vec![0.0f32; 1920], [3.5f32, -90.0]);
+        let mut m = mem;
+        dc_reject_fused2(&x, &mut out, &mut mem, coef, 1.0 - coef, tiny);
+        for (i, &v) in x.iter().enumerate() {
+            assert_eq!(out[i].to_bits(), (v - m[i % 2]).to_bits(), "sample {i}");
+            m[i % 2] = (1.0 - coef).mul_add(m[i % 2], coef.mul_add(v, tiny));
+        }
+        assert_eq!(m.map(f32::to_bits), mem.map(f32::to_bits));
+    }
 }

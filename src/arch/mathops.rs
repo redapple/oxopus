@@ -149,6 +149,13 @@ pub fn sumsq_not_below(x: &[f32], limit: f32) -> bool {
             return true;
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    if x.len() <= crate::arch::bound::MAX_N && crate::arch::bound::enabled() {
+        let s = crate::arch::bound::dot(x, x);
+        if s < 0.99f32 * limit {
+            return false;
+        }
+    }
     let sum = inner_prod(x, x);
     !(sum < limit) || sum.is_nan()
 }
