@@ -14,7 +14,10 @@
 mod bitreader;
 mod crc;
 mod lpc;
+mod stream;
 mod wide;
+
+pub use stream::StreamDecoder;
 
 use bitreader::BitReader;
 use crc::{crc16, crc8};
@@ -28,6 +31,8 @@ pub enum FlacError {
     Corrupt,
     /// Valid FLAC that this decoder does not handle (bits per sample changing mid-stream).
     Unsupported,
+    /// The source of a [`StreamDecoder`] failed.
+    Read,
 }
 
 impl std::fmt::Display for FlacError {
@@ -36,6 +41,7 @@ impl std::fmt::Display for FlacError {
             FlacError::NotFlac => "not a FLAC stream",
             FlacError::Corrupt => "corrupt or truncated FLAC stream",
             FlacError::Unsupported => "unsupported FLAC stream (bits per sample changes mid-stream)",
+            FlacError::Read => "read error",
         })
     }
 }

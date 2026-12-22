@@ -124,3 +124,26 @@ fn decode_thread_matches_default() {
     assert!(String::from_utf8_lossy(&r.stderr).contains("FLAC"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A FLAC that turns out to be corrupt half way leaves the output as it was: no new file, and an
+/// older one untouched.
+#[test]
+fn corrupt_flac_keeps_the_old_output() {
+    let dir = std::env::temp_dir().join(format!("oxenc_corrupt_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut flac = std::fs::read("tests/data/flac_st16.flac").unwrap();
+    let at = flac.len() * 2 / 3;
+    flac[at] ^= 0x55;
+    let bad = dir.join("bad.flac");
+    std::fs::write(&bad, flac).unwrap();
+    let (new, old) = (dir.join("new.opus"), dir.join("old.opus"));
+    std::fs::write(&old, b"old").unwrap();
+    for out in [&new, &old] {
+        let r = Command::new(env!("CARGO_BIN_EXE_oxenc")).arg("--quiet").arg(&bad).arg(out).output().unwrap();
+        assert_eq!(r.status.code(), Some(1));
+    }
+    assert!(!new.exists());
+    assert_eq!(std::fs::read(&old).unwrap(), b"old");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "a .part file was left behind");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

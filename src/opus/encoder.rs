@@ -3,8 +3,8 @@
 //! transform codec itself is `celt::encoder`, the speech codec `silk::enc`, and the stream-level
 //! decisions live in `opus::layer`.
 
-use crate::arch::scratch::Buf;
 use crate::analysis::{AnalysisInfo, TonalityAnalysis};
+use crate::arch::scratch::Buf;
 use crate::celt::encoder::{dc_reject, encode_frame, CeltState, Dbg, FrameParams, HybridIn};
 use crate::celt::modes::WINDOW;
 use crate::celt::tables::OVERLAP;
