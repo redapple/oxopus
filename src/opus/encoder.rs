@@ -3,6 +3,7 @@
 //! transform codec itself is `celt::encoder`, the speech codec `silk::enc`, and the stream-level
 //! decisions live in `opus::layer`.
 
+use crate::arch::scratch::Buf;
 use crate::analysis::{AnalysisInfo, TonalityAnalysis};
 use crate::celt::encoder::{dc_reject, encode_frame, CeltState, Dbg, FrameParams, HybridIn};
 use crate::celt::modes::WINDOW;
@@ -890,7 +891,7 @@ impl OpusEncoder {
         c.reduced_dependency = false;
         // dc_reject and the "ridiculous signal" filter, then the delay buffer
         let cc = self.cfg.ch;
-        let mut buf = vec![0.0f32; pcm.len()];
+        let mut buf = Buf::new(pcm.len());
         dc_reject(pcm, &mut buf, &mut self.opus.hp_mem, cc);
         {
             if crate::arch::mathops::sumsq_not_below(&buf, 1e9f32) {
@@ -1057,7 +1058,7 @@ impl OpusEncoder {
     fn finish_hybrid(
         &mut self,
         buf: &[f32],
-        mut celt_in: Vec<f32>,
+        mut celt_in: Buf,
         mut enc: RangeEncoder,
         silk_bytes: i32,
         frame: i32,
@@ -1225,10 +1226,10 @@ impl OpusEncoder {
 
     /// Input of the CELT part of a SILK/hybrid frame (`pcm_buf`): the DC-rejected frame `buf`
     /// delayed by the delay compensation.
-    fn celt_input(&self, buf: &[f32], n: usize) -> Vec<f32> {
+    fn celt_input(&self, buf: &[f32], n: usize) -> Buf {
         let cc = self.cfg.ch;
         let d = if self.cfg.application == Application::Audio { DELAY_COMP } else { 0 };
-        let mut v = vec![0.0f32; n * cc];
+        let mut v = Buf::new(n * cc);
         v[..d.min(n) * cc].copy_from_slice(&self.opus.delay_buf[(ENCODER_BUFFER - d) * cc..][..d.min(n) * cc]);
         if n > d {
             v[d * cc..].copy_from_slice(&buf[..(n - d) * cc]);
@@ -1267,9 +1268,9 @@ impl OpusEncoder {
 
     /// The `DELAY_COMP` most recent samples of the delay buffer followed by `n` DC-rejected
     /// samples (`buf`): the input of a frame once delayed (`opus_encode_frame_native`).
-    fn delay_line(&self, buf: &[f32], n: usize) -> Vec<f32> {
+    fn delay_line(&self, buf: &[f32], n: usize) -> Buf {
         let cc = self.cfg.ch;
-        let mut pb = vec![0.0f32; (DELAY_COMP + n) * cc];
+        let mut pb = Buf::new((DELAY_COMP + n) * cc);
         pb[..DELAY_COMP * cc].copy_from_slice(&self.opus.delay_buf[(ENCODER_BUFFER - DELAY_COMP) * cc..]);
         pb[DELAY_COMP * cc..].copy_from_slice(buf);
         pb
@@ -1297,10 +1298,10 @@ impl OpusEncoder {
     /// The input of a CELT-only frame (the part of `opus_encode_native` and
     /// `opus_encode_frame_native` before `celt_encode_with_ec`): DC rejection, the NaN guard,
     /// the delay compensation of the `Audio` application, and the gain and stereo-width fades.
-    fn condition_celt_input(&mut self, pcm: &[f32], width_q14: i32) -> Vec<f32> {
+    fn condition_celt_input(&mut self, pcm: &[f32], width_q14: i32) -> Buf {
         let cc = self.cfg.ch;
         let n = pcm.len() / cc;
-        let mut buf = vec![0.0f32; pcm.len()];
+        let mut buf = Buf::new(pcm.len());
         dc_reject(pcm, &mut buf, &mut self.opus.hp_mem, cc);
         // opus_encode_native (float API): filters out NaNs and ridiculous signals
         // by clearing the frame and the high-pass memory.
