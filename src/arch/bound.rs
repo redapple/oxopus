@@ -99,6 +99,29 @@ fn dot_abs_body(x: &[f32], y: &[f32]) -> (f32, f32) {
     (s, t)
 }
 
+/// `(sum x[i]^2, sum y[i]^2)`, or the same of `x + y` and `x - y` if `MS`, in lanes.
+#[inline(always)]
+fn energies_body<const MS: bool>(x: &[f32], y: &[f32]) -> (f32, f32) {
+    let pair = |x: f32, y: f32| if MS { (x + y, x - y) } else { (x, y) };
+    let (mut a, mut b) = ([0.0f32; L], [0.0f32; L]);
+    let (xc, xr) = x.as_chunks::<L>();
+    let (yc, yr) = y.as_chunks::<L>();
+    for (x, y) in xc.iter().zip(yc) {
+        for l in 0..L {
+            let (u, v) = pair(x[l], y[l]);
+            a[l] += u * u;
+            b[l] += v * v;
+        }
+    }
+    let (mut s, mut t) = (lanes(a), lanes(b));
+    for (&x, &y) in xr.iter().zip(yr) {
+        let (u, v) = pair(x, y);
+        s += u * u;
+        t += v * v;
+    }
+    (s, t)
+}
+
 #[inline(always)]
 fn sum_abs_body(x: &[f32]) -> f32 {
     let mut a = [0.0f32; L];
@@ -121,6 +144,12 @@ fn dot_avx2(x: &[f32], y: &[f32]) -> f32 {
 #[target_feature(enable = "avx2")]
 fn dot_abs_avx2(x: &[f32], y: &[f32]) -> (f32, f32) {
     dot_abs_body(x, y)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn energies_avx2<const MS: bool>(x: &[f32], y: &[f32]) -> (f32, f32) {
+    energies_body::<MS>(x, y)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -152,6 +181,18 @@ pub(crate) fn dot_abs(x: &[f32], y: &[f32]) -> (f32, f32) {
         return unsafe { dot_abs_avx2(x, y) };
     }
     dot_abs_body(x, y)
+}
+
+/// The energies of `x` and `y`, or of `x + y` and `x - y` if `MS`, summed in lanes.
+#[inline]
+pub(crate) fn energies<const MS: bool>(x: &[f32], y: &[f32]) -> (f32, f32) {
+    assert!(x.len() == y.len() && x.len() <= MAX_N);
+    #[cfg(target_arch = "x86_64")]
+    if cpu::avx2() {
+        // SAFETY: AVX2 checked; the body is safe code.
+        return unsafe { energies_avx2::<MS>(x, y) };
+    }
+    energies_body::<MS>(x, y)
 }
 
 /// Whether [`xcorr`] has a kernel here that beats the serial sums run side by side.
