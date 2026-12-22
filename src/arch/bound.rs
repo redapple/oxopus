@@ -49,125 +49,232 @@ pub(crate) fn greater(lhs: f32, rhs: f32, err: f32) -> Option<bool> {
     }
 }
 
-const L: usize = 16;
-
-#[inline(always)]
-fn lanes(mut a: [f32; L]) -> f32 {
-    for n in [8, 4, 2, 1] {
-        for i in 0..n {
-            a[i] += a[i + n];
+/// The kernels, once per instruction set. The vectors are explicit: LLVM leaves a sum into a
+/// lane array scalar. `$w` lanes a vector, `$u` accumulators (`$u2` where there are two sums),
+/// blocks of that many vectors, then single vectors, then (as a last, zero-padded vector) the rest.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+macro_rules! kernels {
+    ($features:literal, $w:literal, $u:literal, $u2:literal, $v:ident) => {
+        /// `$step` for each whole vector (its offset, one of `$q` accumulators), `$rest` for what is left.
+        macro_rules! drive {
+            ($n:expr, $q:literal, |$i:ident, $k:ident| $step:expr, |$r:ident| $rest:expr) => {{
+                let n: usize = $n;
+                let mut at = 0;
+                while at + $w * $q <= n {
+                    for $k in 0..$q {
+                        let $i = at + $w * $k;
+                        $step;
+                    }
+                    at += $w * $q;
+                }
+                while at + $w <= n {
+                    let ($i, $k) = (at, 0);
+                    $step;
+                    at += $w;
+                }
+                if at < n {
+                    let $r = at;
+                    $rest;
+                }
+            }};
         }
-    }
-    a[0]
+
+        /// The last `x.len() - at < $w` elements, zeros after them.
+        #[inline]
+        #[target_feature(enable = $features)]
+        fn rest(x: &[f32], at: usize) -> $v::V {
+            let mut t = [0.0f32; $w];
+            for (t, x) in t.iter_mut().zip(&x[at..]) {
+                *t = *x;
+            }
+            // SAFETY: `t` has `$w` elements.
+            unsafe { $v::load(t.as_ptr()) }
+        }
+
+        #[inline]
+        #[target_feature(enable = $features)]
+        fn total<const N: usize>(a: [$v::V; N]) -> f32 {
+            let mut s = a[0];
+            for v in &a[1..] {
+                s = $v::add(s, *v);
+            }
+            $v::sum(s)
+        }
+
+        /// # Safety
+        /// The target features; `x.len() == y.len()`.
+        #[target_feature(enable = $features)]
+        pub(super) unsafe fn dot(x: &[f32], y: &[f32]) -> f32 {
+            let mut a = [$v::zero(); $u];
+            drive!(
+                x.len(),
+                $u,
+                |i, k| a[k] = $v::mul_add($v::load(x.as_ptr().add(i)), $v::load(y.as_ptr().add(i)), a[k]),
+                |r| a[0] = $v::mul_add(rest(x, r), rest(y, r), a[0])
+            );
+            total(a)
+        }
+
+        /// # Safety
+        /// The target features.
+        #[target_feature(enable = $features)]
+        pub(super) unsafe fn sum_abs(x: &[f32]) -> f32 {
+            let mut a = [$v::zero(); $u];
+            drive!(
+                x.len(),
+                $u,
+                |i, k| a[k] = $v::add(a[k], $v::abs($v::load(x.as_ptr().add(i)))),
+                |r| a[0] = $v::add(a[0], $v::abs(rest(x, r)))
+            );
+            total(a)
+        }
+
+        /// # Safety
+        /// The target features; `x.len() == y.len()`.
+        #[target_feature(enable = $features)]
+        pub(super) unsafe fn dot_abs(x: &[f32], y: &[f32]) -> (f32, f32) {
+            let (mut a, mut b) = ([$v::zero(); $u2], [$v::zero(); $u2]);
+            macro_rules! step {
+                ($x:expr, $y:expr, $k:expr) => {{
+                    let p = $v::mul($x, $y);
+                    a[$k] = $v::add(a[$k], p);
+                    b[$k] = $v::add(b[$k], $v::abs(p));
+                }};
+            }
+            drive!(
+                x.len(),
+                $u2,
+                |i, k| step!($v::load(x.as_ptr().add(i)), $v::load(y.as_ptr().add(i)), k),
+                |r| step!(rest(x, r), rest(y, r), 0)
+            );
+            (total(a), total(b))
+        }
+
+        /// # Safety
+        /// The target features; `x.len() == y.len()`.
+        #[target_feature(enable = $features)]
+        pub(super) unsafe fn energies<const MS: bool>(x: &[f32], y: &[f32]) -> (f32, f32) {
+            let (mut a, mut b) = ([$v::zero(); $u2], [$v::zero(); $u2]);
+            macro_rules! step {
+                ($x:expr, $y:expr, $k:expr) => {{
+                    let (x, y) = ($x, $y);
+                    let (u, v) = if MS { ($v::add(x, y), $v::sub(x, y)) } else { (x, y) };
+                    a[$k] = $v::mul_add(u, u, a[$k]);
+                    b[$k] = $v::mul_add(v, v, b[$k]);
+                }};
+            }
+            drive!(
+                x.len(),
+                $u2,
+                |i, k| step!($v::load(x.as_ptr().add(i)), $v::load(y.as_ptr().add(i)), k),
+                |r| step!(rest(x, r), rest(y, r), 0)
+            );
+            (total(a), total(b))
+        }
+    };
 }
 
-#[inline(always)]
-fn dot_body(x: &[f32], y: &[f32]) -> f32 {
-    let mut a = [0.0f32; L];
-    let (xc, xr) = x.as_chunks::<L>();
-    let (yc, yr) = y.as_chunks::<L>();
-    for (x, y) in xc.iter().zip(yc) {
-        for l in 0..L {
-            a[l] += x[l] * y[l];
-        }
-    }
-    let mut s = lanes(a);
-    for (x, y) in xr.iter().zip(yr) {
-        s += x * y;
-    }
-    s
-}
-
-/// `(sum x[i] * y[i], sum |x[i] * y[i]|)`, in lanes.
-#[inline(always)]
-fn dot_abs_body(x: &[f32], y: &[f32]) -> (f32, f32) {
-    let (mut a, mut b) = ([0.0f32; L], [0.0f32; L]);
-    let (xc, xr) = x.as_chunks::<L>();
-    let (yc, yr) = y.as_chunks::<L>();
-    for (x, y) in xc.iter().zip(yc) {
-        for l in 0..L {
-            let p = x[l] * y[l];
-            a[l] += p;
-            b[l] += p.abs();
-        }
-    }
-    let (mut s, mut t) = (lanes(a), lanes(b));
-    for (x, y) in xr.iter().zip(yr) {
-        s += x * y;
-        t += (x * y).abs();
-    }
-    (s, t)
-}
-
-/// `(sum x[i]^2, sum y[i]^2)`, or the same of `x + y` and `x - y` if `MS`, in lanes.
-#[inline(always)]
-fn energies_body<const MS: bool>(x: &[f32], y: &[f32]) -> (f32, f32) {
-    let pair = |x: f32, y: f32| if MS { (x + y, x - y) } else { (x, y) };
-    let (mut a, mut b) = ([0.0f32; L], [0.0f32; L]);
-    let (xc, xr) = x.as_chunks::<L>();
-    let (yc, yr) = y.as_chunks::<L>();
-    for (x, y) in xc.iter().zip(yc) {
-        for l in 0..L {
-            let (u, v) = pair(x[l], y[l]);
-            a[l] += u * u;
-            b[l] += v * v;
-        }
-    }
-    let (mut s, mut t) = (lanes(a), lanes(b));
-    for (&x, &y) in xr.iter().zip(yr) {
-        let (u, v) = pair(x, y);
-        s += u * u;
-        t += v * v;
-    }
-    (s, t)
-}
-
-#[inline(always)]
-fn sum_abs_body(x: &[f32]) -> f32 {
-    let mut a = [0.0f32; L];
-    let (xc, xr) = x.as_chunks::<L>();
-    for x in xc {
-        for l in 0..L {
-            a[l] += x[l].abs();
-        }
-    }
-    xr.iter().fold(lanes(a), |s, x| s + x.abs())
+/// One-instruction wrappers, so that the kernels read the same for both.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+macro_rules! ops {
+    ($features:literal, $($name:ident($($arg:ident),*) = $e:expr;)*) => {
+        $(#[inline]
+        #[target_feature(enable = $features)]
+        pub(super) fn $name($($arg: V),*) -> V {
+            $e
+        })*
+    };
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-fn dot_avx2(x: &[f32], y: &[f32]) -> f32 {
-    dot_body(x, y)
+mod avx2 {
+    mod v {
+        use std::arch::x86_64::*;
+        pub(super) type V = __m256;
+        ops! { "avx2",
+            zero() = _mm256_setzero_ps();
+            add(a, b) = _mm256_add_ps(a, b);
+            sub(a, b) = _mm256_sub_ps(a, b);
+            mul(a, b) = _mm256_mul_ps(a, b);
+            mul_add(a, b, c) = _mm256_add_ps(_mm256_mul_ps(a, b), c);
+            abs(a) = _mm256_andnot_ps(_mm256_set1_ps(-0.0), a);
+        }
+        /// # Safety
+        /// AVX2; eight readable floats at `p`.
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        pub(super) unsafe fn load(p: *const f32) -> V {
+            _mm256_loadu_ps(p)
+        }
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        pub(super) fn sum(a: V) -> f32 {
+            let q = _mm_add_ps(_mm256_castps256_ps128(a), _mm256_extractf128_ps::<1>(a));
+            let d = _mm_add_ps(q, _mm_movehl_ps(q, q));
+            _mm_cvtss_f32(_mm_add_ss(d, _mm_shuffle_ps::<1>(d, d)))
+        }
+    }
+    kernels!("avx2", 8, 4, 2, v);
 }
 
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-fn dot_abs_avx2(x: &[f32], y: &[f32]) -> (f32, f32) {
-    dot_abs_body(x, y)
+#[cfg(target_arch = "aarch64")]
+mod neon {
+    mod v {
+        use std::arch::aarch64::*;
+        pub(super) type V = float32x4_t;
+        ops! { "neon",
+            zero() = vdupq_n_f32(0.0);
+            add(a, b) = vaddq_f32(a, b);
+            sub(a, b) = vsubq_f32(a, b);
+            mul(a, b) = vmulq_f32(a, b);
+            mul_add(a, b, c) = vfmaq_f32(c, a, b);
+            abs(a) = vabsq_f32(a);
+        }
+        /// # Safety
+        /// Four readable floats at `p`.
+        #[inline]
+        #[target_feature(enable = "neon")]
+        pub(super) unsafe fn load(p: *const f32) -> V {
+            vld1q_f32(p)
+        }
+        #[inline]
+        #[target_feature(enable = "neon")]
+        pub(super) fn sum(a: V) -> f32 {
+            vaddvq_f32(a)
+        }
+    }
+    kernels!("neon", 4, 8, 4, v);
 }
 
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-fn energies_avx2<const MS: bool>(x: &[f32], y: &[f32]) -> (f32, f32) {
-    energies_body::<MS>(x, y)
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-fn sum_abs_avx2(x: &[f32]) -> f32 {
-    sum_abs_body(x)
+/// Calls the kernel this CPU has, or evaluates the plain serial sum.
+macro_rules! dispatch {
+    ($kernel:ident $(::<$g:ident>)? ($($arg:expr),*), $plain:expr) => {{
+        #[cfg(target_arch = "x86_64")]
+        if cpu::avx2() {
+            // SAFETY: AVX2 checked; equal lengths asserted by the caller.
+            return unsafe { avx2::$kernel$(::<$g>)?($($arg),*) };
+        }
+        #[cfg(target_arch = "aarch64")]
+        if cpu::neon() {
+            // SAFETY: NEON is baseline; equal lengths asserted by the caller.
+            return unsafe { neon::$kernel$(::<$g>)?($($arg),*) };
+        }
+        $plain
+    }};
 }
 
 /// `sum x[i] * y[i]`, summed in lanes.
 #[inline]
 pub(crate) fn dot(x: &[f32], y: &[f32]) -> f32 {
     assert!(x.len() == y.len() && x.len() <= MAX_N);
-    #[cfg(target_arch = "x86_64")]
-    if cpu::avx2() {
-        // SAFETY: AVX2 checked; the body is safe code.
-        return unsafe { dot_avx2(x, y) };
-    }
-    dot_body(x, y)
+    dispatch!(dot(x, y), x.iter().zip(y).fold(0.0, |s, (x, y)| s + x * y))
+}
+
+/// `sum |x[i]|`, summed in lanes.
+#[inline]
+pub(crate) fn sum_abs(x: &[f32]) -> f32 {
+    assert!(x.len() <= MAX_N);
+    dispatch!(sum_abs(x), x.iter().fold(0.0, |s, x| s + x.abs()))
 }
 
 /// `(sum x[i] * y[i], sum |x[i] * y[i]|)`, summed in lanes: the second bounds the error of the
@@ -175,24 +282,20 @@ pub(crate) fn dot(x: &[f32], y: &[f32]) -> f32 {
 #[inline]
 pub(crate) fn dot_abs(x: &[f32], y: &[f32]) -> (f32, f32) {
     assert!(x.len() == y.len() && x.len() <= MAX_N);
-    #[cfg(target_arch = "x86_64")]
-    if cpu::avx2() {
-        // SAFETY: AVX2 checked; the body is safe code.
-        return unsafe { dot_abs_avx2(x, y) };
-    }
-    dot_abs_body(x, y)
+    dispatch!(dot_abs(x, y), x.iter().zip(y).fold((0.0, 0.0), |(s, t), (x, y)| (s + x * y, t + (x * y).abs())))
 }
 
 /// The energies of `x` and `y`, or of `x + y` and `x - y` if `MS`, summed in lanes.
 #[inline]
 pub(crate) fn energies<const MS: bool>(x: &[f32], y: &[f32]) -> (f32, f32) {
     assert!(x.len() == y.len() && x.len() <= MAX_N);
-    #[cfg(target_arch = "x86_64")]
-    if cpu::avx2() {
-        // SAFETY: AVX2 checked; the body is safe code.
-        return unsafe { energies_avx2::<MS>(x, y) };
-    }
-    energies_body::<MS>(x, y)
+    dispatch!(
+        energies::<MS>(x, y),
+        x.iter().zip(y).fold((0.0, 0.0), |(s, t), (&x, &y)| {
+            let (u, v) = if MS { (x + y, x - y) } else { (x, y) };
+            (s + u * u, t + v * v)
+        })
+    )
 }
 
 /// Whether [`xcorr`] has a kernel here that beats the serial sums run side by side.
@@ -284,18 +387,6 @@ unsafe fn xcorr_neon(x: &[f32], y: &[f32], out: &mut [f32]) {
         }
         i = (i + 32).min(out.len() - 32);
     }
-}
-
-/// `sum |x[i]|`, summed in lanes.
-#[inline]
-pub(crate) fn sum_abs(x: &[f32]) -> f32 {
-    assert!(x.len() <= MAX_N);
-    #[cfg(target_arch = "x86_64")]
-    if cpu::avx2() {
-        // SAFETY: AVX2 checked; the body is safe code.
-        return unsafe { sum_abs_avx2(x) };
-    }
-    sum_abs_body(x)
 }
 
 #[cfg(test)]

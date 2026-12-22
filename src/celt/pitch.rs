@@ -661,9 +661,10 @@ fn coarse_best(x: &[f32], y: &[f32], max_pitch: usize) -> Option<[usize; 2]> {
         let total = bound::dot(&y[..lag], &y[..lag]);
         // The score of a lag, xcorr / sqrt(syy), is off by at most `err`: |xcorr error| <= REL_1K *
         // |x| |y window|, and `syy` is that window's energy + 1, give or take the drift of its
-        // recurrence, REL * total (hence the check that no window is that quiet).
-        let low = syys.iter().fold(f32::INFINITY, |m, &v| if v < m { v } else { m });
-        if !(xx < 1e15 && total < 1e15 && bound::REL * total < 0.5f32 * low) || !(xcorr[second] > 0.0) {
+        // recurrence, REL * total. Where that drift matters (a quiet window next to loud ones)
+        // the lag gets its serial sum in any case; the two picks must not be such lags.
+        let quiet = 2.0f32 * bound::REL * total;
+        if !(xx < 1e15 && total < 1e15 && syys[first] > quiet && syys[second] > quiet && xcorr[second] > 0.0) {
             return None;
         }
         let err = 1.6f32 * bound::REL_1K * xx.sqrt();
@@ -674,31 +675,24 @@ fn coarse_best(x: &[f32], y: &[f32], max_pitch: usize) -> Option<[usize; 2]> {
             return None;
         }
         let t = floor * floor;
-        let mut keep = Buf::new(max_pitch);
-        let mut count = 0u32;
-        for i in 0..max_pitch {
-            let k = xcorr[i] > 0.0 && xcorr[i] * xcorr[i] >= t * syys[i];
-            keep[i] = if k { 1.0 } else { 0.0 };
-            count += k as u32;
-        }
-        if count > 24 {
-            return None;
-        }
-        // serial sums, 8 lags side by side
-        let mut i = 0;
-        while i < max_pitch {
-            if keep[i] == 0.0 {
-                xcorr[i] = 0.0;
-                i += 1;
-                continue;
+        // serial sums, 8 lags side by side, for the blocks with a candidate
+        let mut at = 0;
+        while at < max_pitch {
+            let start = at.min(max_pitch - 8);
+            let block: &mut [f32; 8] = (&mut xcorr[start..start + 8]).try_into().unwrap();
+            let energy: &[f32; 8] = syys[start..start + 8].try_into().unwrap();
+            let mut keep = [false; 8];
+            for l in 0..8 {
+                keep[l] = (block[l] >= 0.0 && block[l] * block[l] >= t * energy[l]) | (energy[l] <= quiet);
             }
-            let start = i.min(max_pitch - 8);
-            let mut s = [0.0f32; 8];
-            pitch_xcorr(x, &y[start..], &mut s, len, 8);
-            for j in i..start + 8 {
-                xcorr[j] = if keep[j] != 0.0 { s[j - start] } else { 0.0 };
+            let mut serial = [0.0f32; 8];
+            if keep != [false; 8] {
+                pitch_xcorr(x, &y[start..], &mut serial, len, 8);
             }
-            i = start + 8;
+            for l in at - start..8 {
+                block[l] = if keep[l] { serial[l] } else { 0.0 };
+            }
+            at = start + 8;
         }
         Some(scan(&xcorr, &syys))
     }
