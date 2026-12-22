@@ -551,8 +551,9 @@ impl CeltDecoder {
             }
             return Ok(());
         }
+        // From MIN_N up the exact segments below are faster than the fused recurrence.
         #[cfg(target_arch = "x86_64")]
-        if self.fast && crate::arch::cpu::avx2_fma() {
+        if self.fast && n < crate::celt::deemph::MIN_N && crate::arch::cpu::avx2_fma() {
             self.preemph_mem =
                 unsafe { crate::celt::mdct::avx2::deemph_fma(x0, x1, &mut pcm[..2 * n], coef0, self.preemph_mem) };
             if dec.tell() > 8 * len {
