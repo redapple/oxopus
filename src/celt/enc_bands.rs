@@ -122,7 +122,7 @@ fn itheta_q30(emid: f32, eside: f32) -> i32 {
 fn bounded_itheta<const STEREO: bool>(x: &[f32], y: &[f32]) -> Option<i32> {
     use crate::arch::bound;
     let n = x.len();
-    if !(16..=256).contains(&n) || y.len() != n || !bound::enabled() {
+    if true || !(16..=256).contains(&n) || y.len() != n || !bound::enabled() {
         return None;
     }
     let (emid, eside) = bound::energies::<STEREO>(x, y);
