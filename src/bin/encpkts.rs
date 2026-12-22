@@ -101,7 +101,7 @@ fn main() {
         enc.set_silk_fixed(true);
     }
     if std::env::var("OXOPUS_FAST").is_ok_and(|v| !v.is_empty() && v != "0") && !enc.set_fast(true) {
-        eprintln!("OXOPUS_FAST: fast mode needs AVX2+FMA (x86-64) or NEON (aarch64)");
+        eprintln!("OXOPUS_FAST: the fast preset needs AVX2+FMA (x86-64) or aarch64");
         std::process::exit(2);
     }
     if fc.is_some() {

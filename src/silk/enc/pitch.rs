@@ -122,7 +122,7 @@ pub(crate) fn pitch_analysis_core(
     complexity: usize,
     nb_subfr: usize,
 ) -> PitchOut {
-    if crate::arch::stock_x86::silk_fused() {
+    if crate::arch::stock_x86::arm_fma() {
         pitch_analysis_core_f::<true>(
             frame,
             ltp_corr,
@@ -491,7 +491,7 @@ pub(crate) fn find_pitch_lags(
     flp::apply_sine_window(&mut wsig[la + mid..], &x[xp..], 2, la);
     let mut ac = [0f32; MAX_ORDER + 1];
     flp::autocorrelation(&mut ac, &wsig, win, order + 1);
-    let fma = crate::arch::stock_x86::silk_fused(); // stock arm64: clang fuses these `a + b*c`
+    let fma = crate::arch::stock_x86::arm_fma(); // stock arm64: clang fuses these `a + b*c`
     ac[0] += crate::arch::mathops::madd(ac[0], 1e-3f32, 1.0, fma);
     let mut refl = [0f32; MAX_ORDER];
     let res_nrg = flp::schur(&mut refl, &ac, order);

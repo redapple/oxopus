@@ -34,7 +34,7 @@ src/
   opusenc/       writer.rs (a libopusenc port that reproduces opusenc files), resampler.rs (speex)
   flac/          FLAC decoder for `oxenc`
   arch/          cpu.rs (feature detection, OXOPUS_NO_SIMD), bound.rs (decisions from bounded sums), mathops.rs (libm as libopus builds
-                 it), fast*.rs (fast mode), stock_x86.rs and stock_arm.rs (stock libopus kernels)
+                 it), fast*.rs (decoder fast mode), stock.rs, stock_x86.rs and stock_arm.rs (stock libopus kernels)
   fuzzing.rs     fuzz target bodies (devtools)
   bin/           decode, bench, encode, oxenc and the devtools programs
 ```

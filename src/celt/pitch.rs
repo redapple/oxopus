@@ -3,12 +3,12 @@
 
 use crate::arch::scratch::Buf;
 
-/// Whether the encode call sums in the reassociated order (see `fast::reassociated`).
+/// Whether the encode call sums in the reassociated order (see `stock::reassociated`).
 #[inline(always)]
 fn stock() -> bool {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
-        crate::arch::fast::reassociated()
+        crate::arch::stock::reassociated()
     }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
@@ -26,8 +26,8 @@ pub(crate) fn pitch_xcorr(x: &[f32], y: &[f32], xcorr: &mut [f32], len: usize, m
     assert!(x.len() >= len && xcorr.len() >= max_pitch);
     assert!(max_pitch == 0 || y.len() >= max_pitch - 1 + len);
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    if crate::arch::fast::reassociated() {
-        crate::arch::fast::pitch_xcorr(x, y, xcorr, len, max_pitch);
+    if crate::arch::stock::reassociated() {
+        crate::arch::stock::pitch_xcorr(x, y, xcorr, len, max_pitch);
         return;
     }
     #[cfg(target_arch = "x86_64")]
@@ -824,7 +824,7 @@ pub fn pitch_search(x_lp: &[f32], y: &[f32], len: usize, max_pitch: usize) -> i3
     };
     let half = max_pitch >> 1;
     if stock() {
-        // the stock / fast kernels sum each lag on its own
+        // the stock kernels sum each lag on its own
         for i in 0..half {
             xcorr[i] = 0.0;
             if (i as i32 - 2 * best[0] as i32).abs() > 2 && (i as i32 - 2 * best[1] as i32).abs() > 2 {

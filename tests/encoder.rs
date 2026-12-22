@@ -681,7 +681,43 @@ fn mode_switches_celt_silk_hybrid() {
     );
 }
 
-/// Experimental fast mode: not bit-exact, so check that the packets decode and that the
+/// The fast preset is stock mode packet for packet: everywhere on x86-64, on aarch64 for CELT-only
+/// streams (SILK takes the fixed-point analysis there).
+#[test]
+fn fast_preset_is_stock_mode() {
+    let mut pcm = read_f32("tests/data/enc_mono_40f.f32");
+    pcm.extend(read_f32("tests/data/enc_syn_1s.f32"));
+    for (mode, br) in [(ForceMode::Celt, 64000), (ForceMode::Silk, 16000), (ForceMode::Hybrid, 24000)] {
+        if cfg!(target_arch = "aarch64") && mode != ForceMode::Celt {
+            continue;
+        }
+        let encode = |fast: bool| {
+            let mut enc = OpusEncoder::new(EncoderConfig {
+                channels: 1,
+                bitrate: Bitrate::Bits(br),
+                complexity: 10,
+                rate_mode: RateMode::Vbr,
+                lsb_depth: 24,
+            })
+            .unwrap();
+            enc.set_application(Application::Audio);
+            enc.set_force_mode(Some(mode));
+            let on = if fast { enc.set_fast(true) } else { enc.set_stock_x86_kernels(true) };
+            let mut buf = [0u8; 4000];
+            let packets: Vec<Vec<u8>> = pcm
+                .chunks_exact(960)
+                .map(|f| {
+                    let n = enc.encode_float(f, &mut buf).unwrap();
+                    buf[..n].to_vec()
+                })
+                .collect();
+            (on, packets)
+        };
+        assert!(encode(true) == encode(false), "{mode:?}");
+    }
+}
+
+/// The fast preset is not the exact mode, so check that the packets decode and that the
 /// decoded signal stays close to the exact-mode decode (same input, same settings).
 #[test]
 fn fast_mode_close_to_exact() {
@@ -705,7 +741,7 @@ fn fast_mode_close_to_exact() {
             let mut enc = OpusEncoder::new(cfg).unwrap();
             enc.set_application(app);
             if fast && !enc.set_fast(true) {
-                return; // no AVX2+FMA: fast mode unavailable
+                return; // no AVX2+FMA: preset unavailable
             }
             let mut dec = OpusDecoder::new();
             let (mut buf, mut out) = ([0u8; 4000], Vec::new());
@@ -735,7 +771,7 @@ fn fast_mode_close_to_exact() {
     }
 }
 
-/// Fast mode on SILK and hybrid: its float analysis (warped autocorrelation, Burg) rounds
+/// The fast preset on SILK and hybrid: its analysis (stock kernels, fixed-point on aarch64) rounds
 /// differently, which changes SILK's quantisation decisions, so the decode is not close to the
 /// exact decode sample by sample. It must still decode and stay as close to the input: the SNR
 /// against the input (at the codec delay found on the exact decode) within 1 dB of exact mode.
@@ -764,7 +800,7 @@ fn fast_mode_speech_close_to_input() {
             enc.set_force_mode(Some(mode));
             enc.set_bandwidth(bw);
             if fast && !enc.set_fast(true) {
-                return; // no AVX2+FMA: fast mode unavailable
+                return; // no AVX2+FMA: preset unavailable
             }
             let mut dec = OpusDecoder::new();
             let (mut buf, mut out) = ([0u8; 4000], Vec::new());

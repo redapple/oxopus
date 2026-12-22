@@ -286,7 +286,6 @@ fn rotation_coefs(len: i32, fk: i32) -> (f32, f32) {
     })
 }
 
-/// Encoder fast mode: bands at least this long use the blocked-scan rotation.
 /// Spreading rotation (`exp_rotation`), decoder direction only needs dir = -1.
 #[allow(clippy::too_many_arguments)]
 pub fn exp_rotation(x: &mut [f32], len: usize, dir: i32, stride: usize, k: usize, spread: usize, fast: bool) {
@@ -320,14 +319,11 @@ pub fn exp_rotation(x: &mut [f32], len: usize, dir: i32, stride: usize, k: usize
     }
 }
 
-/// The stride-1 rotation: in fast mode the FMA kernels (see `fast::rot1`), else `exp_rotation1`.
+/// The stride-1 rotation: in the decoder's fast mode the FMA kernels (see `fast::rot1`), else `exp_rotation1`.
 fn rotate_stride1(xs: &mut [f32], l: usize, c: f32, s: f32, fast: bool) {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     if fast && l >= 2 && crate::arch::fast::available() {
-        // The blocked scan is used by the encoder's fast mode on both architectures, and by the
-        // decoder's on aarch64 only: on x86-64 the decoder keeps the FMA recurrence.
-        let scan = if cfg!(target_arch = "x86_64") { crate::arch::stock_x86::fast() } else { true };
-        crate::arch::fast::rot1(xs, l, c, s, scan);
+        crate::arch::fast::rot1(xs, l, c, s);
         return;
     }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
