@@ -64,7 +64,8 @@ impl From<CeltError> for DecodeError {
 /// `-8_388_608..=8_388_607` before storing 3-byte samples. (libopus after 1.6.1 saturates at
 /// +/-2^24; the two differ only beyond twice full scale.)
 pub fn f32_to_i24(x: f32) -> i32 {
-    (x * 8_388_608.0).round_ties_even() as i32
+    // not `round_ties_even`: that is a libm call on baseline x86-64
+    crate::arch::mathops::round_even_sat(x * 8_388_608.0)
 }
 
 impl Default for OpusDecoder {

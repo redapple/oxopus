@@ -1118,7 +1118,7 @@ pub fn quant_all_bands(
     let resynth = theta_rdo;
     let norm_offset = m * eb(start);
     let norm_len = (m * eb(NB_EBANDS - 1) - norm_offset) as usize;
-    let mut norm = vec![0.0f32; if resynth { norm_len } else { 0 }];
+    let mut norm = crate::arch::scratch::Buf::new(if resynth { norm_len } else { 0 });
     let mut collapse_masks = [0u8; 2 * NB_EBANDS];
     let mut lowband_offset = 0usize;
     let mut update_lowband = true;

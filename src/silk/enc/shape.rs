@@ -302,26 +302,31 @@ unsafe fn warped_autocorrelation_strided_avx2<const NV: usize>(
     assert!(order < 4 * NV && order <= MAX_SHAPE_LPC_ORDER && length <= WAVE_MAX_LEN);
     assert!(corr.len() > order && input.len() >= length);
     const LEAD: usize = 3 * 7 + 8; // room for m - 3 * NV < 0 and m = t - v < 0
-    let mut xp = [0f64; LEAD + WAVE_MAX_LEN];
-    for n in 0..length {
-        xp[LEAD + n] = input[n] as f64;
+    // zero before and after the input
+    let mut xp = [0f64; LEAD + WAVE_MAX_LEN + MAX_SHAPE_LPC_ORDER + 8];
+    for (o, &v) in xp[LEAD..].iter_mut().zip(&input[..length]) {
+        *o = v as f64;
     }
     // xs[i] is xs[m] with m = i - NV
     let steps = length + order;
-    let mut xs = [_mm256_setzero_pd(); WAVE_MAX_LEN + MAX_SHAPE_LPC_ORDER + 8];
-    for (i, v) in xs[..steps + NV].iter_mut().enumerate() {
-        // LEAD + m - j * NV >= 0 for m >= -NV; m < length + order <= length + 3 * NV, so the
-        // highest index (j = 0) is below LEAD + length + 3 * NV ... reads past the input are zero
-        let at = |j: usize| {
-            let k = (LEAD + i) as isize - NV as isize - (j * NV) as isize;
-            if (k as usize) < xp.len() {
-                xp[k as usize]
-            } else {
-                0.0
-            }
-        };
-        *v = _mm256_setr_pd(at(0), at(1), at(2), at(3));
+    // Lane j of xs[i] is xp[LEAD + i - NV - j * NV]: four consecutive xs are the transpose of
+    // four unaligned loads. Left uninitialised past what the loop below reads.
+    let mut xs = [const { std::mem::MaybeUninit::<__m256d>::uninit() }; WAVE_MAX_LEN + MAX_SHAPE_LPC_ORDER + 12];
+    let mut i = 0;
+    while i < steps + NV {
+        // SAFETY: `LEAD + i - 4 * NV >= 0` and `LEAD + i - NV + 4 <= LEAD + steps + 3 <= xp.len()`.
+        let r: [__m256d; 4] =
+            std::array::from_fn(|j| unsafe { _mm256_loadu_pd(xp.as_ptr().add(LEAD + i - NV - j * NV)) });
+        let (a, b) = (_mm256_unpacklo_pd(r[0], r[1]), _mm256_unpackhi_pd(r[0], r[1]));
+        let (c, d) = (_mm256_unpacklo_pd(r[2], r[3]), _mm256_unpackhi_pd(r[2], r[3]));
+        xs[i].write(_mm256_permute2f128_pd::<0x20>(a, c));
+        xs[i + 1].write(_mm256_permute2f128_pd::<0x20>(b, d));
+        xs[i + 2].write(_mm256_permute2f128_pd::<0x31>(a, c));
+        xs[i + 3].write(_mm256_permute2f128_pd::<0x31>(b, d));
+        i += 4;
     }
+    // SAFETY: `xs[..steps + NV]` was just written.
+    let xs = unsafe { std::slice::from_raw_parts(xs.as_ptr() as *const __m256d, steps + NV) };
     let zero = _mm256_setzero_pd();
     let w = _mm256_set1_pd(warping as f64);
     let shift = |a: __m256d| _mm256_shuffle_pd(_mm256_permute2f128_pd(zero, a, 0x21), a, 0b0101);
@@ -399,28 +404,29 @@ fn warped_autocorrelation_strided_neon<const NV: usize, const F: bool>(
     assert!(order < 2 * NV && order <= MAX_SHAPE_LPC_ORDER && length <= WAVE_MAX_LEN);
     assert!(corr.len() > order && input.len() >= length);
     const LEAD: usize = 13 + 14; // room for m - NV < 0 and m = t - v < 0
-    let mut xp = [0f64; LEAD + WAVE_MAX_LEN];
-    for n in 0..length {
-        xp[LEAD + n] = input[n] as f64;
+    // zero before and after the input
+    let mut xp = [0f64; LEAD + WAVE_MAX_LEN + MAX_SHAPE_LPC_ORDER + 2];
+    for (o, &v) in xp[LEAD..].iter_mut().zip(&input[..length]) {
+        *o = v as f64;
     }
     let steps = length + order;
-    // SAFETY: NEON is baseline on aarch64; all indexing below is bounds-checked.
+    // SAFETY: NEON is baseline on aarch64; the pointer loads are bounded where they are made, the
+    // rest of the indexing is checked.
     unsafe {
         let zero = vdupq_n_f64(0.0);
-        // xs[i] = [x_m, x_{m - NV}] with m = i - NV (zero outside 0..length)
-        let mut xs = [zero; WAVE_MAX_LEN + MAX_SHAPE_LPC_ORDER + 14];
-        for (i, v) in xs[..steps + NV].iter_mut().enumerate() {
-            let at = |j: usize| {
-                let k = (LEAD + i) as isize - NV as isize - (j * NV) as isize;
-                if (k as usize) < xp.len() {
-                    xp[k as usize]
-                } else {
-                    0.0
-                }
-            };
-            let pair = [at(0), at(1)];
-            *v = vld1q_f64(pair.as_ptr());
+        // xs[i] = [x_m, x_{m - NV}] with m = i - NV (zero outside 0..length): two consecutive
+        // xs are the two zips of two unaligned loads. Left uninitialised past what is read below.
+        let mut xs = [const { std::mem::MaybeUninit::<float64x2_t>::uninit() }; WAVE_MAX_LEN + MAX_SHAPE_LPC_ORDER + 14];
+        let mut i = 0;
+        while i < steps + NV {
+            // `LEAD + i - 2 * NV >= 1` and `LEAD + i - NV + 2 <= LEAD + steps + 1 <= xp.len()`
+            let p = xp.as_ptr().add(LEAD + i - NV);
+            let (a, b) = (vld1q_f64(p), vld1q_f64(p.sub(NV)));
+            xs[i].write(vzip1q_f64(a, b));
+            xs[i + 1].write(vzip2q_f64(a, b));
+            i += 2;
         }
+        let xs = std::slice::from_raw_parts(xs.as_ptr() as *const float64x2_t, steps + NV);
         let w = vdupq_n_f64(warping as f64);
         let shift = |a: float64x2_t| vextq_f64::<1>(zero, a); // [0, a0]
         let (mut w1, mut w2, mut c) = ([zero; NV], [zero; NV], [zero; NV]); // taps at t-1, t-2

@@ -5,6 +5,7 @@
 
 use crate::celt::encoder::{amp2_log2, compute_band_energies, normalise_bands, Dbg};
 use crate::arch::mathops::max32;
+use crate::arch::scratch::Buf;
 use crate::celt::mdct::mdct_forward;
 use crate::celt::modes::{PREEMPH, WINDOW};
 use crate::celt::tables::{COMBFILTER_MAXPERIOD, COMBFILTER_MINPERIOD, NB_EBANDS, OVERLAP};
@@ -13,16 +14,16 @@ use crate::celt::transient::transient_analysis;
 
 /// Front-end output of one frame; channels back to back.
 pub struct Analysis {
-    pub freq: Vec<f32>,
+    pub(crate) freq: Buf,
     pub band_e: [f32; 2 * NB_EBANDS],
     pub band_log_e: [f32; 2 * NB_EBANDS],
-    pub x: Vec<f32>,
+    pub(crate) x: Buf,
 }
 
 /// Result of the time-domain stage (pre-emphasis, tone, transient).
 pub struct Prepared {
-    /// One buffer of `OVERLAP + n` samples per channel.
-    pub inb: Vec<Vec<f32>>,
+    /// One buffer of `OVERLAP + n` samples per channel (the second is empty for mono).
+    pub(crate) inb: [Buf; 2],
     pub silence: bool,
     pub is_transient: bool,
     pub tf_estimate: f32,
@@ -84,20 +85,19 @@ impl Frontend {
         let need_clip = sample_max > 65536.0f32;
         let silence = sample_max <= 1.0f32 / (1u32 << lsb_depth) as f32;
 
-        let mut pre: Vec<Vec<f32>> = Vec::with_capacity(ch);
-        for c in 0..ch {
-            let mut p = Vec::with_capacity(n + OVERLAP);
-            p.extend_from_slice(&self.prefilter_mem[c][COMBFILTER_MAXPERIOD - OVERLAP..]);
+        let mut pre = Buf::channels(ch, n + OVERLAP);
+        for (c, p) in pre[..ch].iter_mut().enumerate() {
+            p[..OVERLAP].copy_from_slice(&self.prefilter_mem[c][COMBFILTER_MAXPERIOD - OVERLAP..]);
             let mm = self.preemph_mem[c];
-            p.extend((0..n).map(|i| {
+            for (i, o) in p[OVERLAP..].iter_mut().enumerate() {
                 let mut x = pcm[ch * i + c] * 32768.0f32;
                 if need_clip {
                     // MAX32(-65536, MIN32(65536, x)) with libopus' NaN behaviour
                     let t = if 65536.0f32 < x { 65536.0f32 } else { x };
                     x = if -65536.0f32 > t { -65536.0f32 } else { t };
                 }
-                x
-            }));
+                *o = x;
+            }
             // inp[i] = x[i] - m, m = coef * x[i - 1]: no recurrence, so do it in place from
             // the end (x[i - 1] is still unmodified) and let it vectorise
             let xs = &mut p[OVERLAP..];
@@ -107,17 +107,19 @@ impl Frontend {
             }
             xs[0] -= mm;
             self.preemph_mem[c] = next_mm;
-            pre.push(p);
         }
         let (tone_freq, mut toneishness) = if ch == 2 {
-            let sum: Vec<f32> = pre[0].iter().zip(&pre[1]).map(|(a, b)| a + b).collect();
+            let mut sum = Buf::new(n + OVERLAP);
+            for ((s, a), b) in sum.iter_mut().zip(pre[0].iter()).zip(pre[1].iter()) {
+                *s = a + b;
+            }
             tone_detect(&sum)
         } else {
             tone_detect(&pre[0])
         };
         let (mut is_transient, mut tf_estimate, mut tf_chan, mut weak_transient) = (false, 0.0f32, 0usize, false);
         if complexity >= 1 {
-            let (t, e, c, w) = transient_analysis(&pre, tone_freq, toneishness, allow_weak);
+            let (t, e, c, w) = transient_analysis(&pre[..ch], tone_freq, toneishness, allow_weak);
             is_transient = t;
             tf_estimate = e;
             tf_chan = c;
@@ -128,7 +130,7 @@ impl Frontend {
         dbg.f("tone", &[tone_freq]);
         dbg.f("toneish", &[toneishness]);
         if dbg.on {
-            let all: Vec<f32> = pre.iter().flatten().copied().collect();
+            let all: Vec<f32> = pre.iter().flat_map(|p| p.iter()).copied().collect();
             dbg.f("in", &all);
         }
         Prepared { inb: pre, silence, is_transient, tf_estimate, tf_chan, tone_freq, toneishness, weak_transient }
@@ -151,12 +153,10 @@ impl Frontend {
         let ch = self.ch;
         let n = prep.inb[0].len() - OVERLAP;
         let max_period = COMBFILTER_MAXPERIOD;
-        let mut pre: Vec<Vec<f32>> = Vec::with_capacity(ch);
-        for c in 0..ch {
-            let mut p = Vec::with_capacity(n + max_period);
-            p.extend_from_slice(&self.prefilter_mem[c]);
-            p.extend_from_slice(&prep.inb[c][OVERLAP..]);
-            pre.push(p);
+        let mut pre = Buf::channels(ch, n + max_period);
+        for (c, p) in pre[..ch].iter_mut().enumerate() {
+            p[..max_period].copy_from_slice(&self.prefilter_mem[c]);
+            p[max_period..].copy_from_slice(&prep.inb[c][OVERLAP..]);
         }
         let (pitch_index, mut gain1): (i32, f32);
         if enabled && prep.toneishness > 0.99f32 {
@@ -179,10 +179,10 @@ impl Frontend {
             let min_period = COMBFILTER_MINPERIOD as i32;
             let mp = max_period as i32;
             let half = (max_period + n) >> 1;
-            let mut pitch_buf = vec![0.0f32; half];
+            let mut pitch_buf = Buf::new(half);
             {
-                let chs: Vec<&[f32]> = pre.iter().map(|v| &v[..]).collect();
-                crate::celt::pitch::pitch_downsample(&chs, &mut pitch_buf, half);
+                let chs: [&[f32]; 2] = [&pre[0], &pre[1]];
+                crate::celt::pitch::pitch_downsample(&chs[..ch], &mut pitch_buf, half);
             }
             let mut pi = crate::celt::pitch::pitch_search(
                 &pitch_buf[(max_period >> 1)..],
@@ -241,9 +241,8 @@ impl Frontend {
             pf_on = true;
         }
         st.period = st.period.max(15);
-        let mut outs: Vec<Vec<f32>> = Vec::with_capacity(ch);
-        for c in 0..ch {
-            let mut inb = vec![0.0f32; n + OVERLAP];
+        let mut outs = Buf::channels(ch, n + OVERLAP);
+        for (c, inb) in outs[..ch].iter_mut().enumerate() {
             inb[..OVERLAP].copy_from_slice(&self.in_mem[c]);
             // shortMdctSize - overlap == 0: only the overlap part is filtered.
             comb_filter_oop(
@@ -258,7 +257,6 @@ impl Frontend {
                 st.tapset,
                 prefilter_tapset,
             );
-            outs.push(inb);
         }
         // `before[c]` / `after[c]`: four independent sequential |x| sums, run side by side
         let (before, after) = abs_sums(&pre, &outs, max_period, n, ch);
@@ -309,14 +307,14 @@ impl Frontend {
     }
 
     /// Frequency-domain stage for `lm` and short/long blocks.
-    pub fn transform(&self, inb: &[Vec<f32>], lm: usize, short: bool, end: usize, stream_ch: usize) -> Analysis {
+    pub fn transform(&self, inb: &[Buf], lm: usize, short: bool, end: usize, stream_ch: usize) -> Analysis {
         let ch = self.ch;
         let n = inb[0].len() - OVERLAP;
         let m = 1usize << lm;
-        let mut freq = vec![0.0f32; ch * n];
+        let mut freq = Buf::new(ch * n);
         let mut band_e = [0.0f32; 2 * NB_EBANDS];
         let mut band_log_e = [0.0f32; 2 * NB_EBANDS];
-        let mut x = vec![0.0f32; ch * n];
+        let mut x = Buf::new(ch * n);
         for c in 0..ch {
             let f = &mut freq[c * n..(c + 1) * n];
             if short {
@@ -347,7 +345,7 @@ impl Frontend {
 /// The prefilter's `before[c] = sum |pre[c][max_period..][i]|` and `after[c] =
 /// sum |out[c][OVERLAP..][i]|`, `i < n`: each a sequential sum in index order as
 /// in libopus, computed in one loop so the CPU overlaps the 2-4 chains.
-fn abs_sums(pre: &[Vec<f32>], outs: &[Vec<f32>], max_period: usize, n: usize, ch: usize) -> ([f32; 2], [f32; 2]) {
+fn abs_sums(pre: &[Buf], outs: &[Buf], max_period: usize, n: usize, ch: usize) -> ([f32; 2], [f32; 2]) {
     let (mut before, mut after) = ([0.0f32; 2], [0.0f32; 2]);
     if ch == 2 {
         let (b0, b1) = (&pre[0][max_period..max_period + n], &pre[1][max_period..max_period + n]);

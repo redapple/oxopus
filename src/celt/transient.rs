@@ -160,7 +160,7 @@ fn transient_energy_fast(x: &[f32], forward_decay: f32, tmp: &mut [f32]) -> (f32
 /// `transient_analysis` (float build). Returns (is_transient, tf_estimate,
 /// tf_chan, weak_transient); weak transients only exist in hybrid mode.
 pub(crate) fn transient_analysis(
-    chs: &[Vec<f32>],
+    chs: &[crate::arch::scratch::Buf],
     tone_freq: f32,
     toneishness: f32,
     allow_weak: bool,

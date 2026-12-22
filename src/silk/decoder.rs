@@ -440,6 +440,111 @@ unsafe fn lpc_analysis_filter_avx2(out: &mut [i16], inp: &[i16], b: &[i16], len:
     ix
 }
 
+/// The integer loops of the synthesis that vectorise as they stand: one safe body each, compiled a
+/// second time with AVX2 on x86-64 (baseline SSE2 has no signed 32x32->64 multiply; NEON does).
+mod kernels {
+    use super::*;
+
+    /// Long-term prediction of one subframe. `buf[at - lag - 2..at]` is the past excitation;
+    /// writes `res` and `buf[at..at + res.len()]`. The shortest lag is 16 samples (2 ms at
+    /// 8 kHz), so a block of eight never reads a sample it writes.
+    #[inline(always)]
+    fn ltp_body(buf: &mut [i32], at: usize, lag: usize, b: &[i16; LTP_ORDER], exc: &[i32], res: &mut [i32]) {
+        const B: usize = 8;
+        assert!(lag >= 10 && exc.len() == res.len());
+        let first = at - lag - LTP_ORDER / 2;
+        let mut i = 0;
+        while i < res.len() {
+            let n = (res.len() - i).min(B);
+            let (past, new) = buf.split_at_mut(at + i);
+            let h: &[i32; B + LTP_ORDER - 1] = past[first + i..first + i + B + LTP_ORDER - 1].try_into().unwrap();
+            let mut p = [2i32; B];
+            for (j, &bj) in b.iter().enumerate() {
+                for l in 0..B {
+                    p[l] = smlawb(p[l], h[l + LTP_ORDER - 1 - j], bj as i32);
+                }
+            }
+            for l in 0..n {
+                let r = exc[i + l].wrapping_add(p[l].wrapping_shl(1));
+                res[i + l] = r;
+                new[l] = r.wrapping_shl(1);
+            }
+            i += n;
+        }
+    }
+
+    #[inline(always)]
+    fn scale_wb_body(out: &mut [i32], x: &[i16], gain: i32) {
+        for (o, &v) in out.iter_mut().zip(x) {
+            *o = smulwb(gain, v as i32);
+        }
+    }
+
+    #[inline(always)]
+    fn scale_ww_body(x: &mut [i32], gain: i32) {
+        for v in x {
+            *v = smulww(gain, *v);
+        }
+    }
+
+    /// Side channel prediction of `silk_stereo_MS_to_LR`: samples `i` of a run with predictors
+    /// `p0 + (i + 1) * d0`, `p1 + (i + 1) * d1`. `x1` holds `x2.len() + 2` samples.
+    #[inline(always)]
+    fn ms_pred_body(x1: &[i16], x2: &mut [i16], p: [i32; 2], d: [i32; 2]) {
+        let n = x2.len();
+        let (a, b, c) = (&x1[..n], &x1[1..n + 1], &x1[2..n + 2]);
+        for i in 0..n {
+            let k = i as i32 + 1;
+            let (p0, p1) = (p[0].wrapping_add(k.wrapping_mul(d[0])), p[1].wrapping_add(k.wrapping_mul(d[1])));
+            let mut sum = ((a[i] as i32 + c[i] as i32) + ((b[i] as i32) << 1)) << 9;
+            sum = smlawb((x2[i] as i32) << 8, sum, p0);
+            sum = smlawb(sum, (b[i] as i32) << 11, p1);
+            x2[i] = sat16(rshift_round(sum, 8)) as i16;
+        }
+    }
+
+    macro_rules! dispatch {
+        ($name:ident, $avx2:ident, $body:ident, ($($a:ident: $t:ty),*)) => {
+            #[cfg(target_arch = "x86_64")]
+            #[target_feature(enable = "avx2")]
+            fn $avx2($($a: $t),*) {
+                $body($($a),*)
+            }
+            #[inline]
+            pub(super) fn $name($($a: $t),*) {
+                #[cfg(target_arch = "x86_64")]
+                if crate::arch::cpu::avx2() {
+                    // SAFETY: AVX2 checked; the body is safe code.
+                    return unsafe { $avx2($($a),*) };
+                }
+                $body($($a),*)
+            }
+        };
+    }
+    dispatch!(ltp, ltp_avx2, ltp_body, (buf: &mut [i32], at: usize, lag: usize, b: &[i16; LTP_ORDER], exc: &[i32], res: &mut [i32]));
+    dispatch!(scale_wb, scale_wb_avx2, scale_wb_body, (out: &mut [i32], x: &[i16], gain: i32));
+    dispatch!(scale_ww, scale_ww_avx2, scale_ww_body, (x: &mut [i32], gain: i32));
+    dispatch!(ms_pred, ms_pred_avx2, ms_pred_body, (x1: &[i16], x2: &mut [i16], p: [i32; 2], d: [i32; 2]));
+}
+
+/// `res.saturating_add(lshift_sat32(pred, 4))`, with the two saturations as branches that are
+/// never taken on ordinary signals: the synthesis recurrence then waits for a shift and an add,
+/// not for the compares and selects of the clamps.
+#[inline(always)]
+fn add_pred_sat(res: i32, pred: i32) -> i32 {
+    #[cold]
+    #[inline(never)]
+    fn saturated(res: i32, pred: i32) -> i32 {
+        res.saturating_add(lshift_sat32(pred, 4))
+    }
+    let sh = pred.wrapping_shl(4);
+    let (v, over) = res.overflowing_add(sh);
+    if over | (sh >> 4 != pred) {
+        return saturated(res, pred);
+    }
+    v
+}
+
 /// Short-term (LPC) synthesis of one subframe: sLPC[16 + i] = res[i] + pred,
 /// output = sat16(round(sLPC * gain)). `ORDER` is 10 or 16.
 #[inline(always)]
@@ -473,16 +578,17 @@ fn lpc_synth<const ORDER: usize>(
         for j in 0..ORDER {
             p += (w[ORDER - 1 - j] as i64 * a[j]) >> 16;
         }
-        let v = res_q14[i].saturating_add(lshift_sat32(p as i32, 4));
+        let v = add_pred_sat(res_q14[i], p as i32);
         s_lpc[MAX_LPC_ORDER + i] = v;
         out[i] = sat16(rshift_round(smulww(v, gain_q10), 8)) as i16;
     }
 }
 
-/// AVX2 `lpc_synth`: taps 2..ORDER-1 (samples at least three iterations
-/// old) are summed with 32-bit lanes using the exact split
-/// (s*a)>>16 = (s>>16)*a + (((s&0xFFFF)*a)>>16); the two newest taps stay
-/// scalar so the vector work is off the recurrence's critical path.
+/// AVX2 `lpc_synth`: taps 2..ORDER-1 come from two vector registers that shift by one lane per
+/// sample, so the loop never reloads what it has just stored; the two newest taps stay scalar and
+/// keep the vector work off the recurrence's critical path. `(s * a) >> 16` is the high half of
+/// the 64-bit product `s * (a << 16)`, so the high dwords of the products add up to the scalar
+/// sum (wrapping in 32 bits) and the low ones are ignored.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn lpc_synth_avx2<const ORDER: usize>(
@@ -493,50 +599,52 @@ unsafe fn lpc_synth_avx2<const ORDER: usize>(
     out: &mut [i16],
 ) {
     use std::arch::x86_64::*;
-    const L: usize = MAX_SUB_FRAME_LENGTH + MAX_LPC_ORDER;
-    // pb[2 + k] = s_lpc[k]; two zero pads in front.
-    let mut pb = [0i32; L + 2];
-    pb[2..].copy_from_slice(s_lpc);
-    // Lane k of the 16-lane window at iteration i is s_lpc[i - 2 + k], which
-    // is tap j = 17 - k.
+    assert!(out.len() <= MAX_SUB_FRAME_LENGTH);
+    // Lane k of the 16-lane window is the sample 18 - k steps back: tap j = 17 - k.
     let mut c = [0i32; 16];
-    for (k, ck) in c.iter_mut().enumerate() {
-        let j = 17 - k as i32;
-        if j >= 2 && (j as usize) < ORDER {
-            *ck = a_q12[j as usize] as i32;
+    let mut h = [0i32; 16];
+    for k in 0..16 {
+        let j = 17 - k;
+        if j < ORDER {
+            c[k] = (a_q12[j] as i32) << 16;
+            h[k] = s_lpc[MAX_LPC_ORDER - 1 - j];
         }
     }
     let c0 = _mm256_loadu_si256(c.as_ptr() as *const __m256i);
     let c1 = _mm256_loadu_si256(c.as_ptr().add(8) as *const __m256i);
-    let mask = _mm256_set1_epi32(0xFFFF);
-    let a0 = a_q12[0] as i64;
-    let a1 = a_q12[1] as i64;
-    let p = pb.as_mut_ptr();
+    let (c0o, c1o) = (_mm256_srli_epi64::<32>(c0), _mm256_srli_epi64::<32>(c1));
+    let mut h0 = _mm256_loadu_si256(h.as_ptr() as *const __m256i);
+    let mut h1 = _mm256_loadu_si256(h.as_ptr().add(8) as *const __m256i);
+    let (a0, a1) = (a_q12[0] as i64, a_q12[1] as i64);
+    let (mut s1, mut s2) = (s_lpc[MAX_LPC_ORDER - 1], s_lpc[MAX_LPC_ORDER - 2]);
     #[inline(always)]
-    unsafe fn tap(x: __m256i, c: __m256i, mask: __m256i) -> __m256i {
-        let hi = _mm256_mullo_epi32(_mm256_srai_epi32(x, 16), c);
-        let lo = _mm256_srai_epi32(_mm256_mullo_epi32(_mm256_and_si256(x, mask), c), 16);
-        _mm256_add_epi32(hi, lo)
+    unsafe fn taps(x: __m256i, even: __m256i, odd: __m256i) -> __m256i {
+        _mm256_add_epi32(_mm256_mul_epi32(x, even), _mm256_mul_epi32(_mm256_srli_epi64::<32>(x), odd))
     }
     for i in 0..out.len() {
-        let x0 = _mm256_loadu_si256(p.add(i) as *const __m256i);
-        let x1 = _mm256_loadu_si256(p.add(i + 8) as *const __m256i);
-        let v = _mm256_add_epi32(tap(x0, c0, mask), tap(x1, c1, mask));
-        let v = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
-        let v = _mm_add_epi32(v, _mm_shuffle_epi32(v, 0b01_00_11_10));
-        let v = _mm_add_epi32(v, _mm_shuffle_epi32(v, 0b10_11_00_01));
-        let older = _mm_cvtsi128_si32(v);
-        let s1 = *p.add(2 + MAX_LPC_ORDER + i - 1) as i64;
-        let s2 = *p.add(2 + MAX_LPC_ORDER + i - 2) as i64;
+        let mut v = taps(h1, c1, c1o);
+        // Order 10 has no taps beyond the tenth: the oldest eight are all zero.
+        if ORDER == MAX_LPC_ORDER {
+            v = _mm256_add_epi32(v, taps(h0, c0, c0o));
+        }
+        let v = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
+        let v = _mm_add_epi32(v, _mm_unpackhi_epi64(v, v));
+        let older = _mm_extract_epi32::<1>(v);
         let pred = ((ORDER >> 1) as i32)
             .wrapping_add(older)
-            .wrapping_add(((s1 * a0) >> 16) as i32)
-            .wrapping_add(((s2 * a1) >> 16) as i32);
-        let val = res_q14[i].saturating_add(lshift_sat32(pred, 4));
-        *p.add(2 + MAX_LPC_ORDER + i) = val;
+            .wrapping_add(((s2 as i64 * a1) >> 16) as i32)
+            .wrapping_add(((s1 as i64 * a0) >> 16) as i32);
+        let val = add_pred_sat(res_q14[i], pred);
+        // The oldest sample leaves the window, the one now three steps back enters.
+        if ORDER == MAX_LPC_ORDER {
+            h0 = _mm256_alignr_epi8::<4>(_mm256_permute2x128_si256::<0x21>(h0, h1), h0);
+        }
+        let new = _mm256_castsi128_si256(_mm_cvtsi32_si128(s2));
+        h1 = _mm256_alignr_epi8::<4>(_mm256_permute2x128_si256::<0x21>(h1, new), h1);
+        (s2, s1) = (s1, val);
+        s_lpc[MAX_LPC_ORDER + i] = val;
         out[i] = sat16(rshift_round(smulww(val, gain_q10), 8)) as i16;
     }
-    s_lpc.copy_from_slice(&pb[2..]);
 }
 
 /// NEON `lpc_synth`, the same split as `lpc_synth_avx2`: taps 4..ORDER-1 (samples at least
@@ -580,7 +688,7 @@ pub(crate) fn lpc_synth_neon<const ORDER: usize>(
             for k in 0..4 {
                 pred = pred.wrapping_add(((q[k] as i64 * a[k]) >> 16) as i32);
             }
-            let val = res_q14[i].saturating_add(lshift_sat32(pred, 4));
+            let val = add_pred_sat(res_q14[i], pred);
             // The oldest sample leaves the window, the one now four steps back enters.
             if ORDER == MAX_LPC_ORDER {
                 h[0] = vextq_s32::<1>(h[0], h[1]);
@@ -750,32 +858,27 @@ impl ChannelState {
                     if k == 0 {
                         inv_gain_q31 = smulwb(inv_gain_q31, ctrl.ltp_scale_q14).wrapping_shl(2);
                     }
-                    for i in 0..lag + LTP_ORDER / 2 {
-                        self.s_ltp_q15[s_ltp_buf_idx - i - 1] =
-                            smulwb(inv_gain_q31, self.s_ltp[ltp_mem - i - 1] as i32);
-                    }
+                    let m = lag + LTP_ORDER / 2;
+                    kernels::scale_wb(
+                        &mut self.s_ltp_q15[s_ltp_buf_idx - m..s_ltp_buf_idx],
+                        &self.s_ltp[ltp_mem - m..ltp_mem],
+                        inv_gain_q31,
+                    );
                 } else if gain_adj_q16 != 1 << 16 {
-                    for i in 0..lag + LTP_ORDER / 2 {
-                        let p = &mut self.s_ltp_q15[s_ltp_buf_idx - i - 1];
-                        *p = smulww(gain_adj_q16, *p);
-                    }
+                    let m = lag + LTP_ORDER / 2;
+                    kernels::scale_ww(&mut self.s_ltp_q15[s_ltp_buf_idx - m..s_ltp_buf_idx], gain_adj_q16);
                 }
 
                 // Long-term prediction
-                let mut base = s_ltp_buf_idx - lag + LTP_ORDER / 2;
-                for i in 0..subfr {
-                    let q = &self.s_ltp_q15;
-                    let mut p = 2i32;
-                    p = smlawb(p, q[base], b_q14[0] as i32);
-                    p = smlawb(p, q[base - 1], b_q14[1] as i32);
-                    p = smlawb(p, q[base - 2], b_q14[2] as i32);
-                    p = smlawb(p, q[base - 3], b_q14[3] as i32);
-                    p = smlawb(p, q[base - 4], b_q14[4] as i32);
-                    base += 1;
-                    res_q14[i] = self.exc_q14[k * subfr + i].wrapping_add(p.wrapping_shl(1));
-                    self.s_ltp_q15[s_ltp_buf_idx] = res_q14[i].wrapping_shl(1);
-                    s_ltp_buf_idx += 1;
-                }
+                kernels::ltp(
+                    &mut self.s_ltp_q15,
+                    s_ltp_buf_idx,
+                    lag,
+                    b_q14.try_into().unwrap(),
+                    &self.exc_q14[k * subfr..(k + 1) * subfr],
+                    &mut res_q14[..subfr],
+                );
+                s_ltp_buf_idx += subfr;
             } else {
                 res_q14[..subfr].copy_from_slice(&self.exc_q14[k * subfr..(k + 1) * subfr]);
             }
@@ -1097,25 +1200,14 @@ impl SilkDecoder {
         x2[..2].copy_from_slice(&self.s_side);
         self.s_mid = [x1[n], x1[n + 1]];
         self.s_side = [x2[n], x2[n + 1]];
-        let mut pred0 = self.pred_prev_q13[0];
-        let mut pred1 = self.pred_prev_q13[1];
+        let [pred0, pred1] = self.pred_prev_q13;
         let interp = 8 * fs_khz;
         let denom_q16 = (1i32 << 16) / interp as i32;
         let delta0 = rshift_round(smulbb(pred_q13[0] - pred0, denom_q16), 16);
         let delta1 = rshift_round(smulbb(pred_q13[1] - pred1, denom_q16), 16);
-        for i in 0..n {
-            if i < interp {
-                pred0 += delta0;
-                pred1 += delta1;
-            } else if i == interp {
-                pred0 = pred_q13[0];
-                pred1 = pred_q13[1];
-            }
-            let mut sum = ((x1[i] as i32 + x1[i + 2] as i32) + ((x1[i + 1] as i32) << 1)) << 9;
-            sum = smlawb((x2[i + 1] as i32) << 8, sum, pred0);
-            sum = smlawb(sum, (x1[i + 1] as i32) << 11, pred1);
-            x2[i + 1] = sat16(rshift_round(sum, 8)) as i16;
-        }
+        let ramp = interp.min(n);
+        kernels::ms_pred(&x1[..ramp + 2], &mut x2[1..ramp + 1], [pred0, pred1], [delta0, delta1]);
+        kernels::ms_pred(&x1[ramp..n + 2], &mut x2[ramp + 1..n + 1], *pred_q13, [0; 2]);
         self.pred_prev_q13 = *pred_q13;
         for i in 0..n {
             let a = x1[i + 1] as i32;
@@ -1126,11 +1218,11 @@ impl SilkDecoder {
     }
 }
 
-#[cfg(all(test, target_arch = "aarch64"))]
-mod lpc_neon_tests {
+#[cfg(test)]
+mod lpc_tests {
     use super::*;
 
-    /// `lpc_synth_neon` equals the scalar `i64` recurrence, for both LPC orders.
+    /// `lpc_synth` (AVX2, NEON or scalar, whichever runs here) equals the scalar `i64` recurrence, for both LPC orders.
     #[test]
     fn lpc_synth_matches_scalar() {
         let mut seed = 0xD1B54A32D192ED03u64;
@@ -1165,9 +1257,9 @@ mod lpc_neon_tests {
                 }
                 let (mut s_got, mut out_got) = (s_lpc, vec![0i16; n]);
                 if order == 16 {
-                    lpc_synth_neon::<16>(&mut s_got, &res, &a, gain, &mut out_got);
+                    lpc_synth::<16>(&mut s_got, &res, &a, gain, &mut out_got);
                 } else {
-                    lpc_synth_neon::<10>(&mut s_got, &res, &a, gain, &mut out_got);
+                    lpc_synth::<10>(&mut s_got, &res, &a, gain, &mut out_got);
                 }
                 assert_eq!(out_got, out_ref, "trial {trial} order {order}");
                 assert_eq!(

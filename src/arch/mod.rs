@@ -8,5 +8,6 @@ pub(crate) mod fast;
 #[cfg(target_arch = "aarch64")]
 pub(crate) mod fast_neon;
 pub(crate) mod mathops;
+pub(crate) mod scratch;
 pub(crate) mod stock_arm;
 pub(crate) mod stock_x86;

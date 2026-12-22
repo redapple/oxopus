@@ -1,6 +1,8 @@
 //! Pitch estimation for the encoder's prefilter (`celt/pitch.c`,
 //! `_celt_autocorr`, `_celt_lpc`), float build, plain C operation order.
 
+use crate::arch::scratch::Buf;
+
 /// Whether the encode call sums in the reassociated order (see `fast::reassociated`).
 #[inline(always)]
 fn stock() -> bool {
@@ -569,11 +571,11 @@ fn find_best_pitch_f<const F: bool>(xcorr: &[f32], y: &[f32], len: usize, max_pi
     let simd = crate::arch::cpu::neon();
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     if (16..=SYY_MAX).contains(&end) && simd {
-        let mut syys = [0.0f32; SYY_MAX];
+        let mut syys = Buf::new(end);
         // The clamp to 1.0 almost never fires (syy is an energy plus 1), so run the
         // recurrence as plain adds (half the latency of add + max) and redo it with the
         // clamp if any step went below 1.0 (NaN compares false, as max32 keeps it too).
-        let mut d = [0.0f32; SYY_MAX];
+        let mut d = Buf::new(end);
         for i in 0..end {
             d[i] = upd(y[i + len], y[i]);
         }
@@ -713,9 +715,14 @@ fn fine_xcorr(x: &[f32], y: &[f32], xcorr: &mut [f32], len: usize, best: [usize;
 /// buffer, `x_lp` is `y[max_period/2..]`).
 pub fn pitch_search(x_lp: &[f32], y: &[f32], len: usize, max_pitch: usize) -> i32 {
     let lag = len + max_pitch;
-    let x_lp4: Vec<f32> = (0..len >> 2).map(|j| x_lp[2 * j]).collect();
-    let y_lp4: Vec<f32> = (0..lag >> 2).map(|j| y[2 * j]).collect();
-    let mut xcorr = vec![0.0f32; max_pitch >> 1];
+    let (mut x_lp4, mut y_lp4) = (Buf::new(len >> 2), Buf::new(lag >> 2));
+    for (o, v) in x_lp4.iter_mut().zip(x_lp.iter().step_by(2)) {
+        *o = *v;
+    }
+    for (o, v) in y_lp4.iter_mut().zip(y.iter().step_by(2)) {
+        *o = *v;
+    }
+    let mut xcorr = Buf::new(max_pitch >> 1);
     pitch_xcorr(&x_lp4, &y_lp4, &mut xcorr, len >> 2, max_pitch >> 2);
     let mut best = find_best_pitch(&xcorr, &y_lp4, len >> 2, max_pitch >> 2);
     let half = max_pitch >> 1;
@@ -847,7 +854,7 @@ pub fn remove_doubling(
     }
     let mut t = *t0_;
     let t0 = *t0_;
-    let mut yy_lookup = vec![0.0f32; maxperiod as usize + 1];
+    let mut yy_lookup = Buf::new(maxperiod as usize + 1);
     let (mut xx, mut xy) = (0.0f32, 0.0f32);
     {
         let xs = &x[base..base + nn];

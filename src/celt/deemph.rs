@@ -104,15 +104,46 @@ mod v {
 /// output goes to both channels.
 pub(crate) fn deemph(x: [&[f32]; 2], at: usize, pcm: &mut [f32], coef: f32, mem: [f32; 2], mono: bool) -> [f32; 2] {
     if mono {
-        segments::<true>(x, at, pcm, coef, mem)
+        segments::<true, false>(x, at, pcm, coef, mem)
     } else {
-        segments::<false>(x, at, pcm, coef, mem)
+        segments::<false, false>(x, at, pcm, coef, mem)
     }
+}
+
+/// [`deemph`] for the accumulate path of `deemphasis()` (hybrid frames): adds the output to `pcm`
+/// and sums `x + m + 1e-30` instead of `x + 1e-30 + m`, as the C code does there. The filters write
+/// a scratch frame first, so a segment that has to be recomputed has not touched `pcm` yet.
+pub(crate) fn deemph_accum(
+    x: [&[f32]; 2],
+    at: usize,
+    pcm: &mut [f32],
+    coef: f32,
+    mem: [f32; 2],
+    mono: bool,
+) -> [f32; 2] {
+    let mut tmp = [0f32; 2 * 960];
+    let tmp = &mut tmp[..pcm.len()];
+    let mem = if mono {
+        segments::<true, true>(x, at, tmp, coef, mem)
+    } else {
+        segments::<false, true>(x, at, tmp, coef, mem)
+    };
+    for (p, t) in pcm.iter_mut().zip(tmp.iter()) {
+        *p += *t;
+    }
+    mem
 }
 
 /// Eight filters: `MONO`, eight segments of channel 0; otherwise four of each channel.
 /// Returns the memories of the two output channels.
-fn segments<const MONO: bool>(x: [&[f32]; 2], at: usize, pcm: &mut [f32], coef: f32, mem: [f32; 2]) -> [f32; 2] {
+/// `MEM_FIRST`: the memory is added before the 1e-30 (accumulate path).
+fn segments<const MONO: bool, const MEM_FIRST: bool>(
+    x: [&[f32]; 2],
+    at: usize,
+    pcm: &mut [f32],
+    coef: f32,
+    mem: [f32; 2],
+) -> [f32; 2] {
     let n = pcm.len() / 2;
     let per_ch = if MONO { 8 } else { 4 };
     let seg = n / per_ch;
@@ -142,7 +173,11 @@ fn segments<const MONO: bool>(x: [&[f32]; 2], at: usize, pcm: &mut [f32], coef: 
             let mut y = [[tiny; 4]; 2];
             for s in 0..4 {
                 for g in 0..2 {
-                    let t = v::add(v::add(x[g][s], tiny), m[g]);
+                    let t = if MEM_FIRST {
+                        v::add(v::add(x[g][s], m[g]), tiny)
+                    } else {
+                        v::add(v::add(x[g][s], tiny), m[g])
+                    };
                     m[g] = v::mul(t, c);
                     y[g][s] = v::mul(t, scale);
                 }
@@ -198,7 +233,7 @@ fn segments<const MONO: bool>(x: [&[f32]; 2], at: usize, pcm: &mut [f32], coef: 
             let first = (s % per_ch) * seg;
             let mut m = end[s - 1];
             for i in first..first + seg {
-                let y = x[c][at + i] + TINY + m;
+                let y = if MEM_FIRST { x[c][at + i] + m + TINY } else { x[c][at + i] + TINY + m };
                 m = coef * y;
                 pcm[2 * i + c] = SCALE * y;
                 if MONO {
@@ -253,6 +288,20 @@ mod tests {
                             assert_eq!(got[2 * i + c].to_bits(), (SCALE * y).to_bits(), "n {n} kind {kind} ch {c} i {i}");
                         }
                         assert_eq!(gm[c].to_bits(), m.to_bits(), "memory: n {n} kind {kind} ch {c}");
+                    }
+                    let base: Vec<f32> = (0..2 * n).map(|i| (i as f32).sin()).collect();
+                    let mut got = base.clone();
+                    let gm = deemph_accum([&x[0], &x[1]], at, &mut got, 0.850_000_6, mem, mono);
+                    for c in 0..2 {
+                        let src = &x[if mono { 0 } else { c }];
+                        let mut m = mem[c];
+                        for i in 0..n {
+                            let y = src[at + i] + m + TINY;
+                            m = 0.850_000_6 * y;
+                            let want = base[2 * i + c] + SCALE * y;
+                            assert_eq!(got[2 * i + c].to_bits(), want.to_bits(), "accum n {n} kind {kind} ch {c} i {i}");
+                        }
+                        assert_eq!(gm[c].to_bits(), m.to_bits(), "accum memory: n {n} kind {kind} ch {c}");
                     }
                 }
             }

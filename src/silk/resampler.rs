@@ -77,6 +77,106 @@ unsafe fn fir_batch_avx2(
     (w, idx)
 }
 
+/// The step of 16 -> 48 kHz: three outputs per two 2x-upsampled samples.
+const INV_16_TO_48: i32 = 43691;
+
+/// `fir_batch_avx2` for 16 -> 48 kHz (`INV_16_TO_48`): output `3m + r` always reads its eight
+/// samples from `2m`, `2m`, `2m + 1` with table rows 0, 8, 4 (the index drifts by `m / 65536`,
+/// far from the next row over a batch). So each row filters eight outputs in one go: tap pair `j`
+/// of outputs `m..m + 8` is one unaligned load of 16 consecutive samples. Integer-exact.
+/// Returns the outputs written (a multiple of 24).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn fir_16_to_48_avx2(buf: &[i16], coefs: &[[i16; 8]; 12], n_in: usize, out: &mut [i16]) -> usize {
+    use std::arch::x86_64::*;
+    assert!(n_in <= 160 && buf.len() >= 2 * n_in + RESAMPLER_ORDER_FIR_12 && out.len() >= 3 * n_in);
+    let pairs = |row: usize| -> [__m256i; 4] {
+        std::array::from_fn(|j| {
+            let c = &coefs[row];
+            _mm256_set1_epi32((c[2 * j] as u16 as u32 | (c[2 * j + 1] as u16 as u32) << 16) as i32)
+        })
+    };
+    let c = [pairs(0), pairs(8), pairs(4)];
+    let one = _mm256_set1_epi32(1);
+    // Spreads eight samples to every third place of 24 (`k` bytes of each 16-byte output block).
+    const Z: i8 = -128;
+    let s = [
+        [
+            _mm_setr_epi8(0, 1, Z, Z, Z, Z, 2, 3, Z, Z, Z, Z, 4, 5, Z, Z),
+            _mm_setr_epi8(Z, Z, 6, 7, Z, Z, Z, Z, 8, 9, Z, Z, Z, Z, 10, 11),
+            _mm_setr_epi8(Z, Z, Z, Z, 12, 13, Z, Z, Z, Z, 14, 15, Z, Z, Z, Z),
+        ],
+        [
+            _mm_setr_epi8(Z, Z, 0, 1, Z, Z, Z, Z, 2, 3, Z, Z, Z, Z, 4, 5),
+            _mm_setr_epi8(Z, Z, Z, Z, 6, 7, Z, Z, Z, Z, 8, 9, Z, Z, Z, Z),
+            _mm_setr_epi8(10, 11, Z, Z, Z, Z, 12, 13, Z, Z, Z, Z, 14, 15, Z, Z),
+        ],
+        [
+            _mm_setr_epi8(Z, Z, Z, Z, 0, 1, Z, Z, Z, Z, 2, 3, Z, Z, Z, Z),
+            _mm_setr_epi8(4, 5, Z, Z, Z, Z, 6, 7, Z, Z, Z, Z, 8, 9, Z, Z),
+            _mm_setr_epi8(Z, Z, 10, 11, Z, Z, Z, Z, 12, 13, Z, Z, Z, Z, 14, 15),
+        ],
+    ];
+    let mut m = 0;
+    while m + 8 <= n_in {
+        let y: [__m128i; 3] = std::array::from_fn(|r| {
+            let from = 2 * m + (r == 2) as usize;
+            let mut acc = _mm256_setzero_si256();
+            for j in 0..4 {
+                // SAFETY: the load ends at `2 * m + 1 + 6 + 16 <= 2 * n_in + 7`.
+                let x = unsafe { _mm256_loadu_si256(buf.as_ptr().add(from + 2 * j) as *const __m256i) };
+                acc = _mm256_add_epi32(acc, _mm256_madd_epi16(x, c[r][j]));
+            }
+            // rshift_round(acc, 15), then saturate to i16
+            let v = _mm256_srai_epi32::<1>(_mm256_add_epi32(_mm256_srai_epi32::<14>(acc), one));
+            _mm_packs_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v))
+        });
+        for b in 0..3 {
+            let v = _mm_or_si128(
+                _mm_or_si128(_mm_shuffle_epi8(y[0], s[0][b]), _mm_shuffle_epi8(y[1], s[1][b])),
+                _mm_shuffle_epi8(y[2], s[2][b]),
+            );
+            // SAFETY: `3 * m + 24 <= 3 * n_in <= out.len()`.
+            unsafe { _mm_storeu_si128(out.as_mut_ptr().add(3 * m + 8 * b) as *mut __m128i, v) };
+        }
+        m += 8;
+    }
+    3 * m
+}
+
+/// [`fir_16_to_48_avx2`] in NEON (`vst3q` does the interleaving).
+#[cfg(target_arch = "aarch64")]
+fn fir_16_to_48_neon(buf: &[i16], coefs: &[[i16; 8]; 12], n_in: usize, out: &mut [i16]) -> usize {
+    use std::arch::aarch64::*;
+    assert!(n_in <= 160 && buf.len() >= 2 * n_in + RESAMPLER_ORDER_FIR_12 && out.len() >= 3 * n_in);
+    let c = [&coefs[0], &coefs[8], &coefs[4]];
+    let mut m = 0;
+    // SAFETY: NEON is baseline. The de-interleaving loads of 16 samples end at
+    // `2 * m + 1 + 6 + 16 <= 2 * n_in + 7`; the store writes `out[3 * m..3 * m + 24]`.
+    unsafe {
+        let one = vdupq_n_s32(1);
+        while m + 8 <= n_in {
+            let x: [int16x8x2_t; 4] = std::array::from_fn(|j| vld2q_s16(buf.as_ptr().add(2 * m + 2 * j)));
+            let y: [int16x8_t; 3] = std::array::from_fn(|r| {
+                let mut lo = vdupq_n_s32(0);
+                let mut hi = vdupq_n_s32(0);
+                for j in 0..4 {
+                    let p = if r == 2 { vld2q_s16(buf.as_ptr().add(2 * m + 1 + 2 * j)) } else { x[j] };
+                    for (v, k) in [(p.0, c[r][2 * j]), (p.1, c[r][2 * j + 1])] {
+                        lo = vmlal_n_s16(lo, vget_low_s16(v), k);
+                        hi = vmlal_high_n_s16(hi, v, k);
+                    }
+                }
+                let rnd = |v| vshrq_n_s32::<1>(vaddq_s32(vshrq_n_s32::<14>(v), one));
+                vcombine_s16(vqmovn_s32(rnd(lo)), vqmovn_s32(rnd(hi)))
+            });
+            vst3q_s16(out.as_mut_ptr().add(3 * m), int16x8x3_t(y[0], y[1], y[2]));
+            m += 8;
+        }
+    }
+    3 * m
+}
+
 /// `fir_batch_avx2` in NEON: eight outputs per iteration, each the eight-tap dot product as
 /// `SMULL` + `SMLAL` into four partial sums, four outputs reduced by `ADDP` into one vector.
 /// Integer-exact (wrapping, as the scalar sum).
@@ -294,15 +394,27 @@ impl Resampler {
         let max_index_q16 = (n_in as i32) << (16 + 1);
         let mut index_q16 = 0i32;
         let mut written = 0usize;
+        if inv == INV_16_TO_48 {
+            #[cfg(target_arch = "x86_64")]
+            if crate::arch::cpu::avx2() {
+                // SAFETY: AVX2 checked.
+                written = unsafe { fir_16_to_48_avx2(buf, coefs, n_in, out) };
+            }
+            #[cfg(target_arch = "aarch64")]
+            if crate::arch::cpu::neon() {
+                written = fir_16_to_48_neon(buf, coefs, n_in, out);
+            }
+            index_q16 = written as i32 * inv;
+        }
         #[cfg(target_arch = "x86_64")]
-        if crate::arch::cpu::avx2() {
+        if written == 0 && crate::arch::cpu::avx2() {
             // SAFETY: AVX2 checked; all buffer reads stay within `buf`.
             let (w, idx) = unsafe { fir_batch_avx2(buf, coefs, inv, max_index_q16, out) };
             written = w;
             index_q16 = idx;
         }
         #[cfg(target_arch = "aarch64")]
-        if crate::arch::cpu::neon() {
+        if written == 0 && crate::arch::cpu::neon() {
             let (w, idx) = fir_batch_neon(buf, coefs, inv, max_index_q16, out);
             written = w;
             index_q16 = idx;
@@ -585,6 +697,43 @@ mod fir_neon_tests {
                 let n = Resampler::fir(&r.coefs, r.inv_ratio_q16, &buf, n_in, &mut got);
                 assert_eq!(n, w, "fs {fs} n_in {n_in}");
                 assert_eq!(got[..n], want[..n], "fs {fs} n_in {n_in}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod fir_tests {
+    use super::*;
+
+    /// The dispatched `fir` equals the one-output-at-a-time loop at every rate and batch size.
+    #[test]
+    fn fir_matches_scalar() {
+        let mut seed = 0x9E37_79B9u32;
+        for fs in [8000, 12000, 16000] {
+            let r = Resampler::new(fs, 48000);
+            for n_in in 1..=(fs as usize / 100) {
+                let buf: Vec<i16> = (0..2 * n_in + RESAMPLER_ORDER_FIR_12)
+                    .map(|_| {
+                        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                        match seed >> 30 {
+                            0 => i16::MIN,
+                            1 => i16::MAX,
+                            _ => (seed >> 8) as i16,
+                        }
+                    })
+                    .collect();
+                let mut want = Vec::new();
+                let mut idx = 0i32;
+                while idx < (n_in as i32) << 17 {
+                    let b: &[i16; 8] = buf[(idx >> 16) as usize..][..8].try_into().unwrap();
+                    let v = fir8(b, &r.coefs[smulwb(idx & 0xFFFF, 12) as usize]);
+                    want.push(sat16(rshift_round(v, 15)) as i16);
+                    idx += r.inv_ratio_q16;
+                }
+                let mut got = vec![0i16; want.len()];
+                let w = Resampler::fir(&r.coefs, r.inv_ratio_q16, &buf, n_in, &mut got);
+                assert_eq!((w, &got), (want.len(), &want), "fs {fs} n_in {n_in}");
             }
         }
     }
