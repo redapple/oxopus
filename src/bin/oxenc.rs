@@ -21,12 +21,36 @@ use oxopus::opusenc::writer::{default_bitrate, OggOpusWriter, WriteError, Writer
 use std::io::{BufWriter, Read};
 use std::process::exit;
 
-struct Wav {
+struct Wav<'a> {
     rate: u32,
     channels: usize,
     /// Bits used for `OPUS_SET_LSB_DEPTH` (opusenc's `samplesize`).
     samplesize: i32,
-    samples: Vec<f32>,
+    samples: Samples<'a>,
+}
+
+/// The samples of a WAV data chunk, converted to f32 a chunk at a time.
+#[derive(Clone, Copy)]
+struct Samples<'a> {
+    raw: &'a [u8],
+    bytes: usize,
+}
+
+impl Samples<'_> {
+    fn len(&self) -> usize {
+        self.raw.len() / self.bytes
+    }
+    /// Appends samples `a..b` to `out`.
+    fn read(&self, a: usize, b: usize, out: &mut Vec<f32>) {
+        let raw = &self.raw[a * self.bytes..b * self.bytes];
+        match self.bytes {
+            2 => out.extend(raw.chunks_exact(2).map(|s| i16::from_le_bytes([s[0], s[1]]) as f32 / 32768.0)),
+            3 => out.extend(
+                raw.chunks_exact(3).map(|s| ((i32::from_le_bytes([0, s[0], s[1], s[2]]) >> 8) as f32) / 8388608.0),
+            ),
+            _ => out.extend(raw.chunks_exact(4).map(|s| f32::from_le_bytes([s[0], s[1], s[2], s[3]]))),
+        }
+    }
 }
 
 fn u16le(b: &[u8]) -> u16 {
@@ -37,7 +61,7 @@ fn u32le(b: &[u8]) -> u32 {
 }
 
 /// The subset of opus-tools' `wav_open`/`wav_read`/`wav_ieee_read` oxenc needs.
-fn read_wav(data: &[u8]) -> Result<Wav, String> {
+fn read_wav(data: &[u8]) -> Result<Wav<'_>, String> {
     if data.len() < 12 || &data[..4] != b"RIFF" || &data[8..12] != b"WAVE" {
         return Err("not a RIFF/WAVE file".into());
     }
@@ -85,14 +109,7 @@ fn read_wav(data: &[u8]) -> Result<Wav, String> {
             let plausible = len > channels * bytes * 4 && len < (1usize << 31) - 65536;
             let n = if plausible { len.min(avail) } else { avail } / (bytes * channels);
             let raw = &data[body..body + n * bytes * channels];
-            let samples: Vec<f32> = match bits {
-                16 => raw.chunks_exact(2).map(|s| i16::from_le_bytes([s[0], s[1]]) as f32 / 32768.0).collect(),
-                24 => raw
-                    .chunks_exact(3)
-                    .map(|s| ((i32::from_le_bytes([0, s[0], s[1], s[2]]) >> 8) as f32) / 8388608.0)
-                    .collect(),
-                _ => raw.chunks_exact(4).map(|s| f32::from_le_bytes([s[0], s[1], s[2], s[3]])).collect(),
-            };
+            let samples = Samples { raw, bytes };
             return Ok(Wav { rate, channels, samplesize: valid as i32, samples });
         }
         pos = body + len + (len & 1);
@@ -116,32 +133,7 @@ fn flac_decoder(data: &[u8]) -> Result<oxopus::flac::Decoder<'_>, String> {
     Ok(d)
 }
 
-/// Native FLAC input, decoded in full before encoding starts (so a corrupt file fails before
-/// any output is written). Each frame is scaled to f32 while it is still in cache.
-fn read_flac(data: &[u8]) -> Result<Wav, String> {
-    let mut d = flac_decoder(data)?;
-    let info = d.info();
-    let scale = flac_scale(info.bits_per_sample);
-    let mut samples: Vec<f32> = Vec::with_capacity(
-        (info.total_samples as usize).saturating_mul(info.channels as usize).min(data.len().saturating_mul(16)),
-    );
-    let mut frame = Vec::new();
-    loop {
-        frame.clear();
-        if !d.next_frame(&mut frame).map_err(|e| e.to_string())? {
-            break;
-        }
-        samples.extend(frame.iter().map(|&s| s as f32 * scale));
-    }
-    Ok(Wav {
-        rate: info.sample_rate,
-        channels: info.channels as usize,
-        samplesize: info.bits_per_sample as i32,
-        samples,
-    })
-}
-
-/// Same samples as [`read_flac`], but decoded on a second thread while the caller encodes.
+/// Native FLAC input decoded on a second thread while the caller encodes.
 /// Calls `feed` with 960-frame chunks like the whole-file path; a corrupt stream is reported
 /// after the audio before it has been encoded.
 fn stream_flac(
@@ -198,12 +190,28 @@ fn stream_flac(
     })
 }
 
-/// WAV or native FLAC, told apart by the magic bytes.
-fn read_input(data: &[u8]) -> Result<Wav, String> {
-    if data.starts_with(b"fLaC") {
-        read_flac(data)
-    } else {
-        read_wav(data)
+/// Like [`stream_flac`] on the calling thread: one FLAC frame at a time, 960-sample chunks out.
+fn stream_flac_inline(
+    mut d: oxopus::flac::Decoder<'_>,
+    ch: usize,
+    mut feed: impl FnMut(&[f32]) -> Result<(), Box<dyn std::error::Error>>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let scale = flac_scale(d.info().bits_per_sample);
+    let step = 960 * ch;
+    let mut frame = Vec::new();
+    let mut pending: Vec<f32> = Vec::new();
+    loop {
+        frame.clear();
+        let more = d.next_frame(&mut frame).map_err(|e| e.to_string())?;
+        pending.extend(frame.iter().map(|&s| s as f32 * scale));
+        let whole = if more { pending.len() / step * step } else { pending.len() };
+        for c in pending[..whole].chunks(step) {
+            feed(c)?;
+        }
+        pending.drain(..whole);
+        if !more {
+            return Ok(());
+        }
     }
 }
 
@@ -307,8 +315,9 @@ fn encode<W: std::io::Write>(
     out: W,
     cfg: WriterConfig,
     stock: bool,
-    samples: &[f32],
+    samples: Samples<'_>,
     stream: Option<oxopus::flac::Decoder<'_>>,
+    threaded: bool,
     show_progress: bool,
 ) -> Result<W, Box<dyn std::error::Error>> {
     use std::io::IsTerminal;
@@ -334,14 +343,22 @@ fn encode<W: std::io::Write>(
     // opusenc reads and writes 960 frames per call; the result does not
     // depend on the chunking, but keep it anyway.
     if let Some(d) = stream {
-        stream_flac(d, ch, |c| {
+        let feed = |c: &[f32]| {
             w.write_float(c)?;
             prog.add(c.len() / ch);
             Ok(())
-        })?;
+        };
+        if threaded {
+            stream_flac(d, ch, feed)?;
+        } else {
+            stream_flac_inline(d, ch, feed)?;
+        }
     } else {
-        for chunk in samples.chunks(960 * ch) {
-            w.write_float(chunk)?;
+        let (mut chunk, n) = (Vec::with_capacity(960 * ch), samples.len());
+        for a in (0..n).step_by(960 * ch) {
+            chunk.clear();
+            samples.read(a, (a + 960 * ch).min(n), &mut chunk);
+            w.write_float(&chunk)?;
             prog.add(chunk.len() / ch);
         }
     }
@@ -456,7 +473,7 @@ fn main() {
         write_mp4(&files[1], &data, &mp4_opts);
         return;
     }
-    let streamed = decode_thread && data.starts_with(b"fLaC");
+    let streamed = data.starts_with(b"fLaC");
     let (wav, stream) = if streamed {
         let d = flac_decoder(&data).unwrap_or_else(|e| {
             eprintln!("{}: {e}", files[0]);
@@ -467,11 +484,11 @@ fn main() {
             rate: i.sample_rate,
             channels: i.channels as usize,
             samplesize: i.bits_per_sample as i32,
-            samples: Vec::new(),
+            samples: Samples { raw: &[], bytes: 2 },
         };
         (w, Some(d))
     } else {
-        let w = read_input(&data).unwrap_or_else(|e| {
+        let w = read_wav(&data).unwrap_or_else(|e| {
             eprintln!("{}: {e}", files[0]);
             exit(1)
         });
@@ -520,7 +537,7 @@ fn main() {
     };
     if mp4 {
         // MP4 is built from the whole Ogg stream, so that one is kept in memory.
-        let ogg = encode(Vec::new(), cfg, stock, &wav.samples, stream, !quiet).unwrap_or_else(|e| fail(e));
+        let ogg = encode(Vec::new(), cfg, stock, wav.samples, stream, decode_thread, !quiet).unwrap_or_else(|e| fail(e));
         write_mp4(&files[1], &ogg, &mp4_opts);
         if !quiet {
             report(&ogg, &stats_in);
@@ -530,7 +547,7 @@ fn main() {
             eprintln!("{}: {e}", files[1]);
             exit(1)
         });
-        let res = encode(BufWriter::new(out), cfg, stock, &wav.samples, stream, !quiet)
+        let res = encode(BufWriter::new(out), cfg, stock, wav.samples, stream, decode_thread, !quiet)
             .and_then(|mut bw| Ok(std::io::Write::flush(&mut bw)?));
         res.unwrap_or_else(|e| fail(e));
         if !quiet {
