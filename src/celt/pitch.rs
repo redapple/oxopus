@@ -1072,7 +1072,7 @@ pub fn remove_doubling(
     }
     // Which candidates pass depends on their gains only up to a comparison: lane sums decide most
     // of them, and only the last one to pass needs its exact values.
-    let decided = if crate::arch::bound::enabled() && nn <= 1024 {
+    let decided = if crate::arch::bound::enabled_long() && nn <= 1024 {
         last_passing(x, base, nn, xx, &yy_lookup, &cands[..ncand], |k, t1| {
             doubling_threshold(k, t1, t0, g0, minperiod, prev_period, prev_gain, fma)
         })
@@ -1355,6 +1355,12 @@ mod simd_tests {
                 (p, t, g.to_bits())
             };
             assert_eq!(run(), bound::without(run), "trial {trial}");
+            #[cfg(target_arch = "aarch64")]
+            {
+                use crate::arch::stock_x86::{KernelMode, ModeGuard};
+                let _stock = ModeGuard::new(KernelMode::Stock);
+                assert_eq!(run(), bound::without(run), "stock arm64, trial {trial}");
+            }
             let half: Vec<f32> = buf.iter().step_by(2).copied().collect();
             coarse += coarse_best(&half[maxp / 4..][..n / 4], &half, 240).is_some() as u32;
             decided += (trial % 25 != 9) as u32;

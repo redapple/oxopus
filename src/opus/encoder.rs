@@ -59,7 +59,7 @@ fn frame_energy(pcm: &[f32]) -> f32 {
 /// (`arch::bound`); `false` means "not known".
 fn energy_below(pcm: &[f32], limit: f32) -> bool {
     use crate::arch::bound;
-    pcm.len() <= bound::MAX_N && bound::enabled() && {
+    pcm.len() <= bound::MAX_N && bound::enabled_long() && {
         let e = bound::dot(pcm, pcm) / pcm.len() as f32;
         bound::greater(limit, e, bound::REL * e) == Some(true)
     }

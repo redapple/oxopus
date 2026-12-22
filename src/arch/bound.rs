@@ -36,6 +36,22 @@ pub(crate) fn enabled() -> bool {
     }
 }
 
+/// [`enabled`] for sums over a whole frame: also in the stock and fast modes on aarch64, whose
+/// inner products run one chain of four lanes, a quarter of what the CPU can do.
+#[inline]
+pub(crate) fn enabled_long() -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        #[cfg(test)]
+        if OFF.with(|o| o.get()) {
+            return false;
+        }
+        cpu::neon()
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    enabled()
+}
+
 /// `lhs > rhs` for values known to within `err` in total; `None` when that does not decide.
 #[inline(always)]
 pub(crate) fn greater(lhs: f32, rhs: f32, err: f32) -> Option<bool> {

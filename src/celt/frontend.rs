@@ -353,7 +353,7 @@ impl Frontend {
 /// `cancel_pitch` from |x| sums in lanes (`arch::bound`), `None` when they do not decide.
 fn cancel_from_bounds(pre: &[Buf], outs: &[Buf], max_period: usize, n: usize, ch: usize, gain1: f32) -> Option<bool> {
     use crate::arch::bound;
-    if n > 1024 || !bound::enabled() {
+    if n > 1024 || !bound::enabled_long() {
         return None;
     }
     let (mut before, mut after) = ([0.0f32; 2], [0.0f32; 2]);
