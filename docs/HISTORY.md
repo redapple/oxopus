@@ -283,8 +283,10 @@ the mispredicted branch of the conditional `s_lpc` copy.
 
 ## Review round: SILK decoder, encoder set-up costs, streaming tools (2026-12-22, x86-64)
 
-Shared Sapphire Rapids VM (2.3 GHz Xeon), best of 20-60 interleaved runs, all outputs identical. ARM was
-only checked for correctness (qemu); no ARM timing yet.
+Shared Sapphire Rapids VM (2.3 GHz Xeon), best of 20-60 interleaved runs, all outputs identical.
+arm64 (Neoverse-N2, `arm-bench` run 51140053912, main -> branch): decode speech 24k 48.2 -> 42.6 ms (0.882),
+12k 23.4 -> 21.8 (0.929), so both are now ahead of opus1 (0.890, 0.983); music 0.996/0.995. Encode only
+0.991-0.997: the autocorrelation set-up that paid on x86 does not there.
 
 - Kept, SILK/hybrid decoder: hybrid (accumulating) de-emphasis in checked segments; LTP, history scaling and
   mid/side prediction in blocks of 8 (`kernels` in `silk/decoder.rs`; the shortest lag is 16); AVX2 LPC
