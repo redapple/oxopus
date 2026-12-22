@@ -539,10 +539,12 @@ unsafe fn lpc_synth_avx2<const ORDER: usize>(
     s_lpc.copy_from_slice(&pb[2..]);
 }
 
-/// NEON `lpc_synth`, the same split as `lpc_synth_avx2`: taps 2..ORDER-1 (samples at least
-/// three iterations old) are summed 16 at a time off the recurrence's critical path, each as
-/// `(s * a) >> 16` of a widening 32x32 -> 64 multiply narrowed by `SHRN`; the two newest taps
-/// stay scalar. Integer-exact: the scalar sum of the truncated products wraps in 32 bits.
+/// NEON `lpc_synth`, the same split as `lpc_synth_avx2`: taps 4..ORDER-1 (samples at least
+/// five iterations old) come from three vector registers that shift by one lane per sample, so
+/// the loop never reloads what it has just stored; the four newest taps stay scalar.
+/// `(s * a) >> 16` of four lanes is one `SQDMULH` by `a << 15`: `(2 * s * (a << 15)) >> 32`,
+/// which cannot saturate. Integer-exact: the scalar sum of the truncated products wraps in 32
+/// bits.
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn lpc_synth_neon<const ORDER: usize>(
     s_lpc: &mut [i32; MAX_SUB_FRAME_LENGTH + MAX_LPC_ORDER],
@@ -552,56 +554,44 @@ pub(crate) fn lpc_synth_neon<const ORDER: usize>(
     out: &mut [i16],
 ) {
     use std::arch::aarch64::*;
-    const L: usize = MAX_SUB_FRAME_LENGTH + MAX_LPC_ORDER;
     assert!(out.len() <= MAX_SUB_FRAME_LENGTH);
-    // pb[2 + k] = s_lpc[k]; two zero pads in front.
-    let mut pb = [0i32; L + 2 + 16];
-    pb[2..L + 2].copy_from_slice(s_lpc);
-    // Lane k of the 16-lane window at iteration i is s_lpc[i - 2 + k], which is tap j = 17 - k.
-    let mut c = [0i32; 16];
+    // Lane k of the 12-lane window is the sample 16 - k steps back: tap j = 15 - k.
+    let mut c = [0i32; 12];
     for (k, ck) in c.iter_mut().enumerate() {
-        let j = 17 - k as i32;
-        if j >= 2 && (j as usize) < ORDER {
-            *ck = a_q12[j as usize] as i32;
+        let j = 15 - k;
+        if j < ORDER {
+            *ck = (a_q12[j] as i32) << 15;
         }
     }
-    let a0 = a_q12[0] as i64;
-    let a1 = a_q12[1] as i64;
-    let p = pb.as_mut_ptr();
-    // SAFETY: NEON is baseline. At iteration i < out.len() <= 80 the window reads pb[i..i + 16]
-    // (below L + 2 + 16) and the newest taps pb[2 + 16 + i - 1], pb[2 + 16 + i - 2]; the store
-    // is pb[2 + 16 + i] < L + 2.
+    let a: [i64; 4] = std::array::from_fn(|k| a_q12[k] as i64);
+    // q[k] is the sample k + 1 steps back.
+    let mut q: [i32; 4] = std::array::from_fn(|k| s_lpc[MAX_LPC_ORDER - 1 - k]);
+    // SAFETY: NEON is baseline; the loads read 4 lanes at offsets 0, 4, 8 of `c` and `s_lpc`.
     unsafe {
-        let cv = [
-            vld1q_s32(c.as_ptr()),
-            vld1q_s32(c.as_ptr().add(4)),
-            vld1q_s32(c.as_ptr().add(8)),
-            vld1q_s32(c.as_ptr().add(12)),
-        ];
-        #[inline(always)]
-        unsafe fn tap(x: int32x4_t, c: int32x4_t) -> int32x4_t {
-            let lo = vshrn_n_s64::<16>(vmull_s32(vget_low_s32(x), vget_low_s32(c)));
-            vshrn_high_n_s64::<16>(lo, vmull_high_s32(x, c))
-        }
+        let cv: [int32x4_t; 3] = std::array::from_fn(|i| vld1q_s32(c.as_ptr().add(4 * i)));
+        let mut h: [int32x4_t; 3] = std::array::from_fn(|i| vld1q_s32(s_lpc.as_ptr().add(4 * i)));
         for i in 0..out.len() {
-            let x = p.add(i);
-            let v0 = tap(vld1q_s32(x), cv[0]);
-            let v1 = tap(vld1q_s32(x.add(4)), cv[1]);
-            let v2 = tap(vld1q_s32(x.add(8)), cv[2]);
-            let v3 = tap(vld1q_s32(x.add(12)), cv[3]);
-            let older = vaddvq_s32(vaddq_s32(vaddq_s32(v0, v1), vaddq_s32(v2, v3)));
-            let s1 = *p.add(2 + MAX_LPC_ORDER + i - 1) as i64;
-            let s2 = *p.add(2 + MAX_LPC_ORDER + i - 2) as i64;
-            let pred = ((ORDER >> 1) as i32)
-                .wrapping_add(older)
-                .wrapping_add(((s1 * a0) >> 16) as i32)
-                .wrapping_add(((s2 * a1) >> 16) as i32);
+            // Order 10 has no taps beyond the tenth, so the oldest four are never needed.
+            let mut sum = vaddq_s32(vqdmulhq_s32(h[1], cv[1]), vqdmulhq_s32(h[2], cv[2]));
+            if ORDER == MAX_LPC_ORDER {
+                sum = vaddq_s32(sum, vqdmulhq_s32(h[0], cv[0]));
+            }
+            let mut pred = ((ORDER >> 1) as i32).wrapping_add(vaddvq_s32(sum));
+            for k in 0..4 {
+                pred = pred.wrapping_add(((q[k] as i64 * a[k]) >> 16) as i32);
+            }
             let val = res_q14[i].saturating_add(lshift_sat32(pred, 4));
-            *p.add(2 + MAX_LPC_ORDER + i) = val;
+            // The oldest sample leaves the window, the one now four steps back enters.
+            if ORDER == MAX_LPC_ORDER {
+                h[0] = vextq_s32::<1>(h[0], h[1]);
+            }
+            h[1] = vextq_s32::<1>(h[1], h[2]);
+            h[2] = vextq_s32::<1>(h[2], vdupq_n_s32(q[3]));
+            q = [val, q[0], q[1], q[2]];
+            s_lpc[MAX_LPC_ORDER + i] = val;
             out[i] = sat16(rshift_round(smulww(val, gain_q10), 8)) as i16;
         }
     }
-    s_lpc.copy_from_slice(&pb[2..L + 2]);
 }
 
 impl ChannelState {

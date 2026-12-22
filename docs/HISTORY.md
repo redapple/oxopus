@@ -266,3 +266,17 @@ the mispredicted branch of the conditional `s_lpc` copy.
   533 to 350 cycle samples, at opus1's 354. B_silkfix/B 0.912 to 0.903.
 - The first NEON step alone (`rshifts > -2` only) left the encoder profile unchanged: speech has
   enough quiet frames that the low-level branch mattered as much.
+
+## Decoder: de-emphasis in segments, ARM LPC synthesis (2026-12-22)
+
+- Kept, `celt/deemph.rs` (SSE2 and NEON): the de-emphasis IIR as eight filters at once, four
+  segments per channel (eight of one while mono is synthesised once), each but the first started
+  160 samples early and checked bit for bit against its neighbour, recomputed serially if it
+  differs. Exact, so the serial chain is no longer a floor in exact mode. The technique is
+  opus1's. x86 (local) 2-3% on stereo CELT.
+- Kept, `lpc_synth_neon`: one `SQDMULH` per four taps (by `a << 15`) instead of two widening
+  multiplies and two narrows, and the history in vector registers instead of reloaded from
+  memory.
+- arm64 decode, both together (Neoverse-N2, run 51008448396, main -> branch): music_128k 44.2 ->
+  43.2 ms, music_64k 34.0 -> 33.0, speech_24k 48.7 -> 48.2, speech_12k 23.9 -> 23.5. Against
+  opus1: 1.035, 1.061, 1.008, 1.059 (before: 1.060, 1.094, 1.020, 1.082).

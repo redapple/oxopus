@@ -5,6 +5,8 @@
 
 pub(crate) mod band_decisions;
 pub(crate) mod bands;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) mod deemph;
 dev_mod!(decoder);
 pub(crate) mod enc_bands;
 pub(crate) mod encoder;
