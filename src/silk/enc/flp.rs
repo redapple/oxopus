@@ -9,11 +9,7 @@ pub(crate) fn inner_product(a: &[f32], b: &[f32], n: usize) -> f64 {
         return crate::arch::stock_x86::silk_inner_product(a, b, n);
     }
     let (a, b) = (&a[..n], &b[..n]);
-    #[cfg(target_arch = "aarch64")]
-    if crate::arch::stock_x86::fast() {
-        return crate::arch::fast_neon::dot_f64(a, b);
-    }
-    if crate::arch::stock_x86::silk_fused() {
+    if crate::arch::stock_x86::arm_fma() {
         return dot4_fma(a, b);
     }
     #[cfg(target_arch = "x86_64")]
@@ -105,11 +101,7 @@ fn dot4_fma(a: &[f32], b: &[f32]) -> f64 {
 /// `silk_energy_FLP`.
 pub(crate) fn energy(a: &[f32], n: usize) -> f64 {
     let a = &a[..n];
-    #[cfg(target_arch = "aarch64")]
-    if crate::arch::stock_x86::fast() {
-        return crate::arch::fast_neon::dot_f64(a, a);
-    }
-    if crate::arch::stock_x86::silk_fused() {
+    if crate::arch::stock_x86::arm_fma() {
         return dot4_fma(a, a);
     }
     let mut r = 0.0f64;
@@ -138,7 +130,7 @@ pub(crate) fn autocorrelation(out: &mut [f32], x: &[f32], n: usize, count: usize
 
 /// `silk_schur_FLP`: reflection coefficients, returns the residual energy.
 pub(crate) fn schur(refl: &mut [f32], ac: &[f32], order: usize) -> f32 {
-    let fma = crate::arch::stock_x86::silk_fused();
+    let fma = crate::arch::stock_x86::arm_fma();
     let mut c = [[0f64; 2]; 25];
     for k in 0..=order {
         c[k] = [ac[k] as f64; 2];
@@ -160,7 +152,7 @@ pub(crate) fn schur(refl: &mut [f32], ac: &[f32], order: usize) -> f32 {
 
 /// `silk_k2a_FLP`.
 pub(crate) fn k2a(a: &mut [f32], rc: &[f32], order: usize) {
-    let fma = crate::arch::stock_x86::silk_fused();
+    let fma = crate::arch::stock_x86::arm_fma();
     for k in 0..order {
         let rck = rc[k];
         for n in 0..(k + 1) >> 1 {
@@ -198,7 +190,7 @@ pub(crate) const PI: f32 = 3.1415926536;
 
 /// `silk_apply_sine_window_FLP` (win_type 1: rising, 2: falling).
 pub(crate) fn apply_sine_window(out: &mut [f32], x: &[f32], win_type: i32, length: usize) {
-    if crate::arch::stock_x86::silk_fused() {
+    if crate::arch::stock_x86::arm_fma() {
         apply_sine_window_f::<true>(out, x, win_type, length)
     } else {
         apply_sine_window_f::<false>(out, x, win_type, length)
@@ -228,7 +220,7 @@ fn apply_sine_window_f<const F: bool>(out: &mut [f32], x: &[f32], win_type: i32,
 /// s[ix] - sum_j s[ix-1-j] * a[j], summed left to right in float; the first
 /// `order` outputs are zero.
 pub(crate) fn lpc_analysis_filter(r: &mut [f32], a: &[f32], s: &[f32], length: usize, order: usize) {
-    if crate::arch::stock_x86::silk_fused() {
+    if crate::arch::stock_x86::arm_fma() {
         // clang (arm64): the unrolled `s[-1]*a0 + s[-2]*a1 + ...` is fma(..., fma(s[-3], a2, fma(s[-1], a0, s[-2]*a1)))
         #[allow(unused_mut)]
         let mut start = order;

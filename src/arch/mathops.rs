@@ -102,8 +102,8 @@ pub fn isqrt32(mut val: u32) -> u32 {
 #[inline]
 pub fn celt_inner_prod(x: &[f32], y: &[f32]) -> f32 {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    if crate::arch::fast::reassociated() {
-        return crate::arch::fast::inner_prod(x, y);
+    if crate::arch::stock::reassociated() {
+        return crate::arch::stock::inner_prod(x, y);
     }
     inner_prod(x, y)
 }
@@ -112,8 +112,8 @@ pub fn celt_inner_prod(x: &[f32], y: &[f32]) -> f32 {
 #[inline]
 pub fn dual_inner_prod(x: &[f32], y01: &[f32], y02: &[f32]) -> (f32, f32) {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    if crate::arch::fast::reassociated() {
-        return crate::arch::fast::dual_inner_prod(x, y01, y02);
+    if crate::arch::stock::reassociated() {
+        return crate::arch::stock::dual_inner_prod(x, y01, y02);
     }
     let (mut a, mut b) = (0.0f32, 0.0f32);
     for i in 0..x.len() {

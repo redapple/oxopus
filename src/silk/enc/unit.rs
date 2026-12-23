@@ -731,9 +731,9 @@ pub fn run(name: &str, args: &[String], input: &[u8]) -> Result<Vec<u8>, String>
         }
         "fix_bench" => {
             // Kernel timings for the stop/go of docs/FIXED_SILK_PLAN.md F2: the float warped
-            // autocorrelation and Burg (exact, and fast mode where supported) against the
+            // autocorrelation and Burg (exact, and stock mode where supported) against the
             // fixed-point ports, on a synthetic 16 kHz speech-like signal. Text output.
-            use crate::arch::stock_x86::{fast_supported, KernelMode, ModeGuard};
+            use crate::arch::stock_x86::{supported, KernelMode, ModeGuard};
             use std::hint::black_box;
             use std::time::Instant;
             let reps: usize = args.first().and_then(|a| a.parse().ok()).unwrap_or(20000);
@@ -765,7 +765,7 @@ pub fn run(name: &str, args: &[String], input: &[u8]) -> Result<Vec<u8>, String>
             let mut cf = [0f32; super::state::MAX_SHAPE_LPC_ORDER + 1];
             let mut ci = [0i32; super::state::MAX_SHAPE_LPC_ORDER + 1];
             let modes: &[(&str, KernelMode)] =
-                if fast_supported() { &[("exact", KernelMode::Exact), ("fast", KernelMode::Fast)] } else { &[("exact", KernelMode::Exact)] };
+                if supported() { &[("exact", KernelMode::Exact), ("stock", KernelMode::Stock)] } else { &[("exact", KernelMode::Exact)] };
             for &(m, mode) in modes {
                 let _g = ModeGuard::new(mode);
                 time(&format!("wac float {m}"), &mut |b| {

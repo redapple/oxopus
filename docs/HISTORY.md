@@ -331,3 +331,25 @@ fixed-point SILK analysis). Stock arm64 mode: 1.134 / 1.160 -> 1.112 / 1.131 on 
 - Tried, not kept: split and stereo angles (`split_itheta`, `stereo_itheta`) from bounded energies, serial when the
   Q14 result could differ. Exact, but only -0.3 to -0.5% on music and nothing on speech.
 - Left: opus1's coarse correlation shares each `y` load between accumulators (skewed lags), about 1% of a frame.
+
+## Encoder fast mode: kernels removed, now a preset (2026-12-22)
+
+The experimental fast mode (PLAN.md, 2026-12-05: FMA and blocked recurrence scans on the rotation, transient
+analysis and 2:1 downsampler, eight-lane NEON sums, FMA Burg and warped autocorrelation on x86) was 4-6% faster than
+stock mode when written. Stock mode has caught up, and unlike fast mode it has a reference. `set_fast(true)` is now
+stock mode, plus the fixed-point SILK analysis with its gain correction on aarch64. About 900 lines went.
+
+Encode, ms, old fast mode -> preset. Neoverse-N2, `arm-bench` 51171049790 -> 51181794722 (two runs; opus1 and the
+other columns agree within 0.4% between them):
+
+| | old fast | preset | vs opus1 |
+|---|---:|---:|---:|
+| music 128k | 153.8 | 151.7 | 1.11 |
+| music 64k | 116.6 | 114.0 | 1.13 |
+| speech 24k | 364.0 | 361.6 | 1.13 |
+| speech 12k | 322.8 | 317.7 | 1.11 |
+
+x86-64 (noisy VM, best of 25 interleaved): music 1.00 / 0.98, speech 0.94 / 0.95, stereo speech 32k 0.98, with a
+second copy of the old binary at 0.97-1.00.
+
+The decoder's fast mode is unchanged; it keeps the FMA rotation (`arch/fast.rs`, `arch/fast_neon.rs`).

@@ -129,7 +129,7 @@ pub fn encode(data: &[u8]) {
     else {
         return;
     };
-    // kernel mode from a hash of the header bytes (exact, stock x86, fast; no-ops without AVX2+FMA)
+    // kernel mode from a hash of the header bytes (exact, stock, fast preset; no-ops without AVX2+FMA)
     match (c0 ^ c1 ^ c2) % 3 {
         1 => {
             enc.set_stock_x86_kernels(true);

@@ -44,7 +44,7 @@ pub(crate) struct SilkEncoder {
     prev_decode_only_middle: i8,
     /// Fixed-point analysis (`EncState::fix`) for every channel state this encoder creates.
     fixed: bool,
-    /// Fast mode's gain correction in that analysis (`FixState::gain_correction`).
+    /// The fast preset's gain correction in that analysis (`FixState::gain_correction`).
     gain_correction: bool,
 }
 
@@ -58,7 +58,7 @@ impl SilkEncoder {
         st
     }
 
-    /// Fast mode's gain correction in the fixed-point analysis (no-op with the float one).
+    /// The fast preset's gain correction in the fixed-point analysis (no-op with the float one).
     pub(crate) fn set_gain_correction(&mut self, on: bool) {
         self.gain_correction = on;
         for st in [&mut self.st, &mut *self.st1] {

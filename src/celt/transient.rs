@@ -1,7 +1,6 @@
 //! Transient analysis of `celt_encoder.c` (`transient_analysis`): a high-pass, per-pair
 //! energies and forward / backward masking recursions decide whether a frame is coded with
-//! short blocks, and give the `tf_estimate` that steers the TF resolution. The fast-mode
-//! variants (blocked scans, `transient_energy_fast`) live here too.
+//! short blocks, and give the `tf_estimate` that steers the TF resolution.
 
 use crate::arch::mathops::max32;
 
@@ -30,15 +29,6 @@ fn transient_unmask_f<const C: usize, const F: bool>(chs: [&[f32]; C], forward_d
     // len2 = (N + overlap) / 2 <= 540
     let mut tmp = [[0.0f32; 544]; C];
     assert!(len2 <= 544);
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    if crate::arch::stock_x86::fast() && len2 >= 16 {
-        let mut out = [0i32; C];
-        for c in 0..C {
-            let (mean, max_e) = transient_energy_fast(&chs[c][..2 * len2], forward_decay, &mut tmp[c][..len2]);
-            out[c] = unmask_metric(&tmp[c][..len2], mean, max_e, &INV_TABLE);
-        }
-        return out;
-    }
     // stock arm64: the four `a + b*c` of the C loops below are fused (clang)
     let fma = F;
     let mad = |a: f32, b: f32, c: f32| crate::arch::mathops::madd(a, b, c, fma);
@@ -102,59 +92,6 @@ fn unmask_metric(tmp: &[f32], mean: f32, max_e: f32, inv_table: &[u8; 128]) -> i
         i += 4;
     }
     64 * unmask * 4 / (6 * (len2 as i32 - 17))
-}
-
-/// Fast mode: sum in eight lanes (reassociated).
-#[inline(always)]
-pub(crate) fn sum8(v: &[f32]) -> f32 {
-    let mut a = [0.0f32; 8];
-    let (ch, rest) = v.as_chunks::<8>();
-    for c in ch {
-        for k in 0..8 {
-            a[k] += c[k];
-        }
-    }
-    let mut t = ((a[0] + a[4]) + (a[1] + a[5])) + ((a[2] + a[6]) + (a[3] + a[7]));
-    for &r in rest {
-        t += r;
-    }
-    t
-}
-
-/// Fast mode: the transient high-pass, pair energies and the forward / backward masking
-/// recursions of `transient_unmask` for one channel as blocked scans. Writes the masked
-/// energy to `tmp`, returns (mean, max_e).
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-fn transient_energy_fast(x: &[f32], forward_decay: f32, tmp: &mut [f32]) -> (f32, f32) {
-    use crate::arch::fast::{lin_rec2, max_pos, pair_energy, rev_scale, with_scratch};
-    with_scratch(|sc| {
-        let (u, rest) = sc.split_at_mut(1088);
-        let (s, rest) = rest.split_at_mut(1088);
-        let (e, rest) = rest.split_at_mut(544);
-        let f = &mut rest[..544];
-        let n = x.len();
-        let len2 = n / 2;
-        // m0[k+1] = m0[k] - 0.5 m0[k-1] + 0.5 x[k-1] - x[k]; y[k] = m0[k] + x[k] (m0[0] = 0)
-        u[0] = -x[0];
-        for k in 1..n {
-            u[k] = 0.5f32 * x[k - 1] - x[k];
-        }
-        lin_rec2(1.0, -0.5, &u[..n], &mut s[..n], (0.0, 0.0));
-        // y into u: y[0] = x[0], y[k] = s[k-1] + x[k]
-        u[0] = x[0];
-        for k in 1..n {
-            u[k] = s[k - 1] + x[k];
-        }
-        pair_energy(&u[..2 * len2], &mut e[..len2]);
-        e[..6.min(len2)].fill(0.0);
-        let mean = sum8(&e[..len2]);
-        lin_rec2(1.0f32 - forward_decay, 0.0, &e[..len2], &mut f[..len2], (0.0, 0.0));
-        // backward: memb[i] = fd * f[i] + 0.875 memb[i+1], on the reversed sequence
-        rev_scale(&f[..len2], &mut e[..len2], forward_decay);
-        lin_rec2(0.875, 0.0, &e[..len2], &mut f[..len2], (0.0, 0.0));
-        rev_scale(&f[..len2], &mut tmp[..len2], 0.125);
-        (mean, max_pos(&tmp[..len2]))
-    })
 }
 
 /// `transient_analysis` (float build). Returns (is_transient, tf_estimate,

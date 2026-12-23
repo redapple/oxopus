@@ -12,7 +12,7 @@ pub(crate) fn avx2() -> bool {
     *ON.get_or_init(|| std::arch::is_x86_feature_detected!("avx2") && std::env::var_os("OXOPUS_NO_SIMD").is_none())
 }
 
-/// AVX2 and FMA kernels usable (decoder and encoder fast modes): [`avx2`] plus the FMA feature.
+/// AVX2 and FMA kernels usable (decoder fast mode): [`avx2`] plus the FMA feature.
 #[cfg(target_arch = "x86_64")]
 #[inline]
 pub(crate) fn avx2_fma() -> bool {

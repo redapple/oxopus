@@ -1018,12 +1018,9 @@ over the speech corpus:
        full test suite and the 1.65 GB comparison pass, and do it after Phase 10 only if the
        generic band coder allows both passes to share code.
     4. Fuzz (`decode_packet`) and run `cargo test --profile fuzz` before merging.
-  - Encoder fast mode: built as an experiment (entry above) after first being set aside
-    (libopus `-ffast-math -DOPUS_FLOAT_APPROX=ON` is only 6-10% faster than the same AVX2
-    code built exact). It stays experimental: its packets have no reference to be checked
-    against, so it is covered only by bounds/decodability checks (robust sweep, fuzzing)
-    and the > 20 dB SNR-vs-exact test. Do not build further optimisations on it, and drop
-    it rather than let it constrain changes to the exact or stock paths.
+  - Encoder fast mode: its kernels were removed on 2026-12-22, once stock mode had caught up with
+    them; `set_fast(true)` is now a preset over stock mode and, on aarch64, the fixed-point SILK
+    analysis. Numbers in `docs/HISTORY.md`.
 
 **Since round 9** (details in the PR descriptions and `HISTORY.md`):
 
@@ -1107,7 +1104,7 @@ Today every module is `pub` (about 220 public items in 35 modules), including in
 - [ ] Decoder ergonomics that every user otherwise rewrites: a helper that applies pre-skip, output gain
       and end-of-stream trimming (granule position) over a parsed `OggOpus`, `OpusDecoder::reset`,
       and an honest doc line for the fixed 48 kHz stereo f32 output (no 8/12/16/24 kHz or mono output, no PLC).
-- [ ] Experimental surface is named as such in rustdoc: `OpusEncoder::set_fast` (EXPERIMENTAL),
+- [ ] Experimental surface is named as such in rustdoc: `OpusEncoder::set_fast` (a preset since 2026-12-22),
       `set_stock_x86_kernels` (stable, x86-64 AVX2+FMA only), decoder `set_fast`.
 - [ ] Dev dependency check: still zero dependencies (`cargo tree`), keep it that way.
 

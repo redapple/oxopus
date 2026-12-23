@@ -57,7 +57,7 @@ target (`src/silk/enc/fix/`; plan, notes and numbers: `docs/FIXED_SILK_PLAN.md`)
   CBR/VBR), `tools/silk_unit.sh --fix` each function.
 - **Timing:** the setting is read when SILK's state is created: before the first
   SILK frame, after `reset()`, or at a switch from CELT to SILK.
-- **Fast mode** (`set_fast(true)`) uses it on aarch64, with a gain correction
+- **The fast preset** (`set_fast(true)`: stock mode, see `CLAUDE.md`) adds it on aarch64, with a gain correction
   no libopus build has (from opus1): a subframe next to near digital silence
   takes the gain of the unscaled signal's residual energy when the fixed-point
   energy gives more than twice that.

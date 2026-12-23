@@ -28,7 +28,7 @@ pub(crate) fn enabled() -> bool {
     }
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
-        !crate::arch::fast::reassociated() && cpu::baseline_simd()
+        !crate::arch::stock::reassociated() && cpu::baseline_simd()
     }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
@@ -36,7 +36,7 @@ pub(crate) fn enabled() -> bool {
     }
 }
 
-/// [`enabled`] for sums over a whole frame: also in the stock and fast modes on aarch64, whose
+/// [`enabled`] for sums over a whole frame: also in stock arm64 mode, whose
 /// inner products run one chain of four lanes, a quarter of what the CPU can do.
 #[inline]
 pub(crate) fn enabled_long() -> bool {
@@ -282,7 +282,7 @@ pub(crate) fn dot_abs(x: &[f32], y: &[f32]) -> (f32, f32) {
 pub(crate) fn has_xcorr(max_pitch: usize) -> bool {
     #[cfg(target_arch = "x86_64")]
     {
-        max_pitch >= 64 && enabled() && crate::arch::stock_x86::fast_supported()
+        max_pitch >= 64 && enabled() && crate::arch::stock_x86::supported()
     }
     #[cfg(target_arch = "aarch64")]
     {
@@ -302,7 +302,7 @@ pub(crate) fn xcorr(x: &[f32], y: &[f32], out: &mut [f32]) {
     assert!(!out.is_empty() && y.len() >= out.len() - 1 + x.len());
     #[cfg(target_arch = "x86_64")]
     {
-        assert!(out.len() >= 64 && crate::arch::stock_x86::fast_supported());
+        assert!(out.len() >= 64 && crate::arch::stock_x86::supported());
         // SAFETY: AVX2 and FMA checked, lengths asserted.
         unsafe { xcorr_fma(x, y, out) }
     }

@@ -24,9 +24,6 @@ pub(crate) enum KernelMode {
     Exact,
     /// The kernels of a stock x86-64 libopus (`OpusEncoder::set_stock_x86_kernels`).
     Stock,
-    /// Experimental fast mode (`OpusEncoder::set_fast`): the stock kernels on x86, NEON FMA sums
-    /// on aarch64, plus FMA / blocked scans on the serial recurrences. Matches no libopus build.
-    Fast,
     /// Decoder fast mode on aarch64 (`OpusDecoder::set_fast`): the fused (FMA) float paths, not
     /// bit-exact with plain-C libopus. Never set by the encoder.
     #[allow(dead_code)]
@@ -44,37 +41,7 @@ pub fn dec_fast() -> bool {
     MODE.with(|m| m.get()) == KernelMode::DecFast
 }
 
-/// Whether the current thread is inside an encode call in the experimental fast mode
-/// (`OpusEncoder::set_fast`): stock kernels plus FMA / blocked scans on the serial
-/// recurrences. Not bit-exact with any libopus build.
-#[inline(always)]
-pub fn fast() -> bool {
-    MODE.with(|m| m.get()) == KernelMode::Fast
-}
-
-/// Whether the SILK analysis runs its fused (clang-style FMA) kernels: stock arm64 mode, or the
-/// experimental fast mode on aarch64 (not bit-exact there: the sums are reassociated on top).
-#[inline(always)]
-pub fn silk_fused() -> bool {
-    #[cfg(target_arch = "aarch64")]
-    {
-        matches!(MODE.with(|m| m.get()), KernelMode::Stock | KernelMode::DecFast | KernelMode::Fast)
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        false
-    }
-}
-
-/// Fast or stock mode (one read of the mode).
-#[inline(always)]
-#[cfg(target_arch = "aarch64")]
-pub fn not_exact() -> bool {
-    MODE.with(|m| m.get()) != KernelMode::Exact
-}
-
-/// Whether the current thread is inside an encode call that runs the stock x86 kernels
-/// (stock mode, or fast mode which builds on them).
+/// Whether the current thread is inside an encode call that runs the stock x86 kernels.
 #[inline(always)]
 #[cfg(target_arch = "x86_64")]
 pub fn active() -> bool {
@@ -126,19 +93,6 @@ pub fn arm_fma() -> bool {
     #[cfg(not(target_arch = "aarch64"))]
     {
         false
-    }
-}
-
-/// Whether the experimental encoder fast mode can run here: AVX2+FMA on x86-64,
-/// NEON (baseline, unless `OXOPUS_NO_SIMD` is set) on aarch64.
-pub fn fast_supported() -> bool {
-    #[cfg(target_arch = "aarch64")]
-    {
-        crate::arch::cpu::neon()
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        supported()
     }
 }
 

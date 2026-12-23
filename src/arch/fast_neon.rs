@@ -1,133 +1,7 @@
-//! Encoder fast mode on aarch64 (EXPERIMENTAL, not bit-exact with any libopus
-//! build): the NEON counterpart of the x86 fast mode. Where x86 fast mode runs
-//! the stock x86 libopus kernels, this runs reassociated FMA sums (eight lanes);
-//! the serial IIR chains use the same blocked linear-recurrence scan as
-//! `fft_avx2::lin_rec2`, with `vfmaq` in place of `vfmadd`. Only entered while
-//! `stock_x86::fast()` holds; exact mode never calls into this module.
+//! NEON kernels of the decoder's fast mode (not bit-exact): the stride-1 spreading rotation with
+//! fused multiply-adds, and for long bands as blocked linear-recurrence scans.
 
 use std::arch::aarch64::*;
-
-#[inline(always)]
-unsafe fn hsum(a: float32x4_t, b: float32x4_t) -> f32 {
-    vaddvq_f32(vaddq_f32(a, b))
-}
-
-/// `sum x[i] * y[i]` over `min(len)` terms, eight FMA lanes.
-pub fn inner_prod(x: &[f32], y: &[f32]) -> f32 {
-    let n = x.len().min(y.len());
-    // SAFETY: NEON is baseline; every load is within `n`.
-    unsafe {
-        let (xp, yp) = (x.as_ptr(), y.as_ptr());
-        let (mut a0, mut a1, mut a2, mut a3) = (vdupq_n_f32(0.0), vdupq_n_f32(0.0), vdupq_n_f32(0.0), vdupq_n_f32(0.0));
-        let mut i = 0;
-        while i + 16 <= n {
-            a0 = vfmaq_f32(a0, vld1q_f32(xp.add(i)), vld1q_f32(yp.add(i)));
-            a1 = vfmaq_f32(a1, vld1q_f32(xp.add(i + 4)), vld1q_f32(yp.add(i + 4)));
-            a2 = vfmaq_f32(a2, vld1q_f32(xp.add(i + 8)), vld1q_f32(yp.add(i + 8)));
-            a3 = vfmaq_f32(a3, vld1q_f32(xp.add(i + 12)), vld1q_f32(yp.add(i + 12)));
-            i += 16;
-        }
-        while i + 4 <= n {
-            a0 = vfmaq_f32(a0, vld1q_f32(xp.add(i)), vld1q_f32(yp.add(i)));
-            i += 4;
-        }
-        let mut s = hsum(vaddq_f32(a0, a2), vaddq_f32(a1, a3));
-        while i < n {
-            s = x[i].mul_add(y[i], s);
-            i += 1;
-        }
-        s
-    }
-}
-
-/// `sum x[i] * y[i]` in f64 (the SILK analysis' `silk_inner_product_FLP`), eight FMA lanes: the
-/// f32 products are exact in f64, so only the summation order differs from the serial loop.
-pub fn dot_f64(x: &[f32], y: &[f32]) -> f64 {
-    let n = x.len().min(y.len());
-    // SAFETY: NEON is baseline; every load is within `n`.
-    unsafe {
-        let (xp, yp) = (x.as_ptr(), y.as_ptr());
-        let z = vdupq_n_f64(0.0);
-        let (mut a0, mut a1, mut a2, mut a3) = (z, z, z, z);
-        let mut i = 0;
-        while i + 8 <= n {
-            let (xa, ya) = (vld1q_f32(xp.add(i)), vld1q_f32(yp.add(i)));
-            let (xb, yb) = (vld1q_f32(xp.add(i + 4)), vld1q_f32(yp.add(i + 4)));
-            a0 = vfmaq_f64(a0, vcvt_f64_f32(vget_low_f32(xa)), vcvt_f64_f32(vget_low_f32(ya)));
-            a1 = vfmaq_f64(a1, vcvt_high_f64_f32(xa), vcvt_high_f64_f32(ya));
-            a2 = vfmaq_f64(a2, vcvt_f64_f32(vget_low_f32(xb)), vcvt_f64_f32(vget_low_f32(yb)));
-            a3 = vfmaq_f64(a3, vcvt_high_f64_f32(xb), vcvt_high_f64_f32(yb));
-            i += 8;
-        }
-        let mut s = vaddvq_f64(vaddq_f64(vaddq_f64(a0, a1), vaddq_f64(a2, a3)));
-        while i < n {
-            s = (x[i] as f64).mul_add(y[i] as f64, s);
-            i += 1;
-        }
-        s
-    }
-}
-
-/// `(sum x*y01, sum x*y02)`, eight FMA lanes each.
-pub fn dual_inner_prod(x: &[f32], y01: &[f32], y02: &[f32]) -> (f32, f32) {
-    let n = x.len().min(y01.len()).min(y02.len());
-    // SAFETY: NEON is baseline; every load is within `n`.
-    unsafe {
-        let (xp, p1, p2) = (x.as_ptr(), y01.as_ptr(), y02.as_ptr());
-        let z = vdupq_n_f32(0.0);
-        let (mut a0, mut a1, mut b0, mut b1) = (z, z, z, z);
-        let mut i = 0;
-        while i + 8 <= n {
-            let (x0, x1) = (vld1q_f32(xp.add(i)), vld1q_f32(xp.add(i + 4)));
-            a0 = vfmaq_f32(a0, x0, vld1q_f32(p1.add(i)));
-            a1 = vfmaq_f32(a1, x1, vld1q_f32(p1.add(i + 4)));
-            b0 = vfmaq_f32(b0, x0, vld1q_f32(p2.add(i)));
-            b1 = vfmaq_f32(b1, x1, vld1q_f32(p2.add(i + 4)));
-            i += 8;
-        }
-        let (mut s1, mut s2) = (hsum(a0, a1), hsum(b0, b1));
-        while i < n {
-            s1 = x[i].mul_add(y01[i], s1);
-            s2 = x[i].mul_add(y02[i], s2);
-            i += 1;
-        }
-        (s1, s2)
-    }
-}
-
-/// `xcorr[i] = sum_j x[j] * y[i + j]` for `i < max_pitch`, sixteen lags at a time.
-pub fn pitch_xcorr(x: &[f32], y: &[f32], xcorr: &mut [f32], len: usize, max_pitch: usize) {
-    assert!(x.len() >= len && xcorr.len() >= max_pitch);
-    assert!(max_pitch == 0 || y.len() >= max_pitch - 1 + len);
-    let mut i = 0;
-    // SAFETY: NEON is baseline; lags i..i+16 need y[i + j + 15] with j < len,
-    // i + 16 <= max_pitch, so i + j + 15 <= max_pitch - 1 + len - 1.
-    unsafe {
-        let (xp, yp) = (x.as_ptr(), y.as_ptr());
-        while i + 16 <= max_pitch {
-            let z = vdupq_n_f32(0.0);
-            let (mut a0, mut a1, mut a2, mut a3) = (z, z, z, z);
-            for j in 0..len {
-                let xj = *xp.add(j);
-                let q = yp.add(i + j);
-                a0 = vfmaq_n_f32(a0, vld1q_f32(q), xj);
-                a1 = vfmaq_n_f32(a1, vld1q_f32(q.add(4)), xj);
-                a2 = vfmaq_n_f32(a2, vld1q_f32(q.add(8)), xj);
-                a3 = vfmaq_n_f32(a3, vld1q_f32(q.add(12)), xj);
-            }
-            let o = xcorr.as_mut_ptr().add(i);
-            vst1q_f32(o, a0);
-            vst1q_f32(o.add(4), a1);
-            vst1q_f32(o.add(8), a2);
-            vst1q_f32(o.add(12), a3);
-            i += 16;
-        }
-    }
-    while i < max_pitch {
-        xcorr[i] = inner_prod(&x[..len], &y[i..i + len]);
-        i += 1;
-    }
-}
 
 /// Stride-1 `exp_rotation1` with the recurrence variable fused (scalar FMA).
 pub fn rot1_fma(x: &mut [f32], len: usize, c: f32, s: f32) {
@@ -153,8 +27,7 @@ pub fn rot1_fma(x: &mut [f32], len: usize, c: f32, s: f32) {
 }
 
 /// `s[n] = a1 * s[n-1] + a2 * s[n-2] + u[n]`, `carry = (s[-1], s[-2])`; returns
-/// `(s[last], s[last-1])`. Same blocked scheme as `fft_avx2::lin_rec2`: eight
-/// outputs per block from a lower-triangular product with the impulse response,
+/// `(s[last], s[last-1])`. Eight outputs per block from a lower-triangular product with the impulse response,
 /// only the two carried states chain between blocks. |roots| < 1 assumed.
 pub fn lin_rec2(a1: f32, a2: f32, u: &[f32], s: &mut [f32], carry: (f32, f32)) -> (f32, f32) {
     let n = u.len();
@@ -233,11 +106,19 @@ pub fn lin_rec2(a1: f32, a2: f32, u: &[f32], s: &mut [f32], carry: (f32, f32)) -
     (s1, s2)
 }
 
+/// Per-thread scratch, so the buffers are not zeroed per call.
+fn with_scratch<R>(f: impl FnOnce(&mut [f32]) -> R) -> R {
+    thread_local! {
+        static S: std::cell::RefCell<Vec<f32>> = std::cell::RefCell::new(vec![0.0; 2048]);
+    }
+    S.with(|s| f(&mut s.borrow_mut()))
+}
+
 /// Long bands: stride-1 `exp_rotation1` with both carried recurrences as blocked scans.
 pub fn rot1_scan(x: &mut [f32], c: f32, s: f32) {
     let len = x.len();
     debug_assert!((2..=1024).contains(&len));
-    crate::arch::fast::with_scratch(|sc| {
+    with_scratch(|sc| {
         let (u, t) = sc.split_at_mut(1024);
         for j in 0..len - 1 {
             u[j] = c * x[j + 1];
@@ -266,37 +147,6 @@ pub fn rot1_scan(x: &mut [f32], c: f32, s: f32) {
         }
         x[0] = t[m - 1];
     })
-}
-
-/// `e[i] = y[2i]^2 + y[2i+1]^2`.
-pub fn pair_energy(y: &[f32], e: &mut [f32]) {
-    let n = e.len().min(y.len() / 2);
-    let mut i = 0;
-    // SAFETY: NEON is baseline; loads cover y[2i..2i+8] with i + 4 <= n.
-    unsafe {
-        while i + 4 <= n {
-            let v = vld2q_f32(y.as_ptr().add(2 * i));
-            vst1q_f32(e.as_mut_ptr().add(i), vfmaq_f32(vmulq_f32(v.0, v.0), v.1, v.1));
-            i += 4;
-        }
-    }
-    while i < n {
-        e[i] = y[2 * i] * y[2 * i] + y[2 * i + 1] * y[2 * i + 1];
-        i += 1;
-    }
-}
-
-/// `dst[i] = k * src[n - 1 - i]`.
-pub fn rev_scale(src: &[f32], dst: &mut [f32], k: f32) {
-    let n = src.len().min(dst.len());
-    for i in 0..n {
-        dst[i] = k * src[n - 1 - i];
-    }
-}
-
-/// max(0, max(v)) for finite inputs.
-pub fn max_pos(v: &[f32]) -> f32 {
-    v.iter().fold(0.0f32, |m, &x| m.max(x))
 }
 
 #[cfg(test)]
@@ -345,26 +195,6 @@ mod tests {
                 for (p, q) in a.iter().zip(&b) {
                     assert!((p - q).abs() < 1e-4, "len {len}: {p} vs {q}");
                 }
-            }
-        }
-    }
-
-    #[test]
-    fn sums_close_to_serial() {
-        let mut seed = 7u32;
-        for n in [0usize, 1, 3, 4, 15, 16, 17, 33, 240, 961] {
-            let x: Vec<f32> = (0..n + 40).map(|_| rng(&mut seed)).collect();
-            let y: Vec<f32> = (0..n + 40).map(|_| rng(&mut seed)).collect();
-            let serial = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(&p, &q)| p as f64 * q as f64).sum::<f64>();
-            assert!((super::inner_prod(&x[..n], &y[..n]) as f64 - serial(&x[..n], &y[..n])).abs() < 1e-4);
-            let (d1, d2) = super::dual_inner_prod(&x[..n], &y[..n], &y[3..n + 3]);
-            assert!((d1 as f64 - serial(&x[..n], &y[..n])).abs() < 1e-4);
-            assert!((d2 as f64 - serial(&x[..n], &y[3..n + 3])).abs() < 1e-4);
-            let mp = 37;
-            let mut xc = vec![0.0f32; mp];
-            super::pitch_xcorr(&x, &y, &mut xc, n, mp);
-            for i in 0..mp {
-                assert!((xc[i] as f64 - serial(&x[..n], &y[i..i + n])).abs() < 1e-4, "n {n} lag {i}");
             }
         }
     }
