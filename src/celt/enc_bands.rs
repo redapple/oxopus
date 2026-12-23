@@ -609,10 +609,12 @@ fn alg_quant(
 ) -> u32 {
     let n = x.len();
     exp_rotation(x, n, 1, b, k as usize, spread, false);
-    #[cfg(target_arch = "aarch64")]
-    let small = crate::celt::pvq_small::search(x, &mut pvq.iy, k);
-    #[cfg(not(target_arch = "aarch64"))]
-    let small = None;
+    // stock x86 has another search
+    #[cfg(target_arch = "x86_64")]
+    let port_only = crate::arch::stock_x86::active();
+    #[cfg(not(target_arch = "x86_64"))]
+    let port_only = false;
+    let small = if port_only { None } else { crate::celt::pvq_small::search(x, &mut pvq.iy, k) };
     let iy = &mut pvq.iy;
     let yy = small.unwrap_or_else(|| {
         #[cfg(target_arch = "x86_64")]
@@ -1393,7 +1395,6 @@ mod simd_tests {
     #[test]
     fn pvq_search_avx2_matches_scalar() {
         let mut seed = 11u32;
-        #[cfg(target_arch = "aarch64")]
         let mut small = 0;
         for n in 2usize..=176 {
             for trial in 0..if n <= 24 { 2000 } else { 40 } {
@@ -1430,7 +1431,6 @@ mod simd_tests {
                 };
                 let port = run(false);
                 assert_eq!(run(true), port, "n {n} k {k} trial {trial}");
-                #[cfg(target_arch = "aarch64")]
                 {
                     let mut iy = [0i32; 176];
                     if let Some(yy) = crate::celt::pvq_small::search(&x0, &mut iy, k) {
@@ -1440,7 +1440,6 @@ mod simd_tests {
                 }
             }
         }
-        #[cfg(target_arch = "aarch64")]
-        assert!(small > 12000, "{small}"); // the short vectors were decided there
+        assert!(!cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) || small > 12000, "{small}"); // the short vectors were decided there
     }
 }
