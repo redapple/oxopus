@@ -215,12 +215,7 @@ fn fft_impl(st: &FftState, fout: &mut [Cpx]) {
                 use crate::celt::mdct::neon as v;
                 match st.factors[2 * i] {
                     2 => v::bfly2(fout, fstride[i]),
-                    4 if m == 1 => {
-                        let done = v::bfly4_m1(fout, fstride[i]);
-                        if done < fstride[i] {
-                            bfly4::<true>(&mut fout[4 * done..], fs, 1, fstride[i] - done, m2);
-                        }
-                    }
+                    4 if m == 1 => v::bfly4_m1(fout, fstride[i]),
                     4 => v::bfly4::<true>(fout, fs, m, fstride[i], m2),
                     3 => v::bfly3::<true>(fout, fs, m, fstride[i], m2),
                     5 => v::bfly5::<true>(fout, fs, m, fstride[i], m2),
@@ -267,12 +262,7 @@ fn fft_impl(st: &FftState, fout: &mut [Cpx]) {
                 use crate::celt::mdct::neon as v;
                 match st.factors[2 * i] {
                     2 => v::bfly2(fout, fstride[i]),
-                    4 if m == 1 => {
-                        let done = v::bfly4_m1(fout, fstride[i]);
-                        if done < fstride[i] {
-                            bfly4::<false>(&mut fout[4 * done..], fs, 1, fstride[i] - done, m2);
-                        }
-                    }
+                    4 if m == 1 => v::bfly4_m1(fout, fstride[i]),
                     4 => v::bfly4::<false>(fout, fs, m, fstride[i], m2),
                     3 => v::bfly3::<false>(fout, fs, m, fstride[i], m2),
                     5 => v::bfly5::<false>(fout, fs, m, fstride[i], m2),
