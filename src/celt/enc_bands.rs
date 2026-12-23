@@ -68,17 +68,47 @@ fn celt_atan2p_norm(y: f32, x: f32) -> f32 {
     }
 }
 
-/// `stereo_itheta` with `stereo == 0` (split of one channel into two halves).
+/// Theta RDO: whether trial 0 is at least as close to `target` as trial 1 (`dist0 >= dist1` of
+/// libopus, `dist` the weighted correlation of the two channels with the target).
+fn first_trial_wins(w: [f32; 2], target: [&[f32]; 2], trial0: [&[f32]; 2], trial1: [&[f32]; 2]) -> bool {
+    use crate::arch::bound;
+    let n = target[0].len();
+    if (24..=1024).contains(&n) && bound::enabled() {
+        let dist = |t: [&[f32]; 2]| {
+            let (x, ax) = bound::dot_abs(target[0], t[0]);
+            let (y, ay) = bound::dot_abs(target[1], t[1]);
+            (w[0] * x + w[1] * y, w[0] * ax + w[1] * ay)
+        };
+        let ((d0, a0), (d1, a1)) = (dist(trial0), dist(trial1));
+        if let Some(wins) = bound::greater(d0, d1, bound::REL_1K * (a0 + a1)) {
+            return wins;
+        }
+    }
+    let fma = crate::arch::stock_x86::arm_fma();
+    let dist = |t: [&[f32]; 2]| {
+        let (x, y) = (celt_inner_prod(target[0], t[0]), celt_inner_prod(target[1], t[1]));
+        crate::arch::mathops::madd(w[0], x, w[1] * y, fma)
+    };
+    dist(trial0) >= dist(trial1)
+}
+
+/// `stereo_itheta` (Q14) with `stereo == 0` (split of one channel into two halves).
 fn split_itheta(x: &[f32], y: &[f32]) -> i32 {
     // libopus: celt_inner_prod_norm_shift(X, X) and (Y, Y)
     let emid = celt_inner_prod(x, x);
     let eside = celt_inner_prod(y, y);
+    itheta_q30(emid, eside) >> 16
+}
+
+/// The angle of the energies, Q30.
+#[inline(always)]
+fn itheta_q30(emid: f32, eside: f32) -> i32 {
     let mid = celt_sqrt(emid);
     let side = celt_sqrt(eside);
     floor_i32(0.5f32 + 65536.0f32 * 16384.0f32 * celt_atan2p_norm(side, mid))
 }
 
-/// `stereo_itheta` with `stereo == 1` (L/R -> mid/side angle).
+/// `stereo_itheta` (Q14) with `stereo == 1` (L/R -> mid/side angle).
 fn stereo_itheta(x: &[f32], y: &[f32]) -> i32 {
     let (mut emid, mut eside) = (0.0f32, 0.0f32);
     // stock arm64: clang vectorizes this 8 wide (n >= 8) with the sums unfused, the scalar
@@ -102,9 +132,7 @@ fn stereo_itheta(x: &[f32], y: &[f32]) -> i32 {
         emid = m.mul_add(m, emid);
         eside = s.mul_add(s, eside);
     }
-    let mid = celt_sqrt(emid);
-    let side = celt_sqrt(eside);
-    floor_i32(0.5f32 + 65536.0f32 * 16384.0f32 * celt_atan2p_norm(side, mid))
+    itheta_q30(emid, eside) >> 16
 }
 
 /// `intensity_stereo`: fold both channels into `x` weighted by band energy.
@@ -680,7 +708,7 @@ fn compute_theta(
     if stereo && i as i32 >= ctx.intensity {
         qn = 1;
     }
-    let raw = if !stereo {
+    let mut itheta = if !stereo {
         split_itheta(x, y)
     } else if let (1, Some(v)) = (ctx.theta_round, ctx.itheta_trial) {
         v
@@ -691,7 +719,6 @@ fn compute_theta(
         }
         v
     };
-    let mut itheta = raw >> 16;
     let tell = ctx.enc.tell_frac() as i32;
     let mut inv = false;
     if qn != 1 {
@@ -1255,13 +1282,6 @@ pub fn quant_all_bands(
                     Some(&mut lb_scratch),
                     cm as i32,
                 );
-                let fma = crate::arch::stock_x86::arm_fma();
-                let dist0 = crate::arch::mathops::madd(
-                    w[0],
-                    celt_inner_prod(&x_save[..nu], xb),
-                    w[1] * celt_inner_prod(&y_save[..nu], yb),
-                    fma,
-                );
                 // Without a coded angle (qn == 1) both trials are identical and
                 // trial 1 wins the tie: nothing to compare.
                 if ctx.theta_rounded {
@@ -1291,13 +1311,8 @@ pub fn quant_all_bands(
                         Some(&mut lb_scratch),
                         cm as i32,
                     );
-                    let dist1 = crate::arch::mathops::madd(
-                        w[0],
-                        celt_inner_prod(&x_save[..nu], xb),
-                        w[1] * celt_inner_prod(&y_save[..nu], yb),
-                        fma,
-                    );
-                    if dist0 >= dist1 {
+                    let target = [&x_save[..nu], &y_save[..nu]];
+                    if first_trial_wins(w, target, [&x_save2[..nu], &y_save2[..nu]], [xb, yb]) {
                         x_cm = cm2;
                         ctx.enc.restore(&ec_save2);
                         ctx.load(ctx_save2);
@@ -1347,6 +1362,23 @@ pub fn quant_all_bands(
 #[cfg(test)]
 mod simd_tests {
     use super::*;
+
+    #[test]
+    fn first_trial_wins_matches_serial() {
+        let mut seed = 3u32;
+        for trial in 0..4000usize {
+            let n = [8usize, 24, 32, 96, 176][trial % 5];
+            let mut v = |s: f32| -> Vec<f32> { (0..n).map(|_| s * lcg(&mut seed)).collect() };
+            let (x, y) = (v(0.2), v(0.2));
+            // from far apart to equal
+            let eps = [1.0f32, 1e-3, 1e-6, 1e-8, 0.0][trial / 5 % 5];
+            let near = |a: &[f32], e: Vec<f32>| -> Vec<f32> { a.iter().zip(e).map(|(a, e)| a + e).collect() };
+            let t0 = [near(&x, v(eps)), near(&y, v(eps))];
+            let t1 = [near(&x, v(eps)), near(&y, v(eps))];
+            let run = || first_trial_wins([0.7, 0.4], [&x, &y], [&t0[0], &t0[1]], [&t1[0], &t1[1]]);
+            assert_eq!(run(), crate::arch::bound::without(run), "trial {trial}");
+        }
+    }
 
     fn lcg(seed: &mut u32) -> f32 {
         *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);

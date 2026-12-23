@@ -258,9 +258,16 @@ impl Frontend {
                 prefilter_tapset,
             );
         }
-        // `before[c]` / `after[c]`: four independent sequential |x| sums, run side by side
-        let (before, after) = abs_sums(&pre, &outs, max_period, n, ch);
-        let cancel_pitch = if ch == 2 {
+        // Without a filter in either half `outs` is `pre`: nothing to cancel (and cancelling would
+        // change nothing).
+        let unfiltered = st.gain == 0.0 && gain1 == 0.0;
+        let cancel_pitch = if unfiltered {
+            false
+        } else if let Some(cancel) = cancel_from_bounds(&pre, &outs, max_period, n, ch, gain1) {
+            cancel
+        } else if ch == 2 {
+            // `before[c]` / `after[c]`: four independent sequential |x| sums, run side by side
+            let (before, after) = abs_sums(&pre, &outs, max_period, n, ch);
             let g = 0.25f32 * gain1;
             let fma = crate::arch::stock_x86::arm_fma();
             let thresh0 = crate::arch::mathops::madd(g, before[0], 0.01f32 * before[1], fma);
@@ -274,6 +281,7 @@ impl Frontend {
             }
             cancel
         } else {
+            let (before, after) = abs_sums(&pre, &outs, max_period, n, ch);
             after[0] > before[0]
         };
         if cancel_pitch {
@@ -339,6 +347,35 @@ impl Frontend {
         }
         let _ = WINDOW.len();
         Analysis { freq, band_e, band_log_e, x }
+    }
+}
+
+/// `cancel_pitch` from |x| sums in lanes (`arch::bound`), `None` when they do not decide.
+fn cancel_from_bounds(pre: &[Buf], outs: &[Buf], max_period: usize, n: usize, ch: usize, gain1: f32) -> Option<bool> {
+    use crate::arch::bound;
+    if n > 1024 || !bound::enabled_long() {
+        return None;
+    }
+    let (mut before, mut after) = ([0.0f32; 2], [0.0f32; 2]);
+    for c in 0..ch {
+        before[c] = bound::sum_abs(&pre[c][max_period..max_period + n]);
+        after[c] = bound::sum_abs(&outs[c][OVERLAP..OVERLAP + n]);
+    }
+    let err = 1.1f32 * bound::REL_1K * (before[0] + before[1] + after[0] + after[1]);
+    if ch == 1 {
+        return bound::greater(after[0], before[0], err);
+    }
+    let g = 0.25f32 * gain1;
+    let thresh = [g * before[0] + 0.01f32 * before[1], g * before[1] + 0.01f32 * before[0]];
+    let worse = [0, 1].map(|c| bound::greater(after[c] - before[c], thresh[c], err));
+    if worse[0] == Some(true) || worse[1] == Some(true) {
+        return Some(true);
+    }
+    let little = [0, 1].map(|c| bound::greater(thresh[c], before[c] - after[c], err));
+    match (worse, little) {
+        ([Some(false), Some(false)], [Some(a), Some(b)]) => Some(a && b),
+        ([Some(false), Some(false)], [Some(false), _] | [_, Some(false)]) => Some(false),
+        _ => None,
     }
 }
 

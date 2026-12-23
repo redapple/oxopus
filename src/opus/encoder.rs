@@ -55,6 +55,16 @@ fn frame_energy(pcm: &[f32]) -> f32 {
     crate::arch::mathops::celt_inner_prod(pcm, pcm) / pcm.len() as f32
 }
 
+/// Whether `frame_energy(pcm) < limit` for certain, without the serial sum of exact mode
+/// (`arch::bound`); `false` means "not known".
+fn energy_below(pcm: &[f32], limit: f32) -> bool {
+    use crate::arch::bound;
+    pcm.len() <= bound::MAX_N && bound::enabled_long() && {
+        let e = bound::dot(pcm, pcm) / pcm.len() as f32;
+        bound::greater(limit, e, bound::REL * e) == Some(true)
+    }
+}
+
 /// `gen_toc`: `framerate` is `Fs / frame_size` (integer division, so 16 for 60 ms).
 fn gen_toc(mode: Mode, framerate: i32, bw: Bandwidth, channels: usize) -> u8 {
     let mut fr = framerate;
@@ -439,9 +449,17 @@ impl OpusEncoder {
         if self.cfg.application == Application::Audio {
             let a = &self.opus.cur_analysis;
             if (!a.valid || a.activity_probability > 0.1f32) && !is_silence {
-                let e = frame_energy(pcm);
                 let d = 0.999f32 * self.opus.peak_energy;
-                self.opus.peak_energy = if d > e { d } else { e };
+                self.opus.peak_energy = if energy_below(pcm, d) {
+                    d
+                } else {
+                    let e = frame_energy(pcm);
+                    if d > e {
+                        d
+                    } else {
+                        e
+                    }
+                };
             }
         }
         // compute_stereo_width also advances its state on frames that end up TOC-only

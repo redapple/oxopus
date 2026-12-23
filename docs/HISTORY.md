@@ -309,3 +309,25 @@ arm64 (Neoverse-N2, `arm-bench` run 51140053912, main -> branch): decode speech 
 - Measured, not done: `transient_analysis` (3.9 us) and the analysis 2:1 downsampler (1.9 us) of a 107 us
   stereo frame. Checked segments fit only the high-pass, the backward mask and the allpass chains; the
   sums and the 0.9375 forward mask stay serial. Estimated 0.5-0.6% each.
+
+## Encoder: decisions from bounded sums (2026-12-22, Neoverse-N2 and x86-64)
+
+Exact mode has to reproduce libopus's serial sums, but several of them are only compared with something. Those
+are now summed in SIMD lanes with a bound on the distance to the serial sum (`arch/bound.rs`); the serial sum is
+computed only when the bound does not settle the comparison. Packets are unchanged.
+
+`arm-bench` 51171049790 (after / before, 9 rounds): music 128k 0.960, 64k 0.949, speech 24k 0.988, 12k 0.992.
+Against opus1, exact mode went from 1.23 / 1.27 to 1.18 / 1.21 on music and is at 1.26 on speech (opus1 runs the
+fixed-point SILK analysis). Stock arm64 mode: 1.134 / 1.160 -> 1.112 / 1.131 on music. x86-64 (noisy VM): music about -3 to -5%.
+
+- Kept: prefilter cancel (|x| sums), pitch-doubling candidates (last one to pass, from the end), coarse pitch
+  search (fused kernel ranks 244 lags, serial sums only for the blocks holding a candidate), theta RDO
+  comparison, peak energy, the 1e9 input check on aarch64. The whole-frame ones also run in the stock and fast
+  modes on aarch64 (`enabled_long`), whose inner products use a single chain of four lanes.
+- Kept: stock arm64 `dc_reject` two samples a turn. `fmla` overwrites the addend and the state is a factor, so
+  one step a turn put a register copy on the recurrence.
+- Tried first, slower on ARM (+0.8%): the same sums as `[f32; 16]` accumulator arrays for LLVM to vectorise. It
+  left them scalar on both architectures. The kernels are explicit vectors since; check the assembly of such loops.
+- Tried, not kept: split and stereo angles (`split_itheta`, `stereo_itheta`) from bounded energies, serial when the
+  Q14 result could differ. Exact, but only -0.3 to -0.5% on music and nothing on speech.
+- Left: opus1's coarse correlation shares each `y` load between accumulators (skewed lags), about 1% of a frame.
