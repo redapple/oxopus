@@ -1623,6 +1623,8 @@ fn decide_neon(
 ///   the minimum. The highest cost uses `3 - lane` for the same reason.
 /// - Only the level and `diff` are computed for both candidates. The other outputs follow from the
 ///   chosen `diff`.
+/// - The filter's first `FIRST` taps run for both candidates of every state while the survivors are
+///   still being chosen; each state then picks its own.
 ///
 /// Ranges: a sample adds less than 1.4e6 to a cost, and at most 4 penalties of `i32::MAX >> 4`
 /// can pile up on a state before it is the worst one and gets replaced, so from a spread of
@@ -1742,6 +1744,7 @@ fn quantizer_lanes_neon<const O: usize>(
         // the last sample's survivor permutation, pending on the s_lpc rows (none at the start)
         let mut one = id;
         let mut slot = *smpl_buf_idx;
+        // 5 taps take about as long as the choice (Neoverse-N2: speech 1.5 to 1.9 % faster than none)
         const FIRST: usize = 5;
         let first_taps = |a: int32x4_t, b: int32x4_t, rows: &[int32x4_t; O]| {
             let w0 = vqdmulhq_s32(rows[0], wv);
@@ -2373,7 +2376,7 @@ mod x4 {
         }
     }
 
-    /// `per_state_regs` on vectors (one lane per state), for the register-resident sample loop.
+    /// `per_state_regs` on vectors (one lane per state).
     #[cfg(target_arch = "aarch64")]
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
