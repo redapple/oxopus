@@ -376,4 +376,19 @@ What changed in `quantizer_lanes_neon`:
 - LLVM undoes some of this: it splits a `BSL` with a constant into two dependent operations and adds the last
   filter product first. An `asm!` `bsl` and an empty `asm!` on the partial sum stop it.
 
-Not ported to x86-64, where the lane loop still goes through memory between the steps.
+The x86-64 port is the next entry.
+
+## x86-64 speech encoder: the NSQ register loop in AVX2 (2026-12-23)
+
+`quantizer_regs_avx2` is the arm64 loop of the entry above in AVX2, for exact and stock mode, in place of a lane loop
+that went through `[i32; 4]` arrays between the steps and copied survivors behind an unpredictable branch.
+`llvm-mca` gives 270 cycles per sample on Skylake-X. Encode time, noisy Xeon VM, best of 41 interleaved: speech 24k
+0.922, 12k 0.911. @@CI@@
+
+- Filter and prediction rows stay in 64-bit lanes, value in the low half, as `vpmuldq` takes them: a survivor copy
+  is one `vpermd` per row and nothing is packed inside the loop.
+- `vpermilps` and `vpermd` ignore the upper index bits, so the tagged costs serve as lane indices as they are.
+- LLVM moved the sign extension of the prediction coefficients out of the loop, no longer recognised `vpmuldq` in the
+  remaining 64-bit product and emulated each of the 16 with 12 instructions (366 cycles per sample, only 3 to 4%
+  faster than before). The multiply is an `asm!` now. Count `vpmuludq` in the assembly of such loops.
+- Taps ahead of the survivor choice: 3 to 6 measure the same, 1 is about 1% slower.
