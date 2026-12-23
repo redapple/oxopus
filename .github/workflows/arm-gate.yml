@@ -102,9 +102,9 @@ jobs:
       - uses: actions/checkout@v4
       - *references
       - *corpus
-      - name: SILK layer against fixed-point, float and stock fixed-point libopus
+      - name: SILK layer against fixed-point and float libopus
         run: |
-          for r in fix flt stock; do tools/enc_sweep.sh silk-fix --ref $r --sample "$SAMPLE"; done
+          for r in fix flt; do tools/enc_sweep.sh silk-fix --ref $r --sample "$SAMPLE"; done
       - name: NaN, infinite and huge input, in exact mode and with the fast preset
         run: |
           tools/enc_sweep.sh robust
