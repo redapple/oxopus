@@ -131,6 +131,34 @@ macro_rules! kernels {
             total(a)
         }
 
+        /// One accumulator a sum: eight of them keep the multipliers busy, and `x` is loaded once.
+        ///
+        /// # Safety
+        /// The target features; every `y` as long as `x`.
+        #[target_feature(enable = $features)]
+        pub(super) unsafe fn dots8(x: &[f32], y: &[&[f32]; 8]) -> [f32; 8] {
+            let mut a = [$v::zero(); 8];
+            let mut at = 0;
+            while at + $w <= x.len() {
+                let xv = $v::load(x.as_ptr().add(at));
+                for (a, y) in a.iter_mut().zip(y) {
+                    *a = $v::mul_add(xv, $v::load(y.as_ptr().add(at)), *a);
+                }
+                at += $w;
+            }
+            if at < x.len() {
+                let xv = rest(x, at);
+                for (a, y) in a.iter_mut().zip(y) {
+                    *a = $v::mul_add(xv, rest(y, at), *a);
+                }
+            }
+            let mut s = [0.0; 8];
+            for (s, a) in s.iter_mut().zip(a) {
+                *s = $v::sum(a);
+            }
+            s
+        }
+
         /// # Safety
         /// The target features.
         #[target_feature(enable = $features)]
@@ -262,6 +290,72 @@ pub(crate) fn dot(x: &[f32], y: &[f32]) -> f32 {
     dispatch!(dot(x, y), x.iter().zip(y).fold(0.0, |s, (x, y)| s + x * y))
 }
 
+/// `out[k] = sum_i x[i] * buf[starts[k] + i]`, summed in lanes, several at a time.
+pub(crate) fn dots(x: &[f32], buf: &[f32], starts: &[usize], out: &mut [f32]) {
+    fn eight(x: &[f32], y: &[&[f32]; 8]) -> [f32; 8] {
+        dispatch!(dots8(x, y), y.map(|y| dot(x, y)))
+    }
+    assert!(x.len() <= MAX_N && starts.len() == out.len());
+    let window = |s: usize| &buf[s..s + x.len()];
+    for (starts, out) in starts.chunks(8).zip(out.chunks_mut(8)) {
+        if starts.len() < 4 {
+            for (o, &s) in out.iter_mut().zip(starts) {
+                *o = dot(x, window(s));
+            }
+        } else {
+            // the last few again where there are fewer than eight
+            let y: [&[f32]; 8] = std::array::from_fn(|k| window(starts[k.min(starts.len() - 1)]));
+            out.copy_from_slice(&eight(x, &y)[..starts.len()]);
+        }
+    }
+}
+
+/// `p[i] = sum x[..i]^2`: the energy of any window is a difference of two of these, to within
+/// about `x.len() / 2 * 2^-24` of `p[x.len()]`.
+pub(crate) fn prefix_energies(x: &[f32], p: &mut [f32]) {
+    assert!(p.len() == x.len() + 1 && x.len() <= MAX_N);
+    p[0] = 0.0;
+    #[allow(unused_mut)]
+    let mut at = 0;
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: SSE2 is baseline; four elements from `at` in `x`, from `at + 1` in `p`.
+    unsafe {
+        use std::arch::x86_64::*;
+        let mut carry = _mm_setzero_ps();
+        while at + 4 <= x.len() {
+            let v = _mm_loadu_ps(x.as_ptr().add(at));
+            let s = _mm_mul_ps(v, v);
+            let s = _mm_add_ps(s, _mm_castsi128_ps(_mm_slli_si128::<4>(_mm_castps_si128(s))));
+            let s = _mm_add_ps(s, _mm_movelh_ps(_mm_setzero_ps(), s));
+            let r = _mm_add_ps(s, carry);
+            _mm_storeu_ps(p.as_mut_ptr().add(at + 1), r);
+            // the carry chain is one add a block, on the block's total
+            carry = _mm_add_ps(carry, _mm_shuffle_ps::<0xff>(s, s));
+            at += 4;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: NEON is baseline; four elements from `at` in `x`, from `at + 1` in `p`.
+    unsafe {
+        use std::arch::aarch64::*;
+        let zero = vdupq_n_f32(0.0);
+        let mut carry = zero;
+        while at + 4 <= x.len() {
+            let v = vld1q_f32(x.as_ptr().add(at));
+            let s = vmulq_f32(v, v);
+            let s = vaddq_f32(s, vextq_f32::<3>(zero, s));
+            let s = vaddq_f32(s, vextq_f32::<2>(zero, s));
+            vst1q_f32(p.as_mut_ptr().add(at + 1), vaddq_f32(s, carry));
+            // the carry chain is one add a block, on the block's total
+            carry = vaddq_f32(carry, vdupq_laneq_f32::<3>(s));
+            at += 4;
+        }
+    }
+    for i in at..x.len() {
+        p[i + 1] = p[i] + x[i] * x[i];
+    }
+}
+
 /// `sum |x[i]|`, summed in lanes.
 #[inline]
 pub(crate) fn sum_abs(x: &[f32]) -> f32 {
@@ -277,27 +371,32 @@ pub(crate) fn dot_abs(x: &[f32], y: &[f32]) -> (f32, f32) {
     dispatch!(dot_abs(x, y), x.iter().zip(y).fold((0.0, 0.0), |(s, t), (x, y)| (s + x * y, t + (x * y).abs())))
 }
 
-/// Whether [`xcorr`] has a kernel here that beats the serial sums run side by side.
+/// Whether every kernel of this module is there, whatever the mode: for the callers whose bounds
+/// hold for stock libopus's sums as well.
 #[inline]
-pub(crate) fn has_xcorr(max_pitch: usize) -> bool {
+pub(crate) fn enabled_any_mode() -> bool {
+    #[cfg(test)]
+    if OFF.with(|o| o.get()) {
+        return false;
+    }
     #[cfg(target_arch = "x86_64")]
     {
-        max_pitch >= 64 && enabled() && crate::arch::stock_x86::supported()
+        crate::arch::stock_x86::supported() && cpu::baseline_simd()
     }
     #[cfg(target_arch = "aarch64")]
     {
-        max_pitch >= 32 && enabled()
+        cpu::neon()
     }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
-        let _ = max_pitch;
         false
     }
 }
 
 /// `out[i] = sum_j x[j] * y[i + j]` with fused multiply-adds (one rounding less per term, so within
 /// the same bound), as many lags side by side as keep both multipliers busy. The last block
-/// overlaps the one before. Only where [`has_xcorr`].
+/// overlaps the one before. Only where
+/// [`enabled_any_mode`], for 64 lags or more.
 pub(crate) fn xcorr(x: &[f32], y: &[f32], out: &mut [f32]) {
     assert!(!out.is_empty() && y.len() >= out.len() - 1 + x.len());
     #[cfg(target_arch = "x86_64")]

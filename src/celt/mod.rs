@@ -16,6 +16,7 @@ pub(crate) mod mdct;
 #[rustfmt::skip]
 pub(crate) mod modes;
 pub(crate) mod pitch;
+pub(crate) mod pitch_bounds;
 #[rustfmt::skip]
 pub(crate) mod pvq_table;
 pub(crate) mod rate;

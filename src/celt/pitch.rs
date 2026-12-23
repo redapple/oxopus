@@ -569,7 +569,7 @@ fn find_best_pitch_f<const F: bool>(xcorr: &[f32], y: &[f32], len: usize, max_pi
 
 /// The picks of the `find_best_pitch` loop over `xcorr` and the window energies `syys`.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-fn scan(xcorr: &[f32], syys: &[f32]) -> [usize; 2] {
+pub(crate) fn scan(xcorr: &[f32], syys: &[f32]) -> [usize; 2] {
     #[cfg(target_arch = "x86_64")]
     {
         assert!(crate::arch::cpu::avx2());
@@ -633,71 +633,6 @@ fn window_energies<const F: bool>(y: &[f32], len: usize, syys: &mut [f32]) {
             syy = crate::arch::mathops::max32(1.0, syy + d[i]);
         }
     }
-}
-
-/// The coarse pass of `pitch_search` in exact mode: `find_best_pitch` over the serial `xcorr`,
-/// without computing most of it. Fused sums (`arch::bound`) rank the lags; only those that could
-/// be among the best two get their serial sums, and the rest stay at 0, which the scan skips. A lag
-/// left out scores below both picks by more than the error, so in the full scan it would only
-/// ever hold a place until they came. `None` when the kernel is missing or the margins mean nothing.
-fn coarse_best(x: &[f32], y: &[f32], max_pitch: usize) -> Option<[usize; 2]> {
-    use crate::arch::bound;
-    let len = x.len();
-    if len > 1024 || max_pitch > SYY_MAX || !bound::has_xcorr(max_pitch) {
-        return None;
-    }
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    {
-        let (mut xcorr, mut syys) = (Buf::new(max_pitch), Buf::new(max_pitch));
-        bound::xcorr(x, y, &mut xcorr);
-        window_energies::<false>(y, len, &mut syys);
-        let [first, second] = scan(&xcorr, &syys);
-        // a lone positive lag: any other that is positive in the serial sums would come second
-        if first == second {
-            return None;
-        }
-        let xx = bound::dot(x, x);
-        let lag = max_pitch + len - 1;
-        let total = bound::dot(&y[..lag], &y[..lag]);
-        // The score of a lag, xcorr / sqrt(syy), is off by at most `err`: |xcorr error| <= REL_1K *
-        // |x| |y window|, and `syy` is that window's energy + 1, give or take the drift of its
-        // recurrence, REL * total. Where that drift matters (a quiet window next to loud ones)
-        // the lag gets its serial sum in any case; the two picks must not be such lags.
-        let quiet = 2.0f32 * bound::REL * total;
-        if !(xx < 1e15 && total < 1e15 && syys[first] > quiet && syys[second] > quiet && xcorr[second] > 0.0) {
-            return None;
-        }
-        let err = 1.6f32 * bound::REL_1K * xx.sqrt();
-        let score = xcorr[second] / syys[second].sqrt();
-        let floor = 0.999_99f32 * (score - 2.1f32 * err);
-        // `score > 1e-2` keeps the squares below far from underflow
-        if !(score > 1e-2 && floor > 0.5f32 * score) {
-            return None;
-        }
-        let t = floor * floor;
-        // serial sums, 8 lags side by side, for the blocks with a candidate
-        let mut at = 0;
-        while at < max_pitch {
-            let start = at.min(max_pitch - 8);
-            let block: &mut [f32; 8] = (&mut xcorr[start..start + 8]).try_into().unwrap();
-            let energy: &[f32; 8] = syys[start..start + 8].try_into().unwrap();
-            let mut keep = [false; 8];
-            for l in 0..8 {
-                keep[l] = (block[l] >= 0.0 && block[l] * block[l] >= t * energy[l]) | (energy[l] <= quiet);
-            }
-            let mut serial = [0.0f32; 8];
-            if keep != [false; 8] {
-                pitch_xcorr(x, &y[start..], &mut serial, len, 8);
-            }
-            for l in at - start..8 {
-                block[l] = if keep[l] { serial[l] } else { 0.0 };
-            }
-            at = start + 8;
-        }
-        Some(scan(&xcorr, &syys))
-    }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    None
 }
 
 /// Longest lag range the AVX2 `find_best_pitch` keeps `syy` for (CELT uses at most 490).
@@ -806,6 +741,11 @@ fn fine_xcorr(x: &[f32], y: &[f32], xcorr: &mut [f32], len: usize, best: [usize;
 /// `pitch_search`: `x_lp` and `y` as in the C code (`y` starts at the same
 /// buffer, `x_lp` is `y[max_period/2..]`).
 pub fn pitch_search(x_lp: &[f32], y: &[f32], len: usize, max_pitch: usize) -> i32 {
+    pitch_search_fine(x_lp, y, len, max_pitch, pitch_search_coarse(x_lp, y, len, max_pitch))
+}
+
+/// The two best lags at a quarter of the rate.
+pub(crate) fn pitch_search_coarse(x_lp: &[f32], y: &[f32], len: usize, max_pitch: usize) -> [usize; 2] {
     let lag = len + max_pitch;
     let (mut x_lp4, mut y_lp4) = (Buf::new(len >> 2), Buf::new(lag >> 2));
     for (o, v) in x_lp4.iter_mut().zip(x_lp.iter().step_by(2)) {
@@ -814,14 +754,14 @@ pub fn pitch_search(x_lp: &[f32], y: &[f32], len: usize, max_pitch: usize) -> i3
     for (o, v) in y_lp4.iter_mut().zip(y.iter().step_by(2)) {
         *o = *v;
     }
+    let mut xcorr = Buf::new(max_pitch >> 2);
+    pitch_xcorr(&x_lp4, &y_lp4, &mut xcorr, len >> 2, max_pitch >> 2);
+    find_best_pitch(&xcorr, &y_lp4, len >> 2, max_pitch >> 2)
+}
+
+/// The rest of `pitch_search`: around twice those two lags (in either order), then to a half.
+pub(crate) fn pitch_search_fine(x_lp: &[f32], y: &[f32], len: usize, max_pitch: usize, best: [usize; 2]) -> i32 {
     let mut xcorr = Buf::new(max_pitch >> 1);
-    let mut best = match coarse_best(&x_lp4, &y_lp4, max_pitch >> 2) {
-        Some(best) => best,
-        None => {
-            pitch_xcorr(&x_lp4, &y_lp4, &mut xcorr, len >> 2, max_pitch >> 2);
-            find_best_pitch(&xcorr, &y_lp4, len >> 2, max_pitch >> 2)
-        }
-    };
     let half = max_pitch >> 1;
     if stock() {
         // the stock kernels sum each lag on its own
@@ -836,7 +776,7 @@ pub fn pitch_search(x_lp: &[f32], y: &[f32], len: usize, max_pitch: usize) -> i3
     } else {
         fine_xcorr(x_lp, y, &mut xcorr[..half], len >> 1, best);
     }
-    best = find_best_pitch(&xcorr, y, len >> 1, max_pitch >> 1);
+    let best = find_best_pitch(&xcorr, y, len >> 1, max_pitch >> 1);
     let offset = if best[0] > 0 && best[0] < (max_pitch >> 1) - 1 {
         let (a, b, c) = (xcorr[best[0] - 1], xcorr[best[0]], xcorr[best[0] + 1]);
         if (c - a) > 0.7f32 * (b - a) {
@@ -926,9 +866,33 @@ fn dots8_neon(x: &[f32], base: usize, n: usize, lags: [usize; 8]) -> [f32; 8] {
     acc
 }
 
+/// The subharmonics of `t0` that `remove_doubling` tries: `(k, t1, t1b)`, and how many.
+pub(crate) fn doubling_candidates(t0: i32, minperiod: i32, maxperiod: i32) -> ([(i32, i32, i32); 14], usize) {
+    let mut cands = [(0i32, 0i32, 0i32); 14];
+    let mut ncand = 0;
+    for k in 2..=15i32 {
+        let t1 = (2 * t0 + k) / (2 * k);
+        if t1 < minperiod {
+            break;
+        }
+        let t1b = if k == 2 {
+            if t1 + t0 > maxperiod {
+                t0
+            } else {
+                t0 + t1
+            }
+        } else {
+            (2 * SECOND_CHECK[k as usize] * t0 + k) / (2 * k)
+        };
+        cands[ncand] = (k, t1, t1b);
+        ncand += 1;
+    }
+    (cands, ncand)
+}
+
 /// The gain a subharmonic candidate of `remove_doubling` has to exceed.
 #[allow(clippy::too_many_arguments)]
-fn doubling_threshold(
+pub(crate) fn doubling_threshold(
     k: i32,
     t1: i32,
     t0: i32,
@@ -952,40 +916,6 @@ fn doubling_threshold(
         thresh = crate::arch::mathops::max32(0.5f32, 0.9f32 * g0 - cont);
     }
     thresh
-}
-
-/// Index of the last candidate `(k, t1, t1b)` whose gain exceeds `thresh(k, t1)` (`cands.len()` if
-/// none does), from dot products in lanes (`arch::bound`). `None` when one is too close to call.
-fn last_passing(
-    x: &[f32],
-    base: usize,
-    n: usize,
-    xx: f32,
-    yy_lookup: &[f32],
-    cands: &[(i32, i32, i32)],
-    thresh: impl Fn(i32, i32) -> f32,
-) -> Option<usize> {
-    use crate::arch::bound;
-    let xs = &x[base..base + n];
-    // The energy of any window is at most that of the buffer; `yy_lookup` drifts from the true
-    // one by a rounding of that size per step.
-    let total = bound::dot(&x[..base + n], &x[..base + n]);
-    if !(1e-3..1e30).contains(&total) {
-        return None;
-    }
-    for (c, &(k, t1, t1b)) in cands.iter().enumerate().rev() {
-        let (a, b) = (base - t1 as usize, base - t1b as usize);
-        let xy = 0.5f32 * (bound::dot(xs, &x[a..a + n]) + bound::dot(xs, &x[b..b + n]));
-        let (y1, y2) = (yy_lookup[t1 as usize], yy_lookup[t1b as usize]);
-        let yy = 0.5f32 * (y1 + y2);
-        let g1 = compute_pitch_gain(xy, xx, yy);
-        let window = crate::arch::mathops::max32(y1, y2) + bound::REL * total;
-        let err = bound::REL_1K * compute_pitch_gain((xx * window).sqrt(), xx, yy);
-        if bound::greater(g1, thresh(k, t1), 1.1f32 * err + 1e-6f32)? {
-            return Some(c);
-        }
-    }
-    Some(cands.len())
 }
 
 /// `remove_doubling`: `x` is the 24 kHz buffer, indices relative to `x[maxperiod/2]`.
@@ -1046,43 +976,12 @@ pub fn remove_doubling(
     // The dot products of all subharmonic candidates are independent of the
     // selection below; computing them together keeps several accumulation
     // chains in flight (each one is still a sequential sum).
-    let mut cands = [(0i32, 0i32, 0i32); 14];
-    let mut ncand = 0;
-    for k in 2..=15i32 {
-        let t1 = (2 * t0 + k) / (2 * k);
-        if t1 < minperiod {
-            break;
-        }
-        let t1b = if k == 2 {
-            if t1 + t0 > maxperiod {
-                t0
-            } else {
-                t0 + t1
-            }
-        } else {
-            (2 * SECOND_CHECK[k as usize] * t0 + k) / (2 * k)
-        };
-        cands[ncand] = (k, t1, t1b);
-        ncand += 1;
-    }
+    let (cands, ncand) = doubling_candidates(t0, minperiod, maxperiod);
     let mut lags = [0usize; 32];
     for (c, &(_, t1, t1b)) in cands[..ncand].iter().enumerate() {
         lags[2 * c] = t1 as usize;
         lags[2 * c + 1] = t1b as usize;
     }
-    // Which candidates pass depends on their gains only up to a comparison: lane sums decide most
-    // of them, and only the last one to pass needs its exact values.
-    let decided = if crate::arch::bound::enabled_long() && nn <= 1024 {
-        last_passing(x, base, nn, xx, &yy_lookup, &cands[..ncand], |k, t1| {
-            doubling_threshold(k, t1, t0, g0, minperiod, prev_period, prev_gain, fma)
-        })
-    } else {
-        None
-    };
-    let first = decided.unwrap_or(0);
-    let cands = &cands[first..if decided.is_some() { (first + 1).min(ncand) } else { ncand }];
-    let ncand = cands.len();
-    let lags = &lags[2 * first..];
     let mut dots = [0.0f32; 32];
     let mut off = 0;
     while off < 2 * ncand {
@@ -1105,7 +1004,7 @@ pub fn remove_doubling(
         dots[off..off + 8].copy_from_slice(&d);
         off += 8;
     }
-    for (c, &(k, t1, t1b)) in cands.iter().enumerate() {
+    for (c, &(k, t1, t1b)) in cands[..ncand].iter().enumerate() {
         let (xy1, xy2) = (dots[2 * c], dots[2 * c + 1]);
         let xy = 0.5f32 * (xy1 + xy2);
         let yy = 0.5f32 * (yy_lookup[t1 as usize] + yy_lookup[t1b as usize]);
@@ -1318,55 +1217,6 @@ mod simd_tests {
                 );
             }
         }
-    }
-
-    /// `pitch_search` and `remove_doubling` decide the same from bounded and from serial sums:
-    /// noise, near-periodic signals (many lags almost tied), quiet and silent stretches, NaN.
-    #[test]
-    fn bounded_decisions_match_serial() {
-        use crate::arch::bound;
-        let (n, maxp, minp) = (960usize, 1024usize, 15i32);
-        let mut seed = 77u32;
-        let (mut coarse, mut decided) = (0, 0);
-        for trial in 0..600usize {
-            let period = 20 + trial % 300;
-            let noise = [0.0f32, 1e-7, 1e-5, 1e-3, 0.1, 10.0][trial % 6];
-            let amp = [1.0f32, 3e4, 1e-3, 300.0][trial / 6 % 4];
-            let mut shape: Vec<f32> = (0..period).map(|_| lcg(&mut seed)).collect();
-            if trial % 5 == 0 {
-                shape.fill(0.25);
-            }
-            let mut buf: Vec<f32> = (0..(n + maxp) / 2 + 2)
-                .map(|i| amp * (shape[i % period] + noise * lcg(&mut seed)))
-                .collect();
-            match trial % 25 {
-                7 => buf[..600].fill(0.0),
-                8 => buf[600..].fill(0.0),
-                9 => buf.fill(0.0),
-                10 => buf[300] = f32::NAN,
-                11 => buf[700] = 1e25,
-                12 => buf[..500].iter_mut().for_each(|v| *v *= 1e-4),
-                _ => {}
-            }
-            let run = || {
-                let p = pitch_search(&buf[maxp / 2..], &buf, n, maxp - 3 * minp as usize);
-                let mut t = (maxp as i32 - p).clamp(minp, maxp as i32 - 2);
-                let g = remove_doubling(&buf, maxp as i32, minp, n as i32, &mut t, 100 + trial as i32, 0.4);
-                (p, t, g.to_bits())
-            };
-            assert_eq!(run(), bound::without(run), "trial {trial}");
-            #[cfg(target_arch = "aarch64")]
-            {
-                use crate::arch::stock_x86::{KernelMode, ModeGuard};
-                let _stock = ModeGuard::new(KernelMode::Stock);
-                assert_eq!(run(), bound::without(run), "stock arm64, trial {trial}");
-            }
-            let half: Vec<f32> = buf.iter().step_by(2).copied().collect();
-            coarse += coarse_best(&half[maxp / 4..][..n / 4], &half, 240).is_some() as u32;
-            decided += (trial % 25 != 9) as u32;
-        }
-        // the fast path has to be the one tested
-        assert!(!bound::has_xcorr(240) || coarse > decided / 4, "{coarse} of {decided}");
     }
 
     fn lcg(seed: &mut u32) -> f32 {
