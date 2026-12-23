@@ -1742,6 +1742,22 @@ fn quantizer_lanes_neon<const O: usize>(
         // the last sample's survivor permutation, pending on the s_lpc rows (none at the start)
         let mut one = id;
         let mut slot = *smpl_buf_idx;
+        const FIRST: usize = 5;
+        let first_taps = |a: int32x4_t, b: int32x4_t, rows: &[int32x4_t; O]| {
+            let w0 = vqdmulhq_s32(rows[0], wv);
+            let mut p = (vaddq_s32(a, w0), vaddq_s32(b, w0));
+            let mut out = [p; FIRST];
+            let mut k = 1;
+            while k < FIRST {
+                let (s, old) = (rows[k], rows[k - 1]);
+                let tap = |t: int32x4_t| vaddq_s32(old, vqdmulhq_s32(vsubq_s32(s, t), wv));
+                p = (tap(p.0), tap(p.1));
+                out[k] = p;
+                k += 1;
+            }
+            out
+        };
+        let mut ahead = first_taps(diff, diff, &rows).map(|(a, _)| a);
         for (i, &xq10) in x_q10.iter().enumerate() {
             let ltp_pred_q14 = if q.signal_type == TYPE_VOICED {
                 let pl = pred_lag as usize;
@@ -1771,12 +1787,16 @@ fn quantizer_lanes_neon<const O: usize>(
             // The warped shaping filter (`x4::warped_ar`): one serial chain through all taps. The
             // prediction's rows go in between, so that the core finds them while it waits for the chain.
             let mut n_ar = set((O >> 1) as i32);
-            let mut old = perm(rows[0], one);
-            let mut t = vaddq_s32(diff, perm(vqdmulhq_s32(rows[0], wv), one));
+            // The first `FIRST` taps ran for both candidates of every state while the last sample's
+            // choice was still being made; here each state only picks its own.
+            let mut old = perm(rows[FIRST - 1], one);
+            let mut t = ahead[FIRST - 1];
             macro_rules! taps {
                 ($($k:literal)*) => { $(
                     if $k < O {
-                        if $k > 0 {
+                        if $k < FIRST {
+                            t = ahead[$k];
+                        } else {
                             let s = perm(rows[$k], one);
                             t = vaddq_s32(old, vqdmulhq_s32(vsubq_s32(s, t), wv));
                             old = s;
@@ -1836,6 +1856,8 @@ fn quantizer_lanes_neon<const O: usize>(
             let base = vsubq_s32(vaddq_s32(lpc, set(ltp_pred_q14.wrapping_sub(xq10.wrapping_shl(4)))), neg);
             let diff_of = |q: int32x4_t| vaddq_s32(base, veorq_s32(vshlq_n_s32::<4>(q), neg));
             let (d_in, d_out) = (diff_of(q_in), diff_of(q_out));
+            let (d_first, d_second) = (vbslq_s32(in_first, d_in, d_out), vbslq_s32(in_first, d_out, d_in));
+            let both = first_taps(d_first, d_second, &rows);
             let cost0 = vqaddq_u32(cost, vminq_u32(rd_in, rd_out));
             let cost1 = vqaddq_u32(cost, vmaxq_u32(rd_in, rd_out));
 
@@ -1865,9 +1887,9 @@ fn quantizer_lanes_neon<const O: usize>(
 
             // --- every state's next values
             let pick = |a: int32x4_t, b: int32x4_t| perm2(vbslq_s32(in_first, a, b), vbslq_s32(in_first, b, a), two);
-            // `diff` starts the next chain: selecting it does not wait for `two`
-            let second = perm(vbslq_s32(in_first, d_out, d_in), from);
-            diff = sel(replaced, second, vbslq_s32(in_first, d_in, d_out));
+            let take = |a: int32x4_t, b: int32x4_t| sel(replaced, perm(b, from), a);
+            diff = take(d_first, d_second);
+            ahead = both.map(|(a, b)| take(a, b));
             let level = pick(q_in, q_out);
             // the replaced lane takes its own tag back
             let c = perm2(s32(vaddq_u32(cost0, pen)), s32(cost1), two);
