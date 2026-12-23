@@ -1,7 +1,8 @@
-//! NEON radix-3/4/5 butterflies, bit-identical to the scalar ones in `mdct.rs`.
+//! NEON FFT, bit-identical to the scalar butterflies in `mdct.rs`.
 //!
-//! Four complex values per step, split into a real and an imaginary vector
-//! (`vld2q`). Each lane does the scalar code's float operations in its order,
+//! Four complex values per step, as a real and an imaginary vector. Between the stages every block
+//! of four values stays split like that, `r r r r i i i i`, so only the first stage and the last
+//! ([`bfly5`] in every size) shuffle. Each lane does the scalar code's float operations in its order,
 //! with separate multiplies and adds (no FMLA) when `F` is false. With `F` (stock
 //! arm64 mode) each lane does the fused multiply-adds of `mdct.rs`'s `bfly*::<true>`,
 //! as clang contracts libopus's C butterflies, with `vfmaq`/`vfmsq` (one rounding,
@@ -21,11 +22,16 @@ struct V {
 
 #[inline(always)]
 unsafe fn ld(p: *const Cpx) -> V {
-    let v = vld2q_f32(p as *const f32);
-    V { r: v.0, i: v.1 }
+    V { r: vld1q_f32(p as *const f32), i: vld1q_f32((p as *const f32).add(4)) }
 }
 #[inline(always)]
 unsafe fn st(p: *mut Cpx, v: V) {
+    vst1q_f32(p as *mut f32, v.r);
+    vst1q_f32((p as *mut f32).add(4), v.i);
+}
+/// `v` as four `Cpx`, the order outside of the FFT.
+#[inline(always)]
+unsafe fn st_interleaved(p: *mut Cpx, v: V) {
     vst2q_f32(p as *mut f32, float32x4x2_t(v.r, v.i));
 }
 #[inline(always)]
@@ -162,6 +168,7 @@ pub fn bfly3<const F: bool>(f: &mut [Cpx], fstride: usize, m: usize, n: usize, m
     }
 }
 
+/// The last stage: leaves the values interleaved.
 pub fn bfly5<const F: bool>(f: &mut [Cpx], fstride: usize, m: usize, n: usize, mm: usize) {
     check(f, m, n, mm, 5);
     let sg = stage(5, fstride, m);
@@ -190,14 +197,14 @@ pub fn bfly5<const F: bool>(f: &mut [Cpx], fstride: usize, m: usize, n: usize, m
                 let s10 = sub(s1, s4);
                 let s8 = add(s2, s3);
                 let s9 = sub(s2, s3);
-                st(o, add(s0, add(s7, s8)));
+                st_interleaved(o, add(s0, add(s7, s8)));
                 let s5 = mix(s0, s7, s8, yar, ybr);
                 let s6 = V {
                     r: mad::<F>(s10.i, yai, vmulq_f32(s9.i, ybi)),
                     i: vnegq_f32(mad::<F>(s10.r, yai, vmulq_f32(s9.r, ybi))),
                 };
-                st(o.add(m), sub(s5, s6));
-                st(o.add(4 * m), add(s5, s6));
+                st_interleaved(o.add(m), sub(s5, s6));
+                st_interleaved(o.add(4 * m), add(s5, s6));
                 let s11 = mix(s0, s7, s8, ybr, yar);
                 let s12 = if F {
                     V {
@@ -210,28 +217,36 @@ pub fn bfly5<const F: bool>(f: &mut [Cpx], fstride: usize, m: usize, n: usize, m
                         i: vsubq_f32(vmulq_f32(s10.r, ybi), vmulq_f32(s9.r, yai)),
                     }
                 };
-                st(o.add(2 * m), add(s11, s12));
-                st(o.add(3 * m), sub(s11, s12));
+                st_interleaved(o.add(2 * m), add(s11, s12));
+                st_interleaved(o.add(3 * m), sub(s11, s12));
             }
         }
     }
 }
 
-/// Radix-4 with `m == 1` (no twiddles, no multiply: the same in exact and stock arm64 mode), two
-/// groups of four per step: `vld4q_u64` puts position `k` of both groups, as interleaved complex
-/// values, in vector `k`. Returns the groups done (`n` rounded down to even).
-pub fn bfly4_m1(f: &mut [Cpx], n: usize) -> usize {
+/// The first stage: radix-4 with `m == 1` (no twiddles, no multiply: the same in exact and stock
+/// arm64 mode), two groups of four per step. `vld4q_u64` puts position `k` of both groups, as
+/// interleaved complex values, in vector `k`; the results are left split, one group a block.
+pub fn bfly4_m1(f: &mut [Cpx], n: usize) {
     assert!(4 * n <= f.len());
+    if !n.is_multiple_of(2) {
+        // the last group next to an empty one
+        let mut two = [Cpx::default(); 8];
+        let last = &mut f[4 * (n - 1)..4 * n];
+        two[..4].copy_from_slice(last);
+        bfly4_m1(&mut two, 2);
+        last.copy_from_slice(&two[..4]);
+    }
     // SAFETY: NEON is baseline; group g covers f[4g .. 4g + 4], g + 2 <= n.
     unsafe {
-        let p = f.as_mut_ptr() as *mut u64;
+        let p = f.as_mut_ptr();
         let neg_odd = vreinterpretq_u32_f32(vld1q_f32([0.0f32, -0.0, 0.0, -0.0].as_ptr()));
         let neg_even = vreinterpretq_u32_f32(vld1q_f32([-0.0f32, 0.0, -0.0, 0.0].as_ptr()));
         let flip = |v: float32x4_t, m: uint32x4_t| vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(v), m));
         let mut g = 0;
         while g + 2 <= n {
             let q = p.add(4 * g);
-            let v = vld4q_u64(q);
+            let v = vld4q_u64(q as *const u64);
             let (f0, f1, f2, f3) = (
                 vreinterpretq_f32_u64(v.0),
                 vreinterpretq_f32_u64(v.1),
@@ -247,18 +262,15 @@ pub fn bfly4_m1(f: &mut [Cpx], n: usize) -> usize {
             let sw = vrev64q_f32(vsubq_f32(f1, f3));
             let o1 = vaddq_f32(s0, flip(sw, neg_odd));
             let o3 = vaddq_f32(s0, flip(sw, neg_even));
-            vst4q_u64(
-                q,
-                uint64x2x4_t(
-                    vreinterpretq_u64_f32(o0),
-                    vreinterpretq_u64_f32(o1),
-                    vreinterpretq_u64_f32(o2),
-                    vreinterpretq_u64_f32(o3),
-                ),
-            );
+            let half = |a: float32x4_t, b: float32x4_t| {
+                let (a, b) = (vreinterpretq_f64_f32(a), vreinterpretq_f64_f32(b));
+                (vreinterpretq_f32_f64(vzip1q_f64(a, b)), vreinterpretq_f32_f64(vzip2q_f64(a, b)))
+            };
+            let ((a01, b01), (a23, b23)) = (half(o0, o1), half(o2, o3));
+            st(q, V { r: vuzp1q_f32(a01, a23), i: vuzp2q_f32(a01, a23) });
+            st(q.add(4), V { r: vuzp1q_f32(b01, b23), i: vuzp2q_f32(b01, b23) });
             g += 2;
         }
-        g
     }
 }
 

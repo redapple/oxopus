@@ -393,3 +393,26 @@ opus1: exact 1.02 / 0.99, stock 1.00 / 0.98. The arm64 loop is unchanged (`arm-b
   remaining 64-bit product and emulated each of the 16 with 12 instructions (366 cycles per sample, only 3 to 4%
   faster than before). The multiply is an `asm!` now. Count `vpmuludq` in the assembly of such loops.
 - Taps ahead of the survivor choice: 3 to 6 measure the same, 1 is about 1% slower.
+
+## Music encoder: pitch estimate from bounds, split FFT (2026-12-23)
+
+`arm-bench` 51388765257 (Neoverse-V3, main -> branch, 9 rounds, packets identical): music 128k 0.947, 64k 0.931, speech
+unchanged; decode music 0.989 / 0.984. The same on Neoverse-N2 (51381792424, with the `tf_analysis` change below), where
+music against opus1 went from 1.18 / 1.20 to 1.11 / 1.11 in exact mode, 1.10 / 1.12 to 1.05 / 1.05 in the fast preset.
+`x86-bench` 51385993344 (Xeon 8573C, spread of the baseline 4%): music 0.978 / 0.967.
+
+- `celt/pitch_bounds.rs`: the prefilter only uses the pitch search and `remove_doubling` for a lag, an on/off decision and
+  one of eight gains, so every sum behind them can be taken in lanes with an error bound (`arch/bound.rs`): the
+  correlations, and the window energies, which come from one prefix sum instead of three serial recurrences. The gain is
+  a range, and holds if both ends lead to the same coded gain. Bounds hold for stock's sums too, so all modes use it.
+  On the test music the lag search is left to the port in about 6% of the frames (the coarse pass in 2%), the gain in under
+  1%. On its own 0.964 / 0.953 (51377147983). Neighbouring lags score nearly the same: their energies have most of the
+  error in common, without which the port had to step in for 10%. It replaces `coarse_best` and `last_passing`.
+- `pitch_downsample` on arm64: the 2:1 filter and the five autocorrelation sums in one loop. The sums are serial and wait
+  for their own additions; the filter runs in the gaps.
+- NEON FFT: four values stay split into a real and an imaginary vector between the stages, where every stage used to
+  take them apart and put them together again.
+- `prepare`: scaling and pre-emphasis ran at 2.4 cycles a sample, unvectorised (bounds checks, a loop from the end).
+- Tried, not kept: the levels of `tf_analysis` from lane sums, 0.996 / 0.996 on arm64 and nothing on x86-64.
+- Left: the PVQ search is a fifth of the music encoder, level with opus1's. The coarse correlation runs at the limit of the
+  two multipliers.

@@ -7,6 +7,7 @@ use crate::celt::encoder::{amp2_log2, compute_band_energies, normalise_bands, Db
 use crate::arch::mathops::max32;
 use crate::arch::scratch::Buf;
 use crate::celt::mdct::mdct_forward;
+use crate::celt::pitch_bounds::PitchBounds;
 use crate::celt::modes::{PREEMPH, WINDOW};
 use crate::celt::tables::{COMBFILTER_MAXPERIOD, COMBFILTER_MINPERIOD, NB_EBANDS, OVERLAP};
 use crate::celt::tone::tone_detect;
@@ -86,27 +87,33 @@ impl Frontend {
         let silence = sample_max <= 1.0f32 / (1u32 << lsb_depth) as f32;
 
         let mut pre = Buf::channels(ch, n + OVERLAP);
+        // the loops below are written so that they vectorise
+        let mut scaled = Buf::new(n);
         for (c, p) in pre[..ch].iter_mut().enumerate() {
-            p[..OVERLAP].copy_from_slice(&self.prefilter_mem[c][COMBFILTER_MAXPERIOD - OVERLAP..]);
-            let mm = self.preemph_mem[c];
-            for (i, o) in p[OVERLAP..].iter_mut().enumerate() {
-                let mut x = pcm[ch * i + c] * 32768.0f32;
-                if need_clip {
-                    // MAX32(-65536, MIN32(65536, x)) with libopus' NaN behaviour
-                    let t = if 65536.0f32 < x { 65536.0f32 } else { x };
-                    x = if -65536.0f32 > t { -65536.0f32 } else { t };
+            let (history, frame) = p.split_at_mut(OVERLAP);
+            history.copy_from_slice(&self.prefilter_mem[c][COMBFILTER_MAXPERIOD - OVERLAP..]);
+            if ch == 2 {
+                for (o, x) in scaled.iter_mut().zip(pcm.as_chunks::<2>().0) {
+                    *o = x[c] * 32768.0f32;
                 }
-                *o = x;
+            } else {
+                for (o, x) in scaled.iter_mut().zip(pcm) {
+                    *o = x * 32768.0f32;
+                }
             }
-            // inp[i] = x[i] - m, m = coef * x[i - 1]: no recurrence, so do it in place from
-            // the end (x[i - 1] is still unmodified) and let it vectorise
-            let xs = &mut p[OVERLAP..];
-            let next_mm = PREEMPH * xs[n - 1];
-            for i in (1..n).rev() {
-                xs[i] -= PREEMPH * xs[i - 1];
+            if need_clip {
+                for x in scaled.iter_mut() {
+                    // MAX32(-65536, MIN32(65536, x)) with libopus' NaN behaviour
+                    let t = if 65536.0f32 < *x { 65536.0f32 } else { *x };
+                    *x = if -65536.0f32 > t { -65536.0f32 } else { t };
+                }
             }
-            xs[0] -= mm;
-            self.preemph_mem[c] = next_mm;
+            // inp[i] = x[i] - m, m = coef * x[i - 1]
+            frame[0] = scaled[0] - self.preemph_mem[c];
+            for ((o, x), before) in frame[1..].iter_mut().zip(&scaled[1..]).zip(scaled.iter()) {
+                *o = x - PREEMPH * before;
+            }
+            self.preemph_mem[c] = PREEMPH * scaled[n - 1];
         }
         let (tone_freq, mut toneishness) = if ch == 2 {
             let mut sum = Buf::new(n + OVERLAP);
@@ -158,7 +165,44 @@ impl Frontend {
             p[..max_period].copy_from_slice(&self.prefilter_mem[c]);
             p[max_period..].copy_from_slice(&prep.inb[c][OVERLAP..]);
         }
-        let (pitch_index, mut gain1): (i32, f32);
+        // whether to filter, and the gain as coded, from the estimate
+        let (period, gain) = (st.period, st.gain);
+        let tf_estimate = prep.tf_estimate;
+        let decide = |pitch_index: i32, mut gain1: f32| -> (bool, i32, f32) {
+            if let Some(r) = max_pitch_ratio {
+                gain1 *= r;
+            }
+            let mut pf_threshold = 0.2f32;
+            if (pitch_index - period).abs() * 10 > pitch_index {
+                pf_threshold += 0.2f32;
+                if tf_estimate > 0.98f32 {
+                    gain1 = 0.0;
+                }
+            }
+            if nb_available_bytes < 25 {
+                pf_threshold += 0.1f32;
+            }
+            if nb_available_bytes < 35 {
+                pf_threshold += 0.1f32;
+            }
+            if gain > 0.4f32 {
+                pf_threshold -= 0.1f32;
+            }
+            if gain > 0.55f32 {
+                pf_threshold -= 0.1f32;
+            }
+            pf_threshold = max32(pf_threshold, 0.2f32);
+            if gain1 < pf_threshold {
+                return (false, 0, 0.0);
+            }
+            if (gain1 - gain).abs() < 0.1f32 {
+                gain1 = gain;
+            }
+            let qg = ((0.5f32 + gain1 * 32.0f32 / 3.0f32) as f64).floor() as i32 - 1;
+            let qg = qg.clamp(0, 7);
+            (true, qg, 0.09375f32 * (qg + 1) as f32)
+        };
+        let (pitch_index, gain1): (i32, f32);
         if enabled && prep.toneishness > 0.99f32 {
             let mut tone_freq = prep.tone_freq;
             let mut multiple = 1i32;
@@ -184,62 +228,36 @@ impl Frontend {
                 let chs: [&[f32]; 2] = [&pre[0], &pre[1]];
                 crate::celt::pitch::pitch_downsample(&chs[..ch], &mut pitch_buf, half);
             }
-            let mut pi = crate::celt::pitch::pitch_search(
-                &pitch_buf[(max_period >> 1)..],
-                &pitch_buf,
-                n,
-                (mp - 3 * min_period) as usize,
-            );
-            pi = mp - pi;
-            let mut g =
-                crate::celt::pitch::remove_doubling(&pitch_buf, mp, min_period, n as i32, &mut pi, st.period, st.gain);
-            if pi > mp - 2 {
-                pi = mp - 2;
-            }
-            g *= 0.7f32;
-            pitch_index = pi;
-            gain1 = g;
+            let bounds = PitchBounds::new(&pitch_buf, max_period >> 1);
+            let lags = (mp - 3 * min_period) as usize;
+            let pi = mp
+                - match &bounds {
+                    Some(b) => b.search(lags),
+                    None => crate::celt::pitch::pitch_search(&pitch_buf[(max_period >> 1)..], &pitch_buf, n, lags),
+                };
+            // the gain only has to be known well enough to settle `decide`
+            let bounded = bounds.and_then(|b| b.remove_doubling(min_period, pi, st.period, st.gain));
+            let settled = bounded.filter(|&(t, g)| {
+                let of = |g: f32| decide(t.min(mp - 2), 0.7f32 * g);
+                of(g.lo) == of(g.hi)
+            });
+            let (t, g) = match settled {
+                Some((t, g)) => (t, g.lo),
+                None => {
+                    let mut t = pi;
+                    let g = crate::celt::pitch::remove_doubling(
+                        &pitch_buf, mp, min_period, n as i32, &mut t, st.period, st.gain,
+                    );
+                    (t, g)
+                }
+            };
+            pitch_index = t.min(mp - 2);
+            gain1 = 0.7f32 * g;
         } else {
             gain1 = 0.0;
             pitch_index = 15;
         }
-        if let Some(r) = max_pitch_ratio {
-            gain1 *= r;
-        }
-        let mut pf_threshold = 0.2f32;
-        if (pitch_index - st.period).abs() * 10 > pitch_index {
-            pf_threshold += 0.2f32;
-            if prep.tf_estimate > 0.98f32 {
-                gain1 = 0.0;
-            }
-        }
-        if nb_available_bytes < 25 {
-            pf_threshold += 0.1f32;
-        }
-        if nb_available_bytes < 35 {
-            pf_threshold += 0.1f32;
-        }
-        if st.gain > 0.4f32 {
-            pf_threshold -= 0.1f32;
-        }
-        if st.gain > 0.55f32 {
-            pf_threshold -= 0.1f32;
-        }
-        pf_threshold = max32(pf_threshold, 0.2f32);
-        let (mut pf_on, mut qg);
-        if gain1 < pf_threshold {
-            gain1 = 0.0;
-            pf_on = false;
-            qg = 0;
-        } else {
-            if (gain1 - st.gain).abs() < 0.1f32 {
-                gain1 = st.gain;
-            }
-            qg = ((0.5f32 + gain1 * 32.0f32 / 3.0f32) as f64).floor() as i32 - 1;
-            qg = qg.clamp(0, 7);
-            gain1 = 0.09375f32 * (qg + 1) as f32;
-            pf_on = true;
-        }
+        let (mut pf_on, mut qg, mut gain1) = decide(pitch_index, gain1);
         st.period = st.period.max(15);
         let mut outs = Buf::channels(ch, n + OVERLAP);
         for (c, inb) in outs[..ch].iter_mut().enumerate() {
