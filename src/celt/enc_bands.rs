@@ -608,16 +608,19 @@ fn alg_quant(
     pvq: &mut PvqScratch,
 ) -> u32 {
     let n = x.len();
-    let iy = &mut pvq.iy;
     exp_rotation(x, n, 1, b, k as usize, spread, false);
-    #[cfg(target_arch = "x86_64")]
-    let yy = if crate::arch::stock_x86::active() {
-        crate::arch::stock_x86::op_pvq_search(x, &mut iy[..n], k, &mut pvq.stock)
-    } else {
+    #[cfg(target_arch = "aarch64")]
+    let small = crate::celt::pvq_small::search(x, &mut pvq.iy, k);
+    #[cfg(not(target_arch = "aarch64"))]
+    let small = None;
+    let iy = &mut pvq.iy;
+    let yy = small.unwrap_or_else(|| {
+        #[cfg(target_arch = "x86_64")]
+        if crate::arch::stock_x86::active() {
+            return crate::arch::stock_x86::op_pvq_search(x, &mut iy[..n], k, &mut pvq.stock);
+        }
         op_pvq_search(x, &mut iy[..n], k, &mut pvq.y, &mut pvq.signx, &mut pvq.xa)
-    };
-    #[cfg(not(target_arch = "x86_64"))]
-    let yy = op_pvq_search(x, &mut iy[..n], k, &mut pvq.y, &mut pvq.signx, &mut pvq.xa);
+    });
     let cm = extract_collapse_mask(&iy[..n], b);
     encode_pulses(&iy[..n], n, k as usize, enc);
     if resynth {
@@ -1390,8 +1393,10 @@ mod simd_tests {
     #[test]
     fn pvq_search_avx2_matches_scalar() {
         let mut seed = 11u32;
+        #[cfg(target_arch = "aarch64")]
+        let mut small = 0;
         for n in 2usize..=176 {
-            for trial in 0..40 {
+            for trial in 0..if n <= 24 { 2000 } else { 40 } {
                 let k = [1i32, 2, 3, 5, 8, (n / 2) as i32, n as i32, 2 * n as i32 + 5, 40, 128][trial % 10].max(1);
                 let x0: Vec<f32> = (0..n)
                     .map(|j| match trial % 5 {
@@ -1423,8 +1428,19 @@ mod simd_tests {
                     let yy = op_pvq_search_impl(&mut x, &mut iy, k, &mut y, &mut signx, &mut xa, simd);
                     (iy, yy.to_bits())
                 };
-                assert_eq!(run(true), run(false), "n {n} k {k} trial {trial}");
+                let port = run(false);
+                assert_eq!(run(true), port, "n {n} k {k} trial {trial}");
+                #[cfg(target_arch = "aarch64")]
+                {
+                    let mut iy = [0i32; 176];
+                    if let Some(yy) = crate::celt::pvq_small::search(&x0, &mut iy, k) {
+                        assert_eq!((iy[..n].to_vec(), yy.to_bits()), port, "small, n {n} k {k} trial {trial}");
+                        small += 1;
+                    }
+                }
             }
         }
+        #[cfg(target_arch = "aarch64")]
+        assert!(small > 12000, "{small}"); // the short vectors were decided there
     }
 }
