@@ -87,27 +87,33 @@ impl Frontend {
         let silence = sample_max <= 1.0f32 / (1u32 << lsb_depth) as f32;
 
         let mut pre = Buf::channels(ch, n + OVERLAP);
+        // the loops below are written so that they vectorise
+        let mut scaled = Buf::new(n);
         for (c, p) in pre[..ch].iter_mut().enumerate() {
-            p[..OVERLAP].copy_from_slice(&self.prefilter_mem[c][COMBFILTER_MAXPERIOD - OVERLAP..]);
-            let mm = self.preemph_mem[c];
-            for (i, o) in p[OVERLAP..].iter_mut().enumerate() {
-                let mut x = pcm[ch * i + c] * 32768.0f32;
-                if need_clip {
-                    // MAX32(-65536, MIN32(65536, x)) with libopus' NaN behaviour
-                    let t = if 65536.0f32 < x { 65536.0f32 } else { x };
-                    x = if -65536.0f32 > t { -65536.0f32 } else { t };
+            let (history, frame) = p.split_at_mut(OVERLAP);
+            history.copy_from_slice(&self.prefilter_mem[c][COMBFILTER_MAXPERIOD - OVERLAP..]);
+            if ch == 2 {
+                for (o, x) in scaled.iter_mut().zip(pcm.as_chunks::<2>().0) {
+                    *o = x[c] * 32768.0f32;
                 }
-                *o = x;
+            } else {
+                for (o, x) in scaled.iter_mut().zip(pcm) {
+                    *o = x * 32768.0f32;
+                }
             }
-            // inp[i] = x[i] - m, m = coef * x[i - 1]: no recurrence, so do it in place from
-            // the end (x[i - 1] is still unmodified) and let it vectorise
-            let xs = &mut p[OVERLAP..];
-            let next_mm = PREEMPH * xs[n - 1];
-            for i in (1..n).rev() {
-                xs[i] -= PREEMPH * xs[i - 1];
+            if need_clip {
+                for x in scaled.iter_mut() {
+                    // MAX32(-65536, MIN32(65536, x)) with libopus' NaN behaviour
+                    let t = if 65536.0f32 < *x { 65536.0f32 } else { *x };
+                    *x = if -65536.0f32 > t { -65536.0f32 } else { t };
+                }
             }
-            xs[0] -= mm;
-            self.preemph_mem[c] = next_mm;
+            // inp[i] = x[i] - m, m = coef * x[i - 1]
+            frame[0] = scaled[0] - self.preemph_mem[c];
+            for ((o, x), before) in frame[1..].iter_mut().zip(&scaled[1..]).zip(scaled.iter()) {
+                *o = x - PREEMPH * before;
+            }
+            self.preemph_mem[c] = PREEMPH * scaled[n - 1];
         }
         let (tone_freq, mut toneishness) = if ch == 2 {
             let mut sum = Buf::new(n + OVERLAP);
