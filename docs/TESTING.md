@@ -69,6 +69,7 @@ tools/enc_sweep.sh full             # 75k configs: all corpus items x c0-c10 x 2
 tools/enc_sweep.sh quick --both     # SIMD, then OXOPUS_NO_SIMD=1
 tools/enc_sweep.sh one in.f32 2 64000 10 20 cvbr
 tools/enc_sweep.sh robust [--long]  # bad_* inputs (and an 11 h stream): no panic, sizes in bounds, decodable
+tools/dec_sweep.sh                 # decoder vs refdec, every mode and frame size, SIMD and scalar
 tools/opusenc_sweep.sh quick|full  # oxenc vs opusenc, whole files (full: 1800 files, ~10 min)
 ```
 
@@ -185,3 +186,11 @@ gh workflow run arm-bench.yml --ref BRANCH -f b=BRANCH -f what=dec -f profile=de
 default `none`) adds the slow perf profiles. `what` does not limit the profiles. The packet
 identity checks always run.
 
+## arm64 gate
+
+`.github/workflows/arm-gate.yml` runs the release sweeps on arm64 hardware: Actions -> `arm-gate` -> "Run workflow", or a push
+to `ci/arm-gate` to try a change to the workflow. Encoder: `full` (CELT only), `api`, `bw`, `audio`, `audio-api`, `rates`, `silk`,
+`silk-st`, `hybrid` and `trans`, in exact mode against plain-C libopus and in stock mode against clang's default build; the SILK
+layer alone (`silk-fix`, the fast preset's analysis); `robust`. Decoder: `dec_sweep.sh`. `sample` limits each job to that many
+configs. The corpus is private and this repository is not, so `tools/ci_corpus.py` cuts stand-ins from the two clips of the
+"bench corpus (CI only)" draft release, and no audio, packet or decoded file goes into a cache or an artifact.
