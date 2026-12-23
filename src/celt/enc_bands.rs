@@ -1440,6 +1440,13 @@ mod simd_tests {
                 }
             }
         }
-        assert!(!cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) || small > 12000, "{small}"); // the short vectors were decided there
+        // where there is a kernel for them, the short vectors have to be decided there
+        #[cfg(target_arch = "x86_64")]
+        let kernel = crate::arch::cpu::avx2();
+        #[cfg(target_arch = "aarch64")]
+        let kernel = crate::arch::cpu::neon();
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        let kernel = false;
+        assert!(!kernel || small > 12000, "{small}");
     }
 }
