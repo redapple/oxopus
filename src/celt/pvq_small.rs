@@ -10,10 +10,15 @@
 /// Longest vector taken.
 pub(crate) const MAX_N: usize = 24;
 
-/// Relative margin of a decision. The sums of the first guess are at most `2 * 24 * 2^-24` =
-/// 2.9e-6 from the serial ones, the ones over the pulses add one rounding each on either side, and
-/// what matters is only how this moves two scores against each other.
-const MARGIN: f32 = 1.0 / (1 << 17) as f32;
+/// Relative margin of a decision, twice what is needed.
+///
+/// `xy` is off by at most 6.1e-6 of itself: 2.9e-6 from the order of the sums of the first guess (24
+/// terms on either side, 2^-24 each) and as much again from adding up to 27 pulses. That moves all
+/// scores `(xy + x)^2 / (yy + y)` the same way, and two of them against each other by no more than
+/// `2 * x / (xy + x)` of it, for the larger `x`. Once `xy` is not 0 it has the largest `x` in it, so
+/// that factor is at most 1. With the roundings of the scores themselves: 7.1e-6. `yy` and `y` are
+/// whole numbers, without error. The sum behind the first guess is closer than `xy`.
+const MARGIN: f32 = 1.0 / (1 << 16) as f32;
 
 /// 0 for the lanes in use, then infinity: read from `MAX_N - n`.
 static PAD: [f32; 2 * MAX_N] = {

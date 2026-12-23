@@ -416,3 +416,25 @@ music against opus1 went from 1.18 / 1.20 to 1.11 / 1.11 in exact mode, 1.10 / 1
 - Tried, not kept: the levels of `tf_analysis` from lane sums, 0.996 / 0.996 on arm64 and nothing on x86-64.
 - Left: the PVQ search is a fifth of the music encoder, level with opus1's. The coarse correlation runs at the limit of the
   two multipliers.
+
+## Music encoder: PVQ search in registers (2026-12-23)
+
+`celt/pvq_small.rs`, vectors of up to 24 values, which is 95% of the searches on the test music. Encode, main -> branch,
+packets identical, speech unchanged:
+
+| | 128k | 64k | 128k vs opus1, exact / fast preset | 64k |
+|---|---:|---:|---:|---:|
+| Neoverse-N2 (`arm-bench` 51408042338) | 0.943 | 0.960 | 1.05 / 0.99 | 1.07 / 1.01 |
+| Neoverse-V3 (51410682111) | 0.954 | 0.967 | 1.05 / 0.98 | 1.08 / 1.01 |
+| Xeon 8573C (`x86-bench` 51410717437, spread 2 to 3%) | 0.921 | 0.938 | 0.88 | 0.88 |
+
+- The search places 3 to 5 pulses in about 11 values, each choice waiting for the last. It took about 60 cycles a pulse for a chain
+  of 35 to 45, and 140 a call around that. Now the state stays in registers and a pick is a mask instead of an index:
+  no trip through memory between pulses, no load that waits for a narrower store, no branch on the data.
+- The sums only take part in decisions, so they are in lanes, with one count of near-ties at the end (`MARGIN`); the port
+  redoes those calls.
+- Stock x86 mode keeps its own search (`op_pvq_search_sse2`), so exact mode is now as fast as stock mode on music there.
+- Guessing the pulses ahead, the idea this started from: ranked by the first score, all pulses of a call come out in 1.4
+  dependent rounds instead of 3 to 5. Not built: by `llvm-mca` figures, checking a guess costs about what the wait it saves
+  does now that a pulse takes 35 to 45 cycles. Settling pulses with a threshold (5% of them) or proving a guessed set with
+  bounds (30%) was too rare.
