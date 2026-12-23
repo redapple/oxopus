@@ -254,20 +254,16 @@ pub(crate) fn dynalloc_analysis(
     d
 }
 
-/// `sum_i |a_k[i]|` of up to 6 equally long arrays, in lanes with `BOUNDED` (`arch::bound`), else
-/// each one sequential sum in index order (as `l1_metric`'s loop); then the `N` independent chains run in one loop so they overlap instead of
+/// `sum_i |a_k[i]|` of up to 6 equally long arrays, each one sequential sum in index order (as
+/// `l1_metric`'s loop); the `N` independent chains run in one loop so they overlap instead of
 /// each waiting for its own `fadd`.
 #[inline(always)]
-fn abs_sums_n<const N: usize, const BOUNDED: bool>(a: &[&[f32]; 6], n: usize) -> [f32; 6] {
+fn abs_sums_n<const N: usize>(a: &[&[f32]; 6], n: usize) -> [f32; 6] {
     let a: [&[f32]; N] = std::array::from_fn(|k| &a[k][..n]);
     let mut s = [0.0f32; N];
-    if BOUNDED {
-        s = crate::arch::bound::sums_abs(&a);
-    } else {
-        for i in 0..n {
-            for k in 0..N {
-                s[k] += a[k][i].abs();
-            }
+    for i in 0..n {
+        for k in 0..N {
+            s[k] += a[k][i].abs();
         }
     }
     let mut out = [0.0f32; 6];
@@ -275,14 +271,14 @@ fn abs_sums_n<const N: usize, const BOUNDED: bool>(a: &[&[f32]; 6], n: usize) ->
     out
 }
 
-fn abs_sums_levels<const BOUNDED: bool>(a: &[&[f32]; 6], cnt: usize, n: usize) -> [f32; 6] {
+fn abs_sums_levels(a: &[&[f32]; 6], cnt: usize, n: usize) -> [f32; 6] {
     match cnt {
-        1 => abs_sums_n::<1, BOUNDED>(a, n),
-        2 => abs_sums_n::<2, BOUNDED>(a, n),
-        3 => abs_sums_n::<3, BOUNDED>(a, n),
-        4 => abs_sums_n::<4, BOUNDED>(a, n),
-        5 => abs_sums_n::<5, BOUNDED>(a, n),
-        _ => abs_sums_n::<6, BOUNDED>(a, n),
+        1 => abs_sums_n::<1>(a, n),
+        2 => abs_sums_n::<2>(a, n),
+        3 => abs_sums_n::<3>(a, n),
+        4 => abs_sums_n::<4>(a, n),
+        5 => abs_sums_n::<5>(a, n),
+        _ => abs_sums_n::<6>(a, n),
     }
 }
 
@@ -335,33 +331,24 @@ pub(crate) fn tf_analysis(
         for (j, b) in buf[..nb].iter().enumerate() {
             arrs[1 + j] = &b[..n];
         }
-        // The level with the smallest `l1_metric`: the first of -1, 1, 2.. to be below those before
-        // it. `None` if two are closer than `err` of their sum.
-        let pick = |sums: &[f32; 6], err: f32| -> Option<i32> {
-            let mut best = (l1_metric(sums[0], if is_transient { lmi } else { 0 }), 0);
-            let first = extra.then(|| (l1_metric(sums[1], lmi + 1), -1));
-            let levels = (0..kmax).map(|k| {
-                let b = if is_transient { lmi - k - 1 } else { k + 1 };
-                (l1_metric(sums[1 + chain + k as usize], b), k + 1)
-            });
-            for l in first.into_iter().chain(levels) {
-                // sums of 0 are exact
-                if err > 0.0 && best.0 + l.0 != 0.0 {
-                    if crate::arch::bound::greater(best.0, l.0, err * (best.0 + l.0))? {
-                        best = l;
-                    }
-                } else if l.0 < best.0 {
-                    best = l;
-                }
+        let sums = abs_sums_levels(&arrs, 1 + nb, n);
+        let mut best_l1 = l1_metric(sums[0], if is_transient { lmi } else { 0 });
+        let mut best_level = 0i32;
+        if extra {
+            let l1 = l1_metric(sums[1], lmi + 1);
+            if l1 < best_l1 {
+                best_l1 = l1;
+                best_level = -1;
             }
-            Some(best.1)
-        };
-        // sums of n <= 176 terms, serial and in lanes: at most 1.4e-5 apart, and the bias
-        let bounded = crate::arch::bound::enabled_any_mode()
-            .then(|| pick(&abs_sums_levels::<true>(&arrs, 1 + nb, n), 2e-5f32))
-            .flatten();
-        let best_level =
-            bounded.or_else(|| pick(&abs_sums_levels::<false>(&arrs, 1 + nb, n), 0.0)).expect("exact sums decide");
+        }
+        for k in 0..kmax {
+            let b = if is_transient { lmi - k - 1 } else { k + 1 };
+            let l1 = l1_metric(sums[1 + chain + k as usize], b);
+            if l1 < best_l1 {
+                best_l1 = l1;
+                best_level = k + 1;
+            }
+        }
         metric[i] = if is_transient { 2 * best_level } else { -2 * best_level };
         if narrow && (metric[i] == 0 || metric[i] == -2 * lmi) {
             metric[i] -= 1;
@@ -493,40 +480,5 @@ pub(crate) fn spreading_decision(
         1
     } else {
         0
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// `tf_analysis` with its sums in lanes against serial sums, on noise, tones and silence.
-    #[test]
-    fn tf_analysis_from_bounds_matches_serial() {
-        let mut seed = 3u32;
-        let mut rnd = || {
-            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-            (seed >> 8) as f32 / (1 << 23) as f32 - 1.0
-        };
-        for trial in 0..4000usize {
-            let lm = trial % 4;
-            let x: Vec<f32> = (0..100 << lm)
-                .map(|i| match trial / 4 % 5 {
-                    0 => rnd(),
-                    1 => 0.0,
-                    2 => (i % 8 == trial % 8) as u8 as f32,
-                    3 => 0.25,
-                    _ => rnd().powi(9) + if i == 40 { f32::NAN } else { 0.0 },
-                })
-                .collect();
-            let importance: Vec<i32> = (0..NB_EBANDS).map(|_| (rnd() * 6.0) as i32 + 13).collect();
-            let tf_estimate = rnd().abs();
-            let run = || {
-                let mut res = [0i32; NB_EBANDS];
-                let sel = tf_analysis(NB_EBANDS, trial % 3 == 0, &mut res, 80, &x, lm, tf_estimate, &importance);
-                (sel, res)
-            };
-            assert_eq!(run(), crate::arch::bound::without(run), "trial {trial}");
-        }
     }
 }
