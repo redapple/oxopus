@@ -406,6 +406,7 @@ fn downsample2_autocorr_neon<const F: bool>(x: &[&[f32]], x_lp: &mut [f32]) -> [
 /// `fma(.5, c, fma(.25, a, .25*b))`, the lag window `ac -= (ac*w)*w` as `fma(-(ac*w), w, ac)`,
 /// `_celt_autocorr`'s tail sums 8-wide unfused with a fused remainder, `_celt_lpc` (order 4, so
 /// always scalar) and `celt_fir5` fused.
+#[cfg_attr(not(target_arch = "aarch64"), allow(clippy::unnecessary_literal_unwrap))] // `done` is NEON's
 fn pitch_downsample_fma(x: &[&[f32]], x_lp: &mut [f32], len: usize) {
     let fast_n = len - 4;
     #[cfg(target_arch = "aarch64")]
@@ -527,6 +528,7 @@ fn downsample2(x: &[&[f32]], x_lp: &mut [f32], len: usize) {
 }
 
 /// `pitch_downsample` with factor 2: `x` holds one slice per channel.
+#[cfg_attr(not(target_arch = "aarch64"), allow(clippy::unnecessary_literal_unwrap))] // `done` is NEON's
 pub fn pitch_downsample(x: &[&[f32]], x_lp: &mut [f32], len: usize) {
     if crate::arch::stock_x86::arm_fma() {
         return pitch_downsample_fma(x, x_lp, len);
