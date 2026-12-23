@@ -396,9 +396,10 @@ opus1: exact 1.02 / 0.99, stock 1.00 / 0.98. The arm64 loop is unchanged (`arm-b
 
 ## Music encoder: pitch estimate from bounds, split FFT (2026-12-23)
 
-`arm-bench` 51381821842 / 51381792424 (Neoverse-N2, main -> branch, packets identical): music 128k 0.947, 64k 0.930, speech
-unchanged; decode music 0.986 / 0.984. Against opus1 on music: exact 1.18 / 1.20 -> 1.11 / 1.12, stock arm64 and the fast
-preset 1.10 / 1.12 -> 1.05 / 1.05. `x86-bench` 51385993344 (Xeon 8573C, spread of the baseline 4%): music 0.978 / 0.967.
+`arm-bench` 51388765257 (Neoverse-V3, main -> branch, 9 rounds, packets identical): music 128k 0.947, 64k 0.931, speech
+unchanged; decode music 0.989 / 0.984. The same on Neoverse-N2 (51381792424, with the `tf_analysis` change below), where
+music against opus1 went from 1.18 / 1.20 to 1.11 / 1.11 in exact mode, 1.10 / 1.12 to 1.05 / 1.05 in the fast preset.
+`x86-bench` 51385993344 (Xeon 8573C, spread of the baseline 4%): music 0.978 / 0.967.
 
 - `celt/pitch_bounds.rs`: the prefilter only uses the pitch search and `remove_doubling` for a lag, an on/off decision and
   one of eight gains, so every sum behind them can be taken in lanes with an error bound (`arch/bound.rs`): the
