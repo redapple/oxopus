@@ -194,3 +194,9 @@ to `ci/arm-gate` to try a change to the workflow. Encoder: `full` (CELT only), `
 layer alone (`silk-fix`, the fast preset's analysis); `robust`. Decoder: `dec_sweep.sh`. `sample` limits each job to that many
 configs. The corpus is private and this repository is not, so `tools/ci_corpus.py` cuts stand-ins from the two clips of the
 "bench corpus (CI only)" draft release, and no audio, packet or decoded file goes into a cache or an artifact.
+
+The whole gate takes about 12 minutes. First run (51445211681, 2026-12-23, encoder of `fce5aba`): decoder 4.29 GB without a
+difference; exact mode 255,036 configs, 0 failures; stock mode 36 failures in as many configs. **Known issue**, older than
+that week's work (`df85e72` has it too): stock arm64 SILK-only packets differ from clang's libopus on two synthetic signals, `sweep`
+and `clip2`, at c7 to c10, nearly always at bitrate `max`. Under qemu: `sweep_m` with `1 max 10 10 app=audio force=silk bw=nb`.
+Until it is fixed, the stock `silk`, `silk-st` and `trans` jobs are red.
