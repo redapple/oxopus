@@ -1,23 +1,32 @@
 #!/usr/bin/env bash
-# oxopus vs opus1 (decode and encode wall time), alternating runs pinned to one core.
-#   tools/head2head.sh [rounds]        (default 5; adds an "oxfast" column, oxopus in fast mode; needs tools/setup_references.sh and tools/fetch_corpus.sh done)
+# libopus vs oxopus vs opus1 (decode and encode wall time), alternating runs pinned to one core (H2H_CPU, default 1).
+#   tools/head2head.sh [rounds]        (default 5; needs tools/setup_references.sh and tools/fetch_corpus.sh done)
+# Columns: libopus = plain C build (oxopus exact mode's reference), stock = CMake-default build with its
+# x86 SIMD / NEON (what oxopus fast mode reproduces on x86-64), oxopus, oxfast = oxopus in fast mode, opus1.
 # Streams: 60 s of the SQAM tracks (stereo) and of the long LibriSpeech file (mono), encoded by plain-C
-# libopus (references/bin/app_bench); the same inputs are then encoded by both Rust encoders. Prints the
+# libopus (references/bin/app_bench); the same inputs are then encoded by every encoder. Prints the
 # minimum and the median over the rounds. Instruction counts (valgrind --tool=callgrind) are a better
 # guide than wall time on a noisy VM, but plain-C memset shows up inflated there: callgrind counts every
 # iteration of `rep stosb`, which is one cheap instruction in reality.
 set -euo pipefail
+export LC_ALL=C # decimal points, whatever the user's locale
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 R="${1:-5}"
 W="$ROOT/corpus/h2h"; mkdir -p "$W"
 B="$ROOT/references/bin"; F="$ROOT/corpus/f32"
 (cd "$ROOT/tools/cmp_opus1" && cargo build --release -q)
 C="$ROOT/tools/cmp_opus1/target/release/cmp_opus1"
-if [ ! -x "$B/app_bench" ]; then # plain-C libopus encoder that makes the decode streams
-  L="$ROOT/references/build-opus-c/libopus.a"
+tool() { # binary source libopus_build: built here if missing
+  [ -x "$B/$1" ] && return 0
+  local L="$ROOT/references/$3/libopus.a"
   [ -f "$L" ] || { echo "run tools/setup_references.sh first (no $L)" >&2; exit 1; }
-  gcc -O2 -I"$ROOT/references/opus/include" "$ROOT/tools/app_bench.c" "$L" -lm -o "$B/app_bench"
-fi
+  mkdir -p "$B"
+  gcc -O2 -I"$ROOT/references/opus/include" "$ROOT/tools/$2" "$L" -lm -o "$B/$1"
+}
+tool app_bench app_bench.c build-opus-c
+tool app_bench_stock app_bench.c build-opus-stock
+tool bench_libopus bench_libopus.c build-opus-c
+tool bench_libopus_stock bench_libopus.c build-opus-stock
 pin() { if command -v taskset >/dev/null; then taskset -c "${H2H_CPU:-1}" "$@"; else "$@"; fi; }
 cd "$W"
 if [ ! -f .inputs ]; then
@@ -43,10 +52,14 @@ mk speech_hyb_32k speech_s.f32 2 32000 vbr; mk speech_m_24k speech_m.f32 1 24000
 : > dec.log; : > enc.log
 for r in $(seq "$R"); do
   for f in music_128k music_64k speech_hyb_32k speech_m_24k speech_m_12k; do
+    echo "$f $(pin "$B/bench_libopus" s_$f.pkts 5 libopus)" >> dec.log
+    echo "$f $(pin "$B/bench_libopus_stock" s_$f.pkts 5 stock)" >> dec.log
     for d in oxopus opus1; do echo "$f $(pin "$C" dec $d s_$f.pkts 5)" >> dec.log; done
     echo "$f $(OXOPUS_FAST=1 pin "$C" dec oxopus s_$f.pkts 5 | sed s/^oxopus/oxfast/)" >> dec.log
   done
   while read -r in ch br cx mode tag; do
+    echo "$tag libopus $(pin "$B/app_bench" $in $ch $br $cx audio $mode 2)" >> enc.log
+    echo "$tag stock $(pin "$B/app_bench_stock" $in $ch $br $cx audio $mode 2)" >> enc.log
     for d in oxopus opus1; do echo "$tag $(pin "$C" enc $d $in $ch $br $cx $mode 2)" >> enc.log; done
     echo "$tag $(OXOPUS_FAST=1 pin "$C" enc oxopus $in $ch $br $cx $mode 2 | sed s/^oxopus/oxfast/)" >> enc.log
   done <<LIST
@@ -59,13 +72,14 @@ LIST
 done
 python3 - <<'PY'
 import re, collections, statistics as st
+cols = ("libopus", "stock", "oxopus", "oxfast", "opus1")
 for title, log in (("decode", "dec.log"), ("encode", "enc.log")):
     s = collections.defaultdict(list)
     for l in open(log):
-        m = re.match(r"(\S+) (oxopus|oxfast|opus1)\s+([\d.]+) ms", l)
+        m = re.match(r"(\S+) (libopus|stock|oxopus|oxfast|opus1)\s+([\d.]+) ms", l)
         if m: s[(m[1], m[2])].append(float(m[3]))
-    print(f"{title} (ms, min / median)")
-    for t in sorted({k[0] for k in s}, key=lambda t: [k[0] for k in s].index(t)):
-        o, f, p = s[(t, "oxopus")], s[(t, "oxfast")], s[(t, "opus1")]
-        print(f"  {t:18} oxopus {min(o):7.1f} / {st.median(o):7.1f}   oxfast {min(f):7.1f} / {st.median(f):7.1f}   opus1 {min(p):7.1f} / {st.median(p):7.1f}   opus1/oxfast {min(p)/min(f):.2f} / {st.median(p)/st.median(f):.2f}")
+    for name, pick in (("min", min), ("median", st.median)):
+        print(f"{title} (ms, {name})".ljust(24) + "".join(f"{c:>9}" for c in cols))
+        for t in dict.fromkeys(k[0] for k in s):
+            print(f"  {t:22}" + "".join(f"{pick(s[(t, c)]):9.1f}" for c in cols))
 PY
