@@ -174,6 +174,30 @@ macro_rules! kernels {
         }
 
         /// # Safety
+        /// The target features; every array as long as the first.
+        #[target_feature(enable = $features)]
+        pub(super) unsafe fn sums_abs<const N: usize>(x: &[&[f32]; N]) -> [f32; N] {
+            let mut a = [$v::zero(); N];
+            let (mut at, n) = (0, x[0].len());
+            while at + $w <= n {
+                for (a, x) in a.iter_mut().zip(x) {
+                    *a = $v::add(*a, $v::abs($v::load(x.as_ptr().add(at))));
+                }
+                at += $w;
+            }
+            if at < n {
+                for (a, x) in a.iter_mut().zip(x) {
+                    *a = $v::add(*a, $v::abs(rest(x, at)));
+                }
+            }
+            let mut s = [0.0; N];
+            for (s, a) in s.iter_mut().zip(a) {
+                *s = $v::sum(a);
+            }
+            s
+        }
+
+        /// # Safety
         /// The target features; `x.len() == y.len()`.
         #[target_feature(enable = $features)]
         pub(super) unsafe fn dot_abs(x: &[f32], y: &[f32]) -> (f32, f32) {
@@ -361,6 +385,13 @@ pub(crate) fn prefix_energies(x: &[f32], p: &mut [f32]) {
 pub(crate) fn sum_abs(x: &[f32]) -> f32 {
     assert!(x.len() <= MAX_N);
     dispatch!(sum_abs(x), x.iter().fold(0.0, |s, x| s + x.abs()))
+}
+
+/// `sum |x[k][i]|` of each array, summed in lanes.
+#[inline]
+pub(crate) fn sums_abs<const N: usize>(x: &[&[f32]; N]) -> [f32; N] {
+    assert!(x.iter().all(|a| a.len() == x[0].len()));
+    dispatch!(sums_abs(x), x.map(|a| a.iter().fold(0.0, |s, x| s + x.abs())))
 }
 
 /// `(sum x[i] * y[i], sum |x[i] * y[i]|)`, summed in lanes: the second bounds the error of the
