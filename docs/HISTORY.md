@@ -353,3 +353,27 @@ x86-64 (noisy VM, best of 25 interleaved): music 1.00 / 0.98, speech 0.94 / 0.95
 second copy of the old binary at 0.97-1.00.
 
 The decoder's fast mode is unchanged; it keeps the FMA rotation (`arch/fast.rs`, `arch/fast_neon.rs`).
+
+## ARM speech encoder, NSQ round 12: the per-sample chain (2026-12-23, Neoverse-N2)
+
+`llvm-mca -mcpu=neoverse-n2` on the sample loop, plus the longest register dependency path through it, showed
+what the profile does not: about 230 cycles of vector work per sample, but a chain of 334 from one survivor
+choice to the next (192 in the 24 filter taps, 142 in the level decision and the choice). The model gave
+390 cycles per sample before, 281 after; the runner 3.97k cycle samples before, 3.01k after (opus1: 3.60k).
+
+`arm-bench` 51314763135 (main -> branch, 9 rounds, packets identical): speech 24k 0.931, 12k 0.921, music 1.000.
+Against opus1: exact 1.26 -> 1.18 / 1.16, stock arm64 1.20 -> 1.12 / 1.10, fast preset 1.13 / 1.11 -> 1.04 / 1.02.
+
+What changed in `quantizer_lanes_neon`:
+- Levels on sign and magnitude: one saturating subtraction replaces the rate-distortion offset cases, and the
+  two distortions differ by a constant whatever the case, so the four cases of `quant_candidates` go.
+- Costs carry the lane in their two low bits: minima are unique, ties go to the first lane by themselves, and
+  the winner's lane is read off the minimum. This needs costs below 2^30, hence the range check on entry;
+  `quantizer_lanes_any` takes what fails it.
+- Outputs other than the level and `diff` are derived after the choice, from the chosen `diff`.
+- The first 5 filter taps run for both candidates during the choice: 0.985 / 0.981 on its own (51314776092).
+  Round 10 tried 8 taps and saw nothing, when the choice still went through general registers.
+- LLVM undoes some of this: it splits a `BSL` with a constant into two dependent operations and adds the last
+  filter product first. An `asm!` `bsl` and an empty `asm!` on the partial sum stop it.
+
+Not ported to x86-64, where the lane loop still goes through memory between the steps.
