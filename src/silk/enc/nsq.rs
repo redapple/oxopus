@@ -109,7 +109,8 @@ pub(crate) fn frame_q0(st: &EncState, x: &[f32]) -> [i16; MAX_FRAME_LENGTH] {
 pub(crate) fn nsq_q0(st: &mut EncState, x16: &[i16], p: &NsqParams) {
     let mut nsq = std::mem::replace(&mut st.nsq, NsqState::new());
     let mut pulses = [0i8; MAX_FRAME_LENGTH];
-    if (st.n_states_delayed_decision == 3 || st.n_states_delayed_decision == 4) && (lanes_available() || stock_active())
+    if (st.n_states_delayed_decision == 3 || st.n_states_delayed_decision == 4)
+        && (lanes_available() || stock_active() || neon_overflow(st))
     {
         nsq_del_dec_lanes(st, &mut nsq, x16, &mut pulses, p);
     } else if st.n_states_delayed_decision > 1 || st.warping_q16 > 0 {
@@ -895,6 +896,27 @@ fn stock_active() -> bool {
     }
 }
 
+/// Whether the quantiser overflows as `silk_NSQ_del_dec_neon` does (3 or 4 states). libopus's C version
+/// saturates the feedback sums `n_ar + n_lf`, `pred - feedback` and `lf_ar - n_lf`; its NEON version
+/// lets them wrap (`vaddq_s32`), so the two write different packets once these pass 2^31 (seen on
+/// full-scale tones at the highest rate). The long-term shaping sum is a plain `int` addition in the
+/// NEON version, and clang uses that its overflow is undefined to do it in 64 bits: see `shp_sum`.
+/// The fast preset has no libopus build to match in SILK and keeps the saturations.
+fn neon_overflow(st: &EncState) -> bool {
+    crate::arch::stock_x86::arm_fma() && !st.fix.as_ref().is_some_and(|f| f.gain_correction)
+}
+
+/// `silk_SMULWB(shp[0] + shp[-2], harm)`: the sum saturates in C, and is exact (64 bits) in clang's
+/// build of the NEON version (`neon_overflow`).
+#[inline(always)]
+fn shp_sum(a: i32, b: i32, harm_packed_q14: i32, wrap: bool) -> i32 {
+    if wrap {
+        (((a as i64 + b as i64) * (harm_packed_q14 as i16) as i64) >> 16) as i32
+    } else {
+        smulwb(a.saturating_add(b), harm_packed_q14)
+    }
+}
+
 /// `silk_sar_round_32` of `NSQ_del_dec_avx2.c`: add half, then shift (wraps near
 /// `i32::MAX`, where `silk_RSHIFT_ROUND` does not).
 #[inline(always)]
@@ -1035,6 +1057,7 @@ fn nsq_del_dec_lanes(st: &mut EncState, nsq: &mut NsqState, x16: &[i16], pulses:
     let n_states = st.n_states_delayed_decision;
     debug_assert!(n_states == 3 || n_states == 4);
     let stock = stock_active();
+    let wrap = neon_overflow(st);
     let signal_type = st.indices.signal_type as i32;
     let mut lag = nsq.lag_prev;
     let mut dd = Box::new(DdLanes {
@@ -1154,6 +1177,7 @@ fn nsq_del_dec_lanes(st: &mut EncState, nsq: &mut NsqState, x16: &[i16], pulses:
             delay,
             n_states,
             stock,
+            wrap,
         };
         #[cfg(target_arch = "x86_64")]
         // SAFETY: only reached when AVX2 was detected (`lanes_available`).
@@ -1236,6 +1260,8 @@ struct QuantArgs {
     n_states: usize,
     /// Encoder stock x86 mode: the roundings of libopus `NSQ_del_dec_avx2`.
     stock: bool,
+    /// Encoder stock arm64 mode: the overflows of libopus `NSQ_del_dec_neon` (`neon_overflow`).
+    wrap: bool,
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1336,7 +1362,7 @@ fn quantizer_lanes_any(
         };
         let n_ltp_q14 = if q.lag > 0 {
             let s = shp_lag as usize;
-            let mut v = smulwb(nsq.s_ltp_shp_q14[s].saturating_add(nsq.s_ltp_shp_q14[s - 2]), q.harm_packed_q14);
+            let mut v = shp_sum(nsq.s_ltp_shp_q14[s], nsq.s_ltp_shp_q14[s - 2], q.harm_packed_q14, q.wrap);
             v = smlawt(v, nsq.s_ltp_shp_q14[s - 1], q.harm_packed_q14);
             shp_lag += 1;
             ltp_pred_q14.wrapping_sub(v.wrapping_shl(2))
@@ -1365,6 +1391,7 @@ fn quantizer_lanes_any(
             offset_q10: q.offset_q10,
             lambda_q10: q.lambda_q10,
             stock: q.stock,
+            wrap: q.wrap,
         };
         #[cfg(target_arch = "aarch64")]
         if lanes_ok {
@@ -1674,9 +1701,15 @@ fn quantizer_regs<const O: usize>(
         }
     }
     #[cfg(target_arch = "aarch64")]
-    quantizer_regs_neon::<O>(
-        nsq, dd, x_q10, pulses, s_ltp_q15, delayed_gain_q10, a_q12, b_q14, ar_shp_q13, q, smpl_buf_idx, costs,
-    );
+    if q.wrap {
+        quantizer_regs_neon::<O, true>(
+            nsq, dd, x_q10, pulses, s_ltp_q15, delayed_gain_q10, a_q12, b_q14, ar_shp_q13, q, smpl_buf_idx, costs,
+        );
+    } else {
+        quantizer_regs_neon::<O, false>(
+            nsq, dd, x_q10, pulses, s_ltp_q15, delayed_gain_q10, a_q12, b_q14, ar_shp_q13, q, smpl_buf_idx, costs,
+        );
+    }
     true
 }
 
@@ -1723,7 +1756,7 @@ fn long_term(
     };
     let n_ltp_q14 = if q.lag > 0 {
         let s = *shp_lag as usize;
-        let mut v = smulwb(nsq.s_ltp_shp_q14[s].saturating_add(nsq.s_ltp_shp_q14[s - 2]), q.harm_packed_q14);
+        let mut v = shp_sum(nsq.s_ltp_shp_q14[s], nsq.s_ltp_shp_q14[s - 2], q.harm_packed_q14, q.wrap);
         v = smlawt(v, nsq.s_ltp_shp_q14[s - 1], q.harm_packed_q14);
         *shp_lag += 1;
         ltp_pred_q14.wrapping_sub(v.wrapping_shl(2))
@@ -1765,11 +1798,11 @@ fn finish_sample(
     nsq.s_ltp_buf_idx += 1;
 }
 
-/// `quantizer_regs` in NEON.
+/// `quantizer_regs` in NEON; `WRAP` is `QuantArgs::wrap`.
 #[cfg(target_arch = "aarch64")]
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
-fn quantizer_regs_neon<const O: usize>(
+fn quantizer_regs_neon<const O: usize, const WRAP: bool>(
     nsq: &mut NsqState,
     dd: &mut DdLanes,
     x_q10: &[i32],
@@ -1804,6 +1837,7 @@ fn quantizer_regs_neon<const O: usize>(
         let set = |x: i32| vdupq_n_s32(x);
         let s32 = |v: uint32x4_t| vreinterpretq_s32_u32(v);
         let u32v = |v: int32x4_t| vreinterpretq_u32_s32(v);
+        let sub = |a: int32x4_t, b: int32x4_t| if WRAP { vsubq_s32(a, b) } else { vqsubq_s32(a, b) };
         let bytes = |v: uint32x4_t| vreinterpretq_u8_u32(v);
         let perm = |v: int32x4_t, t: uint8x16_t| vreinterpretq_s32_u8(vqtbl1q_u8(vreinterpretq_u8_s32(v), t));
         let perm2 = |a: int32x4_t, b: int32x4_t, t: uint8x16_t| {
@@ -1926,7 +1960,8 @@ fn quantizer_regs_neon<const O: usize>(
             let neg = vshrq_n_s32::<31>(seed);
             let n_ar = vaddq_s32(vshlq_n_s32::<3>(n_ar), vshlq_n_s32::<2>(vqdmulhq_s32(lf_ar, tilt)));
             let n_lf = vshlq_n_s32::<2>(vaddq_s32(vqdmulhq_s32(shape, lf_lo), vqdmulhq_s32(lf_ar, lf_hi)));
-            let d = vqsubq_s32(vaddq_s32(set(n_ltp_q14), lpc), vqaddq_s32(n_ar, n_lf));
+            let feedback = if WRAP { vaddq_s32(n_ar, n_lf) } else { vqaddq_s32(n_ar, n_lf) };
+            let d = sub(vaddq_s32(set(n_ltp_q14), lpc), feedback);
             let xs = vsubq_s32(vsubq_s32(veorq_s32(set(xq10), neg), neg), off);
             // `x - round(d / 16) == x + round(!d / 16)` with halves rounded up
             let qr = vrsraq_n_s32::<4>(xs, veorq_s32(d, s32(vcgeq_s32(seed, set(0)))));
@@ -1997,7 +2032,7 @@ fn quantizer_regs_neon<const O: usize>(
             cost = vbslq_u32(vdupq_n_u32(3), lane_tag, u32v(c));
             let xq = vaddq_s32(diff, set(xq10.wrapping_shl(4)));
             lf_ar = vsubq_s32(diff, perm(n_ar, one));
-            shape = vqsubq_s32(lf_ar, perm(n_lf, one));
+            shape = sub(lf_ar, perm(n_lf, one));
             let exc = vsubq_s32(xq, perm(lpc, one));
             seed = vrsraq_n_s32::<10>(perm(seed, one), level);
 
@@ -2459,6 +2494,7 @@ mod x4 {
         pub offset_q10: i32,
         pub lambda_q10: i32,
         pub stock: bool,
+        pub wrap: bool,
     }
 
     /// The two candidates per state (`[0]` the better, `[1]` the other) and the next seed.
@@ -2510,10 +2546,13 @@ mod x4 {
             n_lf[l] = smulwb(i.shape_now[l], c.lf_shp_q14);
             n_lf[l] = smlawt(n_lf[l], i.lf_ar[l], c.lf_shp_q14);
             n_lf[l] = n_lf[l].wrapping_shl(2);
-            let t1 = n_ar[l].saturating_add(n_lf[l]);
             let t2 = c.n_ltp_q14.wrapping_add(lpc_pred[l]);
-            let t =
-                if c.stock { sar_round_32(t2.saturating_sub(t1), 4) } else { rshift_round(t2.saturating_sub(t1), 4) };
+            let d = if c.wrap {
+                t2.wrapping_sub(n_ar[l].wrapping_add(n_lf[l]))
+            } else {
+                t2.saturating_sub(n_ar[l].saturating_add(n_lf[l]))
+            };
+            let t = if c.stock { sar_round_32(d, 4) } else { rshift_round(d, 4) };
             let mut r = c.xq10.wrapping_sub(t);
             if seed[l] < 0 {
                 r = r.wrapping_neg();
@@ -2552,7 +2591,7 @@ mod x4 {
                 let diff = xq.wrapping_sub(c.xq10.wrapping_shl(4));
                 let s_lf_ar = diff.wrapping_sub(n_ar[l]);
                 o.diff[k][l] = diff;
-                o.shp[k][l] = s_lf_ar.saturating_sub(n_lf[l]);
+                o.shp[k][l] = if c.wrap { s_lf_ar.wrapping_sub(n_lf[l]) } else { s_lf_ar.saturating_sub(n_lf[l]) };
                 o.lf_ar[k][l] = s_lf_ar;
                 o.exc[k][l] = lpc_exc;
                 o.xq[k][l] = xq;
@@ -2787,9 +2826,9 @@ mod x4 {
             let n_ar = vshlq_n_s32::<2>(vaddq_s32(vshlq_n_s32::<1>(n_ar_in), smulw4(lf_ar, c15(c.tilt_q14))));
             let hi = set((c.lf_shp_q14 >> 16) << 15); // SMLAWT: the top half of lf_shp
             let n_lf = vshlq_n_s32::<2>(vaddq_s32(smulw4(shape_now, c15(c.lf_shp_q14)), smulw4(lf_ar, hi)));
-            let t1 = vqaddq_s32(n_ar, n_lf);
             let t2 = vaddq_s32(set(c.n_ltp_q14), lpc_pred);
-            let d = vqsubq_s32(t2, t1);
+            let sub = |a: int32x4_t, b: int32x4_t| if c.wrap { vsubq_s32(a, b) } else { vqsubq_s32(a, b) };
+            let d = sub(t2, if c.wrap { vaddq_s32(n_ar, n_lf) } else { vqaddq_s32(n_ar, n_lf) });
             let t = if c.stock {
                 vshrq_n_s32::<4>(vaddq_s32(d, set(8)))
             } else {
@@ -2852,7 +2891,7 @@ mod x4 {
                 let xq = vaddq_s32(exc, lpc_pred);
                 let diff = vsubq_s32(xq, xq10_16);
                 let s_lf = vsubq_s32(diff, n_ar);
-                (st(diff), st(vqsubq_s32(s_lf, n_lf)), st(s_lf), st(exc), st(xq))
+                (st(diff), st(sub(s_lf, n_lf)), st(s_lf), st(exc), st(xq))
             };
             let (da, sa, la, ea, xa) = tail(qa);
             let (db, sb, lb, eb, xb) = tail(qb);
@@ -3196,6 +3235,7 @@ mod lane_tests {
                     delay,
                     n_states,
                     stock: cfg!(target_arch = "x86_64") && trial / 11 % 2 == 1,
+                    wrap: cfg!(target_arch = "aarch64") && trial / 11 % 2 == 1,
                 };
                 let done = quantizer_regs::<O>(
                     &mut nsq, &mut dd, &x, &mut pulses, &mut ltp, &mut gains, &a, &b, &ar, &q, &mut slot,
@@ -3315,6 +3355,7 @@ mod lane_tests {
                 offset_q10: offsets[trial % offsets.len()],
                 lambda_q10: lambda,
                 stock: trial % 3 == 0,
+                wrap: cfg!(target_arch = "aarch64") && trial % 5 < 2,
             };
             assert_eq!(x4::per_state(&input, &c), x4::per_state_scalar(&input, &c), "trial {trial}");
         }

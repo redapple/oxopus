@@ -681,6 +681,42 @@ fn mode_switches_celt_silk_hybrid() {
     );
 }
 
+/// Stock arm64 mode overflows where libopus's NEON quantiser does (its C version saturates there and
+/// writes other packets, from packet 10 on here): a full-scale tone at the highest rate. Expected
+/// packets from clang's arm64 libopus (`enc_ref_arm in.f32 out.pkts 1 max 10 20 app=audio force=silk bw=nb`).
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn stock_arm64_quantiser_overflow() {
+    // 800 Hz from two parabolas a period: exact in f32, no libm
+    let pcm: Vec<f32> = (0..12 * 960)
+        .map(|i| {
+            let v = (8.0 * ((i % 30) * (30 - i % 30)) as f64 / 900.0) as f32;
+            if i % 60 < 30 {
+                v
+            } else {
+                -v
+            }
+        })
+        .collect();
+    let mut enc = OpusEncoder::new(EncoderConfig {
+        channels: 1,
+        bitrate: Bitrate::Max,
+        complexity: 10,
+        rate_mode: RateMode::Cbr,
+        lsb_depth: 24,
+    })
+    .unwrap();
+    enc.set_application(Application::Audio);
+    enc.set_force_mode(Some(ForceMode::Silk));
+    enc.set_bandwidth(Bandwidth::Narrowband);
+    assert!(enc.set_stock_x86_kernels(true));
+    let mut buf = [0u8; 4000];
+    for (k, w) in read_pkts("tests/data/enc_silk_nb_20ms_c10_cbr_max_stock_arm.pkts").iter().enumerate() {
+        let n = enc.encode_float(&pcm[k * 960..(k + 1) * 960], &mut buf).unwrap();
+        assert_eq!(&buf[..n], &w[..], "packet {k}");
+    }
+}
+
 /// The fast preset is stock mode packet for packet: everywhere on x86-64, on aarch64 for CELT-only
 /// streams (SILK takes the fixed-point analysis there).
 #[test]
