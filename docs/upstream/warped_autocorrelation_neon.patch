@@ -1,0 +1,17 @@
+diff --git a/silk/fixed/arm/warped_autocorrelation_FIX_neon_intr.c b/silk/fixed/arm/warped_autocorrelation_FIX_neon_intr.c
+index 6f3be02..34850f8 100644
+--- a/silk/fixed/arm/warped_autocorrelation_FIX_neon_intr.c
++++ b/silk/fixed/arm/warped_autocorrelation_FIX_neon_intr.c
+@@ -209,9 +209,9 @@ void silk_warped_autocorrelation_FIX_neon(
+             for( n = 0; n <= length - 8; n += 8 ) {
+                 int16x8_t input_s16x8 = vld1q_s16( inputT );
+                 t_s32x4 = vmull_s16( vget_low_s16( input_s16x8 ), vget_low_s16( input_s16x8 ) );
+-                t_s32x4 = vmlal_s16( t_s32x4, vget_high_s16( input_s16x8 ), vget_high_s16( input_s16x8 ) );
+-                t_s64x2 = vaddw_s32( t_s64x2, vget_low_s32( t_s32x4 ) );
+-                t_s64x2 = vaddw_s32( t_s64x2, vget_high_s32( t_s32x4 ) );
++                t_s64x2 = vpadalq_s32( t_s64x2, t_s32x4 );
++                t_s32x4 = vmull_s16( vget_high_s16( input_s16x8 ), vget_high_s16( input_s16x8 ) );
++                t_s64x2 = vpadalq_s32( t_s64x2, t_s32x4 );
+                 inputT += 8;
+             }
+             t_s64x1 = vadd_s64( vget_low_s64( t_s64x2 ), vget_high_s64( t_s64x2 ) );

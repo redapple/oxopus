@@ -455,3 +455,4 @@ Checked by editing libopus: with the four saturations put into its NEON version 
 configs of a 288-config grid, and with the sum in 64 bits spelled out it still writes the stock ones. `QuantArgs::wrap`
 (`neon_overflow`) now does the same in stock arm64 mode. Exact mode, x86-64 and the fast preset, which has no libopus
 build to match in SILK, keep the saturations. Test: `stock_arm64_quantiser_overflow`.
+Write-up for upstream: [FINDINGS.md](FINDINGS.md).

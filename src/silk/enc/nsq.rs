@@ -899,7 +899,7 @@ fn stock_active() -> bool {
 /// Whether the quantiser overflows as `silk_NSQ_del_dec_neon` does (3 or 4 states). libopus's C version
 /// saturates the feedback sums `n_ar + n_lf`, `pred - feedback` and `lf_ar - n_lf`; its NEON version
 /// lets them wrap (`vaddq_s32`), so the two write different packets once these pass 2^31 (seen on
-/// full-scale tones at the highest rate). The long-term shaping sum is a plain `int` addition in the
+/// loud tones at high rates, docs/FINDINGS.md). The long-term shaping sum is a plain `int` addition in the
 /// NEON version, and clang uses that its overflow is undefined to do it in 64 bits: see `shp_sum`.
 /// The fast preset has no libopus build to match in SILK and keeps the saturations.
 fn neon_overflow(st: &EncState) -> bool {

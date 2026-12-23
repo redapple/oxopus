@@ -682,7 +682,7 @@ fn mode_switches_celt_silk_hybrid() {
 }
 
 /// Stock arm64 mode overflows where libopus's NEON quantiser does (its C version saturates there and
-/// writes other packets, from packet 10 on here): a full-scale tone at the highest rate. Expected
+/// writes other packets, from packet 10 on here): a loud tone at the highest rate. Expected
 /// packets from clang's arm64 libopus (`enc_ref_arm in.f32 out.pkts 1 max 10 20 app=audio force=silk bw=nb`).
 #[cfg(target_arch = "aarch64")]
 #[test]

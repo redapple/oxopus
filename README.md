@@ -193,6 +193,7 @@ per building block; `docs/LAYOUT.md` has the full map.
 - [docs/ENCODER.md](docs/ENCODER.md): the encoder API semantics and `oxenc` in
   detail; [docs/TESTING.md](docs/TESTING.md): references, corpus, sweeps, CI;
   [docs/LAYOUT.md](docs/LAYOUT.md): the detailed source layout.
+- [docs/FINDINGS.md](docs/FINDINGS.md): libopus bugs found on the way, with reproducers.
 - [docs/HISTORY.md](docs/HISTORY.md): how it got here, what was tried and did
   not pay off.
 - [docs/PLAN.md](docs/PLAN.md), [docs/HANDOFF.md](docs/HANDOFF.md): work plan
