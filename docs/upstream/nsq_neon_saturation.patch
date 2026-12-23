@@ -1,0 +1,43 @@
+diff --git a/silk/arm/NSQ_del_dec_neon_intr.c b/silk/arm/NSQ_del_dec_neon_intr.c
+index 668dde6..7177e15 100644
+--- a/silk/arm/NSQ_del_dec_neon_intr.c
++++ b/silk/arm/NSQ_del_dec_neon_intr.c
+@@ -635,7 +635,7 @@ static OPUS_INLINE void silk_noise_shape_quantizer_del_dec_neon(
+         /* Long-term shaping */
+         if( lag > 0 ) {
+             /* Symmetric, packed FIR coefficients */
+-            n_LTP_Q14 = silk_SMULWB( silk_ADD32( shp_lag_ptr[ 0 ], shp_lag_ptr[ -2 ] ), HarmShapeFIRPacked_Q14 );
++            n_LTP_Q14 = silk_SMULWB( silk_ADD_SAT32( shp_lag_ptr[ 0 ], shp_lag_ptr[ -2 ] ), HarmShapeFIRPacked_Q14 );
+             n_LTP_Q14 = silk_SMLAWT( n_LTP_Q14, shp_lag_ptr[ -1 ],                      HarmShapeFIRPacked_Q14 );
+             n_LTP_Q14 = silk_SUB_LSHIFT32( LTP_pred_Q14, n_LTP_Q14, 2 );            /* Q12 -> Q14 */
+             shp_lag_ptr++;
+@@ -687,9 +687,9 @@ static OPUS_INLINE void silk_noise_shape_quantizer_del_dec_neon(
+ 
+         /* Input minus prediction plus noise feedback                       */
+         /* r = x[ i ] - LTP_pred - LPC_pred + n_AR + n_Tilt + n_LF + n_LTP  */
+-        tmp1_s32x4 = vaddq_s32( n_AR_Q14_s32x4, n_LF_Q14_s32x4 );               /* Q14 */
++        tmp1_s32x4 = vqaddq_s32( n_AR_Q14_s32x4, n_LF_Q14_s32x4 );              /* Q14 */
+         tmp2_s32x4 = vaddq_s32( vdupq_n_s32( n_LTP_Q14 ), LPC_pred_Q14_s32x4 ); /* Q13 */
+-        tmp1_s32x4 = vsubq_s32( tmp2_s32x4, tmp1_s32x4 );                       /* Q13 */
++        tmp1_s32x4 = vqsubq_s32( tmp2_s32x4, tmp1_s32x4 );                      /* Q13 */
+         tmp1_s32x4 = vrshrq_n_s32( tmp1_s32x4, 4 );                             /* Q10 */
+         tmp1_s32x4 = vsubq_s32( vdupq_n_s32( x_Q10[ i ] ), tmp1_s32x4 );        /* residual error Q10 */
+ 
+@@ -785,7 +785,7 @@ static OPUS_INLINE void silk_noise_shape_quantizer_del_dec_neon(
+             tmp1_s32x4 = vsubq_s32( xq_Q14_s32x4, vshlq_n_s32( vdupq_n_s32( x_Q10[ i ] ), 4 ) );
+             vst1q_s32( psSampleState[ 0 ].Diff_Q14, tmp1_s32x4 );
+             sLF_AR_shp_Q14_s32x4 = vsubq_s32( tmp1_s32x4, n_AR_Q14_s32x4 );
+-            vst1q_s32( psSampleState[ 0 ].sLTP_shp_Q14, vsubq_s32( sLF_AR_shp_Q14_s32x4, n_LF_Q14_s32x4 ) );
++            vst1q_s32( psSampleState[ 0 ].sLTP_shp_Q14, vqsubq_s32( sLF_AR_shp_Q14_s32x4, n_LF_Q14_s32x4 ) );
+             vst1q_s32( psSampleState[ 0 ].LF_AR_Q14, sLF_AR_shp_Q14_s32x4 );
+             vst1q_s32( psSampleState[ 0 ].LPC_exc_Q14, LPC_exc_Q14_s32x4 );
+             vst1q_s32( psSampleState[ 0 ].xq_Q14, xq_Q14_s32x4 );
+@@ -803,7 +803,7 @@ static OPUS_INLINE void silk_noise_shape_quantizer_del_dec_neon(
+             tmp1_s32x4 = vsubq_s32( xq_Q14_s32x4, vshlq_n_s32( vdupq_n_s32( x_Q10[ i ] ), 4 ) );
+             vst1q_s32( psSampleState[ 1 ].Diff_Q14, tmp1_s32x4 );
+             sLF_AR_shp_Q14_s32x4 = vsubq_s32( tmp1_s32x4, n_AR_Q14_s32x4 );
+-            vst1q_s32( psSampleState[ 1 ].sLTP_shp_Q14, vsubq_s32( sLF_AR_shp_Q14_s32x4, n_LF_Q14_s32x4 ) );
++            vst1q_s32( psSampleState[ 1 ].sLTP_shp_Q14, vqsubq_s32( sLF_AR_shp_Q14_s32x4, n_LF_Q14_s32x4 ) );
+             vst1q_s32( psSampleState[ 1 ].LF_AR_Q14, sLF_AR_shp_Q14_s32x4 );
+             vst1q_s32( psSampleState[ 1 ].LPC_exc_Q14, LPC_exc_Q14_s32x4 );
+             vst1q_s32( psSampleState[ 1 ].xq_Q14, xq_Q14_s32x4 );

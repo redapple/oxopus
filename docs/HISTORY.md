@@ -438,3 +438,21 @@ packets identical, speech unchanged:
   dependent rounds instead of 3 to 5. Not built: by `llvm-mca` figures, checking a guess costs about what the wait it saves
   does now that a pulse takes 35 to 45 cycles. Settling pulses with a threshold (5% of them) or proving a guessed set with
   bounds (30%) was too rare.
+
+## Stock arm64 mode: the overflows of libopus's NEON quantiser (2026-12-23)
+
+The first run of the arm64 gate found 36 SILK configs in 255,036 where stock arm64 mode and clang's libopus differ, all on the
+synthetic `sweep` and `clip2`, complexity 7 to 10, nearly always bitrate `max`. The float analysis agreed bit for bit;
+the packets split in the quantiser, because libopus's `silk_NSQ_del_dec_neon` (3 or 4 states) is not its C version:
+
+- `n_ar + n_lf`, `pred - feedback` and `lf_ar - n_lf` saturate in C (`silk_ADD_SAT32`, `silk_SUB_SAT32`) and wrap in
+  NEON (`vaddq_s32`, `vsubq_s32`). We had the C form in every mode.
+- The long-term shaping sum `shp[0] + shp[-2]` saturates in C and is a plain `int` addition in the NEON version. Its overflow is
+  undefined, and clang does it in 64 bits (`ldpsw`, `add x`, `mul x`): neither wrapped nor saturated. Another compiler
+  may differ there.
+
+Checked by editing libopus: with the four saturations put into its NEON version it writes our old packets on all 25 failing
+configs of a 288-config grid, and with the sum in 64 bits spelled out it still writes the stock ones. `QuantArgs::wrap`
+(`neon_overflow`) now does the same in stock arm64 mode. Exact mode, x86-64 and the fast preset, which has no libopus
+build to match in SILK, keep the saturations. Test: `stock_arm64_quantiser_overflow`.
+Write-up for upstream: [FINDINGS.md](FINDINGS.md).
