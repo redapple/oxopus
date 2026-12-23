@@ -382,8 +382,9 @@ The x86-64 port is the next entry.
 
 `quantizer_regs_avx2` is the arm64 loop of the entry above in AVX2, for exact and stock mode, in place of a lane loop
 that went through `[i32; 4]` arrays between the steps and copied survivors behind an unpredictable branch.
-`llvm-mca` gives 270 cycles per sample on Skylake-X. Encode time, noisy Xeon VM, best of 41 interleaved: speech 24k
-0.922, 12k 0.911. @@CI@@
+`llvm-mca` gives 270 cycles per sample on Skylake-X. `x86-bench` 51343480471
+(Xeon 8370C, main -> branch, 15 rounds, noise 0.7 to 1.1 %): speech 24k 0.925, 12k 0.908, music unchanged. Against
+opus1: exact 1.02 / 0.99, stock 1.00 / 0.98. The arm64 loop is unchanged (`arm-bench` 51343485971).
 
 - Filter and prediction rows stay in 64-bit lanes, value in the low half, as `vpmuldq` takes them: a survivor copy
   is one `vpermd` per row and nothing is packed inside the loop.

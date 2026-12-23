@@ -2043,7 +2043,8 @@ fn quantizer_regs_neon<const O: usize>(
 /// index, so a cost serves as one: its low two bits are its lane.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-#[allow(clippy::too_many_arguments)]
+// `taps!` indexes with literals behind `if $k < ..`: the branches out of bounds are never taken
+#[allow(clippy::too_many_arguments, clippy::out_of_bounds_indexing)]
 #[inline(never)]
 unsafe fn quantizer_regs_avx2<const O: usize, const STOCK: bool>(
     nsq: &mut NsqState,
@@ -3133,9 +3134,9 @@ mod lane_tests {
             let small = |seed: &mut u64, bits: u32| rng(seed) >> (32 - bits);
             let n_states = 3 + trial % 2;
             let len = [40usize, 60, 80][trial / 2 % 3];
-            let voiced = trial % 3 == 0;
+            let voiced = trial.is_multiple_of(3);
             let lag = if trial % 3 == 2 { 0 } else { 60 + small(seed, 8).rem_euclid(200) };
-            let delay = if trial % 5 == 0 { DECISION_DELAY } else { 30 + trial % 10 };
+            let delay = if trial.is_multiple_of(5) { DECISION_DELAY } else { 30 + trial % 10 };
             let amp = [14u32, 20, 26, 30][trial / 7 % 4]; // up to large, saturating states
             let mut dd = Box::new(DdLanes {
                 s_lpc: [[0; 4]; MAX_SUB_FRAME_LENGTH + NSQ_LPC_BUF_LENGTH],
