@@ -148,7 +148,7 @@ pub(crate) fn warped_autocorrelation(corr: &mut [f32], input: &[f32], warping: f
         }
         return warped_autocorrelation_fma(corr, input, warping, length, order);
     }
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[cfg(target_arch = "aarch64")]
     if warped_autocorrelation_bounded(corr, input, warping, length, order) {
         return;
     }
@@ -194,7 +194,9 @@ const WAVE_MAX_LEN: usize = 448;
 /// that; `E^2` is `c[0]`. [`WARPED_REL`] doubles it, which leaves room for the terms in `u^2`
 /// and the rounding of the test itself. Underflow does not matter: it needs an `E^2` near 1e-300,
 /// where a non-zero one is at least 1e-90 (squares of floats), and with all of `x` zero both give zeros.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+///
+/// Not on x86-64: with AVX2 the fused loop is no faster (`docs/HISTORY.md`).
+#[cfg(target_arch = "aarch64")]
 fn warped_autocorrelation_bounded(
     corr: &mut [f32],
     input: &[f32],
@@ -210,12 +212,6 @@ fn warped_autocorrelation_bounded(
         return false;
     }
     let mut c = [0f64; MAX_SHAPE_LPC_ORDER + 1];
-    #[cfg(target_arch = "x86_64")]
-    // SAFETY: `enabled_any_mode` is false without AVX2 and FMA; `order` and `length` are in range.
-    unsafe {
-        warped_autocorrelation_wave_fma(&mut c, input, warping, length, order)
-    };
-    #[cfg(target_arch = "aarch64")]
     warped_sums_neon::<true>(&mut c, input, warping, length, order);
     let err = c[0] * (length + 169) as f64 * WARPED_REL;
     let mut sure = err < f64::MAX; // not NaN, not infinite
@@ -229,47 +225,21 @@ fn warped_autocorrelation_bounded(
 }
 
 /// `4 u`: see [`warped_autocorrelation_bounded`].
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(target_arch = "aarch64")]
 const WARPED_REL: f64 = 2.0 * f64::EPSILON;
 
 /// Picks the kernel width for `order` (taps `0..=order`, 4 per vector).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn warped_autocorrelation_wave(corr: &mut [f32], input: &[f32], warping: f32, length: usize, order: usize) {
-    let mut c = [0f64; MAX_SHAPE_LPC_ORDER + 1];
-    let c = &mut c;
     match order {
-        0..=3 => warped_sums_avx2::<1, false>(c, input, warping, length, order),
-        4..=7 => warped_sums_avx2::<2, false>(c, input, warping, length, order),
-        8..=11 => warped_sums_avx2::<3, false>(c, input, warping, length, order),
-        12..=15 => warped_sums_avx2::<4, false>(c, input, warping, length, order),
-        16..=19 => warped_sums_avx2::<5, false>(c, input, warping, length, order),
-        20..=23 => warped_sums_avx2::<6, false>(c, input, warping, length, order),
-        _ => warped_sums_avx2::<7, false>(c, input, warping, length, order),
-    }
-    for (o, &v) in corr[..=order].iter_mut().zip(c.iter()) {
-        *o = v as f32;
-    }
-}
-
-/// `warped_autocorrelation_wave`'s sums with fused multiply-adds.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-unsafe fn warped_autocorrelation_wave_fma(
-    c: &mut [f64; MAX_SHAPE_LPC_ORDER + 1],
-    input: &[f32],
-    warping: f32,
-    length: usize,
-    order: usize,
-) {
-    match order {
-        0..=3 => warped_sums_avx2::<1, true>(c, input, warping, length, order),
-        4..=7 => warped_sums_avx2::<2, true>(c, input, warping, length, order),
-        8..=11 => warped_sums_avx2::<3, true>(c, input, warping, length, order),
-        12..=15 => warped_sums_avx2::<4, true>(c, input, warping, length, order),
-        16..=19 => warped_sums_avx2::<5, true>(c, input, warping, length, order),
-        20..=23 => warped_sums_avx2::<6, true>(c, input, warping, length, order),
-        _ => warped_sums_avx2::<7, true>(c, input, warping, length, order),
+        0..=3 => warped_autocorrelation_strided_avx2::<1>(corr, input, warping, length, order),
+        4..=7 => warped_autocorrelation_strided_avx2::<2>(corr, input, warping, length, order),
+        8..=11 => warped_autocorrelation_strided_avx2::<3>(corr, input, warping, length, order),
+        12..=15 => warped_autocorrelation_strided_avx2::<4>(corr, input, warping, length, order),
+        16..=19 => warped_autocorrelation_strided_avx2::<5>(corr, input, warping, length, order),
+        20..=23 => warped_autocorrelation_strided_avx2::<6>(corr, input, warping, length, order),
+        _ => warped_autocorrelation_strided_avx2::<7>(corr, input, warping, length, order),
     }
 }
 
@@ -298,12 +268,10 @@ unsafe fn warped_autocorrelation_wave_fma(
 /// the scalar code and each `c[k]` sums in the order of `n`, so the result is the same bit for bit.
 /// The input a lane needs, `x_{t - k}`, is `xs[t - v]` lane `j` with
 /// `xs[m] = [x_m, x_{m-NV}, x_{m-2NV}, x_{m-3NV}]` (zero outside `0..length`), built once.
-///
-/// With `F` the steps are fused (needs FMA; inlined into a caller that enables it): not bit for bit.
 #[cfg(target_arch = "x86_64")]
-#[inline(always)]
-unsafe fn warped_sums_avx2<const NV: usize, const F: bool>(
-    corr: &mut [f64; MAX_SHAPE_LPC_ORDER + 1],
+#[target_feature(enable = "avx2")]
+unsafe fn warped_autocorrelation_strided_avx2<const NV: usize>(
+    corr: &mut [f32],
     input: &[f32],
     warping: f32,
     length: usize,
@@ -311,7 +279,7 @@ unsafe fn warped_sums_avx2<const NV: usize, const F: bool>(
 ) {
     use core::arch::x86_64::*;
     assert!(order < 4 * NV && order <= MAX_SHAPE_LPC_ORDER && length <= WAVE_MAX_LEN);
-    assert!(input.len() >= length);
+    assert!(corr.len() > order && input.len() >= length);
     const LEAD: usize = 3 * 7 + 8; // room for m - 3 * NV < 0 and m = t - v < 0
     // zero before and after the input
     let mut xp = [0f64; LEAD + WAVE_MAX_LEN + MAX_SHAPE_LPC_ORDER + 8];
@@ -349,21 +317,13 @@ unsafe fn warped_sums_avx2<const NV: usize, const F: bool>(
         for v in 0..NV {
             let (a1, a2) = if v == 0 { (s1, s2) } else { (w1[v - 1], w2[v - 1]) };
             // W2[k-1] + w * W1[k] - w * W1[k-1]
-            let mut nv = if F {
-                _mm256_fnmadd_pd(w, a1, _mm256_fmadd_pd(w, w1[v], a2))
-            } else {
-                _mm256_sub_pd(_mm256_add_pd(a2, _mm256_mul_pd(w, w1[v])), _mm256_mul_pd(w, a1))
-            };
+            let mut nv = _mm256_sub_pd(_mm256_add_pd(a2, _mm256_mul_pd(w, w1[v])), _mm256_mul_pd(w, a1));
             if v == 0 {
                 let xt = _mm256_set1_pd(if t < length { xp[LEAD + t] } else { 0.0 });
                 nv = _mm256_blend_pd(nv, xt, 0b0001); // tap 0 is the input itself
             }
             // c[k] += x_{t-k} * a_k(t-k)
-            c[v] = if F {
-                _mm256_fmadd_pd(xs[t + NV - v], nv, c[v])
-            } else {
-                _mm256_add_pd(c[v], _mm256_mul_pd(xs[t + NV - v], nv))
-            };
+            c[v] = _mm256_add_pd(c[v], _mm256_mul_pd(xs[t + NV - v], nv));
             nw[v] = nv;
         }
         s2 = s1;
@@ -375,7 +335,7 @@ unsafe fn warped_sums_avx2<const NV: usize, const F: bool>(
         _mm256_storeu_pd(out[v].as_mut_ptr(), c[v]);
     }
     for k in 0..=order {
-        corr[k] = out[k % NV][k / NV];
+        corr[k] = out[k % NV][k / NV] as f32;
     }
 }
 
@@ -444,7 +404,7 @@ const WARPED_PAD: usize = 24;
 /// before them (`tap[WARPED_PAD + n]` is sample `n`), which becomes the series of the last of them. `x` is
 /// the input in the same layout.
 ///
-/// `warped_sums_avx2` with 2 lanes: lane `j` of vector `v` holds tap `j * V + v`, so the tap before it is
+/// `warped_autocorrelation_strided_avx2` with 2 lanes: lane `j` of vector `v` holds tap `j * V + v`, so the tap before it is
 /// the same lane of vector `v - 1`, and only vector 0 takes a lane shift (of vector `V - 1`) and a
 /// value of the series per anti-diagonal. Same unfused f64 mul / add / sub per lane as the scalar
 /// loop, `c[k]` summed in the order of `n`: equal bit for bit. With `F` the lanes do
@@ -794,7 +754,7 @@ mod wa_tests {
 
     /// The fused sums behind their bound: they decide nearly always, then with the serial loop's
     /// floats, and stay well inside the bound, on noise, tones, a window with a gap, and silence.
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[cfg(target_arch = "aarch64")]
     #[test]
     fn warped_autocorrelation_bounded_matches_dyn() {
         if !crate::arch::bound::enabled_any_mode() {

@@ -463,18 +463,18 @@ Exact speech encoding on arm64 was 1.17 / 1.16 of opus1 (24k / 12k): the quantis
 float analysis against its fixed-point one (warped autocorrelation, Burg, NLSF search).
 
 `arm-bench` 51475224314 (Neoverse-N2, main -> branch, 9 rounds, packets identical): speech 24k 0.887, 12k 0.872, music unchanged.
-Against opus1: exact 1.035 / 1.008, stock arm64 1.105 / 1.097 -> 1.055 / 1.039. Exact mode is now level with the fast preset on
-speech (328.4 / 287.4 ms against 329.8 / 286.5), whose fixed-point analysis was there for its speed.
+Against opus1: exact 1.035 / 1.008, stock arm64 1.105 / 1.097 -> 1.055 / 1.039. On speech, exact mode (329.8 / 286.5 ms) is
+now level with the fast preset (328.4 / 287.4), whose fixed-point analysis was there for its speed.
 
 - `warped_autocorrelation` returns f64 sums rounded to f32. Any evaluation close enough rounds to the same floats, so it
   runs fused multiply-adds (3 operations a tap, not 5) and proves the result: the all-pass chain keeps the norm of the input, so
   the distance of the two versions has a bound in `c[0]`, about 1e-13 of it. If `c - err` and `c + err` round differently, the unfused
   loop runs. That was 0.7% of a test mix of noise and near-silent or pure tones. The same idea as `arch/bound.rs`, with a rounding as
-  the decision. All modes use it on x86-64 (stock libopus has the C loop there).
+  the decision. On x86-64 (AVX2 + FMA, EPYC 7763, `x86-bench` 51477584395) it gained nothing, 0.995 / 1.000, so not there.
 - arm64: the loop kept 39 vectors live. Two passes of 12 taps keep them in registers, but were no faster (1.09 -> 1.10 of
   opus1): a fused step overwrites an operand that the next step still needs under another name, and LLVM copied 17
   vectors a step, on the pipes the arithmetic uses. Eight steps per iteration leave 11 copies in all: `llvm-mca` 18 -> 10.8
-  cycles a step, and most of a further 6% of the encode.
+  cycles a step, and a further 6 to 7% off the encode. `arm-gate` 51477595578 passes.
 - `burg_modified`, exact: the serial sums of the four subframes do not depend on each other and run in lanes, in their order;
   the correlations take eight lags side by side (`burg_neon.rs`), as does the pitch analysis's autocorrelation.
 - Left: the NLSF search (about 9% here, 6 in opus1's units against our 9), and music, 1.05 / 1.08 of opus1 in exact mode and 0.99 / 1.01 in
