@@ -3,6 +3,7 @@
 //! and `mdct`; the encoder adds `frontend`, `enc_bands`, `band_decisions`, `pitch`, `tone` and
 //! `transient`. `energy`, `bands`, `vq` and `mdct` hold what both directions share.
 
+pub(crate) mod angle;
 pub(crate) mod band_decisions;
 pub(crate) mod bands;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
