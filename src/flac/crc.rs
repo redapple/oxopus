@@ -83,6 +83,11 @@ pub fn crc16(data: &[u8]) -> u16 {
         // SAFETY: the features `crc16_clmul` is compiled with were just detected.
         return unsafe { crc16_clmul(data) };
     }
+    #[cfg(target_arch = "aarch64")]
+    if data.len() >= 128 && has_pmull() {
+        // SAFETY: the features `crc16_pmull` is compiled with were just detected.
+        return unsafe { crc16_pmull(data) };
+    }
     crc16_sliced(data)
 }
 
@@ -177,6 +182,52 @@ unsafe fn crc16_clmul(data: &[u8]) -> u16 {
     crc16_sliced_from(crc, &data[p..])
 }
 
+#[cfg(target_arch = "aarch64")]
+fn has_pmull() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::arch::cpu::neon() && std::arch::is_aarch64_feature_detected!("pmull"))
+}
+
+/// [`crc16_clmul`] with `PMULL`/`PMULL2`: the same accumulators and multipliers.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,aes")]
+unsafe fn crc16_pmull(data: &[u8]) -> u16 {
+    use std::arch::aarch64::*;
+    debug_assert!(data.len() >= 64);
+    // 16 bytes reversed, so the first byte of the message is the most significant.
+    let rev = |x: uint8x16_t| {
+        let r = vrev64q_u8(x);
+        vextq_u8::<8>(r, r)
+    };
+    let load = |off: usize| vreinterpretq_u64_u8(rev(vld1q_u8(data.as_ptr().add(off))));
+    // `k_const(n)`: multipliers to advance by n bits, for the low and high qword.
+    let fold = |a: uint64x2_t, c: (u64, u64)| {
+        let lo = vmull_p64(vgetq_lane_u64::<0>(a), c.0);
+        let hi = vmull_p64(vgetq_lane_u64::<1>(a), c.1);
+        veorq_u64(vreinterpretq_u64_p128(lo), vreinterpretq_u64_p128(hi))
+    };
+    let (k512, k384, k256, k128) = const { (k_const(512), k_const(384), k_const(256), k_const(128)) };
+    let (mut a0, mut a1, mut a2, mut a3) = (load(0), load(16), load(32), load(48));
+    let mut p = 64;
+    while data.len() - p >= 64 {
+        a0 = veorq_u64(fold(a0, k512), load(p));
+        a1 = veorq_u64(fold(a1, k512), load(p + 16));
+        a2 = veorq_u64(fold(a2, k512), load(p + 32));
+        a3 = veorq_u64(fold(a3, k512), load(p + 48));
+        p += 64;
+    }
+    let a = veorq_u64(veorq_u64(fold(a0, k384), fold(a1, k256)), veorq_u64(fold(a2, k128), a3));
+    let mut bytes = [0u8; 16];
+    vst1q_u8(bytes.as_mut_ptr(), rev(vreinterpretq_u8_u64(a)));
+    let crc = crc16_sliced_from(0, &bytes);
+    crc16_sliced_from(crc, &data[p..])
+}
+
+#[cfg(target_arch = "aarch64")]
+const fn k_const(n: u32) -> (u64, u64) {
+    (x_pow_mod(n), x_pow_mod(n + 64))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -200,7 +251,7 @@ mod tests {
     }
 
     #[test]
-    fn crc16_clmul_matches_sliced() {
+    fn crc16_simd_matches_sliced() {
         let mut st = 987654321u32;
         let data: Vec<u8> = (0..70_000)
             .map(|_| {
