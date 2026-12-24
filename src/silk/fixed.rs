@@ -102,6 +102,39 @@ pub(crate) fn div32_varq(a32: i32, b32: i32, qres: i32) -> i32 {
     }
 }
 
+/// What `div32_varq` works out from its divisor, a positive one, to divide by it again and again.
+#[derive(Clone, Copy)]
+pub(crate) struct Divisor {
+    nrm: i32,
+    inv: i32,
+    headrm: i32,
+}
+
+impl Divisor {
+    pub(crate) const fn new(b32: i32) -> Self {
+        assert!(b32 > 0);
+        let headrm = b32.leading_zeros() as i32 - 1;
+        let nrm = b32 << headrm;
+        Divisor { nrm, inv: (i32::MAX >> 2) / (nrm >> 16), headrm }
+    }
+
+    /// `div32_varq(a, b, 21)`, given `a << headrm` and `headrm` of `a`.
+    #[inline(always)]
+    pub(crate) fn div_q21(self, a_nrm: i32, a_headrm: i32) -> i32 {
+        let result = smulwb(a_nrm, self.inv);
+        let rest = a_nrm.wrapping_sub(smmul(self.nrm, result).wrapping_shl(3));
+        let result = smlawb(result, rest, self.inv);
+        let lshift = 8 + a_headrm - self.headrm;
+        if lshift < 0 {
+            lshift_sat32(result, (-lshift) as u32)
+        } else if lshift < 32 {
+            result >> lshift
+        } else {
+            0
+        }
+    }
+}
+
 /// (1 << qres) / b, good approximation (silk_INVERSE32_varQ).
 pub(crate) fn inverse32_varq(b32: i32, qres: i32) -> i32 {
     let b_headrm = clz32(b32.wrapping_abs()) - 1;
