@@ -3,7 +3,7 @@
 
 use super::nlsf_search::best_survivor;
 use super::pred::interpolate;
-use super::sigproc::{lin2log, smlabb};
+use super::sigproc::lin2log;
 use super::state::EncState;
 use crate::silk::codebooks::{CB_NB_MB, CB_WB, NlsfCb};
 use crate::silk::define::{MAX_LPC_ORDER};
@@ -104,6 +104,7 @@ fn del_dec_quant(
     mu_q20: i32,
     order: usize,
 ) -> i32 {
+    use super::sigproc::smlabb;
     let mut out0_tab = [0i32; 2 * MAX_AMP_EXT as usize];
     let mut out1_tab = [0i32; 2 * MAX_AMP_EXT as usize];
     for i in -MAX_AMP_EXT..MAX_AMP_EXT {
@@ -255,8 +256,10 @@ pub(super) struct CbRow {
     /// `silk_NLSF_unpack`: predictors, and entropy tables as row numbers.
     pub(super) pred_q8: [u8; MAX_LPC_ORDER],
     pub(super) row: [u8; MAX_LPC_ORDER],
-    /// The rates of indices -3 to 3, by index and coefficient.
-    pub(super) rates_q5: [[u8; MAX_LPC_ORDER]; 7],
+    /// The predictors as fractions, and the rates (Q5) of indices -3 to 3, by index and coefficient,
+    /// for the bound.
+    pub(super) pred: [f32; MAX_LPC_ORDER],
+    pub(super) rates: [[f32; MAX_LPC_ORDER]; 7],
 }
 
 pub(super) type CbRows = [CbRow; 32];
@@ -273,7 +276,8 @@ const fn cb_rows(cb: &NlsfCb) -> CbRows {
             wght2_q18: [Divisor::new(1); N],
             pred_q8: [0; N],
             row: [0; N],
-            rates_q5: [[0; N]; 7],
+            pred: [0.0; N],
+            rates: [[0.0; N]; 7],
         }
     }; 32];
     assert!(cb.n_vectors == 32);
@@ -290,10 +294,11 @@ const fn cb_rows(cb: &NlsfCb) -> CbRows {
             // as `nlsf_unpack`: a nibble each, the low bit for the predictor, three for the table
             let sel = cb.ec_sel[(v * o + i) / 2] >> (4 * (i % 2));
             r.pred_q8[i] = cb.pred_q8[i + (sel as usize & 1) * (o - 1)];
+            r.pred[i] = r.pred_q8[i] as f32 / 256.0;
             r.row[i] = (sel >> 1) & 7;
             let mut k = 0;
             while k < 7 {
-                r.rates_q5[k][i] = cb.ec_rates_q5[r.row[i] as usize * (2 * MAX_AMP + 1) as usize + 1 + k];
+                r.rates[k][i] = cb.ec_rates_q5[r.row[i] as usize * (2 * MAX_AMP + 1) as usize + 1 + k] as f32;
                 k += 1;
             }
             i += 1;
@@ -303,77 +308,73 @@ const fn cb_rows(cb: &NlsfCb) -> CbRows {
     rows
 }
 
+/// Residual indices -10 to 10. The search takes index `k` and `k + 1`, `k` from -10 to 9.
+const LEVELS: usize = 2 * MAX_AMP_EXT as usize + 1;
+
+/// What the search needs of a codebook besides the first-stage vectors.
+struct CbLevels {
+    /// The output of each index (Q10).
+    level: [i32; LEVELS],
+    /// Its rate, per entropy table (row).
+    rates_q5: [[i16; LEVELS]; 8],
+}
+
+static LEVELS_NB_MB: CbLevels = cb_levels(&CB_NB_MB);
+static LEVELS_WB: CbLevels = cb_levels(&CB_WB);
+
+const fn cb_levels(cb: &NlsfCb) -> CbLevels {
+    let mut t = CbLevels { level: [0; LEVELS], rates_q5: [[0; LEVELS]; 8] };
+    let mut j = 0;
+    while j < LEVELS {
+        let k = j as i32 - MAX_AMP_EXT;
+        let out_q10 = (k << 10) - k.signum() * LEVEL_ADJ_Q10;
+        // `smulbb`: both fit 16 bits
+        t.level[j] = (out_q10 * cb.quant_step_size_q16) >> 16;
+        let mut row = 0;
+        while row < 8 {
+            t.rates_q5[row][j] = if k.abs() < MAX_AMP {
+                cb.ec_rates_q5[row * (2 * MAX_AMP + 1) as usize + (k + MAX_AMP) as usize] as i16
+            } else {
+                (280 + 43 * (k.abs() - MAX_AMP)) as i16
+            };
+            row += 1;
+        }
+        j += 1;
+    }
+    t
+}
+
 /// Values shared by every search of one `nlsf_encode` call.
 pub(super) struct DdShared {
-    pub(super) out0: [i32; 2 * MAX_AMP_EXT as usize],
-    pub(super) out1: [i32; 2 * MAX_AMP_EXT as usize],
-    /// `smulbb(mu_q20, rate)` of both candidates for every index, per entropy table (row).
-    cost0: [[i32; 2 * MAX_AMP_EXT as usize]; 8],
-    cost1: [[i32; 2 * MAX_AMP_EXT as usize]; 8],
+    pub(super) level: &'static [i32; LEVELS],
+    /// `smulbb(mu_q20, rate)` of every index, per entropy table (row).
+    cost: [[i32; LEVELS]; 8],
     inv_step_q6: i32,
-    /// The highest cost of any index.
-    pub(super) max_cost: i32,
     pub(super) mu_q20: i32,
 }
 
 impl DdShared {
     pub(super) fn new(cb: &NlsfCb, mu_q20: i32) -> Self {
-        let q = cb.quant_step_size_q16;
-        let (mut out0, mut out1) = ([0i32; 20], [0i32; 20]);
-        for i in -MAX_AMP_EXT..MAX_AMP_EXT {
-            let mut o0 = (i << 10) as i16;
-            let mut o1 = add16(o0 as i32, 1024);
-            if i > 0 {
-                o0 = add16(o0 as i32, -LEVEL_ADJ_Q10);
-                o1 = add16(o1 as i32, -LEVEL_ADJ_Q10);
-            } else if i == 0 {
-                o1 = add16(o1 as i32, -LEVEL_ADJ_Q10);
-            } else if i == -1 {
-                o0 = add16(o0 as i32, LEVEL_ADJ_Q10);
-            } else {
-                o0 = add16(o0 as i32, LEVEL_ADJ_Q10);
-                o1 = add16(o1 as i32, LEVEL_ADJ_Q10);
-            }
-            out0[(i + MAX_AMP_EXT) as usize] = smulbb(o0 as i32, q) >> 16;
-            out1[(i + MAX_AMP_EXT) as usize] = smulbb(o1 as i32, q) >> 16;
-        }
-        let (mut cost0, mut cost1) = ([[0i32; 20]; 8], [[0i32; 20]; 8]);
-        let width = (2 * MAX_AMP + 1) as usize;
-        for row in 0..8 {
-            if (row + 1) * width > cb.ec_rates_q5.len() {
-                break;
-            }
-            let rates = &cb.ec_rates_q5[row * width..];
-            for ind in -MAX_AMP_EXT..MAX_AMP_EXT {
-                // the rate selection of silk_NLSF_del_dec_quant
-                let (rate0, rate1);
-                if ind + 1 >= MAX_AMP {
-                    if ind + 1 == MAX_AMP {
-                        rate0 = rates[(ind + MAX_AMP) as usize] as i32;
-                        rate1 = 280;
-                    } else {
-                        rate0 = smlabb(280 - 43 * MAX_AMP, 43, ind);
-                        rate1 = add16(rate0, 43) as i32;
-                    }
-                } else if ind <= -MAX_AMP {
-                    if ind == -MAX_AMP {
-                        rate0 = 280;
-                        rate1 = rates[(ind + 1 + MAX_AMP) as usize] as i32;
-                    } else {
-                        rate0 = smlabb(280 - 43 * MAX_AMP, -43, ind);
-                        rate1 = add16(rate0, -43) as i32;
-                    }
-                } else {
-                    rate0 = rates[(ind + MAX_AMP) as usize] as i32;
-                    rate1 = rates[(ind + 1 + MAX_AMP) as usize] as i32;
-                }
-                cost0[row][(ind + MAX_AMP_EXT) as usize] = smulbb(mu_q20, rate0);
-                cost1[row][(ind + MAX_AMP_EXT) as usize] = smulbb(mu_q20, rate1);
-            }
-        }
-        // of the largest index, as no table has a rate above a byte
-        let max_cost = cost0[0][0].max(cost1[0][2 * MAX_AMP_EXT as usize - 1]);
-        DdShared { out0, out1, cost0, cost1, inv_step_q6: cb.inv_quant_step_size_q6 as i32, max_cost, mu_q20, }
+        let t = if cb.order == MAX_LPC_ORDER { &LEVELS_WB } else { &LEVELS_NB_MB };
+        let cost = t.rates_q5.map(|rates| rates.map(|r| smulbb(mu_q20, r as i32)));
+        DdShared { level: &t.level, cost, inv_step_q6: cb.inv_quant_step_size_q6 as i32, mu_q20 }
+    }
+
+    /// Value and output of both candidates for a residual (no 16-bit overflows).
+    #[inline(always)]
+    pub(super) fn candidates(&self, res_q10: i32, w_q5: i32, row: usize) -> ((i32, i32), (i32, i32)) {
+        let k = ((self.inv_step_q6 * res_q10) >> 16).clamp(-MAX_AMP_EXT, MAX_AMP_EXT - 1);
+        let t = (k + MAX_AMP_EXT) as usize;
+        let one = |t: usize| {
+            let d = res_q10 - self.level[t];
+            (d * d * w_q5 + self.cost[row][t], self.level[t])
+        };
+        (one(t), one(t + 1))
+    }
+
+    /// The highest cost of any index.
+    pub(super) fn max_cost(&self) -> i32 {
+        self.cost[0][0]
     }
 }
 
@@ -391,7 +392,6 @@ fn del_dec_quant_group<const K: usize>(
     sh: &DdShared,
     order: usize,
 ) -> [i32; K] {
-    let ext = MAX_AMP_EXT as usize;
     let mut ind = [[[0i8; MAX_LPC_ORDER]; DD_STATES]; K];
     let mut prev_out = [[0i16; 2 * DD_STATES]; K];
     let mut rd = [[0i32; 2 * DD_STATES]; K];
@@ -402,7 +402,7 @@ fn del_dec_quant_group<const K: usize>(
             let in_q10 = d.x_q10[i] as i32;
             let pc = d.cb.pred_q8[i] as i32;
             let w = d.w_q5[i] as i32;
-            let (c0, c1) = (&sh.cost0[d.cb.row[i] as usize], &sh.cost1[d.cb.row[i] as usize]);
+            let cost = &sh.cost[d.cb.row[i] as usize];
             let (po, r) = (&mut prev_out[k], &mut rd[k]);
             for j in 0..n_states {
                 let pred_q10 = smulbb(pc, po[j] as i32) >> 8;
@@ -410,18 +410,17 @@ fn del_dec_quant_group<const K: usize>(
                 let it = (smulbb(sh.inv_step_q6, res_q10) >> 16).clamp(-MAX_AMP_EXT, MAX_AMP_EXT - 1);
                 ind[k][j][i] = it as i8;
                 let t = (it + MAX_AMP_EXT) as usize;
-                let out0 = add16(sh.out0[t], pred_q10);
-                let out1 = add16(sh.out1[t], pred_q10);
+                let out0 = add16(sh.level[t], pred_q10);
+                let out1 = add16(sh.level[t + 1], pred_q10);
                 po[j] = out0;
                 po[j + n_states] = out1;
                 let rd_tmp = r[j];
                 let d0 = add16(in_q10, -(out0 as i32)) as i32;
                 let d1 = add16(in_q10, -(out1 as i32)) as i32;
-                r[j] = rd_tmp.wrapping_add(smulbb(d0, d0).wrapping_mul(w)).wrapping_add(c0[t]);
-                r[j + n_states] = rd_tmp.wrapping_add(smulbb(d1, d1).wrapping_mul(w)).wrapping_add(c1[t]);
+                r[j] = rd_tmp.wrapping_add(smulbb(d0, d0).wrapping_mul(w)).wrapping_add(cost[t]);
+                r[j + n_states] = rd_tmp.wrapping_add(smulbb(d1, d1).wrapping_mul(w)).wrapping_add(cost[t + 1]);
             }
         }
-        let _ = ext;
         if n_states <= DD_STATES / 2 {
             for k in 0..K {
                 for j in 0..n_states {
@@ -641,13 +640,13 @@ impl SearchLane {
         let mut n = 1;
         for i in [order - 1, order - 2] {
             let in_q10 = d.x_q10[i] as i32;
-            let (c0, c1) = (&sh.cost0[d.cb.row[i] as usize], &sh.cost1[d.cb.row[i] as usize]);
+            let cost = &sh.cost[d.cb.row[i] as usize];
             for j in 0..n {
                 let pred_q10 = smulbb(d.cb.pred_q8[i] as i32, po[j] as i32) >> 8;
                 let res_q10 = add16(in_q10, -pred_q10) as i32;
                 let it = (smulbb(sh.inv_step_q6, res_q10) >> 16).clamp(-MAX_AMP_EXT, MAX_AMP_EXT - 1);
                 let t = (it + MAX_AMP_EXT) as usize;
-                let (o0, o1) = (add16(sh.out0[t], pred_q10), add16(sh.out1[t], pred_q10));
+                let (o0, o1) = (add16(sh.level[t], pred_q10), add16(sh.level[t + 1], pred_q10));
                 let (d0, d1) = (add16(in_q10, -(o0 as i32)) as i32, add16(in_q10, -(o1 as i32)) as i32);
                 let w = d.w_q5[i] as i32;
                 slots[j][i] = t as u8;
@@ -655,8 +654,8 @@ impl SearchLane {
                 po[j] = o0;
                 po[j + n] = o1;
                 let r = rd[j];
-                rd[j] = r.wrapping_add(smulbb(d0, d0).wrapping_mul(w)).wrapping_add(c0[t]);
-                rd[j + n] = r.wrapping_add(smulbb(d1, d1).wrapping_mul(w)).wrapping_add(c1[t]);
+                rd[j] = r.wrapping_add(smulbb(d0, d0).wrapping_mul(w)).wrapping_add(cost[t]);
+                rd[j + n] = r.wrapping_add(smulbb(d1, d1).wrapping_mul(w)).wrapping_add(cost[t + 1]);
             }
             if n == 1 {
                 // the reference then copies states 0 and 1 into 2 and 3
@@ -685,7 +684,7 @@ impl SearchLane {
         let in_q10 = d.x_q10[i] as i32;
         let pc = d.cb.pred_q8[i] as i32;
         let w = d.w_q5[i] as i32;
-        let (c0, c1) = (&sh.cost0[d.cb.row[i] as usize], &sh.cost1[d.cb.row[i] as usize]);
+        let cost = &sh.cost[d.cb.row[i] as usize];
         let mut better = [0i64; DD_STATES];
         for j in 0..DD_STATES {
             let s = self.state[j];
@@ -693,11 +692,11 @@ impl SearchLane {
             let res_q10 = add16(in_q10, -pred_q10) as i32;
             let it = (smulbb(sh.inv_step_q6, res_q10) >> 16).clamp(-MAX_AMP_EXT, MAX_AMP_EXT - 1);
             let t = (it + MAX_AMP_EXT) as usize;
-            let (o0, o1) = (add16(sh.out0[t], pred_q10), add16(sh.out1[t], pred_q10));
+            let (o0, o1) = (add16(sh.level[t], pred_q10), add16(sh.level[t + 1], pred_q10));
             let (d0, d1) = (add16(in_q10, -(o0 as i32)) as i32, add16(in_q10, -(o1 as i32)) as i32);
             let r = key_rd(s);
-            let k0 = key(r.wrapping_add(smulbb(d0, d0).wrapping_mul(w)).wrapping_add(c0[t]), j, t, o0);
-            let k1 = key(r.wrapping_add(smulbb(d1, d1).wrapping_mul(w)).wrapping_add(c1[t]), j, t + 1, o1);
+            let k0 = key(r.wrapping_add(smulbb(d0, d0).wrapping_mul(w)).wrapping_add(cost[t]), j, t, o0);
+            let k1 = key(r.wrapping_add(smulbb(d1, d1).wrapping_mul(w)).wrapping_add(cost[t + 1]), j, t + 1, o1);
             better[j] = k0.min(k1);
             self.worse[j] = k0.max(k1);
         }
