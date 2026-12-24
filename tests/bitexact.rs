@@ -2,7 +2,8 @@
 //! no FLOAT_APPROX). Hashes are FNV-1a over the f32le output of
 //! `opus_decode_float` on a stereo 48 kHz decoder (tools/refdec.c).
 
-use oxopus::{decoder::OpusDecoder, ogg};
+use oxopus::container::ogg;
+use oxopus::opus::decoder::OpusDecoder;
 
 fn fnv1a(pcm: &[f32]) -> u64 {
     let mut h = 0xcbf29ce484222325u64;
@@ -85,11 +86,7 @@ fn silk_fec_and_redundancy() {
 /// check it against exact mode (which is libopus-identical) at > 120 dB SNR.
 #[test]
 fn fast_mode_close_to_exact() {
-    let data = std::fs::read(format!(
-        "{}/tests/data/stereo64.opus",
-        env!("CARGO_MANIFEST_DIR")
-    ))
-    .unwrap();
+    let data = std::fs::read(format!("{}/tests/data/stereo64.opus", env!("CARGO_MANIFEST_DIR"))).unwrap();
     let ogg = ogg::parse(&data).unwrap();
     let (mut e, mut f) = (OpusDecoder::new(), OpusDecoder::new());
     f.set_fast(true);
@@ -104,6 +101,7 @@ fn fast_mode_close_to_exact() {
         err += (*a as f64 - *b as f64).powi(2);
     }
     let snr = 10.0 * (sig / err.max(1e-300)).log10();
+    eprintln!("fast mode SNR {snr:.1} dB");
     assert!(snr > 120.0, "fast mode SNR {snr:.1} dB");
 }
 
@@ -139,11 +137,11 @@ fn malformed_input_is_rejected() {
         let _ = ogg::parse(&data[..cut]);
     }
     // Implicit-length frames over 1275 bytes (code 0, code 2 second frame).
-    assert!(oxopus::packet::split(&vec![0u8; 1277]).is_err());
+    assert!(oxopus::opus::packet::split(&vec![0u8; 1277]).is_err());
     let mut p = vec![0x02u8, 1];
     p.resize(2 + 1 + 1276, 0);
-    assert!(oxopus::packet::split(&p).is_err());
-    assert!(oxopus::packet::split(&vec![0u8; 1276]).is_ok());
+    assert!(oxopus::opus::packet::split(&p).is_err());
+    assert!(oxopus::opus::packet::split(&vec![0u8; 1276]).is_ok());
 }
 
 /// `decode_packet_into` produces the same samples as `decode_packet`, and
@@ -193,4 +191,52 @@ fn mono_shortcut_matches_two_channel_path() {
     let (a, b) = (run(true), run(false));
     assert!(a.len() > 100_000);
     assert_eq!(fnv1a(&a), fnv1a(&b), "mono shortcut changed the output");
+}
+
+#[test]
+fn decode_errors_are_std_errors() {
+    use oxopus::opus::decoder::{DecodeError, OpusDecoder};
+    let mut dec = OpusDecoder::new();
+    let e: Box<dyn std::error::Error> = dec.decode_packet(&[], &mut Vec::new()).unwrap_err().into();
+    assert_eq!(e.to_string(), "invalid packet: empty packet");
+    // One 2.5 ms CELT frame needs 240 output values.
+    let e = dec.decode_packet_into(&[0xe0, 0], &mut [0.0; 239]).unwrap_err();
+    assert!(matches!(e, DecodeError::BufferTooSmall), "{e:?}");
+}
+
+#[test]
+fn ogg_parse_errors() {
+    use oxopus::container::ogg::{parse, OggWriter, ParseError};
+    let err = |data: &[u8]| parse(data).err().unwrap();
+    assert_eq!(err(&[]), ParseError::MissingHeaders);
+    assert_eq!(err(&[0; 27]), ParseError::BadCapturePattern { offset: 0 });
+    let mut w = OggWriter::new(1);
+    w.page(&[&[0u8; 19], b"tags"], 0, 0x02);
+    let page = w.into_bytes();
+    assert_eq!(err(&page), ParseError::NotOpusHead);
+    assert_eq!(err(&page[..28]), ParseError::TruncatedSegmentTable { offset: 0 });
+    assert_eq!(err(&page[..30]), ParseError::TruncatedPageBody { offset: 29 });
+    let boxed: Box<dyn std::error::Error> = err(&[]).into();
+    assert_eq!(boxed.to_string(), "missing Opus headers");
+}
+
+/// `decode_packet_i24` against `opus_decode24` of libopus 1.6.1 (`refdec x.pkts out.i32 24`).
+/// The fixture goes past full scale, so this also pins the absence of a clamp.
+#[test]
+fn int24_output_matches_libopus() {
+    let data = std::fs::read(format!("{}/tests/data/enc_syn_c2_20ms.pkts", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let mut dec = OpusDecoder::new();
+    let (mut pcm, mut p) = (Vec::new(), 0);
+    while p + 4 <= data.len() {
+        let n = u32::from_le_bytes(data[p..p + 4].try_into().unwrap()) as usize;
+        dec.decode_packet_i24(&data[p + 4..p + 4 + n], &mut pcm).unwrap();
+        p += 4 + n;
+    }
+    assert_eq!(pcm.len(), 96000);
+    assert!(pcm.iter().any(|&v| !(-8_388_608..=8_388_607).contains(&v)));
+    let hash = pcm
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .fold(0xcbf29ce484222325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100000001b3));
+    assert_eq!(hash, 0x3f43d7e658797cf9);
 }

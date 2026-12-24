@@ -1,0 +1,7 @@
+# cargo fmt over the whole tree
+1507e58ab6c829ad97fee80ba6bf9bb708828c0b
+# Source layout refactor along RFC 6716 (file moves and splits, no behaviour change)
+2b66dfa03f004782da89d862082f785b28ddd6ff
+cda1bc0f72257da24f7499f4fa371507753a7979
+7ada833bcdb50c9b1f67426f5b30fdb8acd9c5a0
+172116390f2c06701ef4ffafb5a375dad5bdef7b

@@ -1,0 +1,126 @@
+name: arm-gate
+# Release gate on real arm64: encoder packets against libopus in exact mode (plain C) and stock
+# mode (clang defaults), and decoded samples against plain C. Same sweeps as on x86, see
+# docs/TESTING.md. Manual; a push to ci/arm-gate runs it too, to try changes to this file.
+# The inputs are synthetic signals and two clips (tools/ci_corpus.py): nothing made from the clips
+# may go into a cache or an artifact, this repository is public.
+on:
+  workflow_dispatch:
+    inputs:
+      sample: { description: "configs per job, picked at random (0: all, hours)", default: "0" }
+      what: { description: "what to check", type: choice, options: [both, enc, dec], default: both }
+  push:
+    branches: [ci/arm-gate]
+permissions:
+  contents: write # draft release assets are visible only with write access
+concurrency: { group: arm-gate, cancel-in-progress: false }
+env:
+  CARGO_TERM_COLOR: always
+  GH_TOKEN: ${{ github.token }}
+  SAMPLE: ${{ inputs.sample || '0' }}
+
+jobs:
+  references: # built once, the jobs below take them from the cache
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - id: cache
+        uses: actions/cache@v4
+        with:
+          path: references
+          key: references-arm64-${{ hashFiles('tools/setup_references.sh', 'tools/setup_arm_refs.sh', 'tools/libopus-trace.patch', 'tools/enc_ref.c', 'tools/refdec.c', 'tools/silk_ref.c') }}
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q cmake build-essential clang >/dev/null
+          tools/setup_references.sh
+          tools/setup_arm_refs.sh
+
+  encoder:
+    needs: references
+    if: inputs.what != 'dec'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [exact, stock]
+        sweep: # "full" is CELT only, the others cover SILK, hybrid and what the encoder decides itself
+          - full --part 0/3
+          - full --part 1/3
+          - full --part 2/3
+          - api, bw, audio, audio-api, audio-music, rates
+          - silk
+          - silk-st
+          - hybrid
+          - trans --part 0/2
+          - trans --part 1/2
+    steps:
+      - uses: actions/checkout@v4
+      - &references
+        uses: actions/cache/restore@v4
+        with:
+          path: references
+          key: references-arm64-${{ hashFiles('tools/setup_references.sh', 'tools/setup_arm_refs.sh', 'tools/libopus-trace.patch', 'tools/enc_ref.c', 'tools/refdec.c', 'tools/silk_ref.c') }}
+          fail-on-cache-miss: true
+      - &corpus
+        name: Corpus
+        run: |
+          lscpu | grep 'Model name'
+          mkdir -p /tmp/c && cd /tmp/c
+          for n in music_30s_s.f32.zst speech_60s_m.f32.zst; do
+            id=$(gh api "repos/$GITHUB_REPOSITORY/releases" --jq ".[] | select(.name==\"bench corpus (CI only)\") | .assets[] | select(.name==\"$n\") | .id")
+            gh api -H "Accept: application/octet-stream" "repos/$GITHUB_REPOSITORY/releases/assets/$id" > "$n"
+            zstd -dq --rm "$n"
+          done
+          cd "$GITHUB_WORKSPACE"
+          python3 -I tools/ci_corpus.py /tmp/c/music_30s_s.f32 /tmp/c/speech_60s_m.f32
+          python3 -I tools/gen_signals.py corpus/syn
+      - name: Sweep
+        env:
+          SWEEP: ${{ matrix.sweep }}
+          MODE: ${{ matrix.mode }}
+        run: |
+          set -o pipefail
+          bad=0
+          IFS=, read -ra kinds <<< "$SWEEP"
+          for k in "${kinds[@]}"; do
+            read -ra args <<< "$k"
+            [ "$MODE" = exact ] || args+=(--stock-arm)
+            echo "::group::${args[*]}"
+            tools/enc_sweep.sh "${args[@]}" --no-cache --sample "$SAMPLE" | tee /tmp/out.txt || bad=1
+            echo "::endgroup::"
+            echo "- \`${args[*]}\`: $(tail -1 /tmp/out.txt)" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+          exit $bad
+
+  silk-fixed-and-robust:
+    needs: references
+    if: inputs.what != 'dec'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - *references
+      - *corpus
+      - name: SILK layer against fixed-point and float libopus
+        run: |
+          for r in fix flt; do tools/enc_sweep.sh silk-fix --ref $r --sample "$SAMPLE"; done
+      - name: NaN, infinite and huge input, in exact mode and with the fast preset
+        run: |
+          tools/enc_sweep.sh robust
+          OXOPUS_FAST=1 tools/enc_sweep.sh robust
+
+  decoder:
+    needs: references
+    if: inputs.what != 'enc'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - *references
+      - *corpus
+      - run: |
+          set -o pipefail
+          tools/dec_sweep.sh --sample "$SAMPLE" | tee /tmp/out.txt || bad=1
+          echo "- decoder: $(tail -1 /tmp/out.txt)" >> "$GITHUB_STEP_SUMMARY"
+          exit ${bad:-0}

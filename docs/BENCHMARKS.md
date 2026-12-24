@@ -10,6 +10,26 @@ holds for every oxopus row that is not marked fast mode.
 For the short version see the [README](../README.md); for how the code got
 there, [HISTORY.md](HISTORY.md).
 
+## Fixed-point SILK analysis (arm64 runner, 2026-12-21)
+
+`set_silk_fixed(true)` (docs/ENCODER.md): bit-exact with libopus built
+`OPUS_FIXED_POINT` at the SILK layer instead of with the float build. GitHub's
+arm64 runner (Neoverse-N2), `arm-bench.yml`, 60 s LibriSpeech mono, complexity
+10, VBR, encode, ms (median of 5 interleaved rounds):
+
+| | exact | fixed SILK | fast | fast (with fixed SILK) | opus1 |
+|---|---:|---:|---:|---:|---:|
+| speech 24 kb/s | 430.7 | 393.3 (-8.7 %) | 396.9 | 392.5 | 319.6 |
+| speech 12 kb/s | 376.4 | 338.7 (-10.0 %) | 346.6 | 341.6 | 284.5 |
+
+"fast" is the run before fast mode took the fixed analysis on aarch64. Music
+(CELT) does not change. Kernels (`silk-fix-bench.yml`, ns per call, 16 kHz,
+20 ms): warped autocorrelation, order 24: fixed NEON 3083, float exact 4349,
+float fast 3693, libopus fixed NEON 3573; Burg, order 16: 3532 / 5485 / 3816;
+pitch search, complexity 2: 6693 / 9695 / 7430. On x86-64 (EPYC 9V74) the
+float AVX2 kernels win (warped autocorrelation 1927 ns float vs 11726 fixed
+scalar), so the fixed analysis is slower there and fast mode does not use it.
+
 ## Galaxy S10e (arm64, 2026-12-06)
 
 Phone: Samsung Galaxy S10e, pinned to its two fastest cores, an Android app
@@ -186,7 +206,7 @@ libopus. Full SQAM / 120 s speech, ms:
 - **Speech: the lead was reachable.** The exact libopus is within 3% of the
   AVX2 one; the difference with oxopus was the delayed-decision NSQ, now done
   as libopus's `NSQ_del_dec_avx2` does it (3-4 states in lanes, `DdLanes` in
-  `silk_enc/nsq.rs`): per-state steps as 4-lane loops, `silk_SMLAWB` through
+  `silk/enc/nsq.rs`): per-state steps as 4-lane loops, `silk_SMLAWB` through
   `_mm256_mul_epi32` with `coef << 16` (the high dword of the product is the
   exact `>> 16`), and the warped AR chain kept in the low dwords of 64-bit
   lanes so a tap is sub, mul, shift, add. Plus the warped autocorrelation
@@ -350,3 +370,104 @@ default settings (96 kb/s VBR, complexity 10), best of 5, ms (Xeon @ 2.1 GHz):
 | 65 orchestra (Strauss) | 60 | 742 | 657 | 1.13x |
 | 69 ABBA | 33 | 379 | 383 | 0.99x |
 | total | 226 | 2668 | 2480 | 1.08x |
+
+### `oxenc` vs `opusenc` from FLAC, 20 tracks at 3 bitrates (2026-12-15)
+
+The command-line comparison the way it is used: FLAC in, `.opus` out, against the `opusenc`
+installed on the machine (opus-tools 0.2, **libopus 1.5.2 with its own SIMD**, reads FLAC with libFLAC).
+Every 5th file of a 100-track folder: 20 tracks, 44.1 kHz stereo 16-bit, 129-226 s each (60 min in total,
+so both resample), at 64, 96 and 128 kb/s (default VBR, complexity 10). i7-1370P (Latitude 7440), one
+pinned performance core (`taskset -c 4`, `powersave` governor), 3 rounds, tool order rotated every
+run, CPU time = user + sys from `wait4`. `oxenc` is the default (plain-C-exact) mode, `oxenc-stock` is
+`--stock-x86`; neither uses `--decode-thread`, so wall time equals CPU time for all three.
+
+CPU seconds, minimum of the rounds, summed over the 20 tracks (realtime factor in brackets):
+
+| kb/s | oxenc | oxenc `--stock-x86` | opusenc 1.5.2 |
+|---:|---:|---:|---:|
+| 64 | 17.08 (211x) | 16.11 (224x) | 18.43 (196x) |
+| 96 | 19.71 (183x) | 18.29 (197x) | 20.99 (172x) |
+| 128 | 21.78 (166x) | 20.10 (179x) | 22.96 (157x) |
+| all | 58.57 (185x) | 54.50 (198x) | 62.37 (173x) |
+
+Per-track CPU ratio to `opusenc` (minimum of rounds; below 1 is faster; 60 track/bitrate cells):
+
+| | geomean | range | faster on |
+|---|---:|---|---:|
+| oxenc | 0.939 | 0.886-0.987 | 60/60 |
+| oxenc `--stock-x86` | 0.875 | 0.841-0.925 | 60/60 |
+
+The lead of default `oxenc` shrinks with the bitrate (0.927 at 64, 0.940 at 96, 0.950 at 128 kb/s);
+`--stock-x86` stays at about 0.875. Medians over rounds give the same ratios (0.938, 0.873); run-to-run
+spread is about 2% per cell for every tool.
+
+Instructions (callgrind, a 10 s excerpt of each track, FLAC input, 180 runs): oxenc 0.914x of
+`opusenc` (range 0.895-0.936), `--stock-x86` 0.869x (0.861-0.878), 48.2 G / 45.8 G / 52.8 G in
+total. Peak RSS: 86 MB for `oxenc` (it reads the file and decodes the FLAC into memory) against
+11 MB for `opusenc`. Output: the files are 0.05% smaller in total; sizes never match `opusenc`'s
+here because libopus 1.5.2 codes slightly different packets from the 1.6.1 that `oxenc` is bit-exact
+with (against an `opusenc` built from libopus 1.6.1, plain C, the packets are identical).
+
+FLAC input matters: the decoder was about 1.8x slower than libFLAC on 16-bit files whose frames take
+libFLAC's wide (`i64`) prediction path. Decoding a 9.5 min track (one pinned core, best of 8) now
+takes 0.30 s, libFLAC `flac -d` 0.39 s, from 0.66 s at the start. What changed, in order:
+
+| step | 9.5 min track |
+|---|---:|
+| start | 0.66 s |
+| AVX2 wide (`i64`) LPC, vectorised across blocks of 4 samples (`flac/lpc.rs`) | 0.40 s |
+| Rice symbols decoded from one loaded 57-bit window | 0.30 s |
+
+Files on libFLAC's 32-bit prediction path (most of them) gain another 30-40% from the same scheme
+with `vpmulld` (e.g. 0.263 -> 0.172 s, 0.248 -> 0.160 s), and the frame CRC-16 by carry-less
+multiplication (`pclmulqdq`, four 128-bit accumulators, the table loop only for the 16-byte result
+and the tail) is another 7-8% on every file (10 files, 0.323 -> 0.298 s on the track above). Every
+step gives the same samples as the scalar code (unit tests against it, equal checksums on 12 files).
+What was tried and dropped is in [HISTORY.md](HISTORY.md#flac-decoder-2026-12-1516).
+
+Reproduce: interleave the three commands with `taskset -c N`, read `wait4` rusage, take the minimum of
+a few rounds; instructions with `valgrind --tool=callgrind` on short excerpts (`perf` counters need
+`perf_event_paranoid` <= 1).
+
+## Versus opus1 (2026-12-08)
+
+[opus1](https://github.com/RealEffect/opus1) is a pure-Rust port of libopus 1.6 (a hard fork of opus-rs); the
+numbers use the redapple fork at `8ff38d5`. `tools/head2head.sh` reproduces them (`tools/cmp_opus1` is the
+harness; the `oxfast` column is oxopus in its non-bit-exact fast mode). Inputs: 60 s of the SQAM tracks (stereo)
+and of the long LibriSpeech file (mono); decode streams made by plain-C libopus 1.6.1; `APPLICATION_AUDIO`,
+20 ms frames. i7-1370P (Latitude 7440), one core, 5 alternating rounds, minimum in ms (medians within about 2%),
+oxopus at `ddea1fa` (after #70).
+
+| decode | oxopus | oxopus fast | opus1 |
+|---|---:|---:|---:|
+| CELT music 128k | 69.3 | 66.5 | 69.1 |
+| CELT music 64k | 50.4 | 48.4 | 50.5 |
+| hybrid stereo 32k | 50.9 | 50.4 | 49.3 |
+| hybrid mono 24k | 38.0 | 37.9 | 39.5 |
+| SILK mono 12k | 20.8 | 21.0 | 19.1 |
+
+| encode | oxopus | oxopus fast | opus1 |
+|---|---:|---:|---:|
+| music 128k CVBR, complexity 10 | 266 | 216 | 233 |
+| music 64k VBR, complexity 10 | 193 | 160 | 174 |
+| music 128k CVBR, complexity 5 | 174 | 139 | 156 |
+| speech 24k VBR (hybrid) | 273 | 250 | 227 |
+| speech 12k VBR (SILK) | 233 | 216 | 195 |
+
+Decoding is level except SILK 12k (opus1 9% faster). On encode, opus1 is 12-14% faster than exact oxopus on
+music and 17-20% on speech; oxopus fast mode is 7-11% faster than opus1 on music and 10% slower on speech.
+
+Instructions (callgrind, 20 s clips, exact encode, on a 2-vCPU Xeon @ 2.1 GHz before #70): opus1 executes 12% fewer on music 128k, 14% on music 64k and
+18% on speech. Part of that is a callgrind artifact: oxopus zeroes about 4 KB buffers in several places (pitch,
+MDCT, warped autocorrelation, NSQ wrapper), the C library does it with `rep stosb`, and callgrind counts each
+iteration as an instruction (115 M of oxopus's 1247 M on music, 106 M of 1475 M on speech, against about
+7 M for opus1). Without it the instruction gaps are 3% (music 128k) and 11% (speech 24k), smaller than the
+wall-time gaps above, so instruction counts understate opus1's lead here.
+On speech the gap is in the SILK encoder: the NSQ quantiser (371 M vs 321 M), the warped
+autocorrelation (128 M vs 88 M, 78 M in fast mode since #70), Burg (91 M vs 76 M, 48 M in fast mode) and NLSF
+(`find_pred_coefs` 150 M vs `silk_nlsf_encode` 106 M).
+
+Exactness: oxopus is byte-identical to plain-C libopus on all five encodes and sample-identical on all decodes.
+opus1 aims at bit-exactness only on 64-bit ARM, where its tests compare it with libopus 1.6.1; on x86-64 its vector kernels do not follow libopus's and it is not bit-exact (its README says so): 141-158 dB SNR against libopus on music and hybrid
+decodes (47-91% of samples identical), identical on SILK 12k; its packets differ slightly (for instance
+188451 against 187938 bytes on speech 24k).

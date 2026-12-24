@@ -55,6 +55,7 @@ analysis values when `OPUS_DBG` is set. To find where an encoder diverges:
 
 ```
 OPUS_DBG=1 references/bin/enc_ref_trace in.f32 /dev/null 2 64000 10 20 cvbr 2> c.trace
+# build first: cargo build --release --features devtools --bin encdbg
 OXOPUS_DBG=1 CH=2 CX=10 VBR=cvbr target/release/encdbg in.f32 0 0 o.pkts 960 64000 2> r.trace
 tools/trace_cmp.py c.trace r.trace          # first differing tag/frame/element
 ```
@@ -68,8 +69,29 @@ tools/enc_sweep.sh full             # 75k configs: all corpus items x c0-c10 x 2
 tools/enc_sweep.sh quick --both     # SIMD, then OXOPUS_NO_SIMD=1
 tools/enc_sweep.sh one in.f32 2 64000 10 20 cvbr
 tools/enc_sweep.sh robust [--long]  # bad_* inputs (and an 11 h stream): no panic, sizes in bounds, decodable
+tools/dec_sweep.sh                 # decoder vs refdec, every mode and frame size, SIMD and scalar
 tools/opusenc_sweep.sh quick|full  # oxenc vs opusenc, whole files (full: 1800 files, ~10 min)
 ```
+
+### Fixed-point SILK analysis (`set_silk_fixed`)
+
+```
+tools/enc_sweep.sh silk-fix --ref fix [--quick]   # SILK layer vs libopus OPUS_FIXED_POINT, 5760 configs (~2.5 min)
+tools/enc_sweep.sh silk-fix --ref flt [--quick]   # same harness vs the float build (checks the harness)
+tools/enc_sweep.sh silk-fix --ref stock [--quick] # C vs C: fixed build with its SIMD vs plain C
+tools/silk_unit.sh --fix [NAME...]                # per function (tools/silk_unit_fix.c), 650 checks
+```
+
+`setup_references.sh` builds libopus fixed-point twice (`build-opus-fix`, plain C;
+`build-opus-fix-stock`, CMake defaults) and `tools/silk_ref.c` against both and
+the float build. The NEON kernels run under qemu on an x86 box
+(`apt install qemu-user gcc-aarch64-linux-gnu`, `rustup target add
+aarch64-unknown-linux-gnu`, build `silkunit` for that target):
+`OXOPUS_SILKUNIT="qemu-aarch64 -L /usr/aarch64-linux-gnu target/aarch64-unknown-linux-gnu/release/silkunit" tools/silk_unit.sh --fix`,
+and `OXOPUS_SILKUNIT=<that binary> OXOPUS_SWEEP_EMU="qemu-aarch64 -L /usr/aarch64-linux-gnu"
+tools/enc_sweep.sh silk-fix --ref fix` (only oxopus runs under qemu). Kernel
+timings: `.github/workflows/silk-fix-bench.yml` (`silkunit fix_bench` and
+`tools/silk_fix_bench.c`, x86-64 and arm64 runners).
 
 `oxopus encpkts` and `references/bin/enc_ref` take the same arguments and write
 the same `.pkts` format; the sweep runs both in parallel and compares bytes. A
@@ -91,13 +113,14 @@ pins the LibriSpeech archive and every `orig/*.wav`.
 `.github/workflows/ci.yml` runs on every PR: clippy (`-D warnings`), `cargo test
 --release` with and without `OXOPUS_NO_SIMD=1` on Linux x86-64, `cargo test` on
 Linux arm64 (scalar paths on real hardware), `cargo check` for aarch64, the
-quick encoder sweep against libopus (synthetic inputs), and `cargo test` on
+quick encoder sweep against libopus (synthetic inputs), the quick SILK-layer
+sweeps (`silk-fix --ref flt|stock|fix --quick`), and `cargo test` on
 Windows; macOS (Apple silicon) has its own workflow (`macos.yml`: pushes to `main`, weekly, and by hand), kept
 apart from `ci.yml` because GitHub's macOS runners are sometimes unavailable and
 would turn the main result red.
 
 **libm:** the decoder and encoder call the platform `exp`/`log`/`cos` (via
-`mathops.rs`). As of 2026-12-03 all fixtures (decoded-sample hashes against
+`arch/mathops.rs`). As of 2026-12-03 all fixtures (decoded-sample hashes against
 libopus, encoded packets against `enc_ref`) pass unchanged on glibc (Linux
 x86-64 and arm64), macOS and Windows, so no correctly-rounded replacements are
 needed for these tests. The fixtures cover a small set of streams; the 75k
@@ -124,3 +147,54 @@ multiply-adds on arm64 by default, which changes libopus's float results and
 which oxopus never does. The Android benchmark app (`android/` on the
 `android-bench` branch) builds libopus, FFmpeg and oxopus for arm64 and
 compares encode and decode times on a phone; see [BENCHMARKS.md](BENCHMARKS.md).
+
+## FLAC input (`oxenc`)
+
+`tools/setup_references.sh` builds `opusenc` with `--without-flac`. To check FLAC input against the real
+thing, build opus-tools 0.2 (git tag `v0.2`, after libogg 1.3.5, the plain-C libopus and libopusenc 0.3 of
+the script) with libFLAC: give `./configure` a `flac.pc` (or `FLAC_CFLAGS`/`FLAC_LIBS`) and `LIBS=-lm`. On
+2026-12-12 `oxenc` and that `opusenc` wrote identical pages (all but the OpusTags page) for the three
+`tests/data/flac_*.flac` fixtures and two real 44.1 kHz stereo tracks at 48 and 128 kbps.
+
+## MP4 output (`oxenc`, `oxopus::container::mp4`)
+
+`tests/mp4.rs` checks the boxes against the Ogg input. Checked by hand on 2026-12-13 against players:
+GStreamer 1.24 (`decodebin`) decodes the Ogg file, the flat MP4 and the fragmented MP4 of a 480123-sample
+input to identical samples. On the fragmented file it gives one sample more for some
+lengths (those 2 mod 3 among the ten tried), probably nanosecond rounding; the flat file is exact. FFmpeg 6.1.1 trims the pre-skip but not the end padding (up to one frame more),
+and after a seek in a fragmented file is off by the pre-skip; its own muxer's files behave the same.
+Not checked: Apple players, browsers (MSE), and a validator such as MP4Box.
+
+## Tags
+
+Checked by hand on 2026-12-13 against opusenc 0.2 (distro build): for tagged FLAC inputs (text, ReplayGain
+variants, JPEG/PNG/GIF pictures up to 600 KB, command-line tags and discard options) the OpusTags comment
+list, apart from `ENCODER`/`ENCODER_OPTIONS`, and the OpusHead gain are identical. One deliberate
+difference: an unreadable `REPLAYGAIN_TRACK_GAIN` is skipped (opusenc takes it as 0).
+
+## Speed benchmarks on GitHub runners
+
+`arm-bench.yml` (arm64) and `x86-bench.yml` (x86-64) are run by hand, not on PRs. Both time
+ref `b` against ref `a`, libopus and opus1, for the encoder and the decoder:
+
+```bash
+gh workflow run arm-bench.yml --ref BRANCH -f b=BRANCH -f a=main                  # timing, enc + dec
+gh workflow run arm-bench.yml --ref BRANCH -f b=BRANCH -f what=dec -f profile=dec # decoder only, with perf profiles
+```
+
+`what` (`both`, `enc`, `dec`) selects what is timed; `profile` (`none`, `enc`, `dec`, `both`;
+default `none`) adds the slow perf profiles. `what` does not limit the profiles. The packet
+identity checks always run.
+
+## arm64 gate
+
+`.github/workflows/arm-gate.yml` runs the release sweeps on arm64 hardware: Actions -> `arm-gate` -> "Run workflow", or a push
+to `ci/arm-gate` to try a change to the workflow. Encoder: `full` (CELT only), `api`, `bw`, `audio`, `audio-api`, `rates`, `silk`,
+`silk-st`, `hybrid` and `trans`, in exact mode against plain-C libopus and in stock mode against clang's default build; the SILK
+layer alone (`silk-fix`, the fast preset's analysis); `robust`. Decoder: `dec_sweep.sh`. `sample` limits each job to that many
+configs. The corpus is private and this repository is not, so `tools/ci_corpus.py` cuts stand-ins from the two clips of the
+"bench corpus (CI only)" draft release, and no audio, packet or decoded file goes into a cache or an artifact.
+
+The whole gate takes about 12 minutes. Run 51461185552 (2026-12-23, with the fix of #174): decoder 4.29 GB, exact mode 255,036
+configs and stock mode as many, no difference. The first run (51445211681) had 36 failures in stock mode, all SILK: overflows in
+libopus's NEON quantiser that we did not copy ([FINDINGS.md](FINDINGS.md), 1).

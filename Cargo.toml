@@ -2,8 +2,71 @@
 name = "oxopus"
 version = "0.1.0"
 edition = "2021"
-description = "Contained Opus decoder (CELT, SILK, hybrid), bit-exact with libopus"
+description = "Opus decoder and encoder (CELT, SILK, hybrid) in plain Rust, bit-exact with libopus, no dependencies"
 license = "BSD-3-Clause"
+repository = "https://github.com/redapple/oxopus"
+readme = "README.md"
+keywords = ["opus", "audio", "codec", "decoder", "encoder"]
+categories = ["multimedia::audio", "multimedia::encoding"]
+rust-version = "1.88"
+include = ["/src", "/tests", "/docs", "/README.md", "/LICENSE", "/NOTICE", "/Cargo.toml"]
+
+[features]
+# Everything for working on the crate itself: the fuzz entry points, the SILK unit dumper and the
+# modules the dev binaries (dump, rawdump, andump, silkunit, fuzzlite, encdbg, encpkts, appbench, encbench) reach into. Off by
+# default: it is not part of the public API and `cargo install` skips those binaries.
+devtools = []
+
+# Dev binaries that cannot build without `devtools`.
+[[bin]]
+name = "dump"
+path = "src/bin/dump.rs"
+required-features = ["devtools"]
+
+[[bin]]
+name = "rawdump"
+path = "src/bin/rawdump.rs"
+required-features = ["devtools"]
+
+[[bin]]
+name = "andump"
+path = "src/bin/andump.rs"
+required-features = ["devtools"]
+
+[[bin]]
+name = "silkunit"
+path = "src/bin/silkunit.rs"
+required-features = ["devtools"]
+
+[[bin]]
+name = "fuzzlite"
+path = "src/bin/fuzzlite.rs"
+required-features = ["devtools"]
+
+[[bin]]
+name = "appbench"
+path = "src/bin/appbench.rs"
+required-features = ["devtools"]
+
+[[bin]]
+name = "encbench"
+path = "src/bin/encbench.rs"
+required-features = ["devtools"]
+
+[[bin]]
+name = "encdbg"
+path = "src/bin/encdbg.rs"
+required-features = ["devtools"]
+
+[[bin]]
+name = "encpkts"
+path = "src/bin/encpkts.rs"
+required-features = ["devtools"]
+
+[[test]]
+name = "fuzz_regress"
+path = "tests/fuzz_regress.rs"
+required-features = ["devtools"]
 
 [profile.release]
 lto = "fat"
@@ -15,7 +78,7 @@ inherits = "release"
 debug = true
 
 # Release with overflow checks and debug assertions, like cargo-fuzz builds:
-# cargo build --profile fuzz --bin fuzzlite
+# cargo build --profile fuzz --features devtools --bin fuzzlite
 [profile.fuzz]
 inherits = "release"
 overflow-checks = true

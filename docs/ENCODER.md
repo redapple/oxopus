@@ -28,14 +28,40 @@ setting out of range) returns `EncodeError`, never panics. `reset()`,
 are available; `set_trace(true)` prints the symbol trace used by `tools/trace_cmp.py`.
 
 `cargo run --release --bin encode -- in.f32 out.opus [bitrate] [cx] [cbr|vbr|cvbr] [ch]`
-writes a plain Ogg Opus file from raw f32 (RESTRICTED_LOWDELAY, `oxopus::ogg::write_opus`).
+writes a plain Ogg Opus file from raw f32 (RESTRICTED_LOWDELAY, `oxopus::container::ogg::write_opus`).
 
 
 (The text above describes the first, CELT-only encoder, `OpusEncoder`. Since
-then the SILK encoder (`src/silk_enc/`), hybrid frames, the automatic mode,
-bandwidth and channel decisions of `opus_layer.rs`, and CELT/SILK switches with
+then the SILK encoder (`src/silk/enc/`), hybrid frames, the automatic mode,
+bandwidth and channel decisions of `opus/layer.rs`, and CELT/SILK switches with
 redundancy frames have been added, all byte-identical to libopus; see
 [HANDOFF.md](HANDOFF.md) for the current state.)
+
+### Fixed-point SILK analysis (`set_silk_fixed`)
+
+`OpusEncoder::set_silk_fixed(true)` runs SILK's analysis as libopus built with
+`OPUS_FIXED_POINT` does (`silk/fixed/*`: pitch search, noise shaping, Burg and
+NLSF interpolation, LTP, gain processing) instead of the float analysis. The Opus
+top level, CELT and the SILK quantiser are unchanged, so SILK-only and hybrid
+frames match that fixed-point build **at the SILK layer**, byte for byte, and
+the default output stays float libopus's. Integer code, available on every
+target (`src/silk/enc/fix/`; plan, notes and numbers: `docs/FIXED_SILK_PLAN.md`).
+
+- **Why:** speed on arm64, where the integer analysis is faster than the float
+  one with exact rounding (NEON warped autocorrelation, integer Burg and pitch
+  search): about 9-10% less encoding time on speech with exact output. On x86
+  the AVX2 float kernels are faster, so it is slower there.
+- **Reference:** `tools/silk_ref.c` (`silk_Encode` alone, on int16 input) over
+  the plain-C fixed build; `tools/enc_sweep.sh silk-fix --ref fix` compares
+  5760 configs (mono/stereo, 8/12/16 kHz, 10-60 ms, 6-40 kb/s, c0-c10,
+  CBR/VBR), `tools/silk_unit.sh --fix` each function.
+- **Timing:** the setting is read when SILK's state is created: before the first
+  SILK frame, after `reset()`, or at a switch from CELT to SILK.
+- **The fast preset** (`set_fast(true)`: stock mode, see `CLAUDE.md`) adds it on aarch64, with a gain correction
+  no libopus build has (from opus1): a subframe next to near digital silence
+  takes the gain of the unscaled signal's residual energy when the fixed-point
+  energy gives more than twice that.
+- `OXOPUS_SILK_FIXED=1` turns it on in `appbench`, `encpkts` and `silkunit encode`.
 
 ### oxenc: the same files as opusenc
 
@@ -48,7 +74,7 @@ decisions with libopusenc's 2 s analysis look-ahead, the single-stream
 multistream layer (rate allocation, CBR sizing), the speex resampler at
 quality 5 with libopusenc's full sinc table and SSE summation order, the LPC
 extrapolation that pads the end, granule positions and Ogg page layout
-(`src/oggopus_enc.rs`, `src/resampler.rs`; details in `docs/OPUSENC_NOTES.md`).
+(`src/opusenc/writer.rs`, `src/opusenc/resampler.rs`; details in `docs/OPUSENC_NOTES.md`).
 
 `tools/opusenc_sweep.sh full` encodes every SQAM item (44.1 kHz original and a
 48 kHz version, stereo and mono) at 32/64/96/128/192 kb/s × VBR/CVBR/hard CBR ×

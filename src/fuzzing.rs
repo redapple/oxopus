@@ -5,10 +5,12 @@
 #![doc(hidden)]
 #![allow(unknown_lints, clippy::chunks_exact_to_as_chunks)] // keep MSRV low
 
-use crate::decoder::{DecodeError, OpusDecoder};
-use crate::encoder::{Application, Bandwidth, Bitrate, EncodeError, EncoderConfig, ForceMode, OpusEncoder, RateMode};
-use crate::oggopus_enc::{OggOpusWriter, WriteError, WriterConfig};
-use crate::packet;
+use crate::opus::decoder::{DecodeError, OpusDecoder};
+use crate::opus::encoder::{
+    Application, Bandwidth, Bitrate, EncodeError, EncoderConfig, ForceMode, OpusEncoder, RateMode,
+};
+use crate::opus::packet;
+use crate::opusenc::writer::{OggOpusWriter, WriteError, WriterConfig};
 
 /// Byte reader that yields zeros once the input is exhausted.
 struct Bytes<'a>(&'a [u8]);
@@ -84,9 +86,12 @@ pub fn decode_packet(data: &[u8]) {
     }
 }
 
-/// `ogg_parse`: arbitrary bytes, no panic; parsed packets decode without panic.
+/// `ogg_parse`: arbitrary bytes, no panic (MP4 repackaging included); parsed packets decode without panic.
 pub fn ogg_parse(data: &[u8]) {
-    if let Ok(f) = crate::ogg::parse(data) {
+    for fragment in [None, Some(4800)] {
+        let _ = crate::container::mp4::from_ogg_opus(data, &crate::container::mp4::Mp4Options { fragment });
+    }
+    if let Ok(f) = crate::container::ogg::parse(data) {
         let mut dec = OpusDecoder::new();
         let mut out = Vec::new();
         for p in f.packets.iter().take(64) {
@@ -117,11 +122,14 @@ pub fn encode(data: &[u8]) {
         1 => Bitrate::Max,
         _ => Bitrate::Bits(b.u16() as i32 * 12 + 1),
     };
-    let bw = [Bandwidth::Auto, Bandwidth::Narrowband, Bandwidth::Wideband, Bandwidth::SuperWideband, Bandwidth::Fullband][(c2 >> 2) as usize % 5];
-    let Ok(mut enc) = OpusEncoder::new(EncoderConfig { channels: ch, bitrate, complexity, rate_mode, lsb_depth }) else {
+    let bw =
+        [Bandwidth::Auto, Bandwidth::Narrowband, Bandwidth::Wideband, Bandwidth::SuperWideband, Bandwidth::Fullband]
+            [(c2 >> 2) as usize % 5];
+    let Ok(mut enc) = OpusEncoder::new(EncoderConfig { channels: ch, bitrate, complexity, rate_mode, lsb_depth })
+    else {
         return;
     };
-    // kernel mode from a hash of the header bytes (exact, stock x86, fast; no-ops without AVX2+FMA)
+    // kernel mode from a hash of the header bytes (exact, stock, fast preset; no-ops without AVX2+FMA)
     match (c0 ^ c1 ^ c2) % 3 {
         1 => {
             enc.set_stock_x86_kernels(true);
@@ -130,6 +138,10 @@ pub fn encode(data: &[u8]) {
             enc.set_fast(true);
         }
         _ => {}
+    }
+    // SILK analysis: fixed-point in about half the cases
+    if c0.wrapping_add(c2) & 4 != 0 {
+        enc.set_silk_fixed(true);
     }
     if audio {
         enc.set_application(Application::Audio);
@@ -172,7 +184,12 @@ pub fn encode(data: &[u8]) {
                         // the encoder's to 0 and are a lost frame to the decoder.
                         let coded = packet::split(p).is_ok_and(|(_, fr)| fr.iter().all(|f| f.len() > 1));
                         if coded && (p[0] >> 3 >= 16 || forced.is_some() || auto) {
-                            assert_eq!(dec.final_range(), enc.final_range(), "final range, {n}-byte packet {frames}, toc {:#04x}", p[0]);
+                            assert_eq!(
+                                dec.final_range(),
+                                enc.final_range(),
+                                "final range, {n}-byte packet {frames}, toc {:#04x}",
+                                p[0]
+                            );
                         }
                     }
                     // A mono/stereo or bandwidth change is fine. A mode switch whose redundancy
@@ -221,6 +238,7 @@ pub fn oggopus(data: &[u8]) {
         serial: 1,
         muxing_delay: 48000,
         comment_padding: 512,
+        output_gain: 0,
         vendor: "fuzz".into(),
         comments: vec![],
     };
@@ -245,7 +263,7 @@ pub fn oggopus(data: &[u8]) {
         Err(WriteError::Encode(EncodeError::Unsupported)) => return,
         Err(e) => panic!("finish: {e}"),
     };
-    let f = crate::ogg::parse(&file).expect("writer output must parse");
+    let f = crate::container::ogg::parse(&file).expect("writer output must parse");
     assert_eq!(f.head.channels as usize, ch);
     let mut dec = OpusDecoder::new();
     let mut out = Vec::new();
@@ -261,4 +279,5 @@ pub fn oggopus(data: &[u8]) {
 pub type Target = fn(&[u8]);
 
 /// Target names, for the `fuzzlite` driver.
-pub const TARGETS: [(&str, Target); 4] = [("decode_packet", decode_packet), ("ogg_parse", ogg_parse), ("encode", encode), ("oggopus", oggopus)];
+pub const TARGETS: [(&str, Target); 4] =
+    [("decode_packet", decode_packet), ("ogg_parse", ogg_parse), ("encode", encode), ("oggopus", oggopus)];

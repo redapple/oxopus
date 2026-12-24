@@ -24,7 +24,7 @@ fn main() {
         let t = Instant::now();
         match which.as_str() {
             "oxopus" => {
-                let mut d = oxopus::decoder::OpusDecoder::new();
+                let mut d = oxopus::opus::decoder::OpusDecoder::new();
                 for p in &pk { if d.decode_packet(p, &mut pcm).is_err() { errs += 1; } }
             }
             "opusrs" => {

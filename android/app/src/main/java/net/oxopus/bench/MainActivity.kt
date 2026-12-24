@@ -108,7 +108,7 @@ class MainActivity : Activity() {
             say("round $round/$REPS ...")
             for (name in names) {
                 try {
-                    // oxopus_fast: same binary, experimental fast mode (not bit-exact)
+                    // oxopus_fast: same binary, fast preset (CELT packets match stock libopus NEON)
                     val prog = if (name == "oxopus_fast") "enc_oxopus" else "enc_$name"
                     val env = if (name == "oxopus_fast") mapOf("OXOPUS_FAST" to "1") else emptyMap()
                     val res = run(prog, pcm, "2", r, "10", "rld", "cbr", "1", path("$name.pkts"), env = env)
@@ -142,6 +142,11 @@ class MainActivity : Activity() {
         val ox = File(path("oxopus.pkts"))
         if (ref.exists() && ox.exists()) {
             say("oxopus packets identical to libopus plain C: ${ref.readBytes().contentEquals(ox.readBytes())}")
+        }
+        val neon = File(path("opus_neon.pkts"))
+        val oxFast = File(path("oxopus_fast.pkts"))
+        if (neon.exists() && oxFast.exists()) {
+            say("oxopus_fast packets identical to libopus NEON: ${neon.readBytes().contentEquals(oxFast.readBytes())}")
         }
 
 

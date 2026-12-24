@@ -52,7 +52,7 @@ fn seeds(target: &str) -> Vec<Vec<u8>> {
                     }
                 }
                 Some("opus") => {
-                    if let Ok(f) = oxopus::ogg::parse(&d) {
+                    if let Ok(f) = oxopus::container::ogg::parse(&d) {
                         packets.extend(f.packets.into_iter().skip(2).take(2000));
                     }
                     files.push(d[..d.len().min(16384)].to_vec());
@@ -168,7 +168,11 @@ fn main() {
         let r = panic::catch_unwind(|| f(&input));
         execs += 1;
         if let Err(e) = r {
-            let msg = e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
+            let msg = e
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_default();
             let path = format!("fuzz-crash-{name}-{execs}.bin");
             std::fs::write(&path, &input).unwrap();
             eprintln!("PANIC after {execs} execs: {msg}\ninput saved to {path}");

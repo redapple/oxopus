@@ -5,8 +5,8 @@
 //! FNV-1a 64 of every page but page 1 (OpusTags, which differs by design).
 //! `tools/oxenc_fixture.py` regenerates the expected values.
 
-use oxopus::encoder::RateMode;
-use oxopus::oggopus_enc::{OggOpusWriter, WriterConfig};
+use oxopus::opus::encoder::RateMode;
+use oxopus::opusenc::writer::{OggOpusWriter, WriterConfig};
 
 /// 3 s of two triangle waves plus LCG noise, gated off for 250 ms every 1.25 s.
 fn gen(rate: u32, ch: usize) -> Vec<f32> {
@@ -77,6 +77,7 @@ fn oxenc_matches_opusenc() {
             serial: 1,
             muxing_delay: 48000,
             comment_padding: 512,
+            output_gain: 0,
             vendor: "oxopus test".into(),
             comments: vec![],
         };

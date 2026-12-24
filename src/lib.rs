@@ -16,51 +16,35 @@
 //! A contained Opus decoder (CELT, SILK and hybrid; mono or stereo), bit-exact
 //! with plain-C float libopus. Output is always 48 kHz interleaved stereo f32.
 //!
-//! Entry points: [`ogg::parse`] (minimal Ogg demux), [`packet::split`] (RFC 6716
-//! §3 framing) and [`decoder::OpusDecoder::decode_packet`] (the decoder itself).
+//! Entry points: [`container::ogg::parse`] (minimal Ogg demux), [`opus::packet::split`] (RFC 6716
+//! §3 framing) and [`opus::decoder::OpusDecoder::decode_packet`] (the decoder itself).
 //! Packet loss concealment is not implemented.
 
-pub mod analysis;
-pub mod analysis_tables;
-pub mod bands;
-pub mod celt;
-pub mod decoder;
-pub(crate) mod ec;
-pub(crate) mod energy;
-pub mod enc_bands;
-pub mod fuzzing;
-pub mod encoder;
-#[cfg(target_arch = "x86_64")]
-pub mod fft_avx2;
-#[cfg(target_arch = "aarch64")]
-mod fast_neon;
-#[cfg(target_arch = "aarch64")]
-mod fft_neon;
-#[cfg(target_arch = "aarch64")]
-mod imdct_neon;
-pub mod mathops;
-pub mod mdct;
-pub mod modes;
-pub mod opus_layer;
-pub mod ogg;
-pub mod oggopus_enc;
-pub mod packet;
-pub mod pitch;
-pub mod pvq_table;
-pub mod range;
-pub mod range_enc;
-pub mod rate;
-pub mod resampler;
-pub mod silk;
-pub mod silk_enc;
-pub mod silk_tables;
-pub mod stock_x86;
-pub mod tables;
-pub mod vq;
-
-/// NEON kernels on, unless `OXOPUS_NO_SIMD` is set (read once: `getenv` per call showed up in profiles).
-#[cfg(target_arch = "aarch64")]
-pub(crate) fn neon_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("OXOPUS_NO_SIMD").is_none())
+// Modules that the dev binaries and fuzz targets reach into are public (and hidden from the docs)
+// behind the `devtools` feature, and `pub(crate)` otherwise.
+macro_rules! dev_mod {
+    ($(#[$m:meta])* $name:ident) => {
+        #[cfg(feature = "devtools")]
+        #[doc(hidden)]
+        $(#[$m])*
+        pub mod $name;
+        #[cfg(not(feature = "devtools"))]
+        $(#[$m])*
+        pub(crate) mod $name;
+    };
 }
+
+// The layout follows RFC 6716: packet framing (section 3), the range coder (4.1 / 5.1), SILK
+// (4.2 / 5.2), CELT (4.3 / 5.3) and the Opus layer on top; see docs/LAYOUT.md.
+dev_mod!(analysis);
+pub(crate) mod arch;
+dev_mod!(celt);
+pub mod container;
+pub mod flac;
+#[cfg(feature = "devtools")]
+#[doc(hidden)]
+pub mod fuzzing;
+pub mod opus;
+pub mod opusenc;
+dev_mod!(rangecoder);
+dev_mod!(silk);

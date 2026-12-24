@@ -6,13 +6,16 @@
 //! dropped, like enc_ref. Default is CBR; any 7th argument other than `cvbr`
 //! selects VBR. `bitrate` may also be `auto` or `max`; `max=` is the output buffer
 //! size (default 4000, like enc_ref), `lsb=` the input bit depth (default 24).
-use oxopus::encoder::{Application, Bandwidth, Bitrate, EncoderConfig, ForceMode, OpusEncoder, RateMode};
+use oxopus::opus::encoder::{Application, Bandwidth, Bitrate, EncoderConfig, ForceMode, OpusEncoder, RateMode};
 use std::io::Write;
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     if a.len() < 7 {
-        eprintln!("usage: {} in.f32 out.pkts channels bitrate complexity frame_ms [vbr|cvbr] [max=BYTES] [lsb=BITS]", a[0]);
+        eprintln!(
+            "usage: {} in.f32 out.pkts channels bitrate complexity frame_ms [vbr|cvbr] [max=BYTES] [lsb=BITS]",
+            a[0]
+        );
         std::process::exit(2);
     }
     let ch: usize = a[3].parse().expect("channels");
@@ -47,7 +50,9 @@ fn main() {
             _ => match x.split_once('=') {
                 Some(("max", v)) => max_bytes = v.parse().expect("max="),
                 Some(("lsb", v)) => lsb = v.parse().expect("lsb="),
-                Some(("app", v)) => app = if v == "audio" { Application::Audio } else { Application::RestrictedLowDelay },
+                Some(("app", v)) => {
+                    app = if v == "audio" { Application::Audio } else { Application::RestrictedLowDelay }
+                }
                 Some(("fmsw", v)) => fmsw = v.parse().expect("fmsw="),
                 Some(("fcsw", v)) => fcsw = v.parse().expect("fcsw="),
                 Some(("brsw", v)) => {
@@ -89,11 +94,14 @@ fn main() {
     enc.set_force_mode(force);
     enc.set_trace(std::env::var_os("OXOPUS_DBG").is_some());
     if std::env::var("OXOPUS_STOCK").is_ok_and(|v| !v.is_empty() && v != "0") && !enc.set_stock_x86_kernels(true) {
-        eprintln!("OXOPUS_STOCK: this CPU lacks AVX2+FMA");
+        eprintln!("OXOPUS_STOCK: stock mode is not available on this CPU (x86-64 needs AVX2+FMA)");
         std::process::exit(2);
     }
+    if std::env::var("OXOPUS_SILK_FIXED").is_ok_and(|v| !v.is_empty() && v != "0") {
+        enc.set_silk_fixed(true);
+    }
     if std::env::var("OXOPUS_FAST").is_ok_and(|v| !v.is_empty() && v != "0") && !enc.set_fast(true) {
-        eprintln!("OXOPUS_FAST: fast mode needs AVX2+FMA (x86-64) or NEON (aarch64)");
+        eprintln!("OXOPUS_FAST: the fast preset needs AVX2+FMA (x86-64) or aarch64");
         std::process::exit(2);
     }
     if fc.is_some() {
@@ -134,7 +142,7 @@ fn main() {
                 eprintln!("encode: {e}");
                 out.flush().unwrap();
                 // exit code 3: libopus would have used SILK/hybrid here (sweeps skip those)
-                std::process::exit(if e == oxopus::encoder::EncodeError::Unsupported { 3 } else { 1 })
+                std::process::exit(if e == oxopus::opus::encoder::EncodeError::Unsupported { 3 } else { 1 })
             }
         };
         out.write_all(&(len as u32).to_le_bytes()).unwrap();

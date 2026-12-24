@@ -1,5 +1,6 @@
 //! Decode-only throughput: decodes the file `reps` times from memory.
-use oxopus::{decoder::OpusDecoder, ogg};
+use oxopus::container::ogg;
+use oxopus::opus::decoder::OpusDecoder;
 use std::time::Instant;
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -31,9 +32,5 @@ fn main() {
         }
         best = best.min(t.elapsed().as_secs_f64());
     }
-    println!(
-        "rust  {:.3} ms  ({:.0}x realtime)",
-        best * 1e3,
-        samples as f64 / 48000.0 / best
-    );
+    println!("rust  {:.3} ms  ({:.0}x realtime)", best * 1e3, samples as f64 / 48000.0 / best);
 }

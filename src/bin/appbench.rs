@@ -1,7 +1,7 @@
 //! `appbench in.f32 ch bitrate cx audio|rld cbr|vbr|cvbr reps [out.pkts]`: encode-only time,
 //! 20 ms frames, best of `reps`. Same arguments and output as `tools/app_bench.c`, so the two
 //! can be timed side by side and their packets compared with `cmp`.
-use oxopus::encoder::{Application, Bitrate, EncoderConfig, OpusEncoder, RateMode};
+use oxopus::opus::encoder::{Application, Bitrate, EncoderConfig, OpusEncoder, RateMode};
 use std::io::Write;
 use std::time::Instant;
 
@@ -31,14 +31,18 @@ fn main() {
         let mut enc = OpusEncoder::new(cfg).unwrap();
         enc.set_application(app);
         if std::env::var("OXOPUS_STOCK").is_ok_and(|v| !v.is_empty() && v != "0") && !enc.set_stock_x86_kernels(true) {
-            eprintln!("OXOPUS_STOCK: this CPU lacks AVX2+FMA");
+            eprintln!("OXOPUS_STOCK: stock mode is not available on this CPU (x86-64 needs AVX2+FMA)");
             std::process::exit(2);
+        }
+        if std::env::var("OXOPUS_SILK_FIXED").is_ok_and(|v| !v.is_empty() && v != "0") {
+            enc.set_silk_fixed(true);
         }
         if std::env::var("OXOPUS_FAST").is_ok_and(|v| !v.is_empty() && v != "0") && !enc.set_fast(true) {
-            eprintln!("OXOPUS_FAST: fast mode needs AVX2+FMA (x86-64) or NEON (aarch64)");
+            eprintln!("OXOPUS_FAST: the fast preset needs AVX2+FMA (x86-64) or aarch64");
             std::process::exit(2);
         }
-        let mut out = if r == 0 { a.get(8).map(|p| std::io::BufWriter::new(std::fs::File::create(p).unwrap())) } else { None };
+        let mut out =
+            if r == 0 { a.get(8).map(|p| std::io::BufWriter::new(std::fs::File::create(p).unwrap())) } else { None };
         let mut buf = [0u8; 4000];
         bytes = 0;
         let t = Instant::now();

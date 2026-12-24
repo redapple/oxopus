@@ -13,11 +13,28 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - run: cargo fmt --check
       - run: cargo clippy --release --all-targets -- -D warnings
+      - run: cargo clippy --release --all-targets --all-features -- -D warnings
       - run: cargo test --release
       - run: OXOPUS_NO_SIMD=1 cargo test --release
       # overflow checks and debug assertions, as in fuzz builds
-      - run: cargo test --profile fuzz
+      - run: cargo test --profile fuzz --all-features
+
+  # The floor declared as rust-version in Cargo.toml (first stable with slice::as_chunks).
+  msrv:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.88 --profile minimal
+      - run: cargo +1.88 build --release --all-targets
+      - run: cargo +1.88 test --release
+
+  docs:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
 
   aarch64:
     runs-on: ubuntu-24.04-arm
@@ -55,6 +72,11 @@ jobs:
       - run: python3 -I tools/gen_signals.py corpus/syn
       # synthetic inputs only; the real corpus (LibriSpeech, SQAM) is not in CI
       - run: tools/enc_sweep.sh quick --both
+      # SILK layer alone (docs/FIXED_SILK_PLAN.md): the harness vs the float analysis, and the
+      # fixed-point libopus with its integer SIMD vs plain C (pink only without the corpus)
+      - run: tools/enc_sweep.sh silk-fix --ref flt --quick
+      - run: tools/enc_sweep.sh silk-fix --ref stock --quick
+      - run: tools/enc_sweep.sh silk-fix --ref fix --quick
 
   # RFC 8251 conformance vectors: final range of every packet and output within 1 LSB of the reference.
   rfc8251:

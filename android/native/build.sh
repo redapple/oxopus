@@ -42,6 +42,6 @@ FFL=(-I"$W/ff/include" -L"$W/ff/lib" -lavcodec -lswresample -lavutil -lm)
 "$CC" -O2 "$ROOT/tools/bench_ffmpeg.c" "${FFL[@]}" -o "$OUT/libdec_ffmpeg.so"
 
 ( cd "$ROOT"
-  CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC" cargo build --release --target aarch64-linux-android --bin appbench --bin bench )
+  CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC" cargo build --release --target aarch64-linux-android --features devtools --bin appbench --bin bench )
 cp "$ROOT/target/aarch64-linux-android/release/appbench" "$OUT/libenc_oxopus.so"
 cp "$ROOT/target/aarch64-linux-android/release/bench" "$OUT/libdec_oxopus.so"

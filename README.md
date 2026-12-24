@@ -15,12 +15,15 @@ grew into a full encoder whose Ogg Opus files match `opusenc` byte for byte.
 |---|---|
 | **Decoder** | CELT, SILK and hybrid; mono and stereo; every frame size (2.5 to 60 ms); mode switches as libopus produces them. Output is 48 kHz interleaved stereo `f32`. |
 | **Encoder** | CELT-only, SILK-only and hybrid, with libopus's automatic mode, bandwidth and channel decisions, redundancy frames on CELT/SILK switches and SILK internal-rate switches. Mono or stereo, frames up to 20 ms, complexity 0 to 10, CBR / VBR / constrained VBR. |
-| **`oxenc`** | An `opusenc` work-alike: WAV in, `.opus` out, **the same bytes as `opusenc`** (opus-tools 0.2, libopusenc 0.3) except the OpusTags comment page. |
+| **`oxenc`** | An `opusenc` work-alike: WAV or FLAC in, `.opus` out, **the same bytes as `opusenc`** (opus-tools 0.2, libopusenc 0.3) except the OpusTags comment page. |
 | **Out of scope** | Packet-loss concealment, comfort noise and DTX (frames of one byte or less decode as silence), FEC/LBRR encoding, multistream, encoder frames longer than 20 ms, 80 to 120 ms frames. |
 
 **Bit-exact** is the contract: the reference is libopus built as plain C
 (`-DOPUS_DISABLE_INTRINSICS=ON`, no `FLOAT_APPROX`), and anything that would
-change a bit sits behind an explicit opt-in (`set_fast`). The SIMD code keeps
+change a bit sits behind an explicit opt-in (`set_fast`, `set_stock_x86_kernels`). `set_silk_fixed(true)`
+switches SILK's analysis to that of the fixed-point libopus build, still bit-exact
+with it at the SILK layer and about 10% faster on arm64 speech
+([docs/ENCODER.md](docs/ENCODER.md)). The SIMD code keeps
 each vector lane doing the same float operations, in the same order, as the
 scalar code.
 
@@ -33,6 +36,10 @@ Against plain-C libopus, same input and settings, bit-identical output:
 | Xeon @ 2.3 GHz (AVX2): 11 tracks at 128 kb/s; 30 s at c0–c9 | 1.2× faster | 1.15–1.2× faster |
 | Galaxy S10e (arm64, NEON): 355 s at 128 kb/s, c10 | 1.15× faster (442× realtime) | 1.09× faster (98× realtime) |
 
+`oxenc` also beats the `opusenc` installed on a typical machine (libopus 1.5.2 with its own SIMD, FLAC
+input): 20 tracks at 64/96/128 kb/s, one core, it uses 6% less CPU time (12% less with `--stock-x86`) and
+is faster on all 60 track/bitrate cells.
+
 On the phone oxopus also decodes about 3% faster than FFmpeg's native decoder
 and encodes about 5× faster than FFmpeg's (experimental) Opus encoder. Against
 libopus builds with their own SIMD (stock x86 dispatch, the AVX2 series in
@@ -42,7 +49,7 @@ inputs; the full tables, build flags and caveats are in
 
 ## Getting started
 
-You need a recent stable Rust toolchain. There are no dependencies.
+You need Rust 1.88 or newer. There are no dependencies.
 
 ```
 git clone https://github.com/redapple/oxopus
@@ -55,7 +62,14 @@ cargo test --release           # checks bit-exactness against libopus fixtures
 
 ```
 # encode a WAV like opusenc (same bytes as opusenc)
-target/release/oxenc --bitrate 128 --cvbr in.wav out.opus
+target/release/decode --wav24 in.opus out.wav   # 24-bit 48 kHz WAV
+target/release/oxenc --bitrate 128 --cvbr in.wav out.opus   # in.flac works too (native FLAC, up to 32 bit; add --decode-thread to decode on a second thread, ~10-15% faster, same bytes)
+# MP4 instead of Ogg: the same packets, gapless (edit list) and seekable
+target/release/oxenc in.flac out.mp4                 # also .m4a or --mp4; sample tables ahead of the audio
+target/release/oxenc --fragment 2 in.flac out.mp4    # fragmented, 2 s fragments indexed by one sidx
+target/release/oxenc in.opus out.mp4                 # repackage an Ogg Opus file without re-encoding
+# FLAC tags and cover art are copied, ReplayGain becomes the header gain (as in opusenc)
+target/release/oxenc --title T --artist A --picture cover.jpg in.wav out.opus
 #   options: --bitrate KBPS  --vbr | --cvbr | --hard-cbr  --comp N  --serial N  --max-delay MS
 
 # decode an Ogg Opus file to raw 48 kHz stereo f32le (pre-skip samples included)
@@ -64,6 +78,7 @@ target/release/decode --raw in.pkts out.f32     # length-prefixed packets instea
 
 # throughput
 target/release/bench in.opus 10                  # decode only, best of 10
+cargo build --release --features devtools --bin encbench   # dev tools are behind the `devtools` feature
 CH=2 CX=9 target/release/encbench in.f32 10      # encode only
 ```
 
@@ -76,7 +91,7 @@ with debug symbols for perf and callgrind.
 Decoding (CELT, SILK and hybrid, mono or stereo):
 
 ```rust
-use oxopus::{decoder::OpusDecoder, ogg};
+use oxopus::{container::ogg, opus::decoder::OpusDecoder};
 
 let file = std::fs::read("in.opus").unwrap();
 let opus = ogg::parse(&file).unwrap();    // Err on truncated or corrupt Ogg
@@ -94,11 +109,11 @@ caller. `set_fast(true)` trades bit-exactness for another 5 to 10% on
 AVX2 + FMA machines (about 140 dB SNR against libopus).
 
 Encoding, one packet per call (this is the CELT-only `opus_encode_float`
-equivalent; `oxopus::oggopus_enc::OggOpusWriter` is the whole `opusenc`
+equivalent; `oxopus::opusenc::writer::OggOpusWriter` is the whole `opusenc`
 pipeline with automatic mode decisions, resampling and Ogg output):
 
 ```rust
-use oxopus::encoder::{Bitrate, EncoderConfig, OpusEncoder, RateMode};
+use oxopus::opus::encoder::{Bitrate, EncoderConfig, OpusEncoder, RateMode};
 
 let mut enc = OpusEncoder::new(EncoderConfig {
     channels: 2,
@@ -128,7 +143,7 @@ lowers the bitrate and a large CBR buffer is padded. Bad input returns
 | anything else | scalar | cross-checked only |
 
 The decoder and encoder call the platform `exp`/`log`/`cos` (through
-`mathops.rs`); on glibc, macOS and Windows every fixture produces identical
+`arch/mathops.rs`); on glibc, macOS and Windows every fixture produces identical
 output, so no correctly-rounded replacements were needed so far.
 
 ## How it is verified
@@ -155,15 +170,16 @@ audio) is described in [docs/TESTING.md](docs/TESTING.md).
 
 ## Layout
 
-- Decoder: `ogg.rs`, `packet.rs`, `decoder.rs` (the `opus_decode_frame`
-  logic), CELT in `range.rs`, `celt.rs`, `rate.rs`, `bands.rs`, `vq.rs`,
-  `mdct.rs`; SILK in `silk.rs` and `silk_tables.rs`.
-- Encoder: `encoder.rs` (CELT), `enc_bands.rs`, `range_enc.rs`, `pitch.rs`,
-  `analysis.rs` (tonality), `opus_layer.rs` (mode, bandwidth and channel
-  decisions), `silk_enc/` (SILK), `oggopus_enc.rs` and `resampler.rs` (the
-  `opusenc` pipeline).
-- SIMD: `fft_avx2.rs`, `stock_x86.rs` (x86), `fft_neon.rs`, `imdct_neon.rs`
-  and the kernels next to their callers (arm64).
+`src/` follows the structure of RFC 6716 (and of libopus: `src/`, `celt/`, `silk/`), one directory
+per building block; `docs/LAYOUT.md` has the full map.
+
+- `opus/`: packet framing (section 3), `OpusDecoder` and `OpusEncoder`, the stream-level decisions.
+- `rangecoder/`: the range decoder and encoder (4.1, 5.1).
+- `celt/`: the CELT decoder and encoder (4.3, 5.3), with the MDCT and its AVX2/NEON kernels.
+- `silk/`: the SILK decoder (4.2) and, in `silk/enc/`, the encoder (5.2).
+- `container/`: Ogg (RFC 3533, RFC 7845), OpusTags, MP4. `opusenc/`: the `opusenc` compatible
+  writer and its resampler. `flac/`: the FLAC reader behind `oxenc`.
+- `analysis/`: tonality analysis. `arch/`: CPU detection and the stock-libopus kernels.
 - `src/bin/`: `decode`, `oxenc`, `encode`, `bench`, `encbench`, `appbench`
   and debugging dumps. `tools/`: C and shell harnesses for the references,
   sweeps and fuzzing.
@@ -177,6 +193,7 @@ audio) is described in [docs/TESTING.md](docs/TESTING.md).
 - [docs/ENCODER.md](docs/ENCODER.md): the encoder API semantics and `oxenc` in
   detail; [docs/TESTING.md](docs/TESTING.md): references, corpus, sweeps, CI;
   [docs/LAYOUT.md](docs/LAYOUT.md): the detailed source layout.
+- [docs/FINDINGS.md](docs/FINDINGS.md): libopus bugs found on the way, with reproducers.
 - [docs/HISTORY.md](docs/HISTORY.md): how it got here, what was tried and did
   not pay off.
 - [docs/PLAN.md](docs/PLAN.md), [docs/HANDOFF.md](docs/HANDOFF.md): work plan
@@ -186,6 +203,9 @@ audio) is described in [docs/TESTING.md](docs/TESTING.md).
 
 ## License
 
-BSD-3-Clause, as declared in `Cargo.toml`. Opus and libopus are by the Xiph.Org
-Foundation and others; this is an independent reimplementation that follows
-their algorithms and is tested against their output.
+BSD-3-Clause (`LICENSE`), Copyright (c) 2026 The oxopus authors. oxopus is a port
+of libopus, libopusenc (with its speex resampler) and opus-tools' `opusenc`, by
+the Xiph.Org Foundation, Skype, Broadcom, Mozilla, Jean-Marc Valin and many
+others; their copyright notices and licenses are reproduced in `NOTICE`, which
+also says which source file follows which upstream code. It is an independent
+reimplementation tested against their output.

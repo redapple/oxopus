@@ -1,14 +1,25 @@
 #!/bin/bash
 # Compares SILK encoder functions with plain-C libopus on random/real input.
-#   tools/silk_unit.sh [NAME...]     (default: all)
-# C side: tools/silk_unit.c (built here against references/build-opus-c);
-# Rust side: target/release/silkunit.
+#   tools/silk_unit.sh [NAME...]         (default: all) float analysis vs the float build
+#   tools/silk_unit.sh --fix [NAME...]   fixed-point analysis (docs/FIXED_SILK_PLAN.md) vs the
+#                                        OPUS_FIXED_POINT build (references/build-opus-fix)
+# C side: tools/silk_unit.c / tools/silk_unit_fix.c (built here);
+# Rust side: target/release/silkunit, or $OXOPUS_SILKUNIT (e.g. an aarch64 build run under qemu:
+#   OXOPUS_SILKUNIT="qemu-aarch64 -L /usr/aarch64-linux-gnu target/aarch64-unknown-linux-gnu/release/silkunit")
 set -e
 cd "$(dirname "$0")/.."
 R=references/opus
+FIX=0
+if [ "${1:-}" = --fix ]; then FIX=1; shift; fi
+if [ $FIX = 1 ]; then
+  gcc -O2 -w -DUSE_ALLOCA -DFIXED_POINT=1 -I$R/silk -I$R/silk/fixed -I$R/celt -I$R/include -I$R tools/silk_unit_fix.c \
+    references/build-opus-fix/libopus.a -lm -o /tmp/silk_unit_c
+else
 gcc -O2 -w -DUSE_ALLOCA -I$R/silk -I$R/silk/float -I$R/celt -I$R/include -I$R tools/silk_unit.c \
-  references/install/lib/libopus.a -lm -o /tmp/silk_unit_c
-cargo build --release --bin silkunit >/dev/null 2>&1 || cargo build --release --bin silkunit
+  references/build-opus-c/libopus.a -lm -o /tmp/silk_unit_c
+fi
+RUST=${OXOPUS_SILKUNIT:-./target/release/silkunit}
+[ -n "${OXOPUS_SILKUNIT:-}" ] || cargo build --release --features devtools --bin silkunit >/dev/null 2>&1 || cargo build --release --features devtools --bin silkunit
 T=$(mktemp -d); trap 'rm -rf $T' EXIT
 python3 - "$T" <<'PY'
 import sys, struct, random, os
@@ -49,7 +60,7 @@ for name, src in (("s16", "s16"), ("speech", "speech")):
 PY
 fail=0
 check() { # name args... ; input file in $IN
-  if /tmp/silk_unit_c "$@" < "$IN" > $T/c && ./target/release/silkunit "$@" < "$IN" > $T/r && cmp -s $T/c $T/r; then
+  if /tmp/silk_unit_c "$@" < "$IN" > $T/c && $RUST "$@" < "$IN" > $T/r && cmp -s $T/c $T/r; then
     echo "ok   $* ($(basename $IN), $(stat -c %s $T/c) bytes)"
   else
     echo "FAIL $* ($(basename $IN)): $(cmp $T/c $T/r 2>&1 | head -1)"; fail=1
@@ -57,6 +68,20 @@ check() { # name args... ; input file in $IN
 }
 want() { [ -z "$SEL" ] || [[ " $SEL " == *" $1 "* ]]; }
 SEL="$*"
+if [ $FIX = 1 ]; then
+  for IN in $T/s16 $T/speech; do
+    [ -f "$IN" ] || continue
+    if want wac; then for w in 0 2000 15000 24000; do for o in 12 16 24; do for l in 120 180 240; do check fix_wac $w $o $l; done; done; done; fi
+    if want autocorr; then for l in 96 120 180 240; do for c in 13 17 25; do check fix_autocorr $l $c; done; done; fi
+    if want burg; then for cfg in "96 4 16" "96 2 16" "70 4 10" "50 2 10" "56 4 16"; do for mi in 1074 107374 10737418; do for sh in 0 6 12; do check fix_burg $cfg $mi $sh; done; done; done; fi
+    if want shape; then for fs in 16 12 8; do for ms in 10 20; do for cx in 0 2 5 8 10; do for r in 24000 10000; do for cbr in 0 1; do check fix_shape $fs $ms $cx $r $cbr; done; done; done; done; done; fi
+    if want pitch; then for fs in 16 12 8; do for ms in 10 20; do for cx in 0 2 4 6 8 10; do check fix_pitch $fs $ms $cx 24000; done; done; done; fi
+    if want ltp; then for cfg in "80 4" "80 2" "60 4" "40 2"; do check fix_ltp $cfg; done; fi
+    if want predcoefs; then for fs in 16 12 8; do for ms in 10 20; do for cx in 0 2 5 8 10; do for r in 24000 8000; do check fix_predcoefs $fs $ms $cx $r; done; done; done; done; fi
+    if want findlpc; then for fs in 16 12 8; do for nb in 4 2; do for mi in 107374 10737418; do check fix_findlpc $fs $nb $mi; done; done; done; fi
+  done
+  exit $fail
+fi
 for IN in $T/s16 $T/speech; do
   [ -f "$IN" ] || continue
   if want resample; then for hz in 16000 12000 8000; do check resample $hz; done; fi

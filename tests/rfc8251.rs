@@ -5,7 +5,7 @@
 //! stream's final range matching the `.bit` file on every packet, and the 16-bit output
 //! must equal the reference `.dec` to within 1 LSB (the reference is the fixed-point
 //! decoder; ours is bit-exact with float libopus, which differs by at most 1 LSB there).
-use oxopus::decoder::OpusDecoder;
+use oxopus::opus::decoder::OpusDecoder;
 
 fn rint_i16(x: f32) -> i32 {
     // float -> int16 as opus_decode does: scale, clamp, round half to even
@@ -32,7 +32,8 @@ fn rfc8251_vectors() {
             let len = u32::from_be_bytes(bit[p..p + 4].try_into().unwrap()) as usize;
             let range = u32::from_be_bytes(bit[p + 4..p + 8].try_into().unwrap());
             p += 8;
-            let got = d.decode_packet_into(&bit[p..p + len], &mut pcm).unwrap_or_else(|e| panic!("{name} packet {n}: {e:?}"));
+            let got =
+                d.decode_packet_into(&bit[p..p + len], &mut pcm).unwrap_or_else(|e| panic!("{name} packet {n}: {e:?}"));
             p += len;
             assert_eq!(d.final_range(), range, "{name} packet {n}: final range");
             out.extend(pcm[..2 * got].iter().map(|&x| rint_i16(x)));
