@@ -19,6 +19,7 @@ src/
     decoder.rs     decode_prefix (transient, energy, tf, spread) and CeltDecoder
     encoder.rs     CeltState, FrameParams, encode_frame (celt_encode_with_ec), rate-control helpers
     frontend.rs  tone.rs  transient.rs  pitch.rs  band_decisions.rs   encoder analysis steps
+    pitch_bounds.rs  angle.rs  transient_bounds.rs  tf_bounds.rs   the same decisions from error bounds
     enc_bands.rs   quant_all_bands, encoder side
     bands.rs  vq.rs  rate.rs  energy.rs   shared by both directions
     mdct/          kiss FFT and (I)MDCT; avx2.rs, neon.rs, imdct_neon.rs are its SIMD kernels
@@ -33,7 +34,7 @@ src/
   container/     ogg.rs (RFC 3533, RFC 7845), tags.rs (OpusTags), mp4.rs
   opusenc/       writer.rs (a libopusenc port that reproduces opusenc files), resampler.rs (speex)
   flac/          FLAC decoder for `oxenc`
-  arch/          cpu.rs (feature detection, OXOPUS_NO_SIMD), bound.rs (decisions from bounded sums), mathops.rs (libm as libopus builds
+  arch/          cpu.rs (feature detection, OXOPUS_NO_SIMD), bound.rs (decisions from bounded sums), v4.rs (four lanes), mathops.rs (libm as libopus builds
                  it), fast*.rs (decoder fast mode), stock.rs, stock_x86.rs and stock_arm.rs (stock libopus kernels)
   fuzzing.rs     fuzz target bodies (devtools)
   bin/           decode, bench, encode, oxenc and the devtools programs

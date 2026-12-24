@@ -479,3 +479,33 @@ now level with the fast preset (328.4 / 287.4), whose fixed-point analysis was t
   the correlations take eight lags side by side (`burg_neon.rs`), as does the pitch analysis's autocorrelation.
 - Left: the NLSF search (about 9% here, 6 in opus1's units against our 9), and music, 1.05 / 1.08 of opus1 in exact mode and 0.99 / 1.01 in
   stock mode: what separates them there is the fused arithmetic of the CELT encoder.
+
+## CELT encoder: more decisions from bounds, and music past opus1 on arm64 at 128k (2026-12-24)
+
+Exact music encoding on arm64 was 1.05 / 1.075 of opus1 (128k / 64k) where stock mode was 0.99 / 1.01: what was left was mostly the
+price of unfused, serial arithmetic. Several functions of the encoder take floats in and let only integers out, so they can
+be computed any way that gives provably the same integers, with the port for the cases too close to call (`arch/bound.rs`).
+Packets identical in all of this; encode, main -> branch:
+
+| | 128k | 64k | speech 24k / 12k | 128k vs opus1, exact / fast preset | 64k |
+|---|---:|---:|---:|---:|---:|
+| Neoverse-N2 (`arm-bench` 51533595736) | 0.933 | 0.945 | 0.986 / 1.003 | 0.98 / 0.94 | 1.01 / 0.96 |
+| Xeon 6975P-C (`x86-bench` 51533599638, spread 3 to 4%) | 0.925 | 0.929 | 0.989 / 0.996 | 0.80 | 0.79 |
+
+Music decoding gains too, 0.948 / 0.957 on the Xeon, from the first item (speech decode 1.009, just at the spread).
+
+- Pulse budget (`rate.rs`): `bits2pulses` and the cost of its answer from one table, indexed by the bits, built at compile time (12 KB).
+  Was a search of three dependent loads, then more for the cost, with the split tree waiting for the answer.
+- Angles (`angle.rs`): energies in lanes, one root, no branch on which half is louder (a coin toss), a shorter arctangent. The
+  angle of a mono split is compared after its quantisation to `qn` steps, not as Q14, so over 99% are decided. An earlier try
+  bounded only the energies and gained 0.3 to 0.5%. These two and the next: 0.961 / 0.979 on Neoverse-N2.
+- Coarse pitch correlation, arm64: skewed lags, opus1's idea, 64 multiply-adds in 32 cycles by `llvm-mca`, in intrinsics. The
+  profile shows little change in that loop (about 146 -> 128 samples of 4800): it is at its floor. Less work would need an FFT.
+- `transient_analysis` (`transient_bounds.rs`): the high-pass and both masking recursions four samples a step. The masked
+  energy is a weighted norm of the filter output, so an error bound on the samples carries through as one on its root. The bounds
+  give an interval for the metric and the interval has to lead to one answer: 91 to 100% of the frames of four test clips. The rest, and
+  loud low tones, whose high-passed remainder is all rounding, go to the port.
+- `tf_analysis` (`tf_bounds.rs`): `|a+b| + |a-b| = 2 max(|a|, |b|)`, so the L1 norm of a Haar step needs only the step before; all strides
+  stay in blocks of 16, in registers. 99.7% of the test bands are decided.
+- Left on arm64, exact against stock mode: the serial autocorrelation of `pitch_downsample`, `dc_reject`, the tonality analysis. Their floats
+  are used as such, so no bound helps.
