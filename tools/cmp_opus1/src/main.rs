@@ -1,4 +1,5 @@
 // dec <which> file.pkts reps [out.f32] ; enc <which> in.f32 ch bitrate cx cbr|vbr|cvbr reps [out.pkts]
+// enc application: audio, or restricted low delay with OPUS_APP=rld
 // which: oxopus | opus1; OXOPUS_FAST=1 runs oxopus in fast mode (decoder and encoder, not bit-exact)
 use std::io::Write;
 use std::num::NonZeroU32;
@@ -73,6 +74,7 @@ fn enc(a: &[String]) {
     let (vbr, cvbr) = match a[7].as_str() { "vbr" => (true, false), "cvbr" => (true, true), _ => (false, false) };
     let reps: usize = a[8].parse().unwrap();
     let n = pcm.len() / ch;
+    let rld = std::env::var("OPUS_APP").is_ok_and(|v| v == "rld");
     let (mut best, mut bytes) = (f64::MAX, 0usize);
     for r in 0..reps {
         let mut e = match which {
@@ -81,7 +83,7 @@ fn enc(a: &[String]) {
                 let rate_mode = if !vbr { RateMode::Cbr } else if cvbr { RateMode::Cvbr } else { RateMode::Vbr };
                 let cfg = EncoderConfig { channels: ch, bitrate: Bitrate::Bits(bitrate), complexity: cx as i32, rate_mode, lsb_depth: 24 };
                 let mut e = OpusEncoder::new(cfg).unwrap();
-                e.set_application(Application::Audio);
+                e.set_application(if rld { Application::RestrictedLowDelay } else { Application::Audio });
                 if std::env::var_os("OXOPUS_FAST").is_some() && !e.set_fast(true) {
                     panic!("OXOPUS_FAST: fast mode needs AVX2+FMA or NEON");
                 }
@@ -89,7 +91,8 @@ fn enc(a: &[String]) {
             }
             "opus1" => {
                 let c = if ch == 2 { opus1::Channels::Stereo } else { opus1::Channels::Mono };
-                let mut e = Box::new(opus1::OpusEncoder::new(opus1::SampleRate::Hz48000, c, opus1::Application::Audio).unwrap());
+                let app = if rld { opus1::Application::RestrictedLowDelay } else { opus1::Application::Audio };
+                let mut e = Box::new(opus1::OpusEncoder::new(opus1::SampleRate::Hz48000, c, app).unwrap());
                 e.set_bitrate(opus1::Bitrate::BitsPerSecond(NonZeroU32::new(bitrate as u32).unwrap()));
                 e.set_complexity(cx).unwrap();
                 e.set_vbr(vbr);

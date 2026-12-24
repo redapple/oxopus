@@ -14,7 +14,7 @@ jobs:
         with: { distribution: temurin, java-version: "17" }
       - uses: gradle/actions/setup-gradle@v4
         with: { gradle-version: "8.9" }
-      - run: rustup target add aarch64-linux-android
+      - run: rustup update stable && rustup default stable && rustup target add aarch64-linux-android
       - run: sudo apt-get update && sudo apt-get install -y cmake
       - run: ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME" android/native/build.sh
       - run: gradle -p android :app:assembleDebug

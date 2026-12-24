@@ -45,3 +45,7 @@ FFL=(-I"$W/ff/include" -L"$W/ff/lib" -lavcodec -lswresample -lavutil -lm)
   CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC" cargo build --release --target aarch64-linux-android --features devtools --bin appbench --bin bench )
 cp "$ROOT/target/aarch64-linux-android/release/appbench" "$OUT/libenc_oxopus.so"
 cp "$ROOT/target/aarch64-linux-android/release/bench" "$OUT/libdec_oxopus.so"
+
+( cd "$ROOT/tools/cmp_opus1"   # standalone crate: oxopus vs opus1 harness, needs Rust 1.98
+  CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC" cargo build --release --locked --target aarch64-linux-android )
+cp "$ROOT/tools/cmp_opus1/target/aarch64-linux-android/release/cmp_opus1" "$OUT/libcmp_opus1.so"
