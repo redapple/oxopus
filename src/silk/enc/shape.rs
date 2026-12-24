@@ -407,10 +407,10 @@ fn warped_sums_neon<const F: bool>(
     order: usize,
 ) {
     assert!(order <= MAX_SHAPE_LPC_ORDER && length <= WAVE_MAX_LEN && input.len() >= length);
-    // tap 0, for the first pass: a zero for sample -1, the input, and zeros past it
-    let mut tap = [0f64; WAVE_MAX_LEN + WARPED_PAD];
+    // tap 0, for the first pass
+    let mut tap = [0f64; WAVE_MAX_LEN + 2 * WARPED_PAD];
     let mut c0 = 0f64;
-    for (o, &v) in tap[1..].iter_mut().zip(&input[..length]) {
+    for (o, &v) in tap[WARPED_PAD..].iter_mut().zip(&input[..length]) {
         let v = v as f64;
         *o = v;
         c0 = if F { v.mul_add(v, c0) } else { c0 + v * v };
@@ -436,12 +436,12 @@ fn warped_sums_neon<const F: bool>(
     corr[1..=order].copy_from_slice(&c[1..=order]);
 }
 
-/// Zeros around the series of [`warped_pass_neon`]: one before, at least `2 * V` after.
+/// Zeros on either side of the series of [`warped_pass_neon`], at least `2 * V`.
 #[cfg(target_arch = "aarch64")]
 const WARPED_PAD: usize = 24;
 
 /// The next `2 * V` taps of the warped autocorrelation and their sums `c`, from the series of the tap
-/// before them (`tap[1 + n]` is sample `n`), which becomes the series of the last of them. `x` is
+/// before them (`tap[WARPED_PAD + n]` is sample `n`), which becomes the series of the last of them. `x` is
 /// the input in the same layout.
 ///
 /// `warped_sums_avx2` with 2 lanes: lane `j` of vector `v` holds tap `j * V + v`, so the tap before it is
@@ -453,8 +453,8 @@ const WARPED_PAD: usize = 24;
 #[inline(never)]
 fn warped_pass_neon<const V: usize, const F: bool>(
     c: &mut [f64],
-    tap: &mut [f64; WAVE_MAX_LEN + WARPED_PAD],
-    x: &[f64; WAVE_MAX_LEN + WARPED_PAD],
+    tap: &mut [f64; WAVE_MAX_LEN + 2 * WARPED_PAD],
+    x: &[f64; WAVE_MAX_LEN + 2 * WARPED_PAD],
     warping: f64,
     length: usize,
 ) {
@@ -468,40 +468,58 @@ fn warped_pass_neon<const V: usize, const F: bool>(
         let zero = vdupq_n_f64(0.0);
         // pairs[i] = [x_m, x_{m - V}] with m = i - V, zero outside the input
         let mut pairs = [zero; WAVE_MAX_LEN + 2 * WARPED_PAD];
-        for (i, p) in pairs[V..V + steps].iter_mut().enumerate() {
-            // `x[1 + i]`, `i < steps <= WAVE_MAX_LEN + WARPED_PAD - 2`; `x[0]` is zero
-            *p = vcombine_f64(vld1_f64(x.as_ptr().add(1 + i)), vld1_f64(x.as_ptr().add((1 + i).saturating_sub(V))));
+        for (i, p_out) in pairs[V..V + steps].iter_mut().enumerate() {
+            // `i < steps < WAVE_MAX_LEN + WARPED_PAD`, `V < WARPED_PAD`
+            let p = x.as_ptr().add(WARPED_PAD + i);
+            *p_out = vcombine_f64(vld1_f64(p), vld1_f64(p.sub(V)));
         }
         let w = vdupq_n_f64(warping);
         let (mut w1, mut w2, mut sum) = ([zero; V], [zero; V], [zero; V]); // taps at t-1, t-2
         let mut s2 = zero; // the taps before vector 0's at t-2
-        let tp = tap.as_mut_ptr();
-        for t in 0..steps {
-            // the taps before vector 0's: the series at sample t (read before it is overwritten below:
-            // the store at step t goes to sample t - (2 V - 1)), and lane 0 of the last vector
-            let s1 = vcombine_f64(vld1_f64(tp.add(1 + t)), vget_low_f64(w1[V - 1]));
-            let mut nw = [zero; V];
-            let xp = pairs.as_ptr().add(t + 1);
-            for v in 0..V {
-                let (a1, a2) = if v == 0 { (s1, s2) } else { (w1[v - 1], w2[v - 1]) };
-                // a_{k-1}(n-1) + w * a_k(n-1) - w * a_{k-1}(n)
-                let nv = if F {
-                    vfmsq_f64(vfmaq_f64(a2, w, w1[v]), w, a1)
-                } else {
-                    vsubq_f64(vaddq_f64(a2, vmulq_f64(w, w1[v])), vmulq_f64(w, a1))
-                };
-                // c[k] += x_n * a_k(n), n = t - v (lane 0): pairs[V + t - v]
-                let xv = vld1q_f64(xp.add(V - 1 - v) as *const f64);
-                sum[v] = if F { vfmaq_f64(sum[v], xv, nv) } else { vaddq_f64(sum[v], vmulq_f64(xv, nv)) };
-                nw[v] = nv;
-            }
-            if t + 1 >= 2 * V {
-                // sample t - (2 V - 1) of the last tap: never past sample t
-                vst1q_lane_f64::<1>(tp.add(1 + t + 1 - 2 * V), nw[V - 1]);
-            }
-            s2 = s1;
-            w2 = w1;
-            w1 = nw;
+        let (tp, pp) = (tap.as_mut_ptr(), pairs.as_ptr());
+        let mut t = 0;
+        // one anti-diagonal
+        macro_rules! step {
+            () => {
+                // the taps before vector 0's: the series at sample t (the store below, at step t, goes
+                // to sample t - (2 V - 1)), and lane 0 of the last vector
+                let s1 = vcombine_f64(vld1_f64(tp.add(WARPED_PAD + t)), vget_low_f64(w1[V - 1]));
+                let mut nw = [zero; V];
+                for v in 0..V {
+                    let (a1, a2) = if v == 0 { (s1, s2) } else { (w1[v - 1], w2[v - 1]) };
+                    // a_{k-1}(n-1) + w * a_k(n-1) - w * a_{k-1}(n)
+                    let nv = if F {
+                        vfmsq_f64(vfmaq_f64(a2, w, w1[v]), w, a1)
+                    } else {
+                        vsubq_f64(vaddq_f64(a2, vmulq_f64(w, w1[v])), vmulq_f64(w, a1))
+                    };
+                    // c[k] += x_n * a_k(n), n = t - v (lane 0): pairs[V + t - v]
+                    let xv = vld1q_f64(pp.add(V + t - v) as *const f64);
+                    sum[v] = if F { vfmaq_f64(sum[v], xv, nv) } else { vaddq_f64(sum[v], vmulq_f64(xv, nv)) };
+                    nw[v] = nv;
+                }
+                // sample t - (2 V - 1) of the last tap; the padding takes those before sample 0
+                vst1q_lane_f64::<1>(tp.add(WARPED_PAD + 1 + t - 2 * V), nw[V - 1]);
+                s2 = s1;
+                w2 = w1;
+                w1 = nw;
+                t += 1;
+            };
+        }
+        // Eight at a time: a fused step overwrites a_{k-1}(n-1), so every vector moves to another
+        // register; within the unrolled body the compiler follows that without copies.
+        while t + 8 <= steps {
+            step!();
+            step!();
+            step!();
+            step!();
+            step!();
+            step!();
+            step!();
+            step!();
+        }
+        while t < steps {
+            step!();
         }
         for (v, s) in sum.iter().enumerate() {
             c[v] = vgetq_lane_f64::<0>(*s);
