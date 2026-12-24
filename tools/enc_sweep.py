@@ -32,7 +32,7 @@ Use through tools/enc_sweep.sh (it builds first). Modes:
 
 Options: --part K/N (every Nth config from K), --scalar (OXOPUS_NO_SIMD=1), --both (SIMD then scalar), --sample N
 (deterministic random subset of the matrix), --secs S (input cap, 0 = whole),
---jobs N, --no-cache (recompute libopus packets), --seed K,
+--jobs N, --no-cache (recompute libopus packets, keep only those that differ), --seed K,
 --stock-arm (stock arm64 mode, OXOPUS_STOCK=1 on aarch64, against enc_ref_arm: clang-default libopus
 for arm64, which fuses multiply-adds), --stock (the encoder's stock x86 mode, OXOPUS_STOCK=1, against enc_ref_stock: libopus
 with its x86 SIMD; needs an AVX2+FMA CPU).
@@ -200,6 +200,8 @@ def run_one(c, scalar, use_cache):
     a, b = open(ref, "rb").read(), open(ours, "rb").read()
     if a == b:
         os.remove(ours)
+        if not use_cache:
+            os.remove(ref)  # a full sweep's reference packets are several GB
         return "ok", ""
     pa, pb = read_pkts(ref), read_pkts(ours)
     idx = next((i for i in range(min(len(pa), len(pb))) if pa[i] != pb[i]), min(len(pa), len(pb)))

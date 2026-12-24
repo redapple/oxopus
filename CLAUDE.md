@@ -32,7 +32,9 @@ tools/enc_sweep.sh quick --stock     # stock x86 mode (OXOPUS_STOCK=1) vs enc_re
 OXOPUS_FAST=1 tools/enc_sweep.sh robust   # encoder fast preset (stock mode; plus fixed-point SILK on aarch64): bounds/decodability
 tools/enc_sweep.sh quick --both      # SIMD then OXOPUS_NO_SIMD=1
 tools/enc_sweep.sh api [--both]      # ~13.5k API edge configs (tiny/huge max_data_bytes, bitrate auto/max/clamped, lsb_depth); run when touching encode_float
-tools/enc_sweep.sh full [--sample N] # release gate, ~75k configs (hours); one IN CH BR CX MS [mode] for a single config
+tools/enc_sweep.sh full [--sample N] # release gate, CELT only: ~75k configs (25 min on a 14-core laptop); one IN CH BR CX MS [mode] for a single config
+tools/enc_sweep.sh silk|silk-st|hybrid|trans|audio   # release gate for SILK, hybrid, mode switches, encoder's own choices (full has none of them); also --stock
+tools/dec_sweep.sh [--sample N]      # decoder output vs refdec, every mode and frame size, SIMD and scalar
 tools/enc_sweep.sh robust [--long]   # NaN/Inf/huge inputs (+11 h stream): no panic, sane sizes, decodable
 tools/enc_sweep.sh silk-fix --ref flt|fix|stock [--quick]   # SILK layer alone (silk_Encode) vs tools/silk_ref.c; docs/FIXED_SILK_PLAN.md
 tools/silk_unit.sh [--fix] [NAME...]  # SILK encoder functions vs libopus (float, or the fixed-point port with --fix)
@@ -50,7 +52,7 @@ cd fuzz && RUSTC_BOOTSTRAP=1 cargo fuzz run --sanitizer none encode -- -max_tota
 cargo test --profile fuzz --all-features # whole suite with overflow checks + debug assertions (CI runs it)
 ```
 
-CI: `fuzz.yml` runs every target for 60 s on PRs touching the fuzz code, 30 min weekly and on demand (`workflow_dispatch`, input `seconds`). A finding gets a fix and a case in `tests/fuzz_regress.rs`.
+CI: `fuzz.yml` runs every target for 60 s on PRs touching the fuzz code, 30 min weekly and on demand (`workflow_dispatch`, input `seconds`). A finding gets a fix and a case in `tests/fuzz_regress.rs`. `arm-gate.yml` (manual, or a push to `ci/arm-gate`) runs the encoder sweeps, exact and stock, and `dec_sweep.sh` on arm64 runners.
 
 Encoder reference: `tools/enc_ref.c` (libopus, RESTRICTED_LOWDELAY, fullband; options `max=BYTES lsb=BITS`, bitrate `auto|max`) writes the expected `.pkts`; see `docs/ENCODER_PLAN.md`. Public encoder API: `OpusEncoder::new(EncoderConfig)` / `encode_float(pcm, out) -> Result<usize, EncodeError>` mirrors `opus_encode_float` incl. `max_data_bytes` handling (`opus/encoder.rs`); the bins use only that.
 

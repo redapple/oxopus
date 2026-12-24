@@ -68,7 +68,10 @@ LIBOPUS_STOCK="$REF/build-opus-stock/libopus.a"
 # opus_res is int16): the reference of the fixed SILK analysis (docs/FIXED_SILK_PLAN.md),
 # plain C (build-opus-fix, the contract) and with CMake defaults (build-opus-fix-stock: its
 # integer SSE4.1/AVX2/NEON kernels, which give the same bits; silk_sweep.py --ref stock)
-for v in "fix:-DOPUS_DISABLE_INTRINSICS=ON -DCMAKE_C_FLAGS=-ffp-contract=off" "fix-stock:"; do
+FIX_BUILDS=("fix:-DOPUS_DISABLE_INTRINSICS=ON -DCMAKE_C_FLAGS=-ffp-contract=off")
+# not on arm64: 1.6.1's CMake build leaves out the assembly that this one calls (celt_pitch_xcorr_neon)
+[ "$(uname -m)" = aarch64 ] || FIX_BUILDS+=("fix-stock:")
+for v in "${FIX_BUILDS[@]}"; do
   n="${v%%:*}"; read -r -a extra <<< "${v#*:}"
   if [ -f "$REF/build-opus-$n/CMakeCache.txt" ] && ! grep -q "^CMAKE_HOME_DIRECTORY:INTERNAL=$REF/opus\$" "$REF/build-opus-$n/CMakeCache.txt"; then
     rm -rf "$REF/build-opus-$n"
@@ -134,7 +137,7 @@ gcc -O2 "$ROOT/tools/snr.c" -lm -o "$BIN/snr"
 O="$REF/opus"; SILK_INC=(-O2 -w -DUSE_ALLOCA -I"$O/silk" -I"$O/celt" -I"$O/include" -I"$O")
 gcc "${SILK_INC[@]}" -I"$O/silk/float" "$ROOT/tools/silk_ref.c" "$LIBOPUS" -lm -o "$BIN/silk_ref_flt"
 gcc "${SILK_INC[@]}" -I"$O/silk/fixed" -DFIXED_POINT=1 "$ROOT/tools/silk_ref.c" "$REF/build-opus-fix/libopus.a" -lm -o "$BIN/silk_ref_fix"
-gcc "${SILK_INC[@]}" -I"$O/silk/fixed" -DFIXED_POINT=1 -DSTOCK "$ROOT/tools/silk_ref.c" "$REF/build-opus-fix-stock/libopus.a" -lm -o "$BIN/silk_ref_fix_stock"
+[ "$(uname -m)" = aarch64 ] || gcc "${SILK_INC[@]}" -I"$O/silk/fixed" -DFIXED_POINT=1 -DSTOCK "$ROOT/tools/silk_ref.c" "$REF/build-opus-fix-stock/libopus.a" -lm -o "$BIN/silk_ref_fix_stock"
 
 if pkg-config --exists libavcodec libavutil 2>/dev/null; then
   gcc -O2 "$ROOT/tools/bench_ffmpeg.c" $(pkg-config --cflags --libs libavcodec libavutil) -o "$BIN/bench_ffmpeg"

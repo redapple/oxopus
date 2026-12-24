@@ -1153,8 +1153,9 @@ The README is a 34 KB development log. Users need a front page; the log stays, i
       macOS, x86_64 Windows; attach archives + SHA256SUMS to the GitHub release. Do not enable `target-cpu=native`
       (runtime detection already selects AVX2).
 - [ ] Full gates, run once on the release commit and quoted in the release notes: `enc_sweep.sh full --both` and
-      `--stock`, `opusenc_sweep.sh full`, `enc_sweep.sh api`, `robust --long`, `cargo test --profile fuzz`, the 30 min
-      `fuzz` workflow (this also closes Phase 4), decoder 1.65 GB comparison against `refdec` on the music set.
+      `--stock` (CELT only), the same for `silk`, `silk-st`, `hybrid`, `trans` and `audio`, `opusenc_sweep.sh full`, `enc_sweep.sh api`, `robust --long`, `cargo test --profile fuzz`, the 30 min
+      `fuzz` workflow (this also closes Phase 4), `dec_sweep.sh` (decoder against `refdec`), and the
+      `arm-gate` workflow, which runs these sweeps on arm64.
 - [ ] Stock x86 mode caveat resolved or written down: only verified on Intel (rcpps/rsqrtps are vendor-defined);
       either run `enc_sweep.sh quick --stock` on a Zen machine or state "Intel-verified" in the README and rustdoc.
 - [ ] Publish: `cargo publish` (needs Paul's crates.io token), tag `v0.1.0`, GitHub release notes from the changelog.
