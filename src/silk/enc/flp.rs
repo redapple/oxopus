@@ -123,6 +123,15 @@ pub(crate) fn energy(a: &[f32], n: usize) -> f64 {
 /// `silk_autocorrelation_FLP`.
 pub(crate) fn autocorrelation(out: &mut [f32], x: &[f32], n: usize, count: usize) {
     let count = count.min(n);
+    #[cfg(target_arch = "aarch64")]
+    if !crate::arch::stock_x86::arm_fma() && crate::arch::cpu::neon() && n <= super::burg_neon::MAX_LEN && count <= 32 {
+        let mut p = [0f64; 32];
+        super::burg_neon::lagged_products(&mut p[..count], x, 0, n);
+        for (o, &p) in out[..count].iter_mut().zip(&p) {
+            *o = p as f32;
+        }
+        return;
+    }
     for i in 0..count {
         out[i] = inner_product(x, &x[i..], n - i) as f32;
     }
