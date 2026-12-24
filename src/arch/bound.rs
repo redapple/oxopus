@@ -407,7 +407,7 @@ pub(crate) fn xcorr(x: &[f32], y: &[f32], out: &mut [f32]) {
     }
     #[cfg(target_arch = "aarch64")]
     {
-        assert!(out.len() >= 32);
+        assert!(out.len() >= 64);
         // SAFETY: NEON is baseline, lengths asserted.
         unsafe { xcorr_neon(x, y, out) }
     }
@@ -441,29 +441,71 @@ unsafe fn xcorr_fma(x: &[f32], y: &[f32], out: &mut [f32]) {
     }
 }
 
+/// 64 lags a pass, sixteen accumulators, each load of `y` shared by eight of them (opus1's idea):
+/// accumulator `g` holds lags `4g..4g + 4`, and where it is at block `m - g` of `x` (four values),
+/// the `y` it needs starts at `4g + 4(m - g) = 4m`, the same for all. One load for eight
+/// multiply-adds instead of one each, and twice the accumulators keep the multipliers busy
+/// whatever a load that crosses a cache line does.
+///
 /// # Safety
-/// `out.len() >= 32`, `y.len() >= out.len() - 1 + x.len()`.
+/// `out.len() >= 64`, `y.len() >= out.len() - 1 + x.len()`.
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
 unsafe fn xcorr_neon(x: &[f32], y: &[f32], out: &mut [f32]) {
     use std::arch::aarch64::*;
+    /// Step `m` for the groups `g` in `$groups`: block `m - g` of `x`.
+    macro_rules! block {
+        ($a:ident, $b:ident, $xp:ident, $yp:ident, $m:expr, $groups:expr) => {{
+            let m: usize = $m;
+            let mut xs = [vdupq_n_f32(0.0); 8];
+            for g in $groups {
+                xs[g] = vld1q_f32($xp.add(4 * (m - g)));
+            }
+            macro_rules! step {
+                ($t:literal) => {
+                    let (v, w) = (vld1q_f32($yp.add(4 * m + $t)), vld1q_f32($yp.add(4 * m + 32 + $t)));
+                    for g in $groups {
+                        $a[g] = vfmaq_laneq_f32::<$t>($a[g], v, xs[g]);
+                        $b[g] = vfmaq_laneq_f32::<$t>($b[g], w, xs[g]);
+                    }
+                };
+            }
+            step!(0);
+            step!(1);
+            step!(2);
+            step!(3);
+        }};
+    }
+    let blocks = x.len() / 4;
     let mut i = 0;
     loop {
-        let mut a = [vdupq_n_f32(0.0); 8];
-        for (j, &xj) in x.iter().enumerate() {
-            let xv = vdupq_n_f32(xj);
-            let p = y.as_ptr().add(i + j);
-            for (k, a) in a.iter_mut().enumerate() {
-                *a = vfmaq_f32(*a, xv, vld1q_f32(p.add(4 * k)));
+        // group `g` reads `y` up to `4 * blocks + 4g + 3`, as far as its last lag needs
+        let (xp, yp) = (x.as_ptr(), y.as_ptr().add(i));
+        let (mut a, mut b) = ([vdupq_n_f32(0.0); 8], [vdupq_n_f32(0.0); 8]);
+        for m in 0..blocks + 7 {
+            if (7..blocks).contains(&m) {
+                continue;
+            }
+            block!(a, b, xp, yp, m, (m + 1).saturating_sub(blocks)..(m + 1).min(8));
+        }
+        for m in 7..blocks {
+            block!(a, b, xp, yp, m, 0..8);
+        }
+        for j in 4 * blocks..x.len() {
+            let xv = vdupq_n_f32(*xp.add(j));
+            for g in 0..8 {
+                a[g] = vfmaq_f32(a[g], xv, vld1q_f32(yp.add(j + 4 * g)));
+                b[g] = vfmaq_f32(b[g], xv, vld1q_f32(yp.add(j + 4 * g + 32)));
             }
         }
-        for (k, a) in a.iter().enumerate() {
-            vst1q_f32(out.as_mut_ptr().add(i + 4 * k), *a);
+        for g in 0..8 {
+            vst1q_f32(out.as_mut_ptr().add(i + 4 * g), a[g]);
+            vst1q_f32(out.as_mut_ptr().add(i + 4 * g + 32), b[g]);
         }
-        if i + 32 == out.len() {
+        if i + 64 == out.len() {
             return;
         }
-        i = (i + 32).min(out.len() - 32);
+        i = (i + 64).min(out.len() - 64);
     }
 }
 
@@ -482,6 +524,32 @@ pub(crate) fn without<R>(f: impl FnOnce() -> R) -> R {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every lag is there and within the bound, whatever the lengths leave over.
+    #[test]
+    fn xcorr_matches_serial() {
+        if !enabled_any_mode() {
+            return;
+        }
+        let mut seed = 21u32;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) as f32 / (1 << 24) as f32 - 0.5
+        };
+        for n in [1usize, 3, 4, 15, 30, 32, 35, 60, 120, 121, 122, 240] {
+            for lags in [64usize, 65, 127, 128, 200, 244, 256] {
+                let x: Vec<f32> = (0..n).map(|_| rnd()).collect();
+                let y: Vec<f32> = (0..n + lags - 1).map(|_| rnd()).collect();
+                let mut out = vec![f32::NAN; lags];
+                xcorr(&x, &y, &mut out);
+                for (l, o) in out.iter().enumerate() {
+                    let y = &y[l..l + n];
+                    let err = REL_1K * (dot(&x, &x) * dot(y, y)).sqrt();
+                    assert!((o - crate::arch::mathops::inner_prod(&x, y)).abs() <= err, "n {n} lags {lags} lag {l}");
+                }
+            }
+        }
+    }
 
     /// The serial sums stay within the bounds the callers rely on.
     #[test]
