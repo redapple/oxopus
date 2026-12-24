@@ -148,6 +148,10 @@ pub(crate) fn warped_autocorrelation(corr: &mut [f32], input: &[f32], warping: f
         }
         return warped_autocorrelation_fma(corr, input, warping, length, order);
     }
+    #[cfg(target_arch = "aarch64")]
+    if warped_autocorrelation_bounded(corr, input, warping, length, order) {
+        return;
+    }
     #[cfg(target_arch = "x86_64")]
     if crate::arch::cpu::avx2() && order <= MAX_SHAPE_LPC_ORDER && length <= WAVE_MAX_LEN {
         // SAFETY: AVX2 detected; `order` and `length` are within the kernel's fixed buffers.
@@ -172,6 +176,57 @@ pub(crate) fn warped_autocorrelation(corr: &mut [f32], input: &[f32], warping: f
 /// Longest window the wavefront kernel takes on the stack (the encoder's is at most 240 samples).
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 const WAVE_MAX_LEN: usize = 448;
+
+/// [`warped_autocorrelation_dyn`] by way of fused multiply-adds, which take 3 operations per tap
+/// instead of 5. `corr` holds the sums rounded from f64 to f32, so sums that are off by a little
+/// round to the same floats almost always. Returns `false`, for the caller to run the unfused
+/// loop, when a sum is too close to a rounding boundary to tell.
+///
+/// How far the two versions can be apart, with `u = 2^-53`, `E = |x|` (Euclidean norms over `n`)
+/// and `|w| <= 1/2`:
+/// - Tap `k` is an all-pass filter of tap `k - 1`, which keeps the norm: `|a_k| <= E`.
+/// - A step rounds up to 4 times. Its error is at most `u (2 |w a_k| + 2 |w a_{k-1}| + ...)`, in
+///   norm `(2 + 3 |w|) u E <= 3.5 u E`, and passes through `1 / (1 - w z^-1)`, a gain of at most
+///   2. So tap `k` is within `7 k u E` of the true one, `168 u E` for the last of 24.
+/// - The sum of `length` products with `x` adds `(length + 1) u E^2` to `|x| * 168 u E`.
+///
+/// Each version is within `(length + 169) u E^2` of the true sum, so the two are within twice
+/// that; `E^2` is `c[0]`. [`WARPED_REL`] doubles it, which leaves room for the terms in `u^2`
+/// and the rounding of the test itself. Underflow does not matter: it needs an `E^2` near 1e-300,
+/// where a non-zero one is at least 1e-90 (squares of floats), and with all of `x` zero both give zeros.
+///
+/// Not on x86-64: with AVX2 the fused loop is no faster (`docs/HISTORY.md`).
+#[cfg(target_arch = "aarch64")]
+fn warped_autocorrelation_bounded(
+    corr: &mut [f32],
+    input: &[f32],
+    warping: f32,
+    length: usize,
+    order: usize,
+) -> bool {
+    if !(crate::arch::bound::enabled_any_mode()
+        && order <= MAX_SHAPE_LPC_ORDER
+        && length <= WAVE_MAX_LEN
+        && warping.abs() <= 0.5)
+    {
+        return false;
+    }
+    let mut c = [0f64; MAX_SHAPE_LPC_ORDER + 1];
+    warped_sums_neon::<true>(&mut c, input, warping, length, order);
+    let err = c[0] * (length + 169) as f64 * WARPED_REL;
+    let mut sure = err < f64::MAX; // not NaN, not infinite
+    for (o, &v) in corr[..=order].iter_mut().zip(&c) {
+        let (lo, hi) = ((v - err) as f32, (v + err) as f32);
+        *o = v as f32;
+        sure &= lo.to_bits() == hi.to_bits();
+    }
+    // all of the input zero: the serial sums are +0.0
+    sure || c[..=order].iter().all(|v| v.to_bits() == 0)
+}
+
+/// `4 u`: see [`warped_autocorrelation_bounded`].
+#[cfg(target_arch = "aarch64")]
+const WARPED_REL: f64 = 2.0 * f64::EPSILON;
 
 /// Picks the kernel width for `order` (taps `0..=order`, 4 per vector).
 #[cfg(target_arch = "x86_64")]
@@ -284,7 +339,7 @@ unsafe fn warped_autocorrelation_strided_avx2<const NV: usize>(
     }
 }
 
-/// [`warped_autocorrelation_strided_neon`] with `NV` picked so that `order < 2 * NV`.
+/// [`warped_autocorrelation_dyn`] (with `F`: `warped_autocorrelation_fma`) in NEON, bit for bit.
 #[cfg(target_arch = "aarch64")]
 fn warped_autocorrelation_wave_neon<const F: bool>(
     corr: &mut [f32],
@@ -293,102 +348,142 @@ fn warped_autocorrelation_wave_neon<const F: bool>(
     length: usize,
     order: usize,
 ) {
-    let f = match order / 2 + 1 {
-        1 => warped_autocorrelation_strided_neon::<1, F>,
-        2 => warped_autocorrelation_strided_neon::<2, F>,
-        3 => warped_autocorrelation_strided_neon::<3, F>,
-        4 => warped_autocorrelation_strided_neon::<4, F>,
-        5 => warped_autocorrelation_strided_neon::<5, F>,
-        6 => warped_autocorrelation_strided_neon::<6, F>,
-        7 => warped_autocorrelation_strided_neon::<7, F>,
-        8 => warped_autocorrelation_strided_neon::<8, F>,
-        9 => warped_autocorrelation_strided_neon::<9, F>,
-        10 => warped_autocorrelation_strided_neon::<10, F>,
-        11 => warped_autocorrelation_strided_neon::<11, F>,
-        12 => warped_autocorrelation_strided_neon::<12, F>,
-        _ => warped_autocorrelation_strided_neon::<13, F>,
-    };
-    f(corr, input, warping, length, order)
+    let mut c = [0f64; MAX_SHAPE_LPC_ORDER + 1];
+    warped_sums_neon::<F>(&mut c, input, warping, length, order);
+    for (o, &v) in corr[..=order].iter_mut().zip(&c) {
+        *o = v as f32;
+    }
 }
 
-/// `warped_autocorrelation_strided_avx2` with 2 f64 lanes: lane `j` of vector `v` holds tap
-/// `k = j * NV + v`, so tap `k - 1` is the same lane of vector `v - 1` and only vector 0 takes
-/// a lane shift (of vector `NV - 1`) per anti-diagonal. Same unfused f64 mul / add / sub per lane
-/// as the scalar loop, `c[k]` summed in the order of `n`: equal bit for bit. With `F` (stock
-/// arm64 mode) the lanes do `warped_autocorrelation_fma`'s fused steps instead (`vfmaq`/`vfmsq`).
+/// The sums of `warped_autocorrelation_wave_neon` before their rounding to f32. Tap 0 is the input
+/// itself; the others go in one or two passes of [`warped_pass_neon`], as many as keep the pass's
+/// `3 * V` vectors of state in registers.
 #[cfg(target_arch = "aarch64")]
-fn warped_autocorrelation_strided_neon<const NV: usize, const F: bool>(
-    corr: &mut [f32],
+fn warped_sums_neon<const F: bool>(
+    corr: &mut [f64; MAX_SHAPE_LPC_ORDER + 1],
     input: &[f32],
     warping: f32,
     length: usize,
     order: usize,
 ) {
-    use core::arch::aarch64::*;
-    assert!(order < 2 * NV && order <= MAX_SHAPE_LPC_ORDER && length <= WAVE_MAX_LEN);
-    assert!(corr.len() > order && input.len() >= length);
-    const LEAD: usize = 13 + 14; // room for m - NV < 0 and m = t - v < 0
-    // zero before and after the input
-    let mut xp = [0f64; LEAD + WAVE_MAX_LEN + MAX_SHAPE_LPC_ORDER + 2];
-    for (o, &v) in xp[LEAD..].iter_mut().zip(&input[..length]) {
-        *o = v as f64;
+    assert!(order <= MAX_SHAPE_LPC_ORDER && length <= WAVE_MAX_LEN && input.len() >= length);
+    // tap 0, for the first pass
+    let mut tap = [0f64; WAVE_MAX_LEN + 2 * WARPED_PAD];
+    let mut c0 = 0f64;
+    for (o, &v) in tap[WARPED_PAD..].iter_mut().zip(&input[..length]) {
+        let v = v as f64;
+        *o = v;
+        c0 = if F { v.mul_add(v, c0) } else { c0 + v * v };
     }
-    let steps = length + order;
-    // SAFETY: NEON is baseline on aarch64; the pointer loads are bounded where they are made, the
-    // rest of the indexing is checked.
+    corr[0] = c0;
+    let x = tap;
+    // taps past `order` may be computed too, into this
+    let mut c = [0f64; MAX_SHAPE_LPC_ORDER + 1 + 16];
+    let w = warping as f64;
+    match order {
+        0..=12 => warped_pass_neon::<6, F>(&mut c[1..13], &mut tap, &x, w, length),
+        13..=14 => warped_pass_neon::<7, F>(&mut c[1..15], &mut tap, &x, w, length),
+        15..=16 => warped_pass_neon::<8, F>(&mut c[1..17], &mut tap, &x, w, length),
+        17..=20 => {
+            warped_pass_neon::<5, F>(&mut c[1..11], &mut tap, &x, w, length);
+            warped_pass_neon::<5, F>(&mut c[11..21], &mut tap, &x, w, length);
+        }
+        _ => {
+            warped_pass_neon::<6, F>(&mut c[1..13], &mut tap, &x, w, length);
+            warped_pass_neon::<6, F>(&mut c[13..25], &mut tap, &x, w, length);
+        }
+    }
+    corr[1..=order].copy_from_slice(&c[1..=order]);
+}
+
+/// Zeros on either side of the series of [`warped_pass_neon`], at least `2 * V`.
+#[cfg(target_arch = "aarch64")]
+const WARPED_PAD: usize = 24;
+
+/// The next `2 * V` taps of the warped autocorrelation and their sums `c`, from the series of the tap
+/// before them (`tap[WARPED_PAD + n]` is sample `n`), which becomes the series of the last of them. `x` is
+/// the input in the same layout.
+///
+/// `warped_autocorrelation_strided_avx2` with 2 lanes: lane `j` of vector `v` holds tap `j * V + v`, so the tap before it is
+/// the same lane of vector `v - 1`, and only vector 0 takes a lane shift (of vector `V - 1`) and a
+/// value of the series per anti-diagonal. Same unfused f64 mul / add / sub per lane as the scalar
+/// loop, `c[k]` summed in the order of `n`: equal bit for bit. With `F` the lanes do
+/// `warped_autocorrelation_fma`'s fused steps instead.
+#[cfg(target_arch = "aarch64")]
+#[inline(never)]
+fn warped_pass_neon<const V: usize, const F: bool>(
+    c: &mut [f64],
+    tap: &mut [f64; WAVE_MAX_LEN + 2 * WARPED_PAD],
+    x: &[f64; WAVE_MAX_LEN + 2 * WARPED_PAD],
+    warping: f64,
+    length: usize,
+) {
+    use core::arch::aarch64::*;
+    const { assert!(2 * V < WARPED_PAD) };
+    assert!(c.len() == 2 * V && length <= WAVE_MAX_LEN);
+    // the last tap's sample `length - 1` is on anti-diagonal `length - 1 + 2 * V - 1`
+    let steps = length + 2 * V - 1;
+    // SAFETY: NEON is baseline on aarch64; the pointer accesses are bounded where they are made.
     unsafe {
         let zero = vdupq_n_f64(0.0);
-        // xs[i] = [x_m, x_{m - NV}] with m = i - NV (zero outside 0..length): two consecutive
-        // xs are the two zips of two unaligned loads. Left uninitialised past what is read below.
-        let mut xs = [const { std::mem::MaybeUninit::<float64x2_t>::uninit() }; WAVE_MAX_LEN + MAX_SHAPE_LPC_ORDER + 14];
-        let mut i = 0;
-        while i < steps + NV {
-            // `LEAD + i - 2 * NV >= 1` and `LEAD + i - NV + 2 <= LEAD + steps + 1 <= xp.len()`
-            let p = xp.as_ptr().add(LEAD + i - NV);
-            let (a, b) = (vld1q_f64(p), vld1q_f64(p.sub(NV)));
-            xs[i].write(vzip1q_f64(a, b));
-            xs[i + 1].write(vzip2q_f64(a, b));
-            i += 2;
+        // pairs[i] = [x_m, x_{m - V}] with m = i - V, zero outside the input
+        let mut pairs = [zero; WAVE_MAX_LEN + 2 * WARPED_PAD];
+        for (i, p_out) in pairs[V..V + steps].iter_mut().enumerate() {
+            // `i < steps < WAVE_MAX_LEN + WARPED_PAD`, `V < WARPED_PAD`
+            let p = x.as_ptr().add(WARPED_PAD + i);
+            *p_out = vcombine_f64(vld1_f64(p), vld1_f64(p.sub(V)));
         }
-        let xs = std::slice::from_raw_parts(xs.as_ptr() as *const float64x2_t, steps + NV);
-        let w = vdupq_n_f64(warping as f64);
-        let shift = |a: float64x2_t| vextq_f64::<1>(zero, a); // [0, a0]
-        let (mut w1, mut w2, mut c) = ([zero; NV], [zero; NV], [zero; NV]); // taps at t-1, t-2
-        let mut s2 = zero; // tap k-1 for vector 0 at t-2
-        for t in 0..steps {
-            let s1 = shift(w1[NV - 1]); // tap k-1 for vector 0 at t-1
-            let mut nw = [zero; NV];
-            for v in 0..NV {
-                let (a1, a2) = if v == 0 { (s1, s2) } else { (w1[v - 1], w2[v - 1]) };
-                // W2[k-1] + w * W1[k] - w * W1[k-1], unfused, left to right
-                let mut nv = if F {
-                    // fma(-w, W1[k-1], fma(w, W1[k], W2[k-1]))
-                    vfmsq_f64(vfmaq_f64(a2, w, w1[v]), w, a1)
-                } else {
-                    vsubq_f64(vaddq_f64(a2, vmulq_f64(w, w1[v])), vmulq_f64(w, a1))
-                };
-                if v == 0 {
-                    // tap 0 is the input itself
-                    nv = vsetq_lane_f64::<0>(if t < length { xp[LEAD + t] } else { 0.0 }, nv);
+        let w = vdupq_n_f64(warping);
+        let (mut w1, mut w2, mut sum) = ([zero; V], [zero; V], [zero; V]); // taps at t-1, t-2
+        let mut s2 = zero; // the taps before vector 0's at t-2
+        let (tp, pp) = (tap.as_mut_ptr(), pairs.as_ptr());
+        let mut t = 0;
+        // one anti-diagonal
+        macro_rules! step {
+            () => {
+                // the taps before vector 0's: the series at sample t (the store below, at step t, goes
+                // to sample t - (2 V - 1)), and lane 0 of the last vector
+                let s1 = vcombine_f64(vld1_f64(tp.add(WARPED_PAD + t)), vget_low_f64(w1[V - 1]));
+                let mut nw = [zero; V];
+                for v in 0..V {
+                    let (a1, a2) = if v == 0 { (s1, s2) } else { (w1[v - 1], w2[v - 1]) };
+                    // a_{k-1}(n-1) + w * a_k(n-1) - w * a_{k-1}(n)
+                    let nv = if F {
+                        vfmsq_f64(vfmaq_f64(a2, w, w1[v]), w, a1)
+                    } else {
+                        vsubq_f64(vaddq_f64(a2, vmulq_f64(w, w1[v])), vmulq_f64(w, a1))
+                    };
+                    // c[k] += x_n * a_k(n), n = t - v (lane 0): pairs[V + t - v]
+                    let xv = vld1q_f64(pp.add(V + t - v) as *const f64);
+                    sum[v] = if F { vfmaq_f64(sum[v], xv, nv) } else { vaddq_f64(sum[v], vmulq_f64(xv, nv)) };
+                    nw[v] = nv;
                 }
-                // c[k] += x_{t-k} * a_k(t-k)
-                c[v] = if F {
-                    vfmaq_f64(c[v], xs[t + NV - v], nv)
-                } else {
-                    vaddq_f64(c[v], vmulq_f64(xs[t + NV - v], nv))
-                };
-                nw[v] = nv;
-            }
-            s2 = s1;
-            w2 = w1;
-            w1 = nw;
+                // sample t - (2 V - 1) of the last tap; the padding takes those before sample 0
+                vst1q_lane_f64::<1>(tp.add(WARPED_PAD + 1 + t - 2 * V), nw[V - 1]);
+                s2 = s1;
+                w2 = w1;
+                w1 = nw;
+                t += 1;
+            };
         }
-        let mut out = [[0f64; 2]; NV];
-        for v in 0..NV {
-            vst1q_f64(out[v].as_mut_ptr(), c[v]);
+        // Eight at a time: a fused step overwrites a_{k-1}(n-1), so every vector moves to another
+        // register; within the unrolled body the compiler follows that without copies.
+        while t + 8 <= steps {
+            step!();
+            step!();
+            step!();
+            step!();
+            step!();
+            step!();
+            step!();
+            step!();
         }
-        for k in 0..=order {
-            corr[k] = out[k % NV][k / NV] as f32;
+        while t < steps {
+            step!();
+        }
+        for (v, s) in sum.iter().enumerate() {
+            c[v] = vgetq_lane_f64::<0>(*s);
+            c[v + V] = vgetq_lane_f64::<1>(*s);
         }
     }
 }
@@ -654,6 +749,58 @@ mod wa_tests {
                     assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits), "len {len} order {order} w {w}");
                 }
             }
+        }
+    }
+
+    /// The fused sums behind their bound: they decide nearly always, then with the serial loop's
+    /// floats, and stay well inside the bound, on noise, tones, a window with a gap, and silence.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn warped_autocorrelation_bounded_matches_dyn() {
+        if !crate::arch::bound::enabled_any_mode() {
+            return;
+        }
+        let mut seed = 23u32;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) as f32 / (1 << 24) as f32 - 0.5
+        };
+        // [what the encoder has: warping, whole windows, sound; degenerate input]
+        let (mut runs, mut undecided) = ([0; 2], [0; 2]);
+        for trial in 0..20_000usize {
+            let len = [120usize, 180, 240, 1, 3, 448][trial % 6];
+            let order = [12usize, 14, 16, 20, 24, 24, 24][trial % 7];
+            let w = [0.0f32, 0.12, 0.19, 0.25, 0.5, -0.5, 0.01][trial / 7 % 7];
+            let class = !(len >= 120 && w.abs() > 0.1 && trial / 11 % 5 != 3) as usize;
+            let (f, amp) = (rnd() * 3.0, 10f32.powi((trial / 49 % 9) as i32 - 3));
+            let x: Vec<f32> = (0..len)
+                .map(|i| {
+                    amp * match trial / 11 % 5 {
+                        0 => rnd(),
+                        1 => (i as f32 * f).sin(),
+                        2 => (i as f32 * f).sin() + 1e-5 * rnd(),
+                        3 if i % 97 > 30 => 0.0,
+                        3 => rnd() * rnd() * rnd(),
+                        _ => ((i as f32 * f).sin() * 8.0).round(),
+                    }
+                })
+                .collect();
+            let (mut a, mut b) = ([0f32; 25], [0f32; 25]);
+            warped_autocorrelation_dyn(&mut b, &x, w, len, order);
+            runs[class] += 1;
+            if warped_autocorrelation_bounded(&mut a, &x, w, len, order) {
+                assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits), "trial {trial} len {len} order {order} w {w}");
+            } else {
+                undecided[class] += 1;
+            }
+        }
+        println!("undecided: {undecided:?} of {runs:?}");
+        assert!(undecided[0] * 50 < runs[0], "undecided: {undecided:?} of {runs:?}");
+        for x in [vec![0f32; 240], vec![f32::NAN; 240], vec![f32::MAX; 240], vec![-0f32; 240]] {
+            let (mut a, mut b) = ([0f32; 25], [0f32; 25]);
+            warped_autocorrelation(&mut a, &x, 0.2, 240, 24);
+            warped_autocorrelation_dyn(&mut b, &x, 0.2, 240, 24);
+            assert!(a.iter().zip(&b).all(|(p, q)| p.to_bits() == q.to_bits() || p.is_nan() && q.is_nan()), "{:?}", x[0]);
         }
     }
 
