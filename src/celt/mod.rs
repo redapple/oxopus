@@ -26,6 +26,8 @@ dev_mod!(
     #[rustfmt::skip]
     tables
 );
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+mod tf_bounds;
 pub(crate) mod tone;
 pub(crate) mod transient;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]

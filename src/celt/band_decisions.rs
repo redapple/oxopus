@@ -282,6 +282,56 @@ fn abs_sums_levels(a: &[&[f32]; 6], cnt: usize, n: usize) -> [f32; 6] {
     }
 }
 
+/// The search of `tf_analysis` for the best level of one band.
+pub(super) fn best_level_port(orig: &[f32], lm: usize, is_transient: bool, bias: f32, fma: bool) -> i32 {
+    let lmi = lm as i32;
+    let n = orig.len();
+    let narrow = n == 1 << lm;
+    // `l1_metric`: when in doubt, prefer good freq resolution (fused in stock arm64 mode, as clang builds it)
+    let l1_metric = |sum: f32, b: i32| crate::arch::mathops::madd(b as f32 * bias, sum, sum, fma);
+    // The levels of one band, as separate arrays so that their sums can run together: the band
+    // itself, then (transient, not narrow) its Haar step at level `lm`, then the successive Haar
+    // steps `k = 0..kmax` of the band. Each is written once, out of place.
+    let mut buf = [[0.0f32; 176]; 5];
+    let extra = is_transient && !narrow;
+    let kmax = lmi + (!(is_transient || narrow)) as i32;
+    let mut nb = 0; // buffers filled
+    if extra {
+        haar1_to(orig, &mut buf[0][..n], n >> lm, 1 << lm);
+        nb = 1;
+    }
+    let chain = nb; // first buffer of the k = 0.. chain
+    for k in 0..kmax as usize {
+        let (done, rest) = buf.split_at_mut(chain + k);
+        let src: &[f32] = if k == 0 { orig } else { &done[chain + k - 1][..n] };
+        haar1_to(src, &mut rest[0][..n], n >> k, 1 << k);
+        nb += 1;
+    }
+    let mut arrs: [&[f32]; 6] = [orig; 6];
+    for (j, b) in buf[..nb].iter().enumerate() {
+        arrs[1 + j] = &b[..n];
+    }
+    let sums = abs_sums_levels(&arrs, 1 + nb, n);
+    let mut best_l1 = l1_metric(sums[0], if is_transient { lmi } else { 0 });
+    let mut best_level = 0i32;
+    if extra {
+        let l1 = l1_metric(sums[1], lmi + 1);
+        if l1 < best_l1 {
+            best_l1 = l1;
+            best_level = -1;
+        }
+    }
+    for k in 0..kmax {
+        let b = if is_transient { lmi - k - 1 } else { k + 1 };
+        let l1 = l1_metric(sums[1 + chain + k as usize], b);
+        if l1 < best_l1 {
+            best_l1 = l1;
+            best_level = k + 1;
+        }
+    }
+    best_level
+}
+
 /// `tf_analysis` (mono, tf_chan = 0). Returns tf_select.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn tf_analysis(
@@ -301,54 +351,16 @@ pub(crate) fn tf_analysis(
     let lmi = lm as i32;
     let it = is_transient as usize;
     let fma = crate::arch::stock_x86::arm_fma();
-    // `l1_metric`: when in doubt, prefer good freq resolution (fused in stock arm64 mode, as clang builds it)
-    let l1_metric = |sum: f32, b: i32| crate::arch::mathops::madd(b as f32 * bias, sum, sum, fma);
     let mut metric = [0i32; NB_EBANDS];
-    // The levels of one band, as separate arrays so that their sums can run together: the band
-    // itself, then (transient, not narrow) its Haar step at level `lm`, then the successive Haar
-    // steps `k = 0..kmax` of the band. Each is written once, out of place.
-    let mut buf = [[0.0f32; 176]; 5];
     for i in 0..len {
         let bw = (EBANDS[i + 1] - EBANDS[i]) as usize;
-        let n = bw << lm;
         let narrow = bw == 1;
-        let orig = &x[(EBANDS[i] as usize) << lm..][..n];
-        let extra = is_transient && !narrow;
-        let kmax = lmi + (!(is_transient || narrow)) as i32;
-        let mut nb = 0; // buffers filled
-        if extra {
-            haar1_to(orig, &mut buf[0][..n], n >> lm, 1 << lm);
-            nb = 1;
-        }
-        let chain = nb; // first buffer of the k = 0.. chain
-        for k in 0..kmax as usize {
-            let (done, rest) = buf.split_at_mut(chain + k);
-            let src: &[f32] = if k == 0 { orig } else { &done[chain + k - 1][..n] };
-            haar1_to(src, &mut rest[0][..n], n >> k, 1 << k);
-            nb += 1;
-        }
-        let mut arrs: [&[f32]; 6] = [orig; 6];
-        for (j, b) in buf[..nb].iter().enumerate() {
-            arrs[1 + j] = &b[..n];
-        }
-        let sums = abs_sums_levels(&arrs, 1 + nb, n);
-        let mut best_l1 = l1_metric(sums[0], if is_transient { lmi } else { 0 });
-        let mut best_level = 0i32;
-        if extra {
-            let l1 = l1_metric(sums[1], lmi + 1);
-            if l1 < best_l1 {
-                best_l1 = l1;
-                best_level = -1;
-            }
-        }
-        for k in 0..kmax {
-            let b = if is_transient { lmi - k - 1 } else { k + 1 };
-            let l1 = l1_metric(sums[1 + chain + k as usize], b);
-            if l1 < best_l1 {
-                best_l1 = l1;
-                best_level = k + 1;
-            }
-        }
+        let band = &x[(EBANDS[i] as usize) << lm..][..bw << lm];
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        let level = super::tf_bounds::best_level(band, lm, is_transient, bias);
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        let level = None;
+        let best_level = level.unwrap_or_else(|| best_level_port(band, lm, is_transient, bias, fma));
         metric[i] = if is_transient { 2 * best_level } else { -2 * best_level };
         if narrow && (metric[i] == 0 || metric[i] == -2 * lmi) {
             metric[i] -= 1;
