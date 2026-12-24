@@ -9,6 +9,24 @@ use crate::opus::packet::{self, Mode};
 use crate::rangecoder::dec::RangeDecoder;
 use crate::silk::decoder::SilkDecoder;
 
+/// An Opus decoder for one mono or stereo stream: CELT, SILK and hybrid packets in, 48 kHz
+/// interleaved stereo out, bit-exact with plain-C float libopus 1.6.1.
+///
+/// The output format is fixed: always 48 kHz, always two channels (mono is duplicated). Packet
+/// loss concealment is not implemented; frames of one byte or less (lost or DTX) decode as silence.
+/// Pre-skip, output gain and end trimming belong to the container:
+/// [`OggOpusDecoder`](crate::container::ogg::OggOpusDecoder) applies them.
+///
+/// ```
+/// use oxopus::OpusDecoder;
+///
+/// let mut dec = OpusDecoder::new();
+/// let mut pcm = Vec::new();
+/// // a 20 ms CELT frame without data: silence
+/// let n = dec.decode_packet(&[0xfc], &mut pcm)?;
+/// assert_eq!((n, pcm.len()), (960, 2 * 960));
+/// # Ok::<(), oxopus::DecodeError>(())
+/// ```
 pub struct OpusDecoder {
     celt: CeltDecoder,
     /// `st->rangeFinal` of the Opus layer: the frame's range coder state xor the redundancy frame's.
@@ -24,12 +42,13 @@ pub struct OpusDecoder {
 
 /// Why [`OpusDecoder::decode_packet`] or [`OpusDecoder::decode_packet_into`]
 /// failed.
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum DecodeError {
     /// A valid stream that needs something not implemented (packet loss concealment).
     Unsupported(&'static str),
     /// The packet framing is invalid (RFC 6716 §3).
-    Packet(String),
+    Packet(packet::PacketError),
     /// The output slice is too short for the packet.
     BufferTooSmall,
     /// The coded data is inconsistent with the packet length.
@@ -88,6 +107,15 @@ impl OpusDecoder {
         }
     }
 
+    /// Back to the state of a new decoder, to start another stream or continue after a seek. The
+    /// setting of [`Self::set_fast`] stays.
+    pub fn reset(&mut self) {
+        let (fast, shortcut) = (self.fast, self.celt.mono_shortcut);
+        *self = Self::new();
+        self.set_fast(fast);
+        self.set_mono_shortcut(shortcut);
+    }
+
     /// Test knob: `false` synthesizes both channels of a mono frame, as libopus
     /// does. Output is identical either way.
     #[doc(hidden)]
@@ -99,6 +127,7 @@ impl OpusDecoder {
     /// rotation and de-emphasis), like FFmpeg. Output is no longer bit-exact
     /// with libopus. Needs AVX2 + FMA on x86-64; on aarch64 (NEON FMA is baseline) it also fuses
     /// the FFT butterflies, the IMDCT rotations and the comb filter, like a clang-built libopus.
+    /// Experimental: what it changes may differ between versions.
     pub fn set_fast(&mut self, on: bool) {
         self.fast = on;
         self.celt.fast = on;

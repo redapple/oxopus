@@ -35,6 +35,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
+      # the crate as it would be published builds on its own
+      - run: cargo publish --dry-run --locked
 
   aarch64:
     runs-on: ubuntu-24.04-arm

@@ -2,9 +2,9 @@
 //! byte for byte, apart from the OpusTags page. See `docs/OPUSENC_NOTES.md`.
 //!
 //! Layers, mirroring the C code:
-//! - [`MsStream`]: the single-stream `opus_multistream_encode_native` path
+//! - `MsStream`: the single-stream `opus_multistream_encode_native` path
 //!   (rate allocation, CBR packet size, repacketizer);
-//! - [`OggPacker`]: libopusenc's `ogg_packer.c`;
+//! - `OggPacker`: libopusenc's `ogg_packer.c`;
 //! - [`OggOpusWriter`]: libopusenc's `opusenc.c` (2 s decision buffer, granules,
 //!   LPC padding at the end, resampling of non-48 kHz input).
 
@@ -32,7 +32,7 @@ fn bitrate_to_bits(bitrate: i32, frame: i32) -> i32 {
 
 /// One Opus stream driven the way `opus_multistream_encode_float` drives it
 /// for mapping family 0 (mono or one coupled stereo stream).
-pub struct MsStream {
+pub(crate) struct MsStream {
     enc: OpusEncoder,
     ch: usize,
     /// Multistream `bitrate_bps` (explicit; opusenc always sets one).
@@ -122,7 +122,7 @@ fn ogg_crc(page: &[u8]) -> u32 {
 
 /// libopusenc's `oggpacker`: packets are collected until a page is flushed;
 /// pages are written out as soon as they exist (`output_pages`).
-pub struct OggPacker {
+pub(crate) struct OggPacker {
     serial: u32,
     data: Vec<u8>,
     lacing: Vec<u8>,
@@ -313,11 +313,17 @@ fn extend_signal(x: &mut [f32], pos: usize, before: usize, after: usize, channel
 pub struct WriterConfig {
     /// Input sample rate (written to OpusHead; resampled to 48 kHz if different).
     pub rate: u32,
+    /// 1 or 2.
     pub channels: usize,
+    /// Bits per second.
     pub bitrate: i32,
+    /// CBR, VBR or constrained VBR.
     pub rate_mode: RateMode,
+    /// 0 to 10.
     pub complexity: i32,
+    /// Significant bits of the input, 8 to 24.
     pub lsb_depth: i32,
+    /// Serial number of the Ogg stream.
     pub serial: u32,
     /// `OPE_SET_MUXING_DELAY`, 48 kHz samples.
     pub muxing_delay: u64,
@@ -325,6 +331,7 @@ pub struct WriterConfig {
     pub comment_padding: usize,
     /// `OPE_SET_HEADER_GAIN`: OpusHead output gain, Q7.8 dB.
     pub output_gain: i16,
+    /// The vendor string of OpusTags.
     pub vendor: String,
     /// `TAG=value` strings.
     pub comments: Vec<String>,
@@ -370,6 +377,7 @@ impl<W: Write> OggOpusWriter<W> {
         self.st.enc.set_stock_x86_kernels(on)
     }
 
+    /// Starts a file: the headers go out with the first audio.
     pub fn new(out: W, cfg: WriterConfig) -> Result<Self, EncodeError> {
         let ch = cfg.channels;
         let st = MsStream::new(ch, cfg.bitrate, cfg.rate_mode, cfg.complexity, cfg.lsb_depth)?;
@@ -547,9 +555,13 @@ impl<W: Write> OggOpusWriter<W> {
     }
 }
 
+/// Why [`OggOpusWriter`] stopped.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum WriteError {
+    /// The encoder refused the input.
     Encode(EncodeError),
+    /// The output could not be written.
     Io(io::Error),
 }
 
@@ -567,9 +579,16 @@ impl From<io::Error> for WriteError {
 impl std::fmt::Display for WriteError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            WriteError::Encode(e) => write!(f, "encoder: {e:?}"),
+            WriteError::Encode(e) => write!(f, "encoder: {e}"),
             WriteError::Io(e) => write!(f, "{e}"),
         }
     }
 }
-impl std::error::Error for WriteError {}
+impl std::error::Error for WriteError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            WriteError::Encode(e) => Some(e),
+            WriteError::Io(e) => Some(e),
+        }
+    }
+}

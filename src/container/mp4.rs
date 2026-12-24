@@ -24,6 +24,19 @@ const TRACK_ID: u32 = 1;
 /// The flat layout's chunks, `(first packet, packet count)`, and their file offsets.
 type Tables<'a> = (&'a [(usize, usize)], &'a [u32]);
 
+/// Why [`from_ogg_opus`] refused its input. The text is for people, not for matching.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mp4Error(String);
+
+impl std::fmt::Display for Mp4Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Mp4Error {}
+
+/// Layout of the MP4 file.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Mp4Options {
     /// `Some(n)`: fragmented layout with fragments of at least `n` samples at
@@ -641,10 +654,11 @@ fn fragmented(s: &Stream, target: u32) -> Result<Vec<u8>, String> {
 /// Repackages a complete Ogg Opus file as MP4. The Opus packets are copied
 /// unchanged and the
 /// OpusTags become iTunes-style metadata.
-pub fn from_ogg_opus(ogg: &[u8], opts: &Mp4Options) -> Result<Vec<u8>, String> {
-    let s = read_ogg(ogg)?;
+pub fn from_ogg_opus(ogg: &[u8], opts: &Mp4Options) -> Result<Vec<u8>, Mp4Error> {
+    let s = read_ogg(ogg).map_err(Mp4Error)?;
     match opts.fragment {
         None => flat(&s),
         Some(target) => fragmented(&s, target),
     }
+    .map_err(Mp4Error)
 }

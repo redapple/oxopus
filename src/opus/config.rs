@@ -24,11 +24,17 @@ pub enum RateMode {
     Cvbr,
 }
 
+/// Why the encoder refused a setting or a frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum EncodeError {
+    /// Channels must be 1 or 2.
     InvalidChannels,
+    /// Complexity must be 0 to 10.
     InvalidComplexity,
+    /// The bitrate must be positive.
     InvalidBitrate,
+    /// The input depth must be 8 to 24 bits.
     InvalidLsbDepth,
     /// The PCM slice is empty or not a multiple of the channel count.
     InvalidPcmLength,
@@ -37,7 +43,7 @@ pub enum EncodeError {
     /// The output buffer is empty.
     BufferTooSmall,
     /// libopus would code a hybrid (or CELT) frame longer than 20 ms as repacketized 20 ms
-    /// frames, which is not ported yet (docs/PLAN.md Phase 8). The encoder state is unspecified afterwards:
+    /// frames, which is not implemented. The encoder state is unspecified afterwards:
     /// call `reset()`.
     Unsupported,
 }
@@ -52,28 +58,29 @@ impl std::fmt::Display for EncodeError {
             EncodeError::InvalidPcmLength => "pcm length is zero or not a multiple of the channel count",
             EncodeError::InvalidFrameSize => "frame size must be 120, 240, 480 or 960 samples per channel",
             EncodeError::BufferTooSmall => "output buffer is empty",
-            EncodeError::Unsupported => "libopus would code this frame as SILK or hybrid, which is not supported yet",
+            EncodeError::Unsupported => {
+                "libopus would code this input as repacketized 20 ms frames, which is not supported"
+            }
         })
     }
 }
 
 impl std::error::Error for EncodeError {}
 
-/// `OPUS_APPLICATION_*`. `RestrictedLowDelay` is CELT-only with no look-ahead
-/// delay compensation; `Audio` adds the Opus layer's 4 ms delay buffer and,
-/// as it is ported (docs/PLAN.md Phase 6), the automatic mode, bandwidth and
-/// channel decisions.
+/// `OPUS_APPLICATION_*`: what the encoder optimises for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Application {
+    /// CELT only, without the 4 ms of delay that the mode decisions need.
     RestrictedLowDelay,
+    /// Music and speech: mode, bandwidth and channels are chosen automatically.
     Audio,
 }
 
-/// Coded audio bandwidth (`OPUS_BANDWIDTH_*`). `Auto` lets the encoder pick it
-/// (fullband while the automatic decision is not ported, see docs/PLAN.md
-/// Phase 6).
+/// Coded audio bandwidth (`OPUS_BANDWIDTH_*`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Bandwidth {
+    /// The encoder picks it.
     Auto,
     /// 4 kHz (CELT end band 13).
     Narrowband,
@@ -107,18 +114,26 @@ impl Bandwidth {
 /// `OPUS_SET_FORCE_MODE`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ForceMode {
+    /// CELT only.
     Celt,
+    /// SILK only.
     Silk,
+    /// SILK up to 8 kHz, CELT above.
     Hybrid,
 }
 
 /// Encoder settings; `Default` matches a fresh libopus encoder (stereo, auto
-/// bitrate, complexity 9, constrained VBR, 24-bit input).
+/// bitrate, complexity 9, constrained VBR, 24-bit input). End a literal with
+/// `..Default::default()`: later versions may add settings.
 #[derive(Clone, Copy, Debug)]
 pub struct EncoderConfig {
+    /// 1 or 2.
     pub channels: usize,
+    /// Target bitrate.
     pub bitrate: Bitrate,
+    /// 0 (fastest) to 10 (best).
     pub complexity: i32,
+    /// CBR, VBR or constrained VBR.
     pub rate_mode: RateMode,
     /// Significant bits of the input (`OPUS_SET_LSB_DEPTH`), 8..=24.
     pub lsb_depth: i32,

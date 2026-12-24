@@ -80,7 +80,7 @@ jobs:
           [ -d tools/cmp_opus1 ] && (cd tools/cmp_opus1 && cargo build -q --release) && cp tools/cmp_opus1/target/release/cmp_opus1 /tmp/bin/opus1
           # line tables, same codegen as release, for the inline-aware profile (tools/perf_inline.py)
           if [ "$PROFILE" != none ]; then
-            (cd /tmp/w/$sb && CARGO_PROFILE_PROFILING_DEBUG=line-tables-only cargo build -q --profile profiling --bin bench)
+            (cd /tmp/w/$sb && CARGO_PROFILE_PROFILING_DEBUG=line-tables-only cargo build -q --profile profiling --features devtools --bin bench)
             cp /tmp/w/$sb/target/profiling/bench /tmp/bin/B_dec_lines
             (cd /tmp/w/$sb && CARGO_PROFILE_PROFILING_DEBUG=line-tables-only cargo build -q --profile profiling --features devtools --bin appbench)
             cp /tmp/w/$sb/target/profiling/appbench /tmp/bin/B_enc_lines

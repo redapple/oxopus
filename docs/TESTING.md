@@ -19,7 +19,7 @@ plain C) into the gitignored `references/` and builds the C harnesses into
 ```
 tools/ogg2pkts.py in.opus in.pkts                     # Ogg -> length-prefixed packets
 references/bin/refdec in.pkts ref.f32                 # libopus output
-cargo run --release --bin decode -- --raw in.pkts out.f32
+cargo run --release --features devtools --bin decode -- --raw in.pkts out.f32
 cmp out.f32 ref.f32                                   # must be identical
 references/bin/snr out.f32 ref.f32                    # or an SNR report
 ```

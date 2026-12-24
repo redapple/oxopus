@@ -77,7 +77,7 @@ jobs:
           (cd /tmp/w/$sb && CARGO_PROFILE_PROFILING_DEBUG=line-tables-only cargo build -q --profile profiling --features devtools --bin appbench)
           cp /tmp/w/$sb/target/profiling/appbench /tmp/bin/B_enc_lines
           (cd tools/cmp_opus1 && cargo build -q --release) && cp tools/cmp_opus1/target/release/cmp_opus1 /tmp/bin/opus1
-          (cd /tmp/w/$sb && CARGO_PROFILE_PROFILING_DEBUG=line-tables-only cargo build -q --profile profiling --bin bench)
+          (cd /tmp/w/$sb && CARGO_PROFILE_PROFILING_DEBUG=line-tables-only cargo build -q --profile profiling --features devtools --bin bench)
           cp /tmp/w/$sb/target/profiling/bench /tmp/bin/B_dec_lines
           (cd tools/cmp_opus1 && CARGO_PROFILE_RELEASE_DEBUG=line-tables-only CARGO_PROFILE_RELEASE_STRIP=none \
             cargo build -q --release --target-dir /tmp/o1lines) && cp /tmp/o1lines/release/cmp_opus1 /tmp/bin/opus1_lines

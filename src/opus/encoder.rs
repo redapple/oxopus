@@ -210,8 +210,27 @@ impl OpusLayer {
     }
 }
 
-/// `OpusEncoder` created with `OPUS_APPLICATION_RESTRICTED_LOWDELAY`, fullband
-/// (CELT-only, no look-ahead delay compensation, no FEC/DTX).
+/// An Opus encoder for 48 kHz mono or stereo input: the packets of plain-C float libopus 1.6.1 for
+/// the same settings, byte for byte. No FEC, no DTX.
+///
+/// **A new encoder is CELT-only** ([`Application::RestrictedLowDelay`]). For speech, low bitrates or
+/// what `opusenc` does, choose [`Application::Audio`] with [`set_application`](Self::set_application)
+/// before the first frame.
+///
+/// ```
+/// use oxopus::{Application, Bitrate, EncoderConfig, OpusEncoder};
+///
+/// let mut enc = OpusEncoder::new(EncoderConfig {
+///     channels: 1,
+///     bitrate: Bitrate::Bits(32_000),
+///     ..Default::default()
+/// })?;
+/// enc.set_application(Application::Audio);
+/// let mut packet = [0u8; 1276];
+/// let n = enc.encode_float(&[0.0; 960], &mut packet)?; // 20 ms
+/// assert!(n > 0);
+/// # Ok::<(), oxopus::EncodeError>(())
+/// ```
 pub struct OpusEncoder {
     /// User settings: survive `reset()`.
     cfg: Settings,
@@ -235,6 +254,7 @@ impl OpusEncoder {
         Ok(e)
     }
 
+    /// Complexity, 0 (fastest) to 10 (best), like `OPUS_SET_COMPLEXITY`.
     pub fn set_complexity(&mut self, complexity: i32) -> Result<(), EncodeError> {
         if !(0..=10).contains(&complexity) {
             return Err(EncodeError::InvalidComplexity);
@@ -243,6 +263,7 @@ impl OpusEncoder {
         Ok(())
     }
 
+    /// Target bitrate, like `OPUS_SET_BITRATE`.
     pub fn set_bitrate(&mut self, bitrate: Bitrate) -> Result<(), EncodeError> {
         self.cfg.bitrate = match bitrate {
             Bitrate::Bits(b) if b <= 0 => return Err(EncodeError::InvalidBitrate),
@@ -252,6 +273,7 @@ impl OpusEncoder {
         Ok(())
     }
 
+    /// CBR, VBR or constrained VBR.
     pub fn set_rate_mode(&mut self, mode: RateMode) {
         self.cfg.rate_mode = mode;
     }
@@ -278,14 +300,15 @@ impl OpusEncoder {
     }
 
     /// `OPUS_SET_FORCE_MODE`; `None` restores the automatic decision.
-    /// Forced SILK-only/hybrid needs an explicit bandwidth and may switch to and from CELT
-    /// between frames; SILK bandwidth switches, hybrid 40/60 ms and the automatic
-    /// SILK/hybrid decision return [`EncodeError::Unsupported`].
+    /// Has no effect with [`Application::RestrictedLowDelay`], which is always CELT. Forced SILK also
+    /// takes frames of 40 and 60 ms, unless the bandwidth makes them hybrid
+    /// ([`EncodeError::Unsupported`]).
     pub fn set_force_mode(&mut self, mode: Option<ForceMode>) {
         self.cfg.force_mode = mode;
     }
 
-    /// Forces the coded bandwidth (`OPUS_SET_BANDWIDTH`); `Auto` for now means fullband.
+    /// Forces the coded bandwidth (`OPUS_SET_BANDWIDTH`). `Auto` lets [`Application::Audio`] choose
+    /// and is fullband with [`Application::RestrictedLowDelay`].
     pub fn set_bandwidth(&mut self, bandwidth: Bandwidth) {
         self.cfg.bandwidth = bandwidth;
     }
@@ -298,6 +321,7 @@ impl OpusEncoder {
         }
     }
 
+    /// Significant bits of the input, 8 to 24, like `OPUS_SET_LSB_DEPTH`.
     pub fn set_lsb_depth(&mut self, depth: i32) -> Result<(), EncodeError> {
         if !(8..=24).contains(&depth) {
             return Err(EncodeError::InvalidLsbDepth);
@@ -308,6 +332,7 @@ impl OpusEncoder {
 
     /// Prints the symbol/value trace of every stage to stderr in the format of
     /// the instrumented libopus (see `tools/trace_cmp.py`). Off by default.
+    #[doc(hidden)]
     pub fn set_trace(&mut self, on: bool) {
         self.cfg.dbg.on = on;
     }
@@ -326,7 +351,7 @@ impl OpusEncoder {
     /// `silk_inner_product_FLP_avx2`; see `stock_x86.rs`) sum in a different
     /// order, use FMA, and the PVQ search uses `rcpps`/`rsqrtps`. Packets then
     /// match `opus_encode_float` of such a build on the same CPU (the hardware
-    /// reciprocal estimates are implementation-defined), are valid Opus for any
+    /// reciprocal estimates are implementation-defined; checked on Intel and on AMD Zen 3), are valid Opus for any
     /// decoder, and the encoder is faster. Returns whether the mode is on: it
     /// needs x86-64 with AVX2 and FMA, as stock libopus would otherwise pick
     /// other kernels. Off by default.

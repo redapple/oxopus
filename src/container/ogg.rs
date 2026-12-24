@@ -1,28 +1,52 @@
-//! Minimal Ogg demuxer for single-stream Opus files (RFC 3533, RFC 7845).
+//! Ogg Opus files (RFC 3533, RFC 7845): [`OggOpusDecoder`] plays one, [`parse`] takes one apart,
+//! [`OggWriter`] and [`write_opus`] build one.
 
-#[derive(Debug)]
+mod decoder;
+pub use decoder::{OggDecodeError, OggOpusDecoder};
+
+/// The identification header (RFC 7845 section 5.1).
+#[derive(Clone, Debug)]
 pub struct OpusHead {
+    /// Channels of the output.
     pub channels: u8,
+    /// 48 kHz samples to drop from the start of the decoded audio.
     pub pre_skip: u16,
+    /// Sample rate of the original input: for information, Opus decodes at 48 kHz.
     pub input_sample_rate: u32,
+    /// Gain to apply to the output, in dB as Q7.8.
     pub output_gain: i16,
+    /// 0 for mono and stereo, the only one this crate decodes.
     pub mapping_family: u8,
 }
 
+/// The first logical stream of an Ogg Opus file.
+#[derive(Clone, Debug)]
 pub struct OggOpus {
+    /// The identification header.
     pub head: OpusHead,
+    /// The audio packets, without the two header packets.
     pub packets: Vec<Vec<u8>>,
 }
 
 /// Why [`parse`] failed. Offsets are in bytes from the start of the input.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ParseError {
     /// No `OggS` where a page should start.
-    BadCapturePattern { offset: usize },
+    BadCapturePattern {
+        /// Where the page should start.
+        offset: usize,
+    },
     /// The input ends inside the segment table of the page at `offset`.
-    TruncatedSegmentTable { offset: usize },
+    TruncatedSegmentTable {
+        /// Start of the page.
+        offset: usize,
+    },
     /// The input ends inside the segment that starts at `offset`.
-    TruncatedPageBody { offset: usize },
+    TruncatedPageBody {
+        /// Start of the segment.
+        offset: usize,
+    },
     /// Fewer than the two header packets.
     MissingHeaders,
     /// The first packet is not a valid `OpusHead`.
@@ -72,6 +96,7 @@ fn read_packets(data: &[u8]) -> Result<Vec<Vec<u8>>, ParseError> {
     Ok(packets)
 }
 
+/// Reads the first logical stream of a complete Ogg Opus file. Checksums are not verified.
 pub fn parse(data: &[u8]) -> Result<OggOpus, ParseError> {
     let mut packets = read_packets(data)?;
     if packets.len() < 2 {
@@ -139,6 +164,7 @@ pub struct OggWriter {
 }
 
 impl OggWriter {
+    /// A writer for the stream with this serial number.
     pub fn new(serial: u32) -> Self {
         OggWriter { out: Vec::new(), seq: 0, serial }
     }
@@ -178,6 +204,7 @@ impl OggWriter {
         self.seq += 1;
     }
 
+    /// The pages written.
     pub fn into_bytes(self) -> Vec<u8> {
         self.out
     }
