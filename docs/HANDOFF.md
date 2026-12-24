@@ -1,4 +1,4 @@
-# Handoff (2026-12-13)
+# Handoff (2026-12-24)
 
 Start here in a fresh session. `CLAUDE.md` has commands and invariants, `docs/PLAN.md` the phases
 and status table, `README.md` the overview, `docs/BENCHMARKS.md` the benchmark tables.
@@ -26,24 +26,13 @@ Done since the last handoff: phase 9 rounds 5-7 (AVX2 and then NEON kernels; ARM
 #89 FFT, #90 down-mix), stock arm64 mode, the `arm-bench.yml` workflow (packets, timing,
 per-function instruction profiles of opus1 and of B in exact and stock mode).
 
-Speed on ARM (Neoverse-N2, `arm-bench` run 48347495160, encode, ratio of medians):
-
-| | music 128k | music 64k | speech 24k | speech 12k |
-|---|---:|---:|---:|---:|
-| exact / plain-C libopus | 0.68 | 0.64 | 0.70 | 0.69 |
-| exact / opus1 | 1.36 | 1.42 | 1.50 | 1.48 |
-| stock arm64 / clang libopus | 0.85 | 0.82 | 0.97 | 0.99 |
-
-On x86-64 the gap to opus1 is much smaller (music encode about 1.05-1.08x), because opus1 is
-tuned ARM-first and is not bit-exact on x86. PLAN.md, phase 9, round 7 ("What opus1 matches")
-and round 8 explain the asymmetry with per-function numbers.
+Speed: `docs/BENCHMARKS.md`, section 0.1.0. Exact mode encodes at 0.98 to 1.01 of opus1's time on arm64 and at 0.79 to 0.93
+on x86-64 (#172-#178).
 
 ## Next session
 
-Rounds 8 and 9 are closed, as are the ARM decoder fast mode (#112) and #116-#120; see the status
-table in PLAN.md. No round is planned. Candidates, roughly in the order of the release plan:
-phase 11 R2 (public API) and R4/R5 (docs, release CI), hybrid and CELT frames longer than 20 ms
-(`Unsupported` today), tonality analysis on another thread.
+Release 0.1.0 (PLAN.md phase 11): what is left are the steps of `docs/RELEASING.md`. After that, on demand: hybrid and
+CELT frames longer than 20 ms (`Unsupported` today), packet loss concealment, multistream.
 
 ## ARM tooling
 

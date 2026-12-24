@@ -24,6 +24,7 @@ use crc::{crc16, crc8};
 
 /// Why a FLAC stream could not be decoded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum FlacError {
     /// No `fLaC` marker or no STREAMINFO block.
     NotFlac,

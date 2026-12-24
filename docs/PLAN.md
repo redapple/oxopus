@@ -1089,36 +1089,36 @@ Done: #114 (LICENSE, NOTICE, metadata) and #115 (MSRV 1.88, `cargo doc -D warnin
 Today every module is `pub` (about 220 public items in 35 modules), including internals such as
 `bands`, `vq`, `range`, `silk`, `fft_avx2`, `stock_x86`, `fuzzing`. Anything public is a promise.
 
-- [ ] Stable surface, documented with examples (doctests run in CI): `decoder::OpusDecoder`
+- [x] (2026-12-24: `OpusDecoder`, `OpusEncoder`, `container`, `opusenc::writer`, re-exports at the root; `missing_docs` is on; the README's examples are doctests) Stable surface, documented with examples (doctests run in CI): `decoder::OpusDecoder`
       (+ `DecodeError`), `encoder::{OpusEncoder, EncoderConfig, Application, Bitrate, Bandwidth,
       ForceMode, RateMode, EncodeError}`, `ogg::{parse, OpusHead, OggOpus, OggWriter, write_opus}`,
       `packet::split`, `oggopus_enc` (the opusenc-compatible file writer behind `oxenc`).
 - [x] (2026-12-07: `devtools` cargo feature) Everything else `pub(crate)`; what the dev bins, fuzz target and integration tests need goes
       behind a `#[doc(hidden)] pub mod internals` (or an `unstable-internals` cargo feature) so it is
       not part of the semver promise. Move `fuzzing.rs` under that gate.
-- [~] Errors: `impl std::error::Error + Display` for `DecodeError`/`EncodeError`; `ogg::parse` returns
+- [x] (2026-12-24: no `String` errors left; `#[non_exhaustive]` on the error enums and `Application`) Errors: `impl std::error::Error + Display` for `DecodeError`/`EncodeError`; `ogg::parse` returns
       a real error type instead of `String`. Review the `#[non_exhaustive]` candidates (error and
       config enums).
       (checked 2026-12-13) done for `EncodeError`, `WriteError`, `DecodeError` and `ogg::parse`
             (`ogg::ParseError`); the `#[non_exhaustive]` review is still open.
-- [ ] Decoder ergonomics that every user otherwise rewrites: a helper that applies pre-skip, output gain
+- [x] (2026-12-24: `container::ogg::OggOpusDecoder`, `OpusDecoder::reset`) Decoder ergonomics that every user otherwise rewrites: a helper that applies pre-skip, output gain
       and end-of-stream trimming (granule position) over a parsed `OggOpus`, `OpusDecoder::reset`,
       and an honest doc line for the fixed 48 kHz stereo f32 output (no 8/12/16/24 kHz or mono output, no PLC).
-- [ ] Experimental surface is named as such in rustdoc: `OpusEncoder::set_fast` (a preset since 2026-12-22),
+- [x] (2026-12-24) Experimental surface is named as such in rustdoc: `OpusEncoder::set_fast` (a preset since 2026-12-22),
       `set_stock_x86_kernels` (stable, x86-64 AVX2+FMA only), decoder `set_fast`.
-- [ ] Dev dependency check: still zero dependencies (`cargo tree`), keep it that way.
+- [x] (2026-12-24: none) Dev dependency check: still zero dependencies (`cargo tree`), keep it that way.
 
 ### R3. Binaries people actually run
 
 `cargo install oxopus` installs every `[[bin]]` (13 today: `decode`, `bench`, `dump`, `rawdump`, `andump`,
 `encdbg`, `encpkts`, `appbench`, `encbench`, `silkunit`, `fuzzlite`, `encode`, `oxenc`).
 
-- [ ] User tools only: `oxenc` (exists; WAV in, opusenc-compatible file out) and a new `oxdec`
+- [x] (2026-12-24: `oxdec`; `decode`, `encode`, `bench` are behind `devtools`) User tools only: `oxenc` (exists; WAV in, opusenc-compatible file out) and a new `oxdec`
       (Ogg Opus in, 16-bit or float WAV out, pre-skip/gain/trim applied; `--raw` stays a dev option).
       Name them so they do not clash with common tools (`decode`, `bench`, `encode` are too generic).
 - [x] (2026-12-07: all nine dev bins; `decode`, `bench`, `encode` stay until the user tools are renamed) All dev tools get `required-features = ["devtools"]` (feature off by default) so `cargo install` and
       `cargo build` skip them; CI builds with `--all-features`. Update `CLAUDE.md` and the README commands.
-- [ ] `--help`/`--version` and exit codes on `oxenc`/`oxdec`; clear errors for unsupported input (multistream,
+- [x] (2026-12-24) `--help`/`--version` and exit codes on `oxenc`/`oxdec`; clear errors for unsupported input (multistream,
       mapping family != 0, sample rates other than what `oxenc` resamples).
 - [x] (2026-12-12) FLAC input in `oxenc`: a trimmed, vendored decoder (`src/flac/`, from libflac-rs-fast; no new dependency), byte-identical to a FLAC-enabled `opusenc` on 5 files; Ogg FLAC, AIFF and >24-bit FLAC are not supported.
 
@@ -1136,27 +1136,27 @@ The README is a 34 KB development log. Users need a front page; the log stays, i
       tried) and `docs/DESIGN.md` (layout, checking against libopus, references and corpus). Keep numbers dated and
       reproducible: each table names the command and the corpus. Re-run the headline tables once on the final
       0.1.0 commit (music set of 4,291 s at 64/80/128/160/192 kb/s, exact and stock modes, decoder vs FFmpeg).
-- [ ] `docs/HANDOFF.md`, `docs/PLAN.md`, `docs/*_PLAN.md`, `CLAUDE.md` are internal: keep, but link them from one
+- [x] (2026-12-24) `docs/HANDOFF.md`, `docs/PLAN.md`, `docs/*_PLAN.md`, `CLAUDE.md` are internal: keep, but link them from one
       "Development" section only; make sure nothing user-facing links into them.
-- [ ] `CONTRIBUTING.md` (the bit-exactness rule, which sweeps to run, how to get the references), `SECURITY.md`
+- [x] (2026-12-24) `CONTRIBUTING.md` (the bit-exactness rule, which sweeps to run, how to get the references), `SECURITY.md`
       (decoder input is untrusted: fuzz status, how to report), `CHANGELOG.md` (Keep a Changelog; 0.1.0 entry).
 - [x] Small fix: `CLAUDE.md` invariants line is missing a comma between the decoder and encoder `set_fast`/stock items.
       (checked 2026-12-13) the line reads correctly now.
 
 ### R5. CI and release machinery
 
-- [~] CI additions: MSRV job, `cargo doc -D warnings`, `cargo package --locked` (and check the file list size),
+- [x] (2026-12-24: `cargo publish --dry-run`; doctests are part of `cargo test`) CI additions: MSRV job, `cargo doc -D warnings`, `cargo package --locked` (and check the file list size),
       `cargo publish --dry-run`, `cargo test --doc`, `--all-features` build, `cargo deny`/`cargo audit` not needed
       (no dependencies).
       (checked 2026-12-13) done: MSRV job, `cargo doc -D warnings`, `--all-features` (#115). Open: `cargo package`, `publish --dry-run`, `test --doc`.
-- [ ] `release.yml` on tags `v*`: build `oxenc` and `oxdec` for x86_64 Linux (glibc), aarch64 Linux, x86_64/aarch64
+- [x] (2026-12-24: a draft release; steps in `docs/RELEASING.md`) `release.yml` on tags `v*`: build `oxenc` and `oxdec` for x86_64 Linux (glibc), aarch64 Linux, x86_64/aarch64
       macOS, x86_64 Windows; attach archives + SHA256SUMS to the GitHub release. Do not enable `target-cpu=native`
       (runtime detection already selects AVX2).
 - [ ] Full gates, run once on the release commit and quoted in the release notes: `enc_sweep.sh full --both` and
       `--stock` (CELT only), the same for `silk`, `silk-st`, `hybrid`, `trans` and `audio`, `opusenc_sweep.sh full`, `enc_sweep.sh api`, `robust --long`, `cargo test --profile fuzz`, the 30 min
       `fuzz` workflow (this also closes Phase 4), `dec_sweep.sh` (decoder against `refdec`), and the
       `arm-gate` workflow, which runs these sweeps on arm64.
-- [ ] Stock x86 mode caveat resolved or written down: only verified on Intel (rcpps/rsqrtps are vendor-defined);
+- [x] (2026-12-24: same packets as stock libopus on an EPYC 7763 too, `x86-bench` 51477584395, four clips) Stock x86 mode caveat resolved or written down: only verified on Intel (rcpps/rsqrtps are vendor-defined);
       either run `enc_sweep.sh quick --stock` on a Zen machine or state "Intel-verified" in the README and rustdoc.
 - [ ] Publish: `cargo publish` (needs Paul's crates.io token), tag `v0.1.0`, GitHub release notes from the changelog.
 
@@ -1166,7 +1166,7 @@ The README is a 34 KB development log. Users need a front page; the log stays, i
       (libopus, opus-tools, libopusenc from GitHub; LibriSpeech from openslr; EBU SQAM by hand). `oxopus-assets`
       stays optional and is only a mirror. Test it in a clean container and write the exact commands in
       CONTRIBUTING.
-- [ ] The sweeps that need the private corpus say so in their `--help`; the synthetic-only `quick` sweep is what
+- [x] (2026-12-24: CONTRIBUTING.md) The sweeps that need the private corpus say so in their `--help`; the synthetic-only `quick` sweep is what
       contributors run (it is what CI runs).
 - [ ] Delete stale remote branches (`encoder`, `renaming`, `plan/p6-audio-app`, `perf-experiments`, merged
       `plan/*` and `exp/*`) and the `target-v3`/sandbox leftovers; Paul does the remote deletions.
@@ -1200,4 +1200,4 @@ Reviewed 2026-12-13. `[x]` done, `[~]` partly done, `[ ]` open.
 | 8 SILK/hybrid encoder | done (S1-S8a; byte-identical on both sweeps). Open: hybrid 40/60 ms and CELT > 20 ms (`Unsupported`) |
 | 9 speed | rounds 1-9 closed (x86 and aarch64), ARM decoder fast mode (#112), then #116-#118 and #120. Open: tonality on another thread, c0-c3, whole-frame `target_feature`, NSQ (round 6 item 1, rest), tonality and Burg (items 3, 5). PGO measured, not adopted |
 | 10 band-coder merge | done 2026-12-07 (`quant_partition` generic; the other three stay as two ports by decision) |
-| 11 release | R1 done (#114, #115); R3 partly (dev bins gated, FLAC input); R4 partly (new README, docs split); R5 partly; R2 mostly open; R6 open. Nothing published yet |
+| 11 release | R1-R4 done; R5 but for the final gates and publishing (`docs/RELEASING.md`); R6: a clean-clone run of the corpus scripts open. Nothing published yet |

@@ -10,6 +10,41 @@ holds for every oxopus row that is not marked fast mode.
 For the short version see the [README](../README.md); for how the code got
 there, [HISTORY.md](HISTORY.md).
 
+## 0.1.0 (GitHub runners, 2026-12-24)
+
+The README's table. Milliseconds, median of the rounds of interleaved runs, best of 3 in each; 30 s of EBU SQAM stereo and 60 s of
+LibriSpeech mono; one core, complexity 10, music 128k constrained VBR, the others VBR. The encoder loop runs on samples in
+memory, the decoder on packets in memory. "libopus" is 1.6.1 as plain C, "stock" its default x86-64 build (SIMD
+picked at run time), opus1 the redapple fork at `8ff38d5`. The packets of oxopus are those of plain-C libopus in every row; opus1
+is bit-exact on arm64 only.
+
+Xeon 6975P-C, `x86-bench.yml` run 51557993587:
+
+| | libopus | stock | oxopus | oxopus, stock mode | opus1 |
+|---|---:|---:|---:|---:|---:|
+| encode music 128k | 246.0 | 190.6 | 115.7 | 119.4 | 145.3 |
+| encode music 64k | 192.4 | 152.3 | 85.9 | 88.7 | 108.4 |
+| encode speech 24k | 664.8 | 458.3 | 261.7 | 258.6 | 289.6 |
+| encode speech 12k | 601.6 | 403.2 | 231.8 | 228.9 | 249.6 |
+
+| | libopus | stock | oxopus | oxopus, fast mode | opus1 |
+|---|---:|---:|---:|---:|---:|
+| decode music 128k | 49.8 | 48.9 | 37.0 | 36.3 | 41.1 |
+| decode music 64k | 38.8 | 37.7 | 27.2 | 26.7 | 30.2 |
+| decode speech 24k | 76.4 | 77.2 | 37.8 | 37.6 | 47.8 |
+| decode speech 12k | 34.4 | 35.0 | 20.9 | 20.9 | 22.6 |
+
+Neoverse-V3, `arm-bench.yml` run 51557989219 (encoder only):
+
+| | libopus | oxopus | oxopus, fast preset | opus1 |
+|---|---:|---:|---:|---:|
+| encode music 128k | 273.3 | 124.5 | 117.6 | 126.5 |
+| encode music 64k | 227.1 | 95.0 | 89.0 | 94.1 |
+| encode speech 24k | 661.9 | 307.0 | 301.5 | 310.6 |
+| encode speech 12k | 588.5 | 272.1 | 268.2 | 278.4 |
+
+The sections below are older, each with its date: oxopus has become faster since.
+
 ## Fixed-point SILK analysis (arm64 runner, 2026-12-21)
 
 `set_silk_fixed(true)` (docs/ENCODER.md): bit-exact with libopus built

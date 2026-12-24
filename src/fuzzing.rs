@@ -98,6 +98,14 @@ pub fn ogg_parse(data: &[u8]) {
             out.clear();
             let _ = dec.decode_packet(p, &mut out);
         }
+        // whole files keep to the length they announce, whatever their packets do
+        if f.packets.len() <= 64 {
+            if let Ok(mut file) = crate::container::ogg::OggOpusDecoder::new(data) {
+                out.clear();
+                while file.next_packet(&mut out).unwrap_or(true) {}
+                assert_eq!(out.len(), file.samples() * file.channels());
+            }
+        }
     }
 }
 

@@ -27,7 +27,7 @@ setting out of range) returns `EncodeError`, never panics. `reset()`,
 `final_range()` (equals the decoder's) and `lookahead()` (the Ogg pre-skip)
 are available; `set_trace(true)` prints the symbol trace used by `tools/trace_cmp.py`.
 
-`cargo run --release --bin encode -- in.f32 out.opus [bitrate] [cx] [cbr|vbr|cvbr] [ch]`
+`cargo run --release --features devtools --bin encode -- in.f32 out.opus [bitrate] [cx] [cbr|vbr|cvbr] [ch]`
 writes a plain Ogg Opus file from raw f32 (RESTRICTED_LOWDELAY, `oxopus::container::ogg::write_opus`).
 
 

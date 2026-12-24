@@ -15,14 +15,15 @@ cargo build --release                # fat LTO, codegen-units=1 (no debug symbol
 cargo build --profile profiling      # release + debug symbols, for perf/callgrind
 cargo test --release                 # tests/bitexact.rs: FNV-1a hash of f32 output vs libopus
 cargo test --release silk_wb_20ms    # single test (name filter)
-cargo run --release --bin decode -- in.opus out.f32    # stereo f32le, incl. pre-skip (output is a path arg, not stdout); --raw for .pkts, --fast for fast mode
-cargo run --release --bin bench -- file.opus|file.pkts [reps]   # decode-only throughput; OXOPUS_FAST=1 for fast mode
+cargo run --release --features devtools --bin decode -- in.opus out.f32    # stereo f32le, incl. pre-skip (output is a path arg, not stdout); --raw for .pkts, --fast for fast mode
+cargo run --release --features devtools --bin bench -- file.opus|file.pkts [reps]   # decode-only throughput; OXOPUS_FAST=1 for fast mode
 cargo run --release --features devtools --bin dump -- in.opus [out.pkts]       # CELT frame-prefix symbols; writes raw packets
 OXOPUS_NO_SIMD=1 cargo run ...      # force scalar path (must give identical output)
 cargo test --release --test encoder  # encoder packets vs libopus fixtures (tests/data/enc_*.pkts)
-cargo run --release --bin encode -- in.f32 out.opus [bitrate] [cx] [cbr|vbr|cvbr] [ch]   # f32 -> Ogg Opus
+cargo run --release --features devtools --bin encode -- in.f32 out.opus [bitrate] [cx] [cbr|vbr|cvbr] [ch]   # f32 -> Ogg Opus
 CH=2 CX=9 cargo run --release --features devtools --bin encbench -- in.f32 [reps]   # encode-only throughput
 cargo run --release --features devtools --bin appbench -- in.f32 ch bitrate cx audio|rld cbr|vbr|cvbr reps [out.pkts]   # same args/output as tools/app_bench.c (libopus), to time and cmp against any libopus build
+cargo run --release --bin oxdec -- [--bits 16|24|32] in.opus out.wav   # user tool: trimmed, gain applied (container/ogg/decoder.rs)
 cargo run --release --bin oxenc -- [--bitrate K --vbr|--cvbr|--hard-cbr --comp N --serial N] in.wav out.opus   # same bytes as opusenc (but OpusTags)
 ```
 
@@ -60,7 +61,7 @@ Encoder reference: `tools/enc_ref.c` (libopus, RESTRICTED_LOWDELAY, fullband; op
 
 Reference decoders: `tools/setup_references.sh` clones libopus (pinned, built as plain C), opus-rs and oxideav-opus into the gitignored `references/`, builds everything into `references/bin` and the `tools/cmp` crate (standalone, own `[workspace]`). `tools/compare.sh file.pkts [reps]` then prints speed and accuracy against libopus. Needs git, cmake, gcc, cargo (and libav dev headers for the FFmpeg timing).
 
-Dev-only code (`fuzzing`, `silk::enc::unit`, and the `dump`, `rawdump`, `andump`, `silkunit`, `fuzzlite`, `encdbg`, `encpkts`, `appbench`, `encbench` bins plus `tests/fuzz_regress.rs`) is behind the `devtools` cargo feature, off by default and not part of the public API; pass `--features devtools` (or `--all-features`) to build or run it. Without it the modules `analysis`, `celt`, `rangecoder` and `silk` (and `celt::decoder`, `celt::tables`, `rangecoder::dec`, `silk::enc` inside them) are `pub(crate)`.
+Dev-only code (`fuzzing`, `silk::enc::unit`, and the `decode`, `encode`, `bench`, `dump`, `rawdump`, `andump`, `silkunit`, `fuzzlite`, `encdbg`, `encpkts`, `appbench`, `encbench` bins plus `tests/fuzz_regress.rs`) is behind the `devtools` cargo feature, off by default and not part of the public API; pass `--features devtools` (or `--all-features`) to build or run it. Without it the modules `analysis`, `celt`, `rangecoder` and `silk` (and `celt::decoder`, `celt::tables`, `rangecoder::dec`, `silk::enc` inside them) are `pub(crate)`.
 
 ## Architecture
 
@@ -70,7 +71,7 @@ The source tree follows RFC 6716, one directory per building block (`opus/`, `ra
 - `container/tags.rs`: opusenc's OpusTags handling behind `oxenc` (FLAC comments/pictures, ReplayGain -> header gain and `R128_TRACK_GAIN`, `METADATA_BLOCK_PICTURE`); `container/mp4.rs` turns the tags into iTunes-style `ilst` items. Tests: `tests/tags.rs`.
 - `container/mp4.rs`: Ogg Opus -> MP4 repackaging behind `oxenc`'s MP4 output (flat faststart or fragmented + `sidx`; `elst`/`roll` gapless and pre-roll signalling; strict Ogg checks). Packets are copied, never re-encoded. Tests: `tests/mp4.rs`, and the `ogg_parse` fuzz target.
 - `opusenc/writer.rs`: libopusenc port behind `oxenc` (multistream single-stream layer, 2 s analysis look-ahead via `encode_float_ahead`, Ogg packer, LPC drain) with `opusenc/resampler.rs` (speex, quality 5, full sinc table); see `docs/OPUSENC_NOTES.md`.
-- `opus/decoder.rs`: public `OpusDecoder` (handles all modes). `decode_packet` -> `opus/packet.rs` splits TOC/frames (codes 0–3) -> `decode_opus_frame()` mirrors libopus `opus_decode_frame()`: mode selection, CELT redundancy frames, SILK/CELT state resets on mode change, hybrid->SILK fade-out. Always outputs 48 kHz interleaved stereo, f32 or (`decode_packet_i24`, same values as `opus_decode24` of 1.6.1, no clamp) int32 (`container/ogg.rs` is a minimal Ogg demuxer).
+- `opus/decoder.rs`: public `OpusDecoder` (handles all modes). `decode_packet` -> `opus/packet.rs` splits TOC/frames (codes 0–3) -> `decode_opus_frame()` mirrors libopus `opus_decode_frame()`: mode selection, CELT redundancy frames, SILK/CELT state resets on mode change, hybrid->SILK fade-out. Always outputs 48 kHz interleaved stereo, f32 or (`decode_packet_i24`, same values as `opus_decode24` of 1.6.1, no clamp) int32 (`container/ogg.rs` is a minimal Ogg demuxer, `container/ogg/decoder.rs` plays a whole file).
 - CELT path: `rangecoder/dec.rs` (range decoder) -> `celt/decoder.rs` (frame prefix) -> `celt/rate.rs` (bit allocation) -> `celt/bands.rs` (energy, PVQ shape decode, folding, spreading, anti-collapse) with `celt/vq.rs`/`celt/pvq_table.rs` (CWRS) -> `celt/mdct/mod.rs` + `celt/mdct/avx2.rs` (IMDCT, TDAC, comb postfilter) and `celt/deemph.rs` (de-emphasis). `celt/modes.rs`/`celt/tables.rs` are large static tables.
 - SILK path: `silk/decoder.rs` (fixed-point port: excitation, LPC synthesis, stereo MS->LR, LBRR parsed and skipped) with `silk/define.rs`, `silk/fixed.rs`, `silk/codebooks.rs`, `silk/nlsf.rs` (shared with the encoder), `silk/resampler.rs` and `silk/tables.rs` (generated by `tools/gen_silk_tables.sh`). Hybrid runs SILK then CELT from band 17 on the same range decoder.
 

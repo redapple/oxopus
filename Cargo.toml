@@ -9,15 +9,30 @@ readme = "README.md"
 keywords = ["opus", "audio", "codec", "decoder", "encoder"]
 categories = ["multimedia::audio", "multimedia::encoding"]
 rust-version = "1.88"
-include = ["/src", "/tests", "/docs", "/README.md", "/LICENSE", "/NOTICE", "/Cargo.toml"]
+include = ["/src", "/tests", "/docs", "/README.md", "/CHANGELOG.md", "/LICENSE", "/NOTICE", "/Cargo.toml"]
 
 [features]
 # Everything for working on the crate itself: the fuzz entry points, the SILK unit dumper and the
-# modules the dev binaries (dump, rawdump, andump, silkunit, fuzzlite, encdbg, encpkts, appbench, encbench) reach into. Off by
+# modules the dev binaries (decode, encode, bench, dump, rawdump, andump, silkunit, fuzzlite, encdbg, encpkts, appbench, encbench) reach into. Off by
 # default: it is not part of the public API and `cargo install` skips those binaries.
 devtools = []
 
-# Dev binaries that cannot build without `devtools`.
+# Dev binaries: `cargo install` gives `oxenc` and `oxdec` only.
+[[bin]]
+name = "decode"
+path = "src/bin/decode.rs"
+required-features = ["devtools"]
+
+[[bin]]
+name = "encode"
+path = "src/bin/encode.rs"
+required-features = ["devtools"]
+
+[[bin]]
+name = "bench"
+path = "src/bin/bench.rs"
+required-features = ["devtools"]
+
 [[bin]]
 name = "dump"
 path = "src/bin/dump.rs"

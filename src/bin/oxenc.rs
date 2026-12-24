@@ -1,7 +1,7 @@
 //! `oxenc [options] in.wav|in.flac out.opus|out.mp4`: encodes like opusenc (opus-tools 0.2 on
 //! libopusenc 0.3) and writes the same Ogg Opus bytes, except the OpusTags
 //! page, which names oxopus. WAV input: 16/24-bit PCM, 32-bit float; FLAC input: native
-//! FLAC up to 24 bits (`oxopus::flac`, no Ogg FLAC); mono or stereo; any sample rate
+//! FLAC up to 32 bits (`oxopus::flac`, no Ogg FLAC); mono or stereo; any sample rate
 //! (resampled to 48 kHz like opusenc). The input kind is told apart by its first bytes.
 //!
 //! MP4 output (`--mp4`, `--fragment SECONDS`, or an output name ending in `.mp4`
@@ -235,15 +235,43 @@ fn stream_flac_inline(
     }
 }
 
+const HELP: &str = "\
+usage: oxenc [OPTIONS] INPUT OUTPUT
+
+INPUT is a WAV (16 or 24 bit, 32-bit float) or native FLAC file, mono or stereo, at any sample
+rate; - reads stdin. OUTPUT is an Ogg Opus file with the bytes opusenc would write, or an MP4 file.
+
+encoding:
+  --bitrate KBPS         target bitrate (default: as opusenc, 96 for 48 kHz stereo)
+  --vbr | --cvbr | --hard-cbr
+                         rate control (default: --vbr)
+  --comp N               complexity, 0 to 10 (default: 10)
+  --framesize 20         the only supported frame size, in ms
+  --stock-x86            the bytes of opusenc with a stock x86 libopus instead of a plain-C one;
+                         faster (needs AVX2 and FMA)
+  --decode-thread        decode FLAC input on a second thread (same bytes)
+container:
+  --serial N             serial number of the Ogg stream (default: random)
+  --max-delay MS         longest container delay (default: 1000)
+  --comment-padding N    bytes of padding after the tags (default: 512)
+  --mp4                  MP4 output (implied by a .mp4 or .m4a name); an Ogg Opus INPUT is then
+                         repackaged without encoding it again
+  --fragment SECONDS     fragmented MP4 with an index (implies --mp4)
+tags (those of a FLAC input are copied):
+  --title S  --artist S  --album S  --tracknumber S  --date S  --genre S
+  --comment NAME=VALUE   any other tag
+  --picture FILE|SPEC    cover art; SPEC is TYPE|MIME|DESCRIPTION|WxHxD|FILE
+  --discard-comments     do not copy tags and pictures
+  --discard-pictures     do not copy pictures
+other:
+  --quiet                no progress and no summary
+  -h, --help             this text
+  -V, --version          the version
+
+exit status: 0 done, 1 error, 2 wrong usage, 3 input that needs an unsupported kind of frame";
+
 fn usage() -> ! {
-    eprintln!("usage: oxenc [--bitrate KBPS] [--vbr|--cvbr|--hard-cbr] [--comp N] [--serial N] [--max-delay MS] [--comment-padding N] [--stock-x86] [--decode-thread] [--mp4] [--fragment SECONDS] [TAG OPTIONS] [--quiet] in.wav|in.flac out.opus|out.mp4");
-    eprintln!("  --decode-thread  FLAC input: decode on a second thread while encoding (same bytes)");
-    eprintln!("  --stock-x86  same bytes as opusenc over a stock x86 libopus (AVX2+FMA CPU) instead of plain-C libopus; faster");
-    eprintln!("  --mp4        MP4 output (implied by a .mp4 or .m4a name); in.opus is then repackaged as is");
-    eprintln!("  --fragment S fragmented MP4 with a sidx index, fragments of S seconds (implies --mp4)");
-    eprintln!("  tags: --title S --artist S --album S --tracknumber S --date S --genre S --comment NAME=VALUE");
-    eprintln!("        --picture FILE|SPEC (SPEC: TYPE|MIME|DESCRIPTION|WxHxD|FILE)");
-    eprintln!("        --discard-comments --discard-pictures (FLAC tags are copied otherwise)");
+    eprintln!("usage: oxenc [OPTIONS] INPUT OUTPUT (oxenc --help lists the options)");
     exit(2)
 }
 
@@ -304,7 +332,9 @@ impl OutFile {
 
 /// Writes `ogg` to `path` as an MP4 file.
 fn write_mp4(path: &str, ogg: &[u8], opts: &Mp4Options) {
-    let res = from_ogg_opus(ogg, opts).and_then(|mp4| std::fs::write(path, mp4).map_err(|e| e.to_string()));
+    let res = from_ogg_opus(ogg, opts)
+        .map_err(|e| e.to_string())
+        .and_then(|mp4| std::fs::write(path, mp4).map_err(|e| e.to_string()));
     if let Err(e) = res {
         eprintln!("oxenc: {path}: {e}");
         exit(1);
@@ -501,9 +531,17 @@ fn main() {
                 }
             }
             "--quiet" => quiet = true,
+            "-h" | "--help" => {
+                println!("{HELP}");
+                return;
+            }
+            "-V" | "--version" => {
+                println!("oxenc {}", env!("CARGO_PKG_VERSION"));
+                return;
+            }
             "--stock-x86" => stock = true,
             "--decode-thread" => decode_thread = true,
-            s if s.starts_with("--") => {
+            s if s.starts_with('-') && s != "-" => {
                 eprintln!("unknown option {s}");
                 usage()
             }

@@ -13,12 +13,29 @@
     clippy::explicit_counter_loop
 )]
 
-//! A contained Opus decoder (CELT, SILK and hybrid; mono or stereo), bit-exact
-//! with plain-C float libopus. Output is always 48 kHz interleaved stereo f32.
+//! An Opus decoder and encoder (CELT, SILK and hybrid; mono and stereo) without dependencies,
+//! bit-exact with plain-C float libopus 1.6.1: the same samples and the same packets.
 //!
-//! Entry points: [`container::ogg::parse`] (minimal Ogg demux), [`opus::packet::split`] (RFC 6716
-//! §3 framing) and [`opus::decoder::OpusDecoder::decode_packet`] (the decoder itself).
-//! Packet loss concealment is not implemented.
+//! - [`OpusDecoder`]: packets to 48 kHz interleaved stereo.
+//! - [`OpusEncoder`]: 48 kHz mono or stereo to packets, frames up to 20 ms.
+//! - [`container::ogg::OggOpusDecoder`]: a whole `.opus` file, trimmed and with its gain applied.
+//! - [`opusenc::writer::OggOpusWriter`]: audio at any rate to the `.opus` file `opusenc` writes.
+//! - [`container`]: Ogg pages, OpusTags, and MP4 files from Ogg Opus.
+//!
+//! Not implemented: packet loss concealment, DTX, FEC, multistream (more than two channels), and
+//! encoder frames longer than 20 ms.
+//!
+//! Until 1.0 a minor version may change the API. What is hidden from these docs, and everything
+//! behind the `devtools` feature, may change in any version.
+#![warn(missing_docs)]
+
+pub use opus::decoder::{DecodeError, OpusDecoder};
+pub use opus::encoder::{Application, Bandwidth, Bitrate, EncodeError, EncoderConfig, OpusEncoder, RateMode};
+
+/// The examples of the README, compiled by `cargo test --doc`.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+pub struct ReadmeExamples;
 
 // Modules that the dev binaries and fuzz targets reach into are public (and hidden from the docs)
 // behind the `devtools` feature, and `pub(crate)` otherwise.
@@ -26,6 +43,7 @@ macro_rules! dev_mod {
     ($(#[$m:meta])* $name:ident) => {
         #[cfg(feature = "devtools")]
         #[doc(hidden)]
+        #[allow(missing_docs)]
         $(#[$m])*
         pub mod $name;
         #[cfg(not(feature = "devtools"))]
@@ -40,9 +58,12 @@ dev_mod!(analysis);
 pub(crate) mod arch;
 dev_mod!(celt);
 pub mod container;
+// The input side of `oxenc`: public for that binary only.
+#[doc(hidden)]
 pub mod flac;
 #[cfg(feature = "devtools")]
 #[doc(hidden)]
+#[allow(missing_docs)]
 pub mod fuzzing;
 pub mod opus;
 pub mod opusenc;

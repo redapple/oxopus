@@ -31,13 +31,13 @@ src/
     enc/           the encoder, one file per libopus silk/float file
       fix/         the fixed-point analysis (libopus silk/fixed, docs/FIXED_SILK_PLAN.md), behind set_silk_fixed
   analysis/      tonality analysis and the MLP (libopus src/analysis.c)
-  container/     ogg.rs (RFC 3533, RFC 7845), tags.rs (OpusTags), mp4.rs
+  container/     ogg.rs (RFC 3533, RFC 7845) and ogg/decoder.rs (plays a file), tags.rs (OpusTags), mp4.rs
   opusenc/       writer.rs (a libopusenc port that reproduces opusenc files), resampler.rs (speex)
   flac/          FLAC decoder for `oxenc`
   arch/          cpu.rs (feature detection, OXOPUS_NO_SIMD), bound.rs (decisions from bounded sums), v4.rs (four lanes), mathops.rs (libm as libopus builds
                  it), fast*.rs (decoder fast mode), stock.rs, stock_x86.rs and stock_arm.rs (stock libopus kernels)
   fuzzing.rs     fuzz target bodies (devtools)
-  bin/           decode, bench, encode, oxenc and the devtools programs
+  bin/           oxenc, oxdec and the devtools programs
 ```
 
 Rules of thumb:

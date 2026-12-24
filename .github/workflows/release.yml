@@ -1,0 +1,104 @@
+name: release
+# A tag `v*` builds oxenc and oxdec for five targets and puts them on a DRAFT GitHub release, for a
+# person to read and publish. Publishing to crates.io is manual (docs/RELEASING.md). Pull requests that touch this
+# file, and manual runs, do everything but the release.
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths: [.github/workflows/release.yml, tools/changelog_section.sh]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The oldest images there are, for the oldest glibc. Not musl: its exp/log/cos are not checked
+          # against glibc's, and the output depends on them.
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
+          - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu }
+          - { os: macos-latest, target: aarch64-apple-darwin }
+          - { os: macos-latest, target: x86_64-apple-darwin }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup target add "$TARGET"
+      - run: cargo build --release --locked --target "$TARGET" --bin oxenc --bin oxdec
+      - name: Try them
+        run: |
+          bin="target/$TARGET/release"
+          if [ "$TARGET" = x86_64-apple-darwin ]; then softwareupdate --install-rosetta --agree-to-license || true; fi
+          "$bin/oxenc" --version; "$bin/oxdec" --version
+          for f in stereo64 mono24_5ms wb160_60ms; do "$bin/oxdec" --quiet --bits 32 "tests/data/$f.opus" "$f.wav"; done
+          "$bin/oxenc" --quiet --serial 1 --bitrate 96 stereo64.wav music.opus
+          "$bin/oxenc" --quiet --serial 1 --bitrate 16 mono24_5ms.wav speech.opus
+          sum=$(command -v sha256sum || echo "shasum -a 256")
+          mkdir -p dist
+          $sum stereo64.wav mono24_5ms.wav wb160_60ms.wav music.opus speech.opus | tr -d '*' | tee "dist/check-$TARGET.txt"
+      - name: Pack
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json, sys; print(json.load(sys.stdin)["packages"][0]["version"])')
+          name="oxopus-$version-$TARGET"; mkdir "$name"
+          ext=; case "$TARGET" in *windows*) ext=.exe ;; esac
+          cp "target/$TARGET/release/oxenc$ext" "target/$TARGET/release/oxdec$ext" README.md CHANGELOG.md LICENSE NOTICE "$name/"
+          if [ -n "$ext" ]; then 7z a -bso0 "dist/$name.zip" "$name"; else tar czf "dist/$name.tar.gz" "$name"; fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist
+          retention-days: 7
+
+  check:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { path: dist, merge-multiple: true }
+      - name: Same bytes on every target
+        run: |
+          cd dist; cat check-x86_64-unknown-linux-gnu.txt
+          for f in check-*.txt; do diff -u check-x86_64-unknown-linux-gnu.txt "$f" && echo "same: $f"; done
+          rm check-*.txt; sha256sum oxopus-* | tee SHA256SUMS
+      - name: Version, changelog and tag agree
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          tools/changelog_section.sh "$version" | tee notes.md
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            [ "$GITHUB_REF_NAME" = "v$version" ] || { echo "tag $GITHUB_REF_NAME, Cargo.toml $version"; exit 1; }
+            ! grep -q "^## \[$version\].*unreleased" CHANGELOG.md || { echo "CHANGELOG.md still says unreleased"; exit 1; }
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release
+          path: |
+            dist
+            notes.md
+          retention-days: 7
+
+  draft:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: check
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { name: release }
+      - run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --verify-tag --title "oxopus ${GITHUB_REF_NAME#v}" --notes-file notes.md dist/*
+        env:
+          GH_TOKEN: ${{ github.token }}
