@@ -101,6 +101,7 @@ class MainActivity : Activity() {
         canPin = try { ProcessBuilder("taskset", BIG_CORES, "true").start().waitFor() == 0 } catch (e: Exception) { false }
         say(if (canPin) "pinned to cores mask $BIG_CORES" else "NOT pinned (taskset refused)")
         addPlayer("original", "in.f32")
+        flacDecode(seconds)
 
         val r = rate.toString()
         // the decoders' input must exist before the encode section runs
@@ -175,6 +176,27 @@ class MainActivity : Activity() {
             addPlayer("ffmpeg encode", "ffmpeg.f32")
         } catch (e: Exception) { say("ffmpeg: ${e.message}") }
         say("\nDone. Timings drift if the phone is hot; run twice.")
+    }
+
+    // oxopus's own FLAC decoder against libFLAC: whole file from memory, one core, MD5 check off.
+    private fun flacDecode(seconds: Double) {
+        say("\nFLAC DECODE (your file, best of $REPS rounds, interleaved)")
+        val names = listOf("libflac", "oxopus")
+        val best = HashMap<String, Double>()
+        val samples = HashMap<String, String>()
+        for (round in 1..REPS) {
+            for (name in names) {
+                try {
+                    val res = run("dec_flac_$name", path("in.flac"), "1")
+                    best[name] = minOf(best[name] ?: 1e18, res.substringBefore(" ms").toDouble())
+                    samples[name] = res.substringAfter(" ms  ")
+                } catch (e: Exception) { say("$name: ${e.message}") }
+            }
+            Thread.sleep(PAUSE_MS)
+        }
+        for (name in names) best[name]?.let { say("%-10s %8.1f ms %5.0fx".format(name, it, seconds * 1000 / it)) }
+        samples["oxopus"]?.let { say(it.substringBefore("  samples=")) }
+        if (samples.size == 2) say("oxopus = libflac samples: ${samples["oxopus"] == samples["libflac"]}")
     }
 
     // Share of packets per coding mode, from the config number in each packet's first byte.

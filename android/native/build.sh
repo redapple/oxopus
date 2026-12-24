@@ -27,6 +27,16 @@ for v in neon c; do
 done
 "$CC" -O2 -I"$W/opus/include" "$ROOT/tools/refdec.c" "$W/opus-neon/libopus.a" -lm -o "$OUT/librefdec.so"
 
+# libFLAC, the reference for the FLAC decode timing (its default CMake Release build, NEON included)
+[ -d "$W/flac" ] || git clone -q --depth 1 -b 1.5.0 https://github.com/xiph/flac.git "$W/flac"
+cmake -S "$W/flac" -B "$W/flac-build" -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
+  -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-$API -DBUILD_SHARED_LIBS=OFF -DWITH_OGG=OFF \
+  -DBUILD_CXXLIBS=OFF -DBUILD_PROGRAMS=OFF -DBUILD_EXAMPLES=OFF -DBUILD_TESTING=OFF -DBUILD_DOCS=OFF \
+  -DINSTALL_MANPAGES=OFF
+cmake --build "$W/flac-build" --target FLAC -j"$(nproc)"
+"$CC" -O2 -DFLAC__NO_DLL -I"$W/flac/include" "$ROOT/tools/flac_bench.c" "$W/flac-build/src/libFLAC/libFLAC.a" -lm -o "$OUT/libdec_flac_libflac.so"
+
 [ -d "$W/ffmpeg" ] || git clone -q --depth 1 -b n7.1 https://github.com/FFmpeg/FFmpeg.git "$W/ffmpeg"
 ( cd "$W/ffmpeg"
   ./configure --prefix="$W/ff" --target-os=android --arch=aarch64 --enable-cross-compile \
@@ -42,9 +52,10 @@ FFL=(-I"$W/ff/include" -L"$W/ff/lib" -lavcodec -lswresample -lavutil -lm)
 "$CC" -O2 "$ROOT/tools/bench_ffmpeg.c" "${FFL[@]}" -o "$OUT/libdec_ffmpeg.so"
 
 ( cd "$ROOT"
-  CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC" cargo build --release --target aarch64-linux-android --features devtools --bin appbench --bin bench )
+  CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC" cargo build --release --target aarch64-linux-android --features devtools --bin appbench --bin bench --bin flacbench )
 cp "$ROOT/target/aarch64-linux-android/release/appbench" "$OUT/libenc_oxopus.so"
 cp "$ROOT/target/aarch64-linux-android/release/bench" "$OUT/libdec_oxopus.so"
+cp "$ROOT/target/aarch64-linux-android/release/flacbench" "$OUT/libdec_flac_oxopus.so"
 
 ( cd "$ROOT/tools/cmp_opus1"   # standalone crate: oxopus vs opus1 harness, needs Rust 1.98
   CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC" cargo build --release --locked --target aarch64-linux-android )
