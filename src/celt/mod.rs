@@ -28,4 +28,6 @@ dev_mod!(
 );
 pub(crate) mod tone;
 pub(crate) mod transient;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+mod transient_bounds;
 pub(crate) mod vq;

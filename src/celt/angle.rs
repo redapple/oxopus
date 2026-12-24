@@ -99,36 +99,15 @@ fn energies<const STEREO: bool>(x: &[f32], y: &[f32]) -> Option<[f32; 2]> {
     if x.len() != y.len() || !bound::enabled_any_mode() {
         return None;
     }
-    #[cfg(target_arch = "aarch64")]
-    use std::arch::aarch64::*;
-    #[cfg(target_arch = "x86_64")]
-    use std::arch::x86_64::*;
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
-        #[cfg(target_arch = "aarch64")]
-        // SAFETY: NEON is baseline.
-        let zero = unsafe { vdupq_n_f32(0.0) };
-        #[cfg(target_arch = "x86_64")]
-        // SAFETY: SSE2 is baseline.
-        let zero = unsafe { _mm_setzero_ps() };
-        let (mut e, mut f) = (zero, zero);
+        use crate::arch::v4::V4;
+        let (mut e, mut f) = (V4::splat(0.0), V4::splat(0.0));
         let mut add = |x: &[f32; 4], y: &[f32; 4]| {
-            // SAFETY: baseline instructions, four floats at both pointers.
-            #[cfg(target_arch = "aarch64")]
-            unsafe {
-                let (x, y) = (vld1q_f32(x.as_ptr()), vld1q_f32(y.as_ptr()));
-                let (x, y) = if STEREO { (vaddq_f32(x, y), vsubq_f32(x, y)) } else { (x, y) };
-                e = vfmaq_f32(e, x, x);
-                f = vfmaq_f32(f, y, y);
-            }
-            // SAFETY: baseline instructions, four floats at both pointers.
-            #[cfg(target_arch = "x86_64")]
-            unsafe {
-                let (x, y) = (_mm_loadu_ps(x.as_ptr()), _mm_loadu_ps(y.as_ptr()));
-                let (x, y) = if STEREO { (_mm_add_ps(x, y), _mm_sub_ps(x, y)) } else { (x, y) };
-                e = _mm_add_ps(e, _mm_mul_ps(x, x));
-                f = _mm_add_ps(f, _mm_mul_ps(y, y));
-            }
+            let (x, y) = (V4::load(x), V4::load(y));
+            let (x, y) = if STEREO { (x.add(y), x.sub(y)) } else { (x, y) };
+            e = e.add_mul(x, x);
+            f = f.add_mul(y, y);
         };
         let ((xs, xr), (ys, yr)) = (x.as_chunks::<4>(), y.as_chunks::<4>());
         for (x, y) in xs.iter().zip(ys) {
@@ -138,21 +117,7 @@ fn energies<const STEREO: bool>(x: &[f32], y: &[f32]) -> Option<[f32; 2]> {
             let pad = |r: &[f32]| std::array::from_fn(|i| if i < r.len() { r[i] } else { 0.0 });
             add(&pad(xr), &pad(yr));
         }
-        // SAFETY: baseline instructions.
-        #[cfg(target_arch = "aarch64")]
-        let sums = unsafe {
-            let s = vpaddq_f32(e, f);
-            let s = vpadd_f32(vget_low_f32(s), vget_high_f32(s));
-            [vget_lane_f32::<0>(s), vget_lane_f32::<1>(s)]
-        };
-        // SAFETY: baseline instructions.
-        #[cfg(target_arch = "x86_64")]
-        let sums = unsafe {
-            let s = _mm_add_ps(_mm_unpacklo_ps(e, f), _mm_unpackhi_ps(e, f));
-            let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
-            [_mm_cvtss_f32(s), _mm_cvtss_f32(_mm_shuffle_ps::<1>(s, s))]
-        };
-        Some(sums)
+        Some(e.sums(f))
     }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     None
