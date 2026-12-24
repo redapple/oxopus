@@ -509,3 +509,30 @@ Music decoding gains too, 0.948 / 0.957 on the Xeon, from the first item (speech
   stay in blocks of 16, in registers. 99.7% of the test bands are decided.
 - Left on arm64, exact against stock mode: the serial autocorrelation of `pitch_downsample`, `dc_reject`, the tonality analysis. Their floats
   are used as such, so no bound helps.
+
+## SILK encoder: a branch-and-bound over the NLSF survivors, and speech past opus1 on arm64 (2026-12-24)
+
+`silk_NLSF_encode` runs the delayed-decision quantiser on 16 survivors of the first stage (complexity 10) and keeps one. The
+instruction count of ours was already opus1's, so the way forward was less work: `silk/enc/nlsf_search.rs`. Packets identical;
+encode, main -> branch:
+
+| | speech 24k | speech 12k | music | speech vs opus1, 24k / 12k |
+|---|---:|---:|---:|---:|
+| Neoverse-V3 (`arm-bench` 51557989219), exact | 0.972 | 0.968 | 1.000 | 0.988 / 0.977 |
+| Neoverse-V3, fast preset | | | | 0.971 / 0.963 |
+| Xeon 6975P-C (`x86-bench` 51557993587) | 0.974 | 0.972 | 0.997 | 0.904 / 0.929 |
+
+`process_nlsfs` went from 9 to 4.3% of the speech-24k cycles (412 samples; opus1's `silk_nlsf_encode` 574).
+
+- The value of a search only grows, so a survivor is dropped once its value and a lower bound on the rest are above the best.
+  What bound decides everything; share of the search steps left, two clips, best survivors first where that helped:
+  the lowest rate of each coefficient 0.80; the lowest rate its residual can have given the possible range of the prediction
+  0.78; with the distortion it takes to land on a level, by Cauchy-Schwarz over neighbouring errors, 0.35 to 0.45.
+- The first threshold is a guess, one plain quantisation of the most promising survivor. If no search ends at or below it, all
+  start again without it.
+- The gain only shows once the setup is cheap: the first version did less than half of the steps and was no faster. The
+  codebook rows are now worked out at compile time (unpacked predictors and tables, rates as floats, the reciprocals of
+  `div32_varq`), the first stage runs on them in lanes, and the bound is written with `arch/v4.rs` (as loops for LLVM to
+  vectorise it took 485 cycles a survivor on Neoverse-V3, now about 135).
+- An input that could overflow a sum goes to the plain search (2 or 3 of about 100 frames of a test clip).
+- Left for speech on arm64: the NSQ sample loop, 30% of the cycles, faster than opus1's already.
