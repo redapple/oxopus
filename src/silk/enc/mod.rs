@@ -7,6 +7,8 @@
 //! - `resample`: the encoder direction of `silk_resampler` (48 kHz down to
 //!   the internal rate: `resampler_private_down_FIR.c`, `_AR2.c`).
 
+#[cfg(target_arch = "aarch64")]
+mod burg_neon;
 pub(crate) mod control;
 pub(crate) mod enc_api;
 pub(crate) mod entropy;
