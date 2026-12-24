@@ -13,9 +13,9 @@ redundancy frames and SILK internal-rate switches; `oxenc` writes the same bytes
 Encoder modes (`CLAUDE.md`, "Invariants"):
 - **exact** (default): plain-C libopus, no FMA, on every architecture;
 - **stock x86** (`set_stock_x86_kernels(true)` on x86-64): stock libopus with its SSE/AVX2 kernels;
-- **stock arm64** (same call on aarch64, #86-#88): libopus as clang builds it for arm64 by default
-  (`-ffp-contract=on`, NEON intrinsics), the build opus1 matches: every `a * b + c` clang fuses
-  is a `mul_add`, hot functions take a `const F: bool` chosen once per call;
+- **stock arm64** (same call on aarch64, #86-#88): libopus as clang and CMake build it for arm64 by
+  default (`-ffp-contract=on`, NEON intrinsics, no `FLOAT_APPROX`; not the `configure` build, and not
+  the build opus1 matches): every `a * b + c` clang fuses is a `mul_add`, hot functions take a `const F: bool` chosen once per call;
 - **fast** (`set_fast(true)`), a preset: stock mode, on aarch64 with the fixed-point SILK analysis;
 - orthogonal to these, **fixed-point SILK analysis** (`set_silk_fixed(true)`, #152-#160,
   `docs/FIXED_SILK_PLAN.md`): SILK's analysis as libopus built `OPUS_FIXED_POINT`, bit-exact with
