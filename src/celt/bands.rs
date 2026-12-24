@@ -106,8 +106,7 @@ pub(crate) fn split_bits(b: i32, b0: i32, itheta: i32, mut delta: i32, n: i32, l
 /// Pulse count index for `b` bits, backing off while the frame budget
 /// `remaining_bits` would go negative (shared by encoder and decoder).
 pub(crate) fn take_pulse_budget(i: usize, lm: i32, b: i32, remaining_bits: &mut i32) -> i32 {
-    let mut q = bits2pulses(i, lm, b);
-    let mut curr_bits = pulses2bits(i, lm, q);
+    let (mut q, mut curr_bits) = bits2pulses(i, lm, b);
     *remaining_bits -= curr_bits;
     while *remaining_bits < 0 && q > 0 {
         *remaining_bits += curr_bits;

@@ -4,12 +4,20 @@
 
 use crate::arch::mathops::max32;
 
+/// `inv_table` of `transient_analysis`: 6 * 64 / x, trained on real data to minimise the average error.
+pub(super) const INV_TABLE: [u8; 128] = [
+    255, 255, 156, 110, 86, 70, 59, 51, 45, 40, 37, 33, 31, 28, 26, 25, 23, 22, 21, 20, 19, 18, 17, 16, 16, 15, 15,
+    14, 13, 13, 12, 12, 12, 12, 11, 11, 11, 10, 10, 10, 9, 9, 9, 9, 9, 9, 8, 8, 8, 8, 8, 7, 7, 7, 7, 7, 7, 6, 6, 6,
+    6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
+    4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 2,
+];
+
 /// Per-channel part of `transient_analysis`: the (non-negative) `unmask`
 /// metric, for `C` channels in lock-step. Each channel keeps exactly the
 /// scalar operation order; running the channels (and the high-pass and energy
 /// stages) side by side only gives the CPU independent recurrences to overlap.
-fn transient_unmask<const C: usize>(chs: [&[f32]; C], forward_decay: f32) -> [i32; C] {
-    if crate::arch::stock_x86::arm_fma() {
+pub(super) fn transient_unmask<const C: usize>(chs: [&[f32]; C], forward_decay: f32, fma: bool) -> [i32; C] {
+    if fma {
         transient_unmask_f::<C, true>(chs, forward_decay)
     } else {
         transient_unmask_f::<C, false>(chs, forward_decay)
@@ -18,12 +26,6 @@ fn transient_unmask<const C: usize>(chs: [&[f32]; C], forward_decay: f32) -> [i3
 
 /// `transient_unmask` with stock arm64 mode (`F`) chosen once per call, so exact mode runs the plain loops.
 fn transient_unmask_f<const C: usize, const F: bool>(chs: [&[f32]; C], forward_decay: f32) -> [i32; C] {
-    const INV_TABLE: [u8; 128] = [
-        255, 255, 156, 110, 86, 70, 59, 51, 45, 40, 37, 33, 31, 28, 26, 25, 23, 22, 21, 20, 19, 18, 17, 16, 16, 15, 15,
-        14, 13, 13, 12, 12, 12, 12, 11, 11, 11, 10, 10, 10, 9, 9, 9, 9, 9, 9, 8, 8, 8, 8, 8, 7, 7, 7, 7, 7, 7, 6, 6, 6,
-        6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
-        4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 2,
-    ];
     let len = chs[0].len();
     let len2 = len / 2;
     // len2 = (N + overlap) / 2 <= 540
@@ -94,33 +96,10 @@ fn unmask_metric(tmp: &[f32], mean: f32, max_e: f32, inv_table: &[u8; 128]) -> i
     64 * unmask * 4 / (6 * (len2 as i32 - 17))
 }
 
-/// `transient_analysis` (float build). Returns (is_transient, tf_estimate,
-/// tf_chan, weak_transient); weak transients only exist in hybrid mode.
-pub(crate) fn transient_analysis(
-    chs: &[crate::arch::scratch::Buf],
-    tone_freq: f32,
-    toneishness: f32,
-    allow_weak: bool,
-) -> (bool, f32, usize, bool) {
-    let mut mask_metric: i32 = 0;
-    let mut tf_chan = 0usize;
-    // more conservative forward masking (3.3 dB/ms) at low bitrate in hybrid mode
-    let forward_decay = if allow_weak { 0.03125f32 } else { 0.0625f32 };
-    let unmasks = if chs.len() == 2 {
-        let u = transient_unmask([&chs[0][..], &chs[1][..]], forward_decay);
-        [u[0], u[1]]
-    } else {
-        [transient_unmask([&chs[0][..]], forward_decay)[0], 0]
-    };
-    for c in 0..chs.len() {
-        let unmask = unmasks[c];
-        if unmask > mask_metric {
-            tf_chan = c;
-            mask_metric = unmask;
-        }
-    }
+/// What `transient_analysis` makes of the larger `mask_metric`: is_transient, tf_estimate, weak.
+fn decide(mut mask_metric: i32, tone: bool, allow_weak: bool) -> (bool, f32, bool) {
     let mut is_transient = mask_metric > 200;
-    if toneishness > 0.98f32 && tone_freq < 0.026f32 {
+    if tone {
         is_transient = false;
         mask_metric = 0;
     }
@@ -132,5 +111,66 @@ pub(crate) fn transient_analysis(
     let tf_max = max32(0.0, ((27 * mask_metric) as f64).sqrt() as f32 - 42.0f32);
     let tfm = if 163.0f32 < tf_max { 163.0f32 } else { tf_max };
     let v = ((0.0069f64 as f32 * tfm) as f64 - 0.139f64).max(0.0);
-    (is_transient, v.sqrt() as f32, tf_chan, weak)
+    (is_transient, v.sqrt() as f32, weak)
+}
+
+/// The analysis from bounds on the channels' metrics, `None` when they do not decide it.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn from_bounds(
+    chs: &[crate::arch::scratch::Buf],
+    forward_decay: f32,
+    tone: bool,
+    allow_weak: bool,
+) -> Option<(bool, f32, usize, bool)> {
+    use super::transient_bounds::{Bounds, unmask_bounds};
+    let (max, tf_chan) = if chs.len() == 2 {
+        let [a, b] = unmask_bounds([&chs[0][..], &chs[1][..]], forward_decay, &INV_TABLE)?;
+        let second = if b.lo > a.hi {
+            true
+        } else if b.hi <= a.lo {
+            false
+        } else {
+            return None;
+        };
+        (Bounds { lo: a.lo.max(b.lo), hi: a.hi.max(b.hi) }, second as usize)
+    } else {
+        (unmask_bounds([&chs[0][..]], forward_decay, &INV_TABLE)?[0], 0)
+    };
+    // every output is monotonic but `weak`, for metrics of 201 to 599
+    let (lo, hi) = (decide(max.lo, tone, allow_weak), decide(max.hi, tone, allow_weak));
+    (lo == hi && max.hi - max.lo < 300).then_some((lo.0, lo.1, tf_chan, lo.2))
+}
+
+/// `transient_analysis` (float build). Returns (is_transient, tf_estimate,
+/// tf_chan, weak_transient); weak transients only exist in hybrid mode.
+pub(crate) fn transient_analysis(
+    chs: &[crate::arch::scratch::Buf],
+    tone_freq: f32,
+    toneishness: f32,
+    allow_weak: bool,
+) -> (bool, f32, usize, bool) {
+    // more conservative forward masking (3.3 dB/ms) at low bitrate in hybrid mode
+    let forward_decay = if allow_weak { 0.03125f32 } else { 0.0625f32 };
+    let tone = toneishness > 0.98f32 && tone_freq < 0.026f32;
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    if let Some(r) = from_bounds(chs, forward_decay, tone, allow_weak) {
+        return r;
+    }
+    let fma = crate::arch::stock_x86::arm_fma();
+    let unmasks = if chs.len() == 2 {
+        let u = transient_unmask([&chs[0][..], &chs[1][..]], forward_decay, fma);
+        [u[0], u[1]]
+    } else {
+        [transient_unmask([&chs[0][..]], forward_decay, fma)[0], 0]
+    };
+    let mut mask_metric: i32 = 0;
+    let mut tf_chan = 0usize;
+    for (c, &unmask) in unmasks.iter().enumerate() {
+        if unmask > mask_metric {
+            tf_chan = c;
+            mask_metric = unmask;
+        }
+    }
+    let (is_transient, tf_estimate, weak) = decide(mask_metric, tone, allow_weak);
+    (is_transient, tf_estimate, tf_chan, weak)
 }

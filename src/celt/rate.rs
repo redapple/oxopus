@@ -36,8 +36,6 @@ impl AllocIo for RangeDecoder<'_> {
 }
 
 const ALLOC_STEPS: i32 = 6;
-#[cfg(test)]
-const LOG_MAX_PSEUDO: i32 = 6;
 
 pub fn init_caps(cap: &mut [i32; NB_EBANDS], lm: usize, c: usize) {
     for i in 0..NB_EBANDS {
@@ -61,30 +59,70 @@ fn cache_for(band: usize, lm: i32) -> &'static [u8] {
     &CACHE_BITS[idx..]
 }
 
-/// The pulse count for `bits` of one band at `lm` (libopus `bits2pulses`): the cache row holds
-/// the cost of 1..=len pulses, increasing; libopus bisects it, keeping `lo`/`hi` around the first
-/// entry `>= bits - 1` and returning the nearer one. Here the same boundary comes from a 4-way
-/// search of three levels (three independent loads each, so the dependent chain is three loads
-/// instead of six), then the same final choice.
-pub fn bits2pulses(band: usize, lm: i32, bits: i32) -> i32 {
-    let cache = cache_for(band, lm);
-    let len = cache[0] as i32;
-    let bits = bits - 1;
-    // `cnt` = number of entries 1..=len below `bits`: a prefix, as the row increases
-    let below = |i: i32| (i <= len && (cache[i.min(len) as usize] as i32) < bits) as i32;
-    debug_assert!(len < 64);
-    let mut cnt = 16 * (below(16) + below(32) + below(48));
-    cnt += 4 * (below(cnt + 4) + below(cnt + 8) + below(cnt + 12));
-    cnt += below(cnt + 1) + below(cnt + 2) + below(cnt + 3);
-    if cnt >= len {
-        return len;
+/// Distinct rows of the pulse cache.
+const ROWS: usize = 23;
+/// Entries of a row of `counts`: `bits` from 0 (or less) to 257 (or more). A cost is a byte,
+/// so 257 bits are above all of them.
+const ROW_LEN: usize = 258;
+
+/// What the coder asks of the pulse cache, answered ahead: for each row and number of bits the
+/// pulse count of libopus's `bits2pulses`, with its cost, `count | cost << 6`.
+struct PulseCounts {
+    /// Offset into `counts` by band size and band, as `CACHE_INDEX`.
+    row: [u16; 105],
+    /// `cache[cache[0]]`: the cost of the most pulses.
+    max_bits: [u8; 105],
+    counts: [u16; ROWS * ROW_LEN],
+}
+
+static PULSE_COUNTS: PulseCounts = {
+    let mut t = PulseCounts { row: [0; 105], max_bits: [0; 105], counts: [0; ROWS * ROW_LEN] };
+    let mut starts = [-1i16; ROWS];
+    let mut rows = 0;
+    let mut i = 0;
+    while i < 105 {
+        let start = CACHE_INDEX[i];
+        if start >= 0 {
+            let mut r = 0;
+            while r < rows && starts[r] != start {
+                r += 1;
+            }
+            let start = start as usize;
+            let len = CACHE_BITS[start] as usize;
+            if r == rows {
+                starts[r] = start as i16;
+                rows += 1;
+                // the nearer of the costs around `bits - 1`: the boundary only moves up with `bits`
+                let (mut b, mut below) = (0, 0);
+                while b < ROW_LEN {
+                    let bits = b as i32 - 1;
+                    while below < len && (CACHE_BITS[start + below + 1] as i32) < bits {
+                        below += 1;
+                    }
+                    let lo = if below == 0 { -1 } else { CACHE_BITS[start + below] as i32 };
+                    let near = below == len || bits - lo <= CACHE_BITS[start + below + 1] as i32 - bits;
+                    let q = if near { below } else { below + 1 };
+                    let cost = if q == 0 { 0 } else { CACHE_BITS[start + q] as usize + 1 };
+                    t.counts[r * ROW_LEN + b] = (q | cost << 6) as u16;
+                    b += 1;
+                }
+            }
+            t.row[i] = (r * ROW_LEN) as u16;
+            t.max_bits[i] = CACHE_BITS[start + len];
+        }
+        i += 1;
     }
-    let lo_bits = if cnt == 0 { -1 } else { cache[cnt as usize] as i32 };
-    if bits - lo_bits <= cache[cnt as usize + 1] as i32 - bits {
-        cnt
-    } else {
-        cnt + 1
-    }
+    assert!(rows == ROWS);
+    t
+};
+
+/// The pulse count for `bits` of one band at `lm` (libopus `bits2pulses`: the one whose cost is
+/// nearest) and its cost (`pulses2bits`).
+#[inline]
+pub fn bits2pulses(band: usize, lm: i32, bits: i32) -> (i32, i32) {
+    let row = PULSE_COUNTS.row[(lm + 1) as usize * NB_EBANDS + band] as usize;
+    let e = PULSE_COUNTS.counts[row + bits.clamp(0, ROW_LEN as i32 - 1) as usize] as i32;
+    (e & 63, e >> 6)
 }
 
 #[inline]
@@ -99,8 +137,7 @@ pub fn pulses2bits(band: usize, lm: i32, pulses: i32) -> i32 {
 /// Largest pulse count reachable for a band split at `lm` (`cache[cache[0]]`).
 #[inline]
 pub fn max_cache_bits(band: usize, lm: i32) -> i32 {
-    let c = cache_for(band, lm);
-    c[c[0] as usize] as i32
+    PULSE_COUNTS.max_bits[(lm + 1) as usize * NB_EBANDS + band] as i32
 }
 
 pub struct Allocation {
@@ -419,12 +456,12 @@ pub fn compute_allocation(
 mod tests {
     use super::*;
 
-    /// libopus's bisection, as this file had it before the 4-way search.
+    /// libopus's bisection, as this file had it before the table.
     fn bits2pulses_bisect(band: usize, lm: i32, mut bits: i32) -> i32 {
         let cache = cache_for(band, lm);
         let (mut lo, mut hi) = (0i32, cache[0] as i32);
         bits -= 1;
-        for _ in 0..LOG_MAX_PSEUDO {
+        for _ in 0..6 {
             let mid = (lo + hi + 1) >> 1;
             let ge = cache[mid as usize] as i32 >= bits;
             hi = if ge { mid } else { hi };
@@ -445,10 +482,13 @@ mod tests {
                 if (CACHE_INDEX[((lm + 1) as usize) * NB_EBANDS + band] as i32) < 0 {
                     continue; // no cache row for this band size
                 }
+                let row = cache_for(band, lm);
+                assert_eq!(max_cache_bits(band, lm), row[row[0] as usize] as i32);
                 for bits in -4..=600 {
+                    let q = bits2pulses_bisect(band, lm, bits);
                     assert_eq!(
                         bits2pulses(band, lm, bits),
-                        bits2pulses_bisect(band, lm, bits),
+                        (q, pulses2bits(band, lm, q)),
                         "band {band} lm {lm} bits {bits}"
                     );
                 }

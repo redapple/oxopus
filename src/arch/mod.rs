@@ -14,3 +14,5 @@ pub(crate) mod scratch;
 pub(crate) mod stock;
 pub(crate) mod stock_arm;
 pub(crate) mod stock_x86;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) mod v4;

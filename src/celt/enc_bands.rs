@@ -5,6 +5,7 @@
 //! (`theta_rdo`: two trial encodings per stereo band, rounded down and up,
 //! compared by weighted distortion of the resynthesised signal).
 
+use crate::celt::angle::Angle;
 use crate::celt::bands::{
     compute_qn, deinterleave_hadamard, fill_band, haar1, interleave_hadamard, stereo_merge, theta_split,
     PartitionCoder, Split,
@@ -713,22 +714,31 @@ fn compute_theta(
     if stereo && i as i32 >= ctx.intensity {
         qn = 1;
     }
-    let mut itheta = if !stereo {
-        split_itheta(x, y)
+    // `Err`: the quantised angle of a mono split, all that is wanted there
+    let itheta = if !stereo {
+        let quantised = if qn != 1 { Angle::of_split(x, y).and_then(|a| a.quantised(qn)) } else { None };
+        match quantised {
+            Some(q) => Err(q),
+            None => Ok(split_itheta(x, y)),
+        }
     } else if let (1, Some(v)) = (ctx.theta_round, ctx.itheta_trial) {
-        v
+        Ok(v)
     } else {
-        let v = stereo_itheta(x, y);
+        let v = Angle::of_stereo(x, y).and_then(Angle::itheta).unwrap_or_else(|| stereo_itheta(x, y));
         if ctx.theta_round == -1 {
             ctx.itheta_trial = Some(v);
         }
-        v
+        Ok(v)
     };
+    let is_quantised = itheta.is_err();
+    let (Ok(mut itheta) | Err(mut itheta)) = itheta;
     let tell = ctx.enc.tell_frac() as i32;
     let mut inv = false;
     if qn != 1 {
         if !stereo || ctx.theta_round == 0 {
-            itheta = (itheta * qn + 8192) >> 14;
+            if !is_quantised {
+                itheta = (itheta * qn + 8192) >> 14;
+            }
             if !stereo && ctx.avoid_split_noise && itheta > 0 && itheta < qn {
                 let unquantized = (itheta as u32 * 16384 / qn as u32) as i32;
                 let imid = bitexact_cos(unquantized as i16) as i32;
@@ -1383,6 +1393,41 @@ mod simd_tests {
             let run = || first_trial_wins([0.7, 0.4], [&x, &y], [&t0[0], &t0[1]], [&t1[0], &t1[1]]);
             assert_eq!(run(), crate::arch::bound::without(run), "trial {trial}");
         }
+    }
+
+    /// Angles decided from bounds are the port's, and most are decided.
+    #[test]
+    fn angles_match_the_port() {
+        let mut seed = 5u32;
+        let (mut runs, mut decided) = (0, 0);
+        for trial in 0..200_000usize {
+            let n = [1usize, 2, 3, 4, 5, 8, 11, 12, 16, 22, 24, 32, 48, 88, 96, 144, 176][trial % 17];
+            // the side from silent to as loud as the mid, some of it equal or nearly so
+            let g = [1.0f32, 1.0, 0.5, 0.1, 1e-3, 1e-6, 1e-12, 1e-22, 0.0][trial / 17 % 9];
+            let scale = [0.3f32, 1e-3, 1e-7, 1e-18][trial / 153 % 4];
+            let mut v = |s: f32| -> Vec<f32> { (0..n).map(|_| scale * s * lcg(&mut seed)).collect() };
+            let (mut x, mut y) = (v(1.0), v(g));
+            if trial % 7 == 0 {
+                y = x.iter().map(|x| x * (1.0 + g * 1e-3)).collect();
+            }
+            if trial % 11 == 0 {
+                std::mem::swap(&mut x, &mut y);
+            }
+            let (split, stereo) = (split_itheta(&x, &y), stereo_itheta(&x, &y));
+            for qn in [2, 4, 8, 16, 30, 64, 128, 256] {
+                if let Some(a) = Angle::of_split(&x, &y) {
+                    runs += 1;
+                    if let Some(q) = a.quantised(qn) {
+                        decided += 1;
+                        assert_eq!(q, (split * qn + 8192) >> 14, "n {n} trial {trial} qn {qn}");
+                    }
+                }
+            }
+            if let Some(t) = Angle::of_stereo(&x, &y).and_then(Angle::itheta) {
+                assert_eq!(t, stereo, "n {n} trial {trial}");
+            }
+        }
+        assert!(decided * 100 >= runs * 99, "{decided} of {runs}");
     }
 
     fn lcg(seed: &mut u32) -> f32 {

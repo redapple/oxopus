@@ -3,6 +3,7 @@
 //! and `mdct`; the encoder adds `frontend`, `enc_bands`, `band_decisions`, `pitch`, `tone` and
 //! `transient`. `energy`, `bands`, `vq` and `mdct` hold what both directions share.
 
+pub(crate) mod angle;
 pub(crate) mod band_decisions;
 pub(crate) mod bands;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -25,6 +26,10 @@ dev_mod!(
     #[rustfmt::skip]
     tables
 );
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+mod tf_bounds;
 pub(crate) mod tone;
 pub(crate) mod transient;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+mod transient_bounds;
 pub(crate) mod vq;
