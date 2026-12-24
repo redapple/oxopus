@@ -1,0 +1,82 @@
+# Temporary (branch ci/flac-bench): FLAC decode timing on an arm64 runner.
+# main, the branch with only PMULL, the branch with PMULL + NEON LPC, and libFLAC 1.5.0.
+name: flac-bench
+on:
+  push:
+    branches: [ci/flac-bench]
+permissions:
+  contents: write # draft release assets are visible only with write access
+jobs:
+  bench:
+    runs-on: ubuntu-24.04-arm
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - name: Tools
+        run: sudo apt-get update -q && sudo apt-get install -y -q zstd cmake flac python3-numpy >/dev/null && lscpu | grep -E 'Model name|Flags'
+      - name: Build
+        run: |
+          mkdir -p /tmp/bin
+          git worktree add -q /tmp/main origin/main && cp src/bin/flacbench.rs /tmp/main/src/bin/
+          git worktree add -q /tmp/crc HEAD
+          python3 - <<'PY'
+          p = "/tmp/crc/src/flac/lpc.rs"
+          s = open(p).read()
+          old = "if (1..=32).contains(&qrev.len()) && crate::arch::cpu::neon() {"
+          assert s.count(old) == 1
+          open(p, "w").write(s.replace(old, "if false {"))
+          PY
+          for v in main:/tmp/main crc:/tmp/crc neon:$PWD; do
+            (cd ${v#*:} && cargo build -q --release --bin flacbench && cp target/release/flacbench /tmp/bin/${v%%:*})
+          done
+          git clone -q --depth 1 -b 1.5.0 https://github.com/xiph/flac.git /tmp/flac
+          cmake -S /tmp/flac -B /tmp/flac-b -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DWITH_OGG=OFF \
+            -DBUILD_CXXLIBS=OFF -DBUILD_PROGRAMS=OFF -DBUILD_EXAMPLES=OFF -DBUILD_TESTING=OFF -DBUILD_DOCS=OFF -DINSTALL_MANPAGES=OFF >/dev/null
+          cmake --build /tmp/flac-b --target FLAC -j4 >/dev/null
+          gcc -O2 -DFLAC__NO_DLL -I/tmp/flac/include tools/flac_bench.c /tmp/flac-b/src/libFLAC/libFLAC.a -lm -o /tmp/bin/libflac
+          cargo test -q --release --lib flac
+          cargo test -q --release --test flac
+      - name: Corpus
+        run: |
+          mkdir -p /tmp/c && cd /tmp/c
+          for n in music_30s_s.f32.zst speech_60s_m.f32.zst; do
+            id=$(gh api "repos/$GITHUB_REPOSITORY/releases" --jq ".[] | select(.name==\"bench corpus (CI only)\") | .assets[] | select(.name==\"$n\") | .id")
+            gh api -H "Accept: application/octet-stream" "repos/$GITHUB_REPOSITORY/releases/assets/$id" > "$n"
+            zstd -dq --rm "$n"
+          done
+          python3 -c "
+          import numpy as np
+          for f, out in (('music_30s_s', 'music'), ('speech_60s_m', 'speech')):
+              x = np.fromfile(f + '.f32', '<f4')
+              np.tile(np.clip(np.round(x * 32768), -32768, 32767).astype('<i2'), 8 if out == 'music' else 4).tofile(out + '.raw')
+          "
+          for l in 5 8; do
+            flac -s -f -$l --force-raw-format --endian=little --sign=signed --channels=2 --bps=16 --sample-rate=48000 music.raw -o music$l.flac
+            flac -s -f -$l --force-raw-format --endian=little --sign=signed --channels=1 --bps=16 --sample-rate=48000 speech.raw -o speech$l.flac
+          done
+          ls -l *.flac
+      - name: Time (15 interleaved rounds, best)
+        run: |
+          cd /tmp/c; : > t.log
+          for r in $(seq 15); do
+            for f in *.flac; do
+              for v in libflac main crc neon; do
+                echo "$f $v $(taskset -c 1 /tmp/bin/$v $f 3)" >> t.log
+              done
+            done
+          done
+          python3 - <<'PY'
+          best, hashes = {}, {}
+          for l in open("t.log"):
+              p = l.split()
+              f, v, ms = p[0], p[1], float(p[2])
+              best[f, v] = min(best.get((f, v), 1e18), ms)
+              hashes.setdefault(f, set()).add(p[-1])
+          for f in sorted(hashes):
+              b = {v: best[f, v] for v in ("libflac", "main", "crc", "neon")}
+              print(f"{f:14} " + "  ".join(f"{v} {t:7.1f} ms" for v, t in b.items()), f"  neon/main {b['neon']/b['main']:.3f}  neon/libflac {b['neon']/b['libflac']:.3f}")
+              assert len(hashes[f]) == 1, f"samples differ on {f}: {hashes[f]}"
+          print("all decoders give the same samples")
+          PY
