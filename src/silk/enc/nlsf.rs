@@ -1,20 +1,23 @@
 //! NLSF quantisation: `process_NLSFs.c`, `NLSF_encode.c`, `NLSF_VQ.c`,
 //! `NLSF_del_dec_quant.c`, `NLSF_VQ_weights_laroia.c` (all fixed point).
 
+use super::nlsf_search::best_survivor;
 use super::pred::interpolate;
 use super::sigproc::{lin2log, smlabb};
 use super::state::EncState;
-use crate::silk::codebooks::{NlsfCb};
+use crate::silk::codebooks::{CB_NB_MB, CB_WB, NlsfCb};
 use crate::silk::define::{MAX_LPC_ORDER};
-use crate::silk::fixed::{div32_varq, smlawb, smulbb};
-use crate::silk::nlsf::{nlsf2a, nlsf_decode, nlsf_stabilize, nlsf_unpack};
+use crate::silk::fixed::{Divisor, clz32, smlawb, smulbb};
+use crate::silk::nlsf::{nlsf2a, nlsf_decode, nlsf_stabilize};
 
 const NLSF_W_Q: u32 = 2;
 const MAX_AMP: i32 = 4;
-const MAX_AMP_EXT: i32 = 10;
+pub(super) const MAX_AMP_EXT: i32 = 10;
+/// Most survivors of the first stage, at the highest complexity.
+pub(super) const MAX_SURVIVORS: usize = 16;
 const LEVEL_ADJ_Q10: i32 = 102; // SILK_FIX_CONST(0.1, 10)
 const DD_STATES_LOG2: u32 = 2;
-const DD_STATES: usize = 1 << DD_STATES_LOG2;
+pub(super) const DD_STATES: usize = 1 << DD_STATES_LOG2;
 
 #[inline]
 fn add16(a: i32, b: i32) -> i16 {
@@ -40,25 +43,18 @@ pub(crate) fn vq_weights_laroia(w: &mut [i16], nlsf: &[i16], d: usize) {
 }
 
 /// `silk_NLSF_VQ`: weighted absolute prediction errors to every first-stage vector.
-fn vq(err_q24: &mut [i32], in_q15: &[i16], cb: &NlsfCb) {
-    let o = cb.order;
-    for i in 0..cb.n_vectors {
-        let cbv = &cb.cb1_nlsf_q8[i * o..];
-        let w = &cb.cb1_wght_q9[i * o..];
-        let mut sum = 0i32;
-        let mut pred = 0i32;
-        let mut m = o as isize - 2;
-        while m >= 0 {
-            let mu = m as usize;
-            for mm in [mu + 1, mu] {
-                let diff = in_q15[mm] as i32 - ((cbv[mm] as i32) << 7);
-                let diffw = smulbb(diff, w[mm] as i32);
-                sum = sum.wrapping_add((diffw - (pred >> 1)).abs());
-                pred = diffw;
-            }
-            m -= 2;
+fn vq(err_q24: &mut [i32; 32], in_q15: &[i16; MAX_LPC_ORDER], rows: &CbRows) {
+    for (err, row) in err_q24.iter_mut().zip(rows) {
+        // each error is taken less half of the one after it; the last has none
+        let mut diffw = [0i32; MAX_LPC_ORDER + 1];
+        for i in 0..MAX_LPC_ORDER {
+            diffw[i] = smulbb(in_q15[i] as i32 - row.nlsf_q15[i] as i32, row.wght_q9[i] as i32);
         }
-        err_q24[i] = sum;
+        let mut sum = 0i32;
+        for i in 0..MAX_LPC_ORDER {
+            sum = sum.wrapping_add((diffw[i] - (diffw[i + 1] >> 1)).abs());
+        }
+        *err = sum;
     }
 }
 
@@ -242,26 +238,86 @@ fn del_dec_quant(
 
 /// What [`del_dec_quant_group`] needs of one search: the inputs of `silk_NLSF_del_dec_quant`
 /// for one survivor, with the entropy-table offsets turned into row numbers.
-#[derive(Clone, Copy, Default)]
-struct DdInput {
-    x_q10: [i16; MAX_LPC_ORDER],
-    w_q5: [i16; MAX_LPC_ORDER],
-    pred_q8: [u8; MAX_LPC_ORDER],
-    row: [u8; MAX_LPC_ORDER],
+#[derive(Clone, Copy)]
+pub(super) struct DdInput {
+    pub(super) x_q10: [i16; MAX_LPC_ORDER],
+    pub(super) w_q5: [i16; MAX_LPC_ORDER],
+    pub(super) cb: &'static CbRow,
+}
+
+/// One first-stage vector with everything its survivor needs from the codebook. All rows are 16
+/// long; what is above the order is 0 (and has the divisor 1).
+pub(super) struct CbRow {
+    nlsf_q15: [i16; MAX_LPC_ORDER],
+    wght_q9: [i16; MAX_LPC_ORDER],
+    /// The squared weights.
+    wght2_q18: [Divisor; MAX_LPC_ORDER],
+    /// `silk_NLSF_unpack`: predictors, and entropy tables as row numbers.
+    pub(super) pred_q8: [u8; MAX_LPC_ORDER],
+    pub(super) row: [u8; MAX_LPC_ORDER],
+    /// The rates of indices -3 to 3, by index and coefficient.
+    pub(super) rates_q5: [[u8; MAX_LPC_ORDER]; 7],
+}
+
+pub(super) type CbRows = [CbRow; 32];
+
+pub(super) static ROWS_NB_MB: CbRows = cb_rows(&CB_NB_MB);
+pub(super) static ROWS_WB: CbRows = cb_rows(&CB_WB);
+
+const fn cb_rows(cb: &NlsfCb) -> CbRows {
+    const N: usize = MAX_LPC_ORDER;
+    let mut rows = [const {
+        CbRow {
+            nlsf_q15: [0; N],
+            wght_q9: [0; N],
+            wght2_q18: [Divisor::new(1); N],
+            pred_q8: [0; N],
+            row: [0; N],
+            rates_q5: [[0; N]; 7],
+        }
+    }; 32];
+    assert!(cb.n_vectors == 32);
+    let o = cb.order;
+    let mut v = 0;
+    while v < 32 {
+        let r = &mut rows[v];
+        let mut i = 0;
+        while i < o {
+            r.nlsf_q15[i] = (cb.cb1_nlsf_q8[v * o + i] as i16) << 7;
+            let w = cb.cb1_wght_q9[v * o + i];
+            r.wght_q9[i] = w;
+            r.wght2_q18[i] = Divisor::new(w as i32 * w as i32);
+            // as `nlsf_unpack`: a nibble each, the low bit for the predictor, three for the table
+            let sel = cb.ec_sel[(v * o + i) / 2] >> (4 * (i % 2));
+            r.pred_q8[i] = cb.pred_q8[i + (sel as usize & 1) * (o - 1)];
+            r.row[i] = (sel >> 1) & 7;
+            let mut k = 0;
+            while k < 7 {
+                r.rates_q5[k][i] = cb.ec_rates_q5[r.row[i] as usize * (2 * MAX_AMP + 1) as usize + 1 + k];
+                k += 1;
+            }
+            i += 1;
+        }
+        v += 1;
+    }
+    rows
 }
 
 /// Values shared by every search of one `nlsf_encode` call.
-struct DdShared {
-    out0: [i32; 2 * MAX_AMP_EXT as usize],
-    out1: [i32; 2 * MAX_AMP_EXT as usize],
+pub(super) struct DdShared {
+    pub(super) out0: [i32; 2 * MAX_AMP_EXT as usize],
+    pub(super) out1: [i32; 2 * MAX_AMP_EXT as usize],
     /// `smulbb(mu_q20, rate)` of both candidates for every index, per entropy table (row).
     cost0: [[i32; 2 * MAX_AMP_EXT as usize]; 8],
     cost1: [[i32; 2 * MAX_AMP_EXT as usize]; 8],
     inv_step_q6: i32,
+    /// The highest cost of any index.
+    pub(super) max_cost: i32,
+    pub(super) mu_q20: i32,
 }
 
 impl DdShared {
-    fn new(cb: &NlsfCb, mu_q20: i32) -> Self {
+    pub(super) fn new(cb: &NlsfCb, mu_q20: i32) -> Self {
         let q = cb.quant_step_size_q16;
         let (mut out0, mut out1) = ([0i32; 20], [0i32; 20]);
         for i in -MAX_AMP_EXT..MAX_AMP_EXT {
@@ -315,7 +371,9 @@ impl DdShared {
                 cost1[row][(ind + MAX_AMP_EXT) as usize] = smulbb(mu_q20, rate1);
             }
         }
-        DdShared { out0, out1, cost0, cost1, inv_step_q6: cb.inv_quant_step_size_q6 as i32 }
+        // of the largest index, as no table has a rate above a byte
+        let max_cost = cost0[0][0].max(cost1[0][2 * MAX_AMP_EXT as usize - 1]);
+        DdShared { out0, out1, cost0, cost1, inv_step_q6: cb.inv_quant_step_size_q6 as i32, max_cost, mu_q20, }
     }
 }
 
@@ -342,9 +400,9 @@ fn del_dec_quant_group<const K: usize>(
         for k in 0..K {
             let d = &inp[k];
             let in_q10 = d.x_q10[i] as i32;
-            let pc = d.pred_q8[i] as i32;
+            let pc = d.cb.pred_q8[i] as i32;
             let w = d.w_q5[i] as i32;
-            let (c0, c1) = (&sh.cost0[d.row[i] as usize], &sh.cost1[d.row[i] as usize]);
+            let (c0, c1) = (&sh.cost0[d.cb.row[i] as usize], &sh.cost1[d.cb.row[i] as usize]);
             let (po, r) = (&mut prev_out[k], &mut rd[k]);
             for j in 0..n_states {
                 let pred_q10 = smulbb(pc, po[j] as i32) >> 8;
@@ -556,32 +614,36 @@ fn prune_keys(better: &[i64; DD_STATES], worse: &[i64; DD_STATES], paths: &mut P
     out
 }
 
-/// `silk_NLSF_del_dec_quant` for `K` searches at once on keys (see `prune_keys`), same results
-/// as [`del_dec_quant_group`], which redoes any search that meets a negative value (only an
-/// overflowed sum gives one).
-fn del_dec_quant_keys<const K: usize>(
-    out: &mut [[i8; MAX_LPC_ORDER]],
-    inp: &[DdInput],
-    sh: &DdShared,
-    order: usize,
-) -> [i32; K] {
-    assert!((3..=MAX_LPC_ORDER).contains(&order) && inp.len() >= K && out.len() >= K);
-    // first two coefficients: one state becomes two, then four (no pruning)
-    let mut state = [[0i64; DD_STATES]; K];
-    let mut worse = [[0i64; DD_STATES]; K];
-    let mut paths = [[[0u64; DD_STATES]; 2]; K];
-    let mut bad = [false; K];
-    for k in 0..K {
-        let d = &inp[k];
+/// One search of `silk_NLSF_del_dec_quant` on keys (see `prune_keys`), a coefficient at a time.
+/// Same results as [`del_dec_quant_group`] as long as no value is negative (only an overflowed sum
+/// gives one).
+pub(super) struct SearchLane {
+    /// The candidate in each place, and the worse candidate of each for the last coefficient.
+    state: [i64; DD_STATES],
+    worse: [i64; DD_STATES],
+    paths: Paths,
+    /// Coefficients still to do.
+    left: usize,
+    /// For the caller: which input this is.
+    pub(super) survivor: usize,
+}
+
+impl SearchLane {
+    pub(super) const EMPTY: Self =
+        SearchLane { state: [0; DD_STATES], worse: [0; DD_STATES], paths: [[0; DD_STATES]; 2], left: 0, survivor: 0 };
+
+    /// The first two coefficients: one state becomes two, then four (no pruning).
+    #[inline]
+    pub(super) fn start(&mut self, d: &DdInput, survivor: usize, sh: &DdShared, order: usize) {
         let mut po = [0i16; 2 * DD_STATES];
         let mut rd = [0i32; 2 * DD_STATES];
         let mut slots = [[0u8; MAX_LPC_ORDER]; DD_STATES];
         let mut n = 1;
         for i in [order - 1, order - 2] {
             let in_q10 = d.x_q10[i] as i32;
-            let (c0, c1) = (&sh.cost0[d.row[i] as usize], &sh.cost1[d.row[i] as usize]);
+            let (c0, c1) = (&sh.cost0[d.cb.row[i] as usize], &sh.cost1[d.cb.row[i] as usize]);
             for j in 0..n {
-                let pred_q10 = smulbb(d.pred_q8[i] as i32, po[j] as i32) >> 8;
+                let pred_q10 = smulbb(d.cb.pred_q8[i] as i32, po[j] as i32) >> 8;
                 let res_q10 = add16(in_q10, -pred_q10) as i32;
                 let it = (smulbb(sh.inv_step_q6, res_q10) >> 16).clamp(-MAX_AMP_EXT, MAX_AMP_EXT - 1);
                 let t = (it + MAX_AMP_EXT) as usize;
@@ -606,57 +668,55 @@ fn del_dec_quant_keys<const K: usize>(
             }
         }
         for j in 0..DD_STATES {
-            paths[k][0][j] = u64::from_le_bytes(slots[j][..8].try_into().unwrap());
-            paths[k][1][j] = u64::from_le_bytes(slots[j][8..16].try_into().unwrap());
-            state[k][j] = key(rd[j], j, 0, po[j]);
-            worse[k][j] = key(rd[j + DD_STATES], j, 0, 0);
+            self.paths[0][j] = u64::from_le_bytes(slots[j][..8].try_into().unwrap());
+            self.paths[1][j] = u64::from_le_bytes(slots[j][8..16].try_into().unwrap());
+            self.state[j] = key(rd[j], j, 0, po[j]);
+            self.worse[j] = key(rd[j + DD_STATES], j, 0, 0);
         }
+        self.left = order - 2;
+        self.survivor = survivor;
     }
-    for i in (0..order - 2).rev() {
-        for k in 0..K {
-            let d = &inp[k];
-            let in_q10 = d.x_q10[i] as i32;
-            let pc = d.pred_q8[i] as i32;
-            let w = d.w_q5[i] as i32;
-            let (c0, c1) = (&sh.cost0[d.row[i] as usize], &sh.cost1[d.row[i] as usize]);
-            let mut better = [0i64; DD_STATES];
-            for j in 0..DD_STATES {
-                let s = state[k][j];
-                let pred_q10 = smulbb(pc, s as i16 as i32) >> 8;
-                let res_q10 = add16(in_q10, -pred_q10) as i32;
-                let it = (smulbb(sh.inv_step_q6, res_q10) >> 16).clamp(-MAX_AMP_EXT, MAX_AMP_EXT - 1);
-                let t = (it + MAX_AMP_EXT) as usize;
-                let (o0, o1) = (add16(sh.out0[t], pred_q10), add16(sh.out1[t], pred_q10));
-                let (d0, d1) = (add16(in_q10, -(o0 as i32)) as i32, add16(in_q10, -(o1 as i32)) as i32);
-                let r = key_rd(s);
-                let k0 = key(r.wrapping_add(smulbb(d0, d0).wrapping_mul(w)).wrapping_add(c0[t]), j, t, o0);
-                let k1 = key(r.wrapping_add(smulbb(d1, d1).wrapping_mul(w)).wrapping_add(c1[t]), j, t + 1, o1);
-                better[j] = k0.min(k1);
-                worse[k][j] = k0.max(k1);
-            }
-            // two tests, not one over all four: one lets LLVM vectorise the four candidate
-            // computations, and the round trips through vector registers lengthen the chain
-            if (better[0] | better[1]) < 0 || (better[2] | better[3]) < 0 {
-                bad[k] = true;
-            }
-            state[k] = prune_keys(&better, &worse[k], &mut paths[k]);
-            let half = &mut paths[k][i / 8];
-            let sh8 = 8 * (i % 8);
-            for j in 0..DD_STATES {
-                half[j] |= ((state[k][j] >> KEY_SLOT) as u8 as u64) << sh8;
-            }
+
+    /// The next coefficient (`left` must not be 0): its number and the lowest value so far.
+    #[inline(always)]
+    pub(super) fn step(&mut self, d: &DdInput, sh: &DdShared) -> (usize, i32) {
+        self.left -= 1;
+        let i = self.left;
+        let in_q10 = d.x_q10[i] as i32;
+        let pc = d.cb.pred_q8[i] as i32;
+        let w = d.w_q5[i] as i32;
+        let (c0, c1) = (&sh.cost0[d.cb.row[i] as usize], &sh.cost1[d.cb.row[i] as usize]);
+        let mut better = [0i64; DD_STATES];
+        for j in 0..DD_STATES {
+            let s = self.state[j];
+            let pred_q10 = smulbb(pc, s as i16 as i32) >> 8;
+            let res_q10 = add16(in_q10, -pred_q10) as i32;
+            let it = (smulbb(sh.inv_step_q6, res_q10) >> 16).clamp(-MAX_AMP_EXT, MAX_AMP_EXT - 1);
+            let t = (it + MAX_AMP_EXT) as usize;
+            let (o0, o1) = (add16(sh.out0[t], pred_q10), add16(sh.out1[t], pred_q10));
+            let (d0, d1) = (add16(in_q10, -(o0 as i32)) as i32, add16(in_q10, -(o1 as i32)) as i32);
+            let r = key_rd(s);
+            let k0 = key(r.wrapping_add(smulbb(d0, d0).wrapping_mul(w)).wrapping_add(c0[t]), j, t, o0);
+            let k1 = key(r.wrapping_add(smulbb(d1, d1).wrapping_mul(w)).wrapping_add(c1[t]), j, t + 1, o1);
+            better[j] = k0.min(k1);
+            self.worse[j] = k0.max(k1);
         }
+        self.state = prune_keys(&better, &self.worse, &mut self.paths);
+        let half = &mut self.paths[i / 8];
+        let sh8 = 8 * (i % 8);
+        for j in 0..DD_STATES {
+            half[j] |= ((self.state[j] >> KEY_SLOT) as u8 as u64) << sh8;
+        }
+        let low = better[0].min(better[1]).min(better[2].min(better[3]));
+        (i, key_rd(low))
     }
-    let mut res = [0i32; K];
-    for k in 0..K {
-        if bad[k] {
-            res[k] = del_dec_quant_group::<1>(&mut out[k..], &inp[k..], sh, order)[0];
-            continue;
-        }
+
+    /// The indices of the best path, all coefficients done.
+    pub(super) fn indices(&self, out: &mut [i8; MAX_LPC_ORDER], order: usize) {
         let mut best = 0usize;
         let mut min_q25 = i32::MAX;
         for j in 0..2 * DD_STATES {
-            let r = key_rd(if j < DD_STATES { state[k][j] } else { worse[k][j - DD_STATES] });
+            let r = key_rd(if j < DD_STATES { self.state[j] } else { self.worse[j - DD_STATES] });
             if min_q25 > r {
                 min_q25 = r;
                 best = j;
@@ -664,15 +724,13 @@ fn del_dec_quant_keys<const K: usize>(
         }
         let p = best & (DD_STATES - 1);
         let mut bytes = [0u8; 16];
-        bytes[..8].copy_from_slice(&paths[k][0][p].to_le_bytes());
-        bytes[8..].copy_from_slice(&paths[k][1][p].to_le_bytes());
+        bytes[..8].copy_from_slice(&self.paths[0][p].to_le_bytes());
+        bytes[8..].copy_from_slice(&self.paths[1][p].to_le_bytes());
         for i in 0..order {
-            out[k][i] = (bytes[i] as i32 - MAX_AMP_EXT) as i8;
+            out[i] = (bytes[i] as i32 - MAX_AMP_EXT) as i8;
         }
-        out[k][0] = out[k][0].wrapping_add((best >> DD_STATES_LOG2) as i8);
-        res[k] = min_q25;
+        out[0] = out[0].wrapping_add((best >> DD_STATES_LOG2) as i8);
     }
-    res
 }
 
 /// `silk_NLSF_encode`: quantises `nlsf_q15` in place (to the decoded NLSFs)
@@ -688,55 +746,64 @@ pub(crate) fn nlsf_encode(
 ) -> i32 {
     let o = cb.order;
     nlsf_stabilize(&mut nlsf_q15[..], cb.delta_min_q15, o);
+    let rows = if o == MAX_LPC_ORDER { &ROWS_WB } else { &ROWS_NB_MB };
     let mut err_q24 = [0i32; 32];
-    vq(&mut err_q24, &nlsf_q15[..], cb);
+    vq(&mut err_q24, nlsf_q15, rows);
     let mut temp1 = [0usize; 32];
     insertion_sort_increasing(&mut err_q24, &mut temp1, cb.n_vectors, n_survivors);
-    let mut rd_q25 = [0i32; 32];
-    let mut temp2 = [[0i8; MAX_LPC_ORDER]; 32];
     let sh = DdShared::new(cb, mu_q20);
-    let width = (2 * MAX_AMP + 1) as i16;
-    let mut inp = [DdInput::default(); 32];
-    for s in 0..n_survivors {
-        let ind1 = temp1[s];
-        let cbv = &cb.cb1_nlsf_q8[ind1 * o..];
-        let cbw = &cb.cb1_wght_q9[ind1 * o..];
-        let d = &mut inp[s];
-        for i in 0..o {
-            let tmp = (cbv[i] as i32) << 7;
-            let w9 = cbw[i] as i32;
-            d.x_q10[i] = (smulbb(nlsf_q15[i] as i32 - tmp, w9) >> 14) as i16;
-            d.w_q5[i] = div32_varq(w_q2[i] as i32, smulbb(w9, w9), 21) as i16;
+    // the dividends of the weights, the same for every survivor
+    let mut w_nrm = [(0i32, 0i32); MAX_LPC_ORDER];
+    for (nrm, &w) in w_nrm.iter_mut().zip(&w_q2[..o]) {
+        let headrm = clz32((w as i32).wrapping_abs()) - 1;
+        *nrm = ((w as i32).wrapping_shl(headrm as u32), headrm);
+    }
+    let mut inp = [DdInput { x_q10: [0; MAX_LPC_ORDER], w_q5: [0; MAX_LPC_ORDER], cb: &rows[0] }; MAX_SURVIVORS];
+    for (d, &ind1) in inp[..n_survivors].iter_mut().zip(&temp1) {
+        let row = &rows[ind1];
+        d.cb = row;
+        for i in 0..MAX_LPC_ORDER {
+            d.x_q10[i] = (smulbb(nlsf_q15[i] as i32 - row.nlsf_q15[i] as i32, row.wght_q9[i] as i32) >> 14) as i16;
         }
-        let mut ec_ix = [0i16; MAX_LPC_ORDER];
-        nlsf_unpack(&mut ec_ix, &mut d.pred_q8, cb, ind1);
         for i in 0..o {
-            d.row[i] = (ec_ix[i] / width) as u8;
+            d.w_q5[i] = row.wght2_q18[i].div_q21(w_nrm[i].0, w_nrm[i].1) as i16;
         }
     }
-    let mut s = 0;
-    while s + 4 <= n_survivors {
-        let r = del_dec_quant_keys::<4>(&mut temp2[s..], &inp[s..], &sh, o);
-        rd_q25[s..s + 4].copy_from_slice(&r);
-        s += 4;
-    }
-    while s < n_survivors {
-        rd_q25[s] = del_dec_quant_keys::<1>(&mut temp2[s..], &inp[s..], &sh, o)[0];
-        s += 1;
-    }
-    for s in 0..n_survivors {
-        let ind1 = temp1[s];
+    let mut extra = [0i32; MAX_SURVIVORS];
+    for (extra, &ind1) in extra.iter_mut().zip(&temp1[..n_survivors]) {
         let icdf = &cb.cb1_icdf[(signal_type as usize >> 1) * cb.n_vectors..];
         let prob_q8 = if ind1 == 0 { 256 - icdf[0] as i32 } else { icdf[ind1 - 1] as i32 - icdf[ind1] as i32 };
         let bits_q7 = (8 << 7) - lin2log(prob_q8);
-        rd_q25[s] = smlabb(rd_q25[s], bits_q7, mu_q20 >> 2);
+        *extra = smulbb(bits_q7, mu_q20 >> 2);
+    }
+    let (inp, extra) = (&inp[..n_survivors], &extra[..n_survivors]);
+    let mut chosen = [0i8; MAX_LPC_ORDER];
+    let (best, rd_q25) = best_survivor(&mut chosen, inp, extra, cb, &sh, o)
+        .unwrap_or_else(|| best_survivor_plain(&mut chosen, inp, extra, &sh, o));
+    indices[0] = temp1[best] as i8;
+    indices[1..=o].copy_from_slice(&chosen[..o]);
+    nlsf_decode(nlsf_q15, indices, cb);
+    rd_q25
+}
+
+/// `best_survivor` as the reference does it, every search to its end, for inputs without a bound.
+#[cold]
+pub(super) fn best_survivor_plain(
+    chosen: &mut [i8; MAX_LPC_ORDER],
+    inp: &[DdInput],
+    extra: &[i32],
+    sh: &DdShared,
+    order: usize,
+) -> (usize, i32) {
+    let mut rd_q25 = [0i32; MAX_SURVIVORS];
+    let mut ind = [[0i8; MAX_LPC_ORDER]; MAX_SURVIVORS];
+    for s in 0..inp.len() {
+        rd_q25[s] = del_dec_quant_group::<1>(&mut ind[s..], &inp[s..], sh, order)[0].wrapping_add(extra[s]);
     }
     let mut best = [0usize; 1];
-    insertion_sort_increasing(&mut rd_q25, &mut best, n_survivors, 1);
-    indices[0] = temp1[best[0]] as i8;
-    indices[1..=o].copy_from_slice(&temp2[best[0]][..o]);
-    nlsf_decode(nlsf_q15, indices, cb);
-    rd_q25[0]
+    insertion_sort_increasing(&mut rd_q25, &mut best, inp.len(), 1);
+    *chosen = ind[best[0]];
+    (best[0], rd_q25[0])
 }
 
 /// `silk_process_NLSFs`: quantises `nlsf_q15` (in place) and returns the
@@ -783,6 +850,22 @@ pub(crate) fn process_nlsfs(
 #[cfg(test)]
 mod group_tests {
     use super::*;
+    use crate::silk::fixed::div32_varq;
+    use crate::silk::nlsf::nlsf_unpack;
+
+    /// `Divisor` is `div32_varq` for every weight of both codebooks and every dividend.
+    #[test]
+    fn divisors_match_div32_varq() {
+        for w9 in CB_NB_MB.cb1_wght_q9.iter().chain(CB_WB.cb1_wght_q9) {
+            let b = *w9 as i32 * *w9 as i32;
+            let d = Divisor::new(b);
+            for a in (i16::MIN as i32..=i16::MAX as i32).step_by(7) {
+                let h = clz32(a.wrapping_abs()) - 1;
+                assert_eq!(d.div_q21(a.wrapping_shl(h as u32), h), div32_varq(a, b, 21), "{a} / {b}");
+            }
+        }
+    }
+
 
     /// The grouped search against the line-by-line one on random inputs, every codebook.
     #[test]
@@ -797,32 +880,39 @@ mod group_tests {
             for trial in 0..3000 {
                 let mu_q20 = 500 + (rnd() % 40000) as i32;
                 let sh = DdShared::new(cb, mu_q20);
-                let mut inp = [DdInput::default(); 4];
+                let rows = if o == MAX_LPC_ORDER { &ROWS_WB } else { &ROWS_NB_MB };
+                let mut inp = [DdInput { x_q10: [0; MAX_LPC_ORDER], w_q5: [0; MAX_LPC_ORDER], cb: &rows[0] }; 4];
                 let mut ec = [[0i16; MAX_LPC_ORDER]; 4];
                 for d in 0..4 {
                     let ind1 = rnd() as usize % cb.n_vectors;
-                    nlsf_unpack(&mut ec[d], &mut inp[d].pred_q8, cb, ind1);
+                    let mut pred = [0u8; MAX_LPC_ORDER];
+                    nlsf_unpack(&mut ec[d], &mut pred, cb, ind1);
+                    inp[d].cb = &rows[ind1];
+                    assert_eq!(rows[ind1].pred_q8, pred);
                     let amp = if trial % 3 == 0 { 30000 } else { 3000 };
                     for i in 0..o {
                         inp[d].x_q10[i] = ((rnd() % (2 * amp) as u32) as i32 - amp) as i16;
-                        // small weights too, so that most searches stay on the fast path of the keys version
+                        // small weights too, so that most searches stay on the fast path
                         let wmax = if trial % 3 == 2 { 600 } else { 30000 };
                         inp[d].w_q5[i] = (rnd() % wmax) as i16 + 1;
-                        inp[d].row[i] = (ec[d][i] / (2 * MAX_AMP + 1) as i16) as u8;
+                        assert_eq!(rows[ind1].row[i], (ec[d][i] / (2 * MAX_AMP + 1) as i16) as u8);
                     }
                 }
                 let mut got = [[0i8; MAX_LPC_ORDER]; 4];
                 let r = del_dec_quant_group::<4>(&mut got, &inp, &sh, o);
-                let mut got_k = [[0i8; MAX_LPC_ORDER]; 4];
-                let rk = del_dec_quant_keys::<4>(&mut got_k, &inp, &sh, o);
-                assert_eq!((rk, got_k), (r, got), "keys, trial {trial}");
+                let extra = [0, 1, 2, 3].map(|_| (rnd() % 400_000) as i32);
+                let (mut plain, mut bounded) = ([0i8; MAX_LPC_ORDER], [0i8; MAX_LPC_ORDER]);
+                let want = best_survivor_plain(&mut plain, &inp, &extra, &sh, o);
+                if let Some(b) = best_survivor(&mut bounded, &inp, &extra, cb, &sh, o) {
+                    assert_eq!((b, bounded), (want, plain), "trial {trial}");
+                }
                 for d in 0..4 {
                     let mut want = [0i8; MAX_LPC_ORDER];
                     let w = del_dec_quant(
                         &mut want,
                         &inp[d].x_q10,
                         &inp[d].w_q5,
-                        &inp[d].pred_q8,
+                        &inp[d].cb.pred_q8,
                         &ec[d],
                         cb.ec_rates_q5,
                         cb.quant_step_size_q16,

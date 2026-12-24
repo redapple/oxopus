@@ -18,6 +18,7 @@ pub(crate) mod frame;
 pub(crate) mod gains;
 pub(crate) mod ltp;
 pub(crate) mod nlsf;
+mod nlsf_search;
 pub(crate) mod nsq;
 pub(crate) mod pitch;
 pub(crate) mod pred;
