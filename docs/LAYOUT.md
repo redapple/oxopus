@@ -51,4 +51,4 @@ Rules of thumb:
   encoder takes a `FrameParams` (channels, end band, complexity, ...) and the conditioned input from
   `OpusEncoder::encode_core`, which also does the DC rejection, delay compensation and fades
   (`condition_celt_input`); the CELT decoder reports `CeltError`, which `OpusDecoder` maps.
-- Frames of <= 1 byte (DTX or lost packets) decode as silence; libopus would run PLC.
+- Frames of <= 1 byte (DTX or lost packets) decode as silence; libopus would run PLC. PLC runs only across a mode switch without redundancy (`celt/plc.rs`, `silk/plc.rs`).
