@@ -19,7 +19,8 @@ fn main() {
         last = Some(flac);
     }
     let f = last.unwrap();
-    let hash = f.interleaved.iter().fold(0xcbf29ce484222325u64, |h, &s| (h ^ s as u32 as u64).wrapping_mul(0x100000001b3));
+    let hash =
+        f.interleaved.iter().fold(0xcbf29ce484222325u64, |h, &s| (h ^ s as u32 as u64).wrapping_mul(0x100000001b3));
     println!(
         "{best:.1} ms  {} bit {} Hz {} ch  samples={} hash={hash:016x}",
         f.bits_per_sample,
