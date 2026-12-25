@@ -39,6 +39,11 @@ path = "src/bin/silkunit.rs"
 required-features = ["devtools"]
 
 [[bin]]
+name = "flacbench"
+path = "src/bin/flacbench.rs"
+required-features = ["devtools"]
+
+[[bin]]
 name = "fuzzlite"
 path = "src/bin/fuzzlite.rs"
 required-features = ["devtools"]
