@@ -26,6 +26,12 @@ pub(super) fn restore_narrow(data: &mut [i32], resid: &[i32], qrev: &[i32], shif
         unsafe { restore_narrow_avx2(data, resid, qrev, shift) };
         return;
     }
+    #[cfg(target_arch = "aarch64")]
+    if (1..=32).contains(&qrev.len()) && crate::arch::cpu::neon() {
+        // SAFETY: NEON is part of the aarch64 baseline.
+        unsafe { restore_narrow_neon(data, resid, qrev, shift) };
+        return;
+    }
     restore_narrow_scalar(data, resid, qrev, shift, qrev.len());
 }
 
@@ -109,6 +115,77 @@ unsafe fn restore_narrow_avx2(data: &mut [i32], resid: &[i32], qrev: &[i32], shi
         h2 = h1;
         h1 = _mm_setr_epi32(v[0], v[1], v[2], v[3]);
         _mm_storeu_si128(ptr.add(i) as *mut __m128i, h1);
+        i += 4;
+    }
+    restore_narrow_scalar(data, resid, qrev, shift, i);
+}
+
+/// [`restore_narrow_avx2`] on NEON: the same blocks of 4, the lags of 5..=7 taken with `vext`.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn restore_narrow_neon(data: &mut [i32], resid: &[i32], qrev: &[i32], shift: u32) {
+    use std::arch::aarch64::*;
+    let order = qrev.len();
+    let len = data.len();
+    let i0 = order.max(8);
+    let warm = i0.min(len);
+    restore_narrow_scalar(&mut data[..warm], resid, qrev, shift, order.min(warm));
+    if len < i0 + 4 {
+        restore_narrow_scalar(data, resid, qrev, shift, warm);
+        return;
+    }
+    assert!(resid.len() >= len - order);
+    let mut cl = [0i32; 33];
+    for l in 1..=order {
+        cl[l] = qrev[order - l];
+    }
+    let mut cv = [vdupq_n_s32(0); 33];
+    for l in 4..=order {
+        cv[l] = vdupq_n_s32(cl[l]);
+    }
+    let (c1, c2, c3) = (cl[1], cl[2], cl[3]);
+    let ptr = data.as_mut_ptr();
+    let mut i = i0;
+    let mut h1 = vld1q_s32(ptr.add(i - 4));
+    let mut h2 = vld1q_s32(ptr.add(i - 8));
+    let (mut a1, mut a2, mut a3) = (*ptr.add(i - 1), *ptr.add(i - 2), *ptr.add(i - 3));
+    let mut part = [0i32; 4];
+    while i + 4 <= len {
+        let mut acc = vdupq_n_s32(0);
+        if order >= 4 {
+            acc = vmulq_s32(cv[4], h1);
+        }
+        if order >= 5 {
+            acc = vmlaq_s32(acc, cv[5], vextq_s32::<3>(h2, h1));
+        }
+        if order >= 6 {
+            acc = vmlaq_s32(acc, cv[6], vextq_s32::<2>(h2, h1));
+        }
+        if order >= 7 {
+            acc = vmlaq_s32(acc, cv[7], vextq_s32::<1>(h2, h1));
+        }
+        if order >= 8 {
+            acc = vmlaq_s32(acc, cv[8], h2);
+        }
+        for l in 9..=order {
+            acc = vmlaq_s32(acc, cv[l], vld1q_s32(ptr.add(i - l)));
+        }
+        vst1q_s32(part.as_mut_ptr(), acc);
+        let mut v = [0i32; 4];
+        for j in 0..4 {
+            let sum = part[j]
+                .wrapping_add(c1.wrapping_mul(a1))
+                .wrapping_add(c2.wrapping_mul(a2))
+                .wrapping_add(c3.wrapping_mul(a3));
+            let x = (*resid.get_unchecked(i + j - order)).wrapping_add(sum >> shift);
+            v[j] = x;
+            a3 = a2;
+            a2 = a1;
+            a1 = x;
+        }
+        h2 = h1;
+        h1 = vld1q_s32(v.as_ptr());
+        vst1q_s32(ptr.add(i), h1);
         i += 4;
     }
     restore_narrow_scalar(data, resid, qrev, shift, i);
@@ -216,7 +293,7 @@ mod tests {
     }
 
     #[test]
-    fn narrow_avx2_matches_scalar() {
+    fn narrow_simd_matches_scalar() {
         let mut s = 0x2545_f491_4f6c_dd1du64;
         for order in 1..=32usize {
             for &n in &[order, order + 1, 7, 8, 9, 12, 13, 14, 15, 16, 17, 33, 100, 1000, 4096] {
