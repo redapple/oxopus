@@ -1,0 +1,40 @@
+name: win-diag
+on:
+  push:
+    branches: [tmp/win-diag]
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update -q && sudo apt-get install -y -q mingw-w64 >/dev/null
+      - run: rustup update stable && rustup default stable && rustup target add x86_64-pc-windows-gnu
+      - run: |
+          mkdir out
+          b() { n=$1; shift; env "$@" cargo build -q --release --target x86_64-pc-windows-gnu --features devtools --bin flacbench && cp target/x86_64-pc-windows-gnu/release/flacbench.exe out/$n.exe; }
+          b gnu-lto A=1
+          b gnu-nolto CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+          b gnu-static RUSTFLAGS="-C target-feature=+crt-static -C link-self-contained=yes"
+          x86_64-w64-mingw32-objdump -p out/gnu-lto.exe | grep 'DLL Name'
+      - uses: actions/upload-artifact@v4
+        with: { name: diag, path: out }
+  run:
+    needs: build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: diag, path: out }
+      - shell: pwsh
+        run: |
+          cargo build -q --release --features devtools --bin flacbench
+          Copy-Item target\release\flacbench.exe out\msvc.exe
+          $f = "tests\data\" + (Get-ChildItem tests\data -Filter *.flac | Select-Object -First 1).Name
+          Write-Host "input $f"
+          foreach ($e in Get-ChildItem out\*.exe) {
+            & $e.FullName $f 1
+            Write-Host ("{0}: exit 0x{1:x}" -f $e.Name, $LASTEXITCODE)
+          }
+          gdb --version | Select-Object -First 1
+          gdb -batch -ex run -ex bt -ex 'x/6i $pc' -ex 'info sharedlibrary' --args out\gnu-lto.exe $f 1
+          exit 0
