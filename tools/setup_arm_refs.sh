@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# References of the encoder's stock arm64 mode: libopus 1.6.1 built the way Android and Linux
-# distributions build it for arm64 (clang, CMake defaults: -ffp-contract=on, so `a * b + c`
-# inside one expression becomes an FMA, plus libopus's NEON intrinsics). On an x86 host it
+# References of the encoder's stock arm64 mode: libopus 1.6.1 built with clang and CMake's
+# defaults (-ffp-contract=on, so `a * b + c` inside one expression becomes an FMA, plus libopus's
+# NEON intrinsics; no FLOAT_APPROX), as an app building it with the NDK and CMake gets by default.
+# Other builds give other packets: `configure` turns FLOAT_APPROX on for arm64 (Debian packages
+# use it), and Android's own system libopus is fixed-point. On an x86 host it
 # cross-compiles (clang --target=aarch64-linux-gnu, needs the aarch64 glibc of gcc-aarch64-linux-gnu)
 # and the binaries run under qemu-aarch64; on arm64 it builds natively.
 #   references/bin/enc_ref_arm        tools/enc_ref.c       (enc_sweep.py --stock-arm)

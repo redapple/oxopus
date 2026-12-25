@@ -240,3 +240,11 @@ fn int24_output_matches_libopus() {
         .fold(0xcbf29ce484222325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100000001b3));
     assert_eq!(hash, 0x3f43d7e658797cf9);
 }
+
+/// Runs of SILK, hybrid and CELT packets spliced from forced-mode libopus streams (mono and
+/// stereo, 2.5 to 60 ms), so that mode switches come without redundancy frames and are bridged
+/// by concealment: SILK PLC and CNG, CELT noise and pitch concealment.
+#[test]
+fn mode_switches_without_redundancy() {
+    check_pkts("switch_no_redundancy.pkts", 1171200, 0x7b89052755f253e1);
+}

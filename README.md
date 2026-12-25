@@ -16,7 +16,7 @@ grew into a full encoder whose Ogg Opus files match `opusenc` byte for byte.
 | **Decoder** | CELT, SILK and hybrid; mono and stereo; every frame size (2.5 to 60 ms); mode switches as libopus produces them. Output is 48 kHz interleaved stereo `f32`. |
 | **Encoder** | CELT-only, SILK-only and hybrid, with libopus's automatic mode, bandwidth and channel decisions, redundancy frames on CELT/SILK switches and SILK internal-rate switches. Mono or stereo, frames up to 20 ms, complexity 0 to 10, CBR / VBR / constrained VBR. |
 | **`oxenc`** | An `opusenc` work-alike: WAV or FLAC in, `.opus` out, **the same bytes as `opusenc`** (opus-tools 0.2, libopusenc 0.3) except the OpusTags comment page. |
-| **Out of scope** | Packet-loss concealment, comfort noise and DTX (frames of one byte or less decode as silence), FEC/LBRR encoding, multistream, encoder frames longer than 20 ms, 80 to 120 ms frames. |
+| **Out of scope** | Concealment of lost packets, comfort noise and DTX (mode switches without redundancy are bridged as libopus does; frames of one byte or less decode as silence), FEC/LBRR encoding, multistream, encoder frames longer than 20 ms, 80 to 120 ms frames. |
 
 **Bit-exact** is the contract: the reference is libopus built as plain C
 (`-DOPUS_DISABLE_INTRINSICS=ON`, no `FLOAT_APPROX`), and anything that would
