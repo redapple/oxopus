@@ -20,6 +20,8 @@ pub struct OpusDecoder {
     silk: Option<Box<SilkDecoder>>,
     prev_mode: Option<Mode>,
     prev_redundancy: bool,
+    /// Last CELT band of the last frame, which concealment keeps.
+    end_band: usize,
 }
 
 /// Why [`OpusDecoder::decode_packet`] or [`OpusDecoder::decode_packet_into`]
@@ -85,6 +87,7 @@ impl OpusDecoder {
             silk: None,
             prev_mode: None,
             prev_redundancy: false,
+            end_band: 0,
         }
     }
 
@@ -165,8 +168,8 @@ impl OpusDecoder {
         Ok(n * frames.len())
     }
 
-    /// One frame of `opus_decode_frame()` (no PLC, no FEC): SILK, hybrid or
-    /// CELT, including CELT redundancy frames and mode-switch handling.
+    /// One frame of `opus_decode_frame()` (no FEC, and PLC only across mode switches): SILK,
+    /// hybrid or CELT, including CELT redundancy frames and mode-switch handling.
     fn decode_opus_frame(&mut self, data: &[u8], toc: &packet::Toc, pcm: &mut [f32]) -> Result<(), DecodeError> {
         const F5: usize = 240;
         const F2_5: usize = 120;
@@ -183,8 +186,12 @@ impl OpusDecoder {
         let mut transition = prev.is_some()
             && ((mode == Mode::Celt && prev != Some(Mode::Celt) && !self.prev_redundancy)
                 || (mode != Mode::Celt && prev == Some(Mode::Celt)));
+        // Without redundancy the two layers are cross-faded from 5 ms (at most one frame) of
+        // concealment by the mode being left.
+        let trans_len = F5.min(frame_size);
+        let mut trans = [0.0f32; 2 * F5];
         if transition && mode == Mode::Celt {
-            return Err(DecodeError::Unsupported("SILK/hybrid -> CELT switch without redundancy (needs SILK PLC)"));
+            self.conceal_silk_side(prev == Some(Mode::Hybrid), &mut trans[..2 * trans_len]);
         }
         let mut len = data.len() as i32;
         let mut dec = RangeDecoder::new(data);
@@ -228,8 +235,8 @@ impl OpusDecoder {
         if redundancy {
             transition = false;
         }
-        if transition {
-            return Err(DecodeError::Unsupported("CELT -> SILK/hybrid switch without redundancy (needs CELT PLC)"));
+        if transition && mode != Mode::Celt {
+            self.celt.conceal(1, 0, self.end_band, &mut trans, false);
         }
         let end = toc.end_band;
         let red_data = &data[len as usize..(len + red_bytes) as usize];
@@ -283,9 +290,43 @@ impl OpusDecoder {
                 }
             }
         }
+        if transition {
+            cross_fade_from(&trans[..2 * trans_len], pcm);
+        }
+        self.end_band = end;
         self.prev_mode = Some(mode);
         self.prev_redundancy = redundancy && !celt_to_silk;
         self.final_rng = dec.rng() ^ red_rng;
         Ok(())
+    }
+
+    /// The concealment of a SILK or hybrid frame, `out.len() / 2` samples (at most 5 ms).
+    fn conceal_silk_side(&mut self, hybrid: bool, out: &mut [f32]) {
+        // SILK conceals no less than 10 ms; the second half is dropped.
+        let mut ten_ms = [0.0f32; 2 * 480];
+        if let Some(silk) = &mut self.silk {
+            silk.conceal(&mut ten_ms);
+        }
+        let n = out.len() / 2;
+        out.copy_from_slice(&ten_ms[..2 * n]);
+        if hybrid {
+            let lm = usize::from(n == 240);
+            self.celt.conceal(lm, 17, self.end_band, out, true);
+        }
+    }
+}
+
+/// The start of `pcm` replaced by `from`: all of it for the first 2.5 ms, then a 2.5 ms
+/// cross-fade; a frame of only 2.5 ms is cross-faded as a whole.
+fn cross_fade_from(from: &[f32], pcm: &mut [f32]) {
+    const F2_5: usize = 120;
+    let start = if from.len() >= 4 * F2_5 { F2_5 } else { 0 };
+    pcm[..2 * start].copy_from_slice(&from[..2 * start]);
+    for i in 0..F2_5 {
+        let w = WINDOW[i] * WINDOW[i];
+        for ch in 0..2 {
+            let k = 2 * (start + i) + ch;
+            pcm[k] = w * pcm[k] + (1.0 - w) * from[k];
+        }
     }
 }

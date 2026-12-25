@@ -192,8 +192,9 @@ pub fn encode(data: &[u8]) {
                             );
                         }
                     }
-                    // A mono/stereo or bandwidth change is fine. A mode switch whose redundancy
-                    // frame did not fit is one the decoder cannot follow (it needs PLC).
+                    // A mono/stereo or bandwidth change is fine, as is a mode switch whose
+                    // redundancy frame did not fit. A hybrid frame that leaves CELT nothing
+                    // is one the decoder cannot follow (it needs PLC).
                     Err(DecodeError::Unsupported(_)) if forced.is_some() || auto => dec = OpusDecoder::new(),
                     Err(e) => panic!("encoder packet does not decode: {e:?}"),
                 }

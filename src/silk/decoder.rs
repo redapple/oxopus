@@ -15,6 +15,10 @@ use crate::silk::resampler::{Resampler};
 use crate::rangecoder::dec::RangeDecoder;
 use crate::silk::tables::*;
 
+/// Packet loss concealment and comfort noise, for mode switches.
+#[path = "plc.rs"]
+mod plc;
+
 // ---------------------------------------------------------------------
 // Decoder state
 // ---------------------------------------------------------------------
@@ -51,6 +55,8 @@ pub enum SilkError {
 
 /// Per-channel SILK state (`silk_decoder_state`).
 pub(crate) struct ChannelState {
+    plc: plc::PlcState,
+    cng: plc::CngState,
     // reset state
     pub(crate) prev_gain_q16: i32,
     pub(crate) exc_q14: [i32; MAX_FRAME_LENGTH],
@@ -90,6 +96,8 @@ impl Default for ChannelState {
 impl ChannelState {
     pub fn new() -> Self {
         ChannelState {
+            plc: plc::PlcState::new(),
+            cng: plc::CngState::new(),
             prev_gain_q16: 65536,
             exc_q14: [0; MAX_FRAME_LENGTH],
             slpc_q14_buf: [0; MAX_LPC_ORDER],
@@ -915,8 +923,10 @@ impl ChannelState {
         self.out_buf.copy_within(l..l + mv, 0);
         self.out_buf[mv..mv + l].copy_from_slice(&out[..l]);
 
+        self.plc_update(&ctrl);
         self.prev_signal_type = self.indices.signal_type;
         self.first_frame_after_reset = false;
+        self.cng_update(&ctrl);
         self.lag_prev = ctrl.pitch_l[self.nb_subfr - 1];
     }
 }
@@ -1143,10 +1153,28 @@ impl SilkDecoder {
             self.ch[c].n_frames_decoded += 1;
         }
 
+        let n_out = self.emit(&mut sc, nch, stereo_to_mono, &ms_pred, n, out);
+        self.scratch = Some(sc);
+        self.prev_decode_only_middle = decode_only_middle;
+        Ok(n_out)
+    }
+
+    /// The end of silk_Decode: mid/side to left/right, resampling to 48 kHz and interleaving
+    /// of the `n` samples per channel in `sc.tmp`. Returns the samples per channel written.
+    fn emit(
+        &mut self,
+        sc: &mut Scratch,
+        nch: usize,
+        stereo_to_mono: bool,
+        ms_pred: &[i32; 2],
+        n: usize,
+        out: &mut [f32],
+    ) -> usize {
+        let tmp = &mut sc.tmp;
         let fs = self.ch[0].fs_khz;
         if nch == 2 {
             let [t0, t1] = tmp;
-            self.ms_to_lr(t0, t1, &ms_pred, fs, n);
+            self.ms_to_lr(t0, t1, ms_pred, fs, n);
         } else {
             tmp[0][0] = self.s_mid[0];
             tmp[0][1] = self.s_mid[1];
@@ -1189,9 +1217,7 @@ impl SilkDecoder {
             o[0] = l[i] as f32 * S;
             o[1] = r[i] as f32 * S;
         }
-        self.scratch = Some(sc);
-        self.prev_decode_only_middle = decode_only_middle;
-        Ok(n_out)
+        n_out
     }
 
     /// silk_stereo_MS_to_LR on the two delay-buffered channel signals.
