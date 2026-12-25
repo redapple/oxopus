@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Cross-builds the Windows x86-64 benchmark (window + one program per codec) on Linux with MinGW-w64.
-# Needs: mingw-w64 nasm cmake mono-mcs libmono-system-windows-forms4.0-cil, rustup target x86_64-pc-windows-gnu.
+# Needs: mingw-w64 nasm cmake mono-devel, rustup target x86_64-pc-windows-gnu.
 # Output: windows/out/opus-bench/ and windows/out/opus-bench-windows.zip
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -62,7 +62,10 @@ cp "$R/flacbench.exe" "$OUT/bin/dec_flac_oxopus.exe"
   cargo build -q --release --locked --target x86_64-pc-windows-gnu )
 cp "$ROOT/tools/cmp_opus1/target/x86_64-pc-windows-gnu/release/cmp_opus1.exe" "$OUT/bin/"
 
-mcs -nologo -optimize+ -target:winexe -platform:x64 -r:System.Windows.Forms.dll -r:System.Drawing.dll \
+# compiled against the .NET Framework 4.8 API, not Mono's, which has methods Windows lacks
+API=/usr/lib/mono/4.8-api
+mcs -nologo -optimize+ -target:winexe -platform:x64 -noconfig -nostdlib \
+  -r:$API/mscorlib.dll -r:$API/System.dll -r:$API/System.Core.dll -r:$API/System.Windows.Forms.dll -r:$API/System.Drawing.dll \
   -out:"$OUT/opus-bench.exe" "$ROOT/windows/OpusBench.cs"
 cp "$ROOT/windows/README.txt" "$ROOT/LICENSE" "$ROOT/NOTICE" "$OUT/"
 cp "$W/opus/COPYING" "$OUT/COPYING.libopus"; cp "$W/flac/COPYING.Xiph" "$OUT/COPYING.libflac"

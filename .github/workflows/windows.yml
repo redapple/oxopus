@@ -10,7 +10,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y mingw-w64 nasm cmake mono-mcs libmono-system-windows-forms4.0-cil libmono-system-drawing4.0-cil ffmpeg flac
+      - run: sudo apt-get update && sudo apt-get install -y mingw-w64 nasm cmake mono-devel ffmpeg flac
       - run: rustup update stable && rustup default stable && rustup target add x86_64-pc-windows-gnu
       - run: windows/build.sh
       - name: Test input (20 s)

@@ -252,7 +252,7 @@ class OpusBench : Form
         try
         {
             var res = Run("enc_ffmpeg", "in.f32 2 " + r + " 1 ffmpeg.pkts");
-            Say("{0,-12} {1}", "ffmpeg", res.Split('\n').Last(l => l.Contains(" ms ")).Trim());
+            Say("{0,-12} {1}", "ffmpeg", res.Split(new[] { '\n' }).Last(l => l.Contains(" ms ")).Trim());
             Run("refdec", "ffmpeg.pkts ffmpeg.f32", false);
             AddPlayer("ffmpeg", "ffmpeg.f32");
         }
