@@ -1,7 +1,7 @@
 //! CELT frame decoding (RFC 6716 section 4.3): the frame prefix (`decode_prefix`: transient
 //! flag, coarse energy, time-frequency resolution, spread decision) and `CeltDecoder`, which
 //! runs the rest of `celt_decode_with_ec` (bit allocation, band shapes, IMDCT, post-filter,
-//! de-emphasis). Float build, no packet loss concealment.
+//! de-emphasis). Float build; `plc` conceals single frames at mode switches.
 
 use crate::celt::bands::{anti_collapse, denormalise_bands, quant_all_bands};
 use crate::celt::mdct::mdct_backward;
@@ -10,6 +10,10 @@ use crate::celt::rate::{compute_allocation, init_caps};
 use crate::celt::energy::{coarse_params, coarse_update, finalise_offset, fine_offset};
 use crate::rangecoder::dec::RangeDecoder;
 use crate::celt::tables::*;
+
+/// Concealment of one frame, for mode switches.
+#[path = "plc.rs"]
+mod plc;
 
 #[derive(Debug, Clone)]
 pub struct FramePrefix {
@@ -182,6 +186,10 @@ pub(crate) struct CeltDecoder {
     old_log_e: [f32; 2 * NB_EBANDS],
     old_log_e2: [f32; 2 * NB_EBANDS],
     preemph_mem: [f32; 2],
+    /// Slowly rising noise floor per band, what noise concealment decays towards.
+    background_log_e: [f32; 2 * NB_EBANDS],
+    /// False from reset until a frame is decoded (libopus `skip_plc`).
+    decoded_since_reset: bool,
     /// Range coder state at the end of the last frame (`st->rng`).
     pub(crate) rng: u32,
     pf_period: i32,
@@ -212,6 +220,8 @@ impl CeltDecoder {
             old_log_e: [-28.0; 2 * NB_EBANDS],
             old_log_e2: [-28.0; 2 * NB_EBANDS],
             preemph_mem: [0.0; 2],
+            background_log_e: [0.0; 2 * NB_EBANDS],
+            decoded_since_reset: false,
             rng: 0,
             pf_period: 0,
             pf_period_old: 0,
@@ -239,6 +249,8 @@ impl CeltDecoder {
         self.old_log_e = [-28.0; 2 * NB_EBANDS];
         self.old_log_e2 = [-28.0; 2 * NB_EBANDS];
         self.preemph_mem = [0.0; 2];
+        self.background_log_e = [0.0; 2 * NB_EBANDS];
+        self.decoded_since_reset = false;
         self.rng = 0;
         self.pf_period = 0;
         self.pf_period_old = 0;
@@ -500,6 +512,11 @@ impl CeltDecoder {
                     if self.old_log_e[i] < self.old_band_e[i] { self.old_log_e[i] } else { self.old_band_e[i] };
             }
         }
+        let rise = m as f32 * 0.001;
+        for (bg, &e) in self.background_log_e.iter_mut().zip(&self.old_band_e) {
+            *bg = (*bg + rise).min(e);
+        }
+        self.decoded_since_reset = true;
         for ch in 0..2 {
             for i in 0..start {
                 self.old_band_e[ch * NB_EBANDS + i] = 0.0;
