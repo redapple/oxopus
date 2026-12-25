@@ -98,7 +98,7 @@ libopus builds (all static, CMake Release):
 - **plain C**: v1.6.1, `-DOPUS_DISABLE_INTRINSICS=ON` (oxopus's reference);
 - **stock**: redapple/opus `main` at the AVX2 series' merge base
   (v1.6.1-106), CMake defaults: SSE/SSE4.1/AVX2 kernels with run-time
-  detection, as distributions ship it;
+  detection (a `configure` build, as in Debian, also turns `FLOAT_APPROX` on);
 - **+AVX2**: redapple/opus `avx2-denorm` (the 14-commit series), same flags;
 - **+AVX2 -march=v3**: the same with `-march=x86-64-v3 -ffp-contract=off`;
 - **+AVX2 fast-math**: `-march=x86-64-v3 -ffast-math -DOPUS_FLOAT_APPROX=ON`
