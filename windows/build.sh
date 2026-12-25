@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Cross-builds the Windows x86-64 benchmark (window + one program per codec) on Linux with MinGW-w64.
-# Needs: mingw-w64 nasm cmake mono-devel, rustup target x86_64-pc-windows-gnu.
-# Output: windows/out/opus-bench/ and windows/out/opus-bench-windows.zip
+# Cross-builds the window and the C programs of the Windows x86-64 benchmark on Linux with MinGW-w64.
+# The Rust programs are built on Windows with MSVC (rust.ps1): GNU-target ones crash on real Windows.
+# Needs: mingw-w64 nasm cmake mono-devel.
+# Output: windows/out/opus-bench/
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 H=x86_64-w64-mingw32
@@ -52,16 +53,6 @@ FFL=(-I"$W/ff/include" -L"$W/ff/lib" -lavcodec -lswresample -lavutil -lbcrypt -l
 $CC "${CFL[@]}" "$ROOT/android/native/ff_enc.c" "${FFL[@]}" -o "$OUT/bin/enc_ffmpeg.exe"
 $CC "${CFL[@]}" "$ROOT/tools/bench_ffmpeg.c" "${FFL[@]}" -o "$OUT/bin/dec_ffmpeg.exe"
 
-( cd "$ROOT"
-  cargo build -q --release --target x86_64-pc-windows-gnu --features devtools --bin appbench --bin bench --bin flacbench )
-R="$ROOT/target/x86_64-pc-windows-gnu/release"
-cp "$R/appbench.exe" "$OUT/bin/enc_oxopus.exe"
-cp "$R/bench.exe" "$OUT/bin/dec_oxopus.exe"
-cp "$R/flacbench.exe" "$OUT/bin/dec_flac_oxopus.exe"
-( cd "$ROOT/tools/cmp_opus1"
-  cargo build -q --release --locked --target x86_64-pc-windows-gnu )
-cp "$ROOT/tools/cmp_opus1/target/x86_64-pc-windows-gnu/release/cmp_opus1.exe" "$OUT/bin/"
-
 # compiled against the .NET Framework 4.8 API, not Mono's, which has methods Windows lacks
 API=/usr/lib/mono/4.8-api
 mcs -nologo -optimize+ -target:winexe -platform:x64 -noconfig -nostdlib \
@@ -70,5 +61,4 @@ mcs -nologo -optimize+ -target:winexe -platform:x64 -noconfig -nostdlib \
 cp "$ROOT/windows/README.txt" "$ROOT/LICENSE" "$ROOT/NOTICE" "$OUT/"
 cp "$W/opus/COPYING" "$OUT/COPYING.libopus"; cp "$W/flac/COPYING.Xiph" "$OUT/COPYING.libflac"
 cp "$W/ffmpeg/COPYING.LGPLv2.1" "$OUT/COPYING.ffmpeg"
-( cd "$OUT/.." && rm -f opus-bench-windows.zip && zip -qr opus-bench-windows.zip opus-bench )
-ls -lh "$OUT" "$OUT/bin" "$OUT/../opus-bench-windows.zip"
+ls -lh "$OUT" "$OUT/bin"

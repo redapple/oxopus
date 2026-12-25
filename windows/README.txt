@@ -16,7 +16,7 @@ What runs (each as its own program in bin\):
   ffmpeg      FFmpeg 7.1 native Opus (encoder is experimental, CELT only)
   libflac     libFLAC 1.5.0, against oxopus's FLAC decoder
 
-C parts are built with MinGW-w64 GCC, not MSVC.
+The C parts are built with MinGW-w64 GCC, the Rust parts (oxopus, opus1) with MSVC.
 
 The programs other than oxopus keep their own licences (COPYING.* files).
 FFmpeg is LGPL 2.1+, built from the unmodified n7.1 tag of github.com/FFmpeg/FFmpeg.

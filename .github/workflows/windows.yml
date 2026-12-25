@@ -11,7 +11,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: sudo apt-get update && sudo apt-get install -y mingw-w64 nasm cmake mono-devel ffmpeg flac
-      - run: rustup update stable && rustup default stable && rustup target add x86_64-pc-windows-gnu
       - run: windows/build.sh
       - name: Test input (20 s)
         run: |
@@ -23,20 +22,24 @@ jobs:
         with:
           name: windows-build
           path: |
-            windows/out/opus-bench-windows.zip
+            windows/out/opus-bench
             windows/out/test.flac
-  test-and-publish: # run the whole benchmark on real Windows, publish only if it works
+  test-and-publish: # add the Rust programs, run the whole benchmark on real Windows, publish only if it works
     needs: build
     runs-on: windows-latest
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
-        with: { name: windows-build }
+        with: { name: windows-build, path: dist }
+      - name: Rust programs (MSVC) and the zip
+        shell: pwsh
+        run: ./windows/rust.ps1 -Out dist/opus-bench
       - name: Run the benchmark unattended
         shell: pwsh
         run: |
-          Expand-Archive opus-bench-windows.zip -DestinationPath .
+          Expand-Archive opus-bench-windows.zip -DestinationPath run
           foreach ($run in @(@('128','cbr','audio'), @('24','vbr','audio'))) {
-            $p = Start-Process -FilePath .\opus-bench\opus-bench.exe -ArgumentList (@('--run','test.flac','log.txt') + $run) -PassThru
+            $p = Start-Process -FilePath .\run\opus-bench\opus-bench.exe -ArgumentList (@('--run','dist\test.flac','log.txt') + $run) -PassThru
             if (-not $p.WaitForExit(900000)) { $p.Kill(); throw 'timed out' }
             $log = Get-Content log.txt -Raw
             Write-Host $log
