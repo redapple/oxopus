@@ -294,8 +294,18 @@ pub unsafe fn mdct_pre_rotate(
     while i + 8 <= n4 {
         let b1 = (2 * stride * i) as i32;
         let b2 = (stride * (n2 - 1)) as i32 - b1;
-        let x1 = _mm256_i32gather_ps::<4>(inp, _mm256_add_epi32(_mm256_set1_epi32(b1), step1));
-        let x2 = _mm256_i32gather_ps::<4>(inp, _mm256_sub_epi32(_mm256_set1_epi32(b2), step1));
+        let (x1, x2) = if stride == 1 {
+            // Contiguous input: every second sample, forwards from `b1` and
+            // backwards from `b2`. Both loads stay within the `n2` inputs.
+            let x1 = deint(inp.add(b1 as usize)).0;
+            let x2 = reverse8(deint(inp.add(b2 as usize - 15)).1);
+            (x1, x2)
+        } else {
+            (
+                _mm256_i32gather_ps::<4>(inp, _mm256_add_epi32(_mm256_set1_epi32(b1), step1)),
+                _mm256_i32gather_ps::<4>(inp, _mm256_sub_epi32(_mm256_set1_epi32(b2), step1)),
+            )
+        };
         let (t0, t1) = deint(trig.as_ptr().add(2 * i));
         let yr = _mm256_add_ps(_mm256_mul_ps(x2, t1), _mm256_mul_ps(x1, t0));
         let yi = _mm256_sub_ps(_mm256_mul_ps(x1, t1), _mm256_mul_ps(x2, t0));
