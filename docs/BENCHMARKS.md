@@ -30,6 +30,10 @@ pitch search, complexity 2: 6693 / 9695 / 7430. On x86-64 (EPYC 9V74) the
 float AVX2 kernels win (warped autocorrelation 1927 ns float vs 11726 fixed
 scalar), so the fixed analysis is slower there and fast mode does not use it.
 
+These speech timings predate the SILK encoder speed-ups of 2026-12-21 to 24; newer ratios against opus1
+are in [HISTORY.md](HISTORY.md). opus1's SILK encoder is a port of the fixed-point one, so its speech
+packets differ from those of a float build: the columns time different arithmetic.
+
 ## Galaxy S10e (arm64, 2026-12-06)
 
 Phone: Samsung Galaxy S10e, pinned to its two fastest cores, an Android app

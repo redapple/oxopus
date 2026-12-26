@@ -97,7 +97,7 @@ class MainActivity : Activity() {
         run("ffmpeg_cli", "-y", "-v", "error", "-i", path("in.flac"), "-ac", "2", "-ar", "48000", "-f", "f32le", pcm, pin = false)
         val seconds = File(pcm).length() / (48000.0 * 8)
         say("%.1f s of audio, %d kb/s, %s, %s, complexity 10, 20 ms".format(seconds, rate / 1000, mode.uppercase(), app))
-        listOf("ref.pkts", "opus_c.pkts", "opus_neon.pkts", "oxopus.pkts", "oxopus_fast.pkts", "opus1.pkts", "ffmpeg.pkts").forEach { File(cacheDir, it).delete() }
+        listOf("ref.pkts", "opus_approx.pkts", "opus_c.pkts", "opus_neon.pkts", "oxopus.pkts", "oxopus_fast.pkts", "opus1.pkts", "ffmpeg.pkts").forEach { File(cacheDir, it).delete() }
         canPin = try { ProcessBuilder("taskset", BIG_CORES, "true").start().waitFor() == 0 } catch (e: Exception) { false }
         say(if (canPin) "pinned to cores mask $BIG_CORES" else "NOT pinned (taskset refused)")
         addPlayer("original", "in.f32")
@@ -165,7 +165,13 @@ class MainActivity : Activity() {
         say("")
         same("oxopus", "opus_c")
         same("oxopus_fast", "opus_neon") // fast uses fixed-point SILK: may differ unless all CELT
-        same("opus1", "opus_neon")
+        // opus1's reference is the FLOAT_APPROX build: encoded once, not timed
+        run("enc_opus_approx", pcm, "2", r, "10", app, mode, "1", path("opus_approx.pkts"), pin = false)
+        same("opus1", "opus_approx") // false whenever SILK is used: opus1's is fixed-point
+        run("refdec_approx", path("ref.pkts"), path("ref_approx.f32"), pin = false)
+        run("cmp_opus1", "dec", "opus1", path("ref.pkts"), "1", path("ref_opus1.f32"), pin = false)
+        val decodeSame = File(path("ref_approx.f32")).readBytes().contentEquals(File(path("ref_opus1.f32")).readBytes())
+        say("opus1 = opus_approx samples: $decodeSame")
         say("libopus modes chosen: ${modes("ref.pkts")}")
 
         say("\nFFMPEG ENCODE (experimental encoder, 1 run, may be slow)")

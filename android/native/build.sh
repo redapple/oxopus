@@ -12,13 +12,16 @@ OUT="$ROOT/android/app/src/main/jniLibs/arm64-v8a"
 mkdir -p "$W" "$OUT"
 
 [ -d "$W/opus" ] || git clone -q --depth 1 -b v1.6.1 https://github.com/xiph/opus.git "$W/opus"
-for v in neon c; do
+for v in neon c approx; do
+  # approx: the reference for opus1, whose CELT packets and samples are those of a FLOAT_APPROX build
+  # (its SILK encoder is a port of the fixed-point one: speech packets match no float build)
+  fa=OFF; [ $v = approx ] && fa=ON
   extra=(); # the exactness reference: no intrinsics, and no fused multiply-adds, which
   # clang forms by default on arm64 and oxopus never does
   [ $v = c ] && extra=(-DOPUS_DISABLE_INTRINSICS=ON -DCMAKE_C_FLAGS=-ffp-contract=off)
   cmake -S "$W/opus" -B "$W/opus-$v" -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
-    -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-$API -DOPUS_FLOAT_APPROX=OFF \
+    -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-$API -DOPUS_FLOAT_APPROX=$fa \
     -DBUILD_SHARED_LIBS=OFF -DOPUS_BUILD_PROGRAMS=OFF -DOPUS_BUILD_TESTING=OFF "${extra[@]}"
   cmake --build "$W/opus-$v" --target opus -j"$(nproc)"
   I="$W/opus/include"; L="$W/opus-$v/libopus.a"
@@ -26,6 +29,7 @@ for v in neon c; do
   "$CC" -O2 -I"$I" "$ROOT/tools/bench_libopus.c" "$L" -lm -o "$OUT/libdec_opus_$v.so"
 done
 "$CC" -O2 -I"$W/opus/include" "$ROOT/tools/refdec.c" "$W/opus-neon/libopus.a" -lm -o "$OUT/librefdec.so"
+"$CC" -O2 -I"$W/opus/include" "$ROOT/tools/refdec.c" "$W/opus-approx/libopus.a" -lm -o "$OUT/librefdec_approx.so"
 
 # libFLAC, the reference for the FLAC decode timing (its default CMake Release build, NEON included)
 [ -d "$W/flac" ] || git clone -q --depth 1 -b 1.5.0 https://github.com/xiph/flac.git "$W/flac"
