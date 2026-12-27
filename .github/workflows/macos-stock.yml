@@ -1,0 +1,46 @@
+# Temporary: find where oxopus stock mode and libopus differ on macOS arm64.
+# The Linux arm64 job is the control: same script, same inputs.
+name: macos-stock
+on:
+  workflow_dispatch:
+  push:
+    branches: [ci/macos-stock]
+permissions:
+  contents: write # draft release assets are visible only with write access
+env:
+  GH_TOKEN: ${{ github.token }}
+  STOCK_CHECK_DIR: /tmp/sc
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q cmake clang zstd >/dev/null
+          echo CC=clang >> "$GITHUB_ENV"
+          # stock_check.sh links with cc: make that clang too
+          mkdir -p /tmp/ccdir && ln -s "$(command -v clang)" /tmp/ccdir/cc && echo /tmp/ccdir >> "$GITHUB_PATH"
+      - name: Inputs
+        run: |
+          mkdir -p /tmp/c && cd /tmp/c
+          command -v zstd >/dev/null || brew install zstd
+          for n in music_30s_s.f32.zst speech_60s_m.f32.zst; do
+            id=$(gh api "repos/$GITHUB_REPOSITORY/releases" --jq ".[] | select(.name==\"bench corpus (CI only)\") | .assets[] | select(.name==\"$n\") | .id")
+            gh api -H "Accept: application/octet-stream" "repos/$GITHUB_REPOSITORY/releases/assets/$id" > "$n"
+            zstd -dq --rm "$n"
+          done
+          python3 -I "$GITHUB_WORKSPACE/tools/gen_signals.py" /tmp/c/syn
+      - name: Compare packets
+        run: |
+          # the speech clip is mono; duplicate it to stereo
+          python3 -I -c "import array;a=array.array('f',open('/tmp/c/speech_60s_m.f32','rb').read());b=array.array('f',[0.0])*(2*len(a));b[0::2]=a;b[1::2]=a;open('/tmp/c/speech_dual.f32','wb').write(b.tobytes())"
+          files="/tmp/c/music_30s_s.f32 /tmp/c/speech_dual.f32"
+          for n in white pink sweep impulses burst clip2 tone_m90 square_full; do files="$files /tmp/c/syn/${n}_s.f32"; done
+          bash tools/stock_check.sh $files | tee /tmp/report.txt
+          { echo '```'; cat /tmp/report.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
