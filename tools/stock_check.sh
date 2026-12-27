@@ -21,6 +21,7 @@ build() { # name extra-cmake-args...
   cc -O2 -I"$W/opus/include" "$OX/tools/app_bench.c" "$W/check/$n/libopus.a" -lm -o "$W/bin/ref_$n"
 }
 build default
+build neon -DOPUS_PRESUME_NEON=ON
 build nofuse -DCMAKE_C_FLAGS=-ffp-contract=off
 build plain -DOPUS_DISABLE_INTRINSICS=ON -DOPUS_FLOAT_APPROX=OFF -DCMAKE_C_FLAGS=-ffp-contract=off
 (cd "$OX" && cargo build -q --release --features devtools --bin appbench)
@@ -48,16 +49,21 @@ else:
 PY
 APP="$OX/target/release/appbench"
 cd "$W/check"
+FIRST="$1"
 for f in "$@"; do
   for c in 128000:cvbr 96000:vbr 64000:vbr; do
     br=${c%:*}; mode=${c#*:}
     echo "== $(basename "$f") $br $mode"
-    for v in default nofuse plain; do "$W/bin/ref_$v" "$f" 2 $br 10 audio $mode 1 $v.pkts >/dev/null; done
+    for v in default neon nofuse plain; do "$W/bin/ref_$v" "$f" 2 $br 10 audio $mode 1 $v.pkts >/dev/null; done
     OXOPUS_STOCK=1 "$APP" "$f" 2 $br 10 audio $mode 1 stock.pkts >/dev/null
     "$APP" "$f" 2 $br 10 audio $mode 1 exact.pkts >/dev/null
-    for p in "stock default" "stock nofuse" "exact plain"; do
+    for p in "stock default" "stock neon" "stock nofuse" "exact plain"; do
       set -- $p
       printf '  oxopus %-5s vs libopus %-7s: ' $1 $2; python3 -I diff.py $2.pkts $1.pkts
     done
   done
 done
+
+echo "== libopus encode speed, first file, 128k cvbr (best of 5)"
+for v in default neon; do printf '  %-8s ' $v; "$W/bin/ref_$v" "$FIRST" 2 128000 10 audio cvbr 5; done
+grep C_DEFINES "$W/check/neon/CMakeFiles/opus.dir/flags.make"
