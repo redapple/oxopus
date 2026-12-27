@@ -1,0 +1,31 @@
+name: wsl
+on:
+  workflow_dispatch:
+  push:
+    branches: [windows-bench]
+    paths: [wsl/**, .github/workflows/wsl.yml]
+permissions:
+  contents: write
+jobs:
+  build-test-publish:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y nasm cmake ffmpeg flac
+      - run: rustup update stable && rustup default stable
+      - run: wsl/build.sh
+      - name: Run the benchmark from the packaged archive
+        run: |
+          mkdir /tmp/t && tar -C /tmp/t -xzf wsl/out/opus-bench-wsl.tar.gz && cd /tmp/t
+          ffmpeg -v error -f lavfi -i "anoisesrc=r=44100:c=pink:a=0.1:d=20:s=1" -f lavfi -i "sine=f=440:r=44100:d=20" \
+            -filter_complex "amix=2,aformat=channel_layouts=stereo" -sample_fmt s16 t.wav
+          flac --silent -o t.flac t.wav
+          for run in "128 cbr" "24 vbr"; do
+            ./opus-bench/bench.sh --keep t.flac $run
+            for want in 'oxopus = opus_c packets: True' 'oxopus_fast = opus_simd packets: True' 'oxopus = libflac samples: True' '^Done\.'; do
+              grep -q "$want" opus-bench.log || { echo "missing: $want"; exit 1; }
+            done
+          done
+      - name: Publish as a pre-release
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: gh release create "wsl-${{ github.run_number }}" wsl/out/opus-bench-wsl.tar.gz --repo "$GITHUB_REPOSITORY" --prerelease --target "$GITHUB_SHA" --title "Opus bench for WSL ${{ github.run_number }}" --notes "x86-64 static Linux programs. ./bench.sh [--keep] file.flac [kbps] [cbr|vbr|cvbr] [audio|rld]"

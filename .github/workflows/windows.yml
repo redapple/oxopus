@@ -3,6 +3,7 @@ on:
   workflow_dispatch:
   push:
     branches: [windows-bench]
+    paths-ignore: [wsl/**, .github/workflows/wsl.yml]
 permissions:
   contents: write
 jobs:
