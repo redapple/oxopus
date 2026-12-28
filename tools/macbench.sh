@@ -35,7 +35,8 @@ rm -f "$W/data/tmp.wav"
 
 echo "== fetching and building (first run takes a few minutes)"
 rustup update stable >/dev/null
-L="$W/opus-build/libopus.a"
+# CMake on macOS does not presume NEON by itself, which leaves kernels in plain C
+L="$W/opus-build-neon/libopus.a"
 if [ ! -f "$L" ]; then
   [ -d "$W/opus" ] || git clone -q --depth 1 --branch v1.6.1 https://github.com/xiph/opus.git "$W/opus"
   CMAKE=cmake
@@ -43,9 +44,9 @@ if [ ! -f "$L" ]; then
     python3 -m venv "$W/venv" && "$W/venv/bin/pip" install -q cmake
     CMAKE="$W/venv/bin/cmake"
   fi
-  "$CMAKE" -S "$W/opus" -B "$W/opus-build" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
-    -DOPUS_BUILD_PROGRAMS=OFF -DOPUS_BUILD_TESTING=OFF >/dev/null
-  "$CMAKE" --build "$W/opus-build" --target opus -j4 >/dev/null
+  "$CMAKE" -S "$W/opus" -B "$W/opus-build-neon" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
+    -DOPUS_BUILD_PROGRAMS=OFF -DOPUS_BUILD_TESTING=OFF -DOPUS_PRESUME_NEON=ON >/dev/null
+  "$CMAKE" --build "$W/opus-build-neon" --target opus -j4 >/dev/null
 fi
 for p in app_bench:libopus_enc bench_libopus:libopus_dec; do
   cc -O2 -I"$W/opus/include" "$OX/tools/${p%:*}.c" "$L" -lm -o "$W/bin/${p#*:}"
