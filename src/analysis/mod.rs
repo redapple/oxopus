@@ -112,6 +112,11 @@ fn gemm_accum_f<const F: bool>(
         // SAFETY: AVX2 was detected; the slices are checked inside.
         return unsafe { gemm_accum_avx2(out, weights, rows, cols, col_stride, x) };
     }
+    #[cfg(target_arch = "aarch64")]
+    if cols > 0 && crate::arch::cpu::neon() {
+        // SAFETY: NEON is baseline; the slices are checked inside.
+        return unsafe { gemm_accum_neon::<F>(out, weights, rows, cols, col_stride, x) };
+    }
     let fma = F;
     for i in 0..rows {
         for j in 0..cols {
@@ -143,6 +148,68 @@ unsafe fn gemm_accum_avx2(out: &mut [f32], weights: &[i8], rows: usize, cols: us
         for (j, &xj) in x.iter().enumerate() {
             out[i] += weights[j * col_stride + i] as f32 * xj;
         }
+    }
+}
+
+/// `gemm_accum_avx2` on NEON, 24 outputs side by side (the GRU has 24), then eight; with `F` each
+/// lane fuses its multiply and add as the scalar loop does.
+#[cfg(target_arch = "aarch64")]
+unsafe fn gemm_accum_neon<const F: bool>(
+    out: &mut [f32],
+    weights: &[i8],
+    rows: usize,
+    cols: usize,
+    col_stride: usize,
+    x: &[f32],
+) {
+    let (out, x) = (&mut out[..rows], &x[..cols]);
+    assert!(cols > 0 && weights.len() >= (cols - 1) * col_stride + rows);
+    let mut i = 0;
+    while i + 24 <= rows {
+        gemm_block_neon::<F, 3>(out.as_mut_ptr().add(i), weights.as_ptr().add(i), col_stride, x);
+        i += 24;
+    }
+    while i + 8 <= rows {
+        gemm_block_neon::<F, 1>(out.as_mut_ptr().add(i), weights.as_ptr().add(i), col_stride, x);
+        i += 8;
+    }
+    for i in i..rows {
+        for (j, &xj) in x.iter().enumerate() {
+            out[i] = crate::arch::mathops::madd(weights[j * col_stride + i] as f32, xj, out[i], F);
+        }
+    }
+}
+
+/// `8 * N` outputs of `gemm_accum_neon`: reads and writes that many at `out`, and reads that many
+/// weights at `w + j * col_stride` for each `x[j]`.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn gemm_block_neon<const F: bool, const N: usize>(out: *mut f32, w: *const i8, col_stride: usize, x: &[f32]) {
+    use std::arch::aarch64::*;
+    let add = |acc: float32x4_t, w: float32x4_t, x: float32x4_t| {
+        if F {
+            vfmaq_f32(acc, w, x)
+        } else {
+            vaddq_f32(acc, vmulq_f32(w, x))
+        }
+    };
+    let mut lo = [vdupq_n_f32(0.0); N];
+    let mut hi = lo;
+    for k in 0..N {
+        lo[k] = vld1q_f32(out.add(8 * k));
+        hi[k] = vld1q_f32(out.add(8 * k + 4));
+    }
+    for (j, &xj) in x.iter().enumerate() {
+        let xj = vdupq_n_f32(xj);
+        for k in 0..N {
+            let w = vmovl_s8(vld1_s8(w.add(j * col_stride + 8 * k)));
+            lo[k] = add(lo[k], vcvtq_f32_s32(vmovl_s16(vget_low_s16(w))), xj);
+            hi[k] = add(hi[k], vcvtq_f32_s32(vmovl_high_s16(w)), xj);
+        }
+    }
+    for k in 0..N {
+        vst1q_f32(out.add(8 * k), lo[k]);
+        vst1q_f32(out.add(8 * k + 4), hi[k]);
     }
 }
 
@@ -1501,27 +1568,40 @@ mod simd_tests {
         (*seed >> 8) as f32 / (1 << 24) as f32 - 0.5
     }
 
-    /// Eight outputs side by side equal the scalar sums bit for bit, with and without a tail.
-    #[cfg(target_arch = "x86_64")]
+    /// Outputs side by side equal the scalar sums bit for bit, with and without a tail; on arm64 also
+    /// with fused arithmetic.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[test]
-    fn gemm_accum_avx2_matches_scalar() {
+    fn gemm_accum_simd_matches_scalar() {
+        #[cfg(target_arch = "x86_64")]
         if !crate::arch::cpu::avx2() {
             return;
         }
         let mut seed = 5u32;
-        for (rows, cols, stride) in [(24, 32, 72), (24, 24, 72), (32, 25, 32), (2, 24, 2), (13, 7, 17), (8, 1, 8)] {
+        for (rows, cols, stride) in
+            [(24, 32, 72), (24, 24, 72), (32, 25, 32), (2, 24, 2), (13, 7, 17), (8, 1, 8), (59, 9, 60)]
+        {
             for scale in [1.0f32, 1e-20, 1e20] {
                 let w: Vec<i8> = (0..cols * stride).map(|_| (lcg(&mut seed) * 255.0) as i8).collect();
                 let x: Vec<f32> = (0..cols).map(|_| scale * lcg(&mut seed)).collect();
                 let start: Vec<f32> = (0..rows).map(|_| 100.0 * lcg(&mut seed)).collect();
-                let (mut a, mut b) = (start.clone(), start);
-                for i in 0..rows {
-                    for j in 0..cols {
-                        a[i] += w[j * stride + i] as f32 * x[j];
+                let check = |fma: bool, simd: &dyn Fn(&mut [f32])| {
+                    let (mut a, mut b) = (start.clone(), start.clone());
+                    for i in 0..rows {
+                        for j in 0..cols {
+                            a[i] = crate::arch::mathops::madd(w[j * stride + i] as f32, x[j], a[i], fma);
+                        }
                     }
+                    simd(&mut b);
+                    assert!(a.iter().zip(&b).all(|(p, q)| p.to_bits() == q.to_bits()), "{rows} {cols} {scale} {fma}");
+                };
+                #[cfg(target_arch = "x86_64")]
+                check(false, &|b| unsafe { gemm_accum_avx2(b, &w, rows, cols, stride, &x) });
+                #[cfg(target_arch = "aarch64")]
+                {
+                    check(false, &|b| unsafe { gemm_accum_neon::<false>(b, &w, rows, cols, stride, &x) });
+                    check(true, &|b| unsafe { gemm_accum_neon::<true>(b, &w, rows, cols, stride, &x) });
                 }
-                unsafe { gemm_accum_avx2(&mut b, &w, rows, cols, stride, &x) };
-                assert!(a.iter().zip(&b).all(|(p, q)| p.to_bits() == q.to_bits()), "{rows} {cols} {scale}");
             }
         }
     }
