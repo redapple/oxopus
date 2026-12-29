@@ -536,3 +536,22 @@ encode, main -> branch:
   vectorise it took 485 cycles a survivor on Neoverse-V3, now about 135).
 - An input that could overflow a sum goes to the plain search (2 or 3 of about 100 frames of a test clip).
 - Left for speech on arm64: the NSQ sample loop, 30% of the cycles, faster than opus1's already.
+
+## Music encoder on x86-64: compiled loops checked, `icwrs` and `gemm_accum` (2026-12-29)
+
+A callgrind profile with per-instruction counts (12 s synthetic stereo clip, c10), read against the disassembly, looking for
+code that LLVM makes worse than the source, as in the NSQ loops above. None in the hot music loops. Two were slow for other reasons.
+Encode, cloud Xeon at 2.3 GHz, 25 interleaved rounds, packets identical (an identical binary measures within 0.6%):
+
+| | 128k | 64k |
+|---|---:|---:|
+| `icwrs` | 0.987 | 0.992 |
+| `gemm_accum` | 0.998 | 0.994 |
+| both, final version | 0.982 | 0.980 |
+
+- `icwrs` was about 8% of the instructions, a third of them for the min and max of (n, k) in each `pvq_u`. For n <= 24 it now
+  reads a full rectangle of U(n, k), 6 KB. Not timed on arm64, which takes the same path.
+- `gemm_accum` (tonality network) sums one output at a time, and LLVM may not reorder a float sum. Eight outputs side by side
+  add the same terms in the same order. Exact and stock x86 mode; the arm64 loops are unchanged.
+- Tried, no gain: the whole crate for `x86-64-v3` (1.018 / 1.003), no SLP vectorisation (1.006 / 1.009).
+- `pvq_small::search::<3>` spills, but what was checked are constants and the near-tie count, not the state a pulse waits for.

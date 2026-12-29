@@ -14,7 +14,7 @@ use crate::arch::mathops::{bitexact_cos, bitexact_log2tan, celt_inner_prod, celt
 use crate::celt::modes::LOGN;
 use crate::rangecoder::enc::{EncSnapshot, RangeEncoder};
 use crate::celt::tables::*;
-use crate::celt::vq::{exp_rotation, pvq_u, pvq_v};
+use crate::celt::vq::{exp_rotation, icwrs, pvq_v};
 
 fn celt_atan_norm(x: f32) -> f32 {
     const TWO_OVER_PI: f32 = 0.636619772367581f32;
@@ -557,27 +557,8 @@ fn op_pvq_search_impl_f<const F: bool>(
     yy
 }
 
-fn icwrs(n: usize, y: &[i32]) -> u32 {
-    let mut j = n - 1;
-    let mut i = (y[j] < 0) as u32;
-    let mut k = y[j].unsigned_abs() as usize;
-    loop {
-        j -= 1;
-        i = i.wrapping_add(pvq_u(n - j, k));
-        k += y[j].unsigned_abs() as usize;
-        // added under a mask rather than an `if`: the sign of a pulse is data, the branch
-        // mispredicted about half the time
-        let neg = ((y[j] < 0) as u32).wrapping_neg();
-        i = i.wrapping_add(pvq_u(n - j, k + 1) & neg);
-        if j == 0 {
-            break;
-        }
-    }
-    i
-}
-
 fn encode_pulses(y: &[i32], n: usize, k: usize, enc: &mut RangeEncoder) {
-    enc.uint(icwrs(n, y), pvq_v(n, k));
+    enc.uint(icwrs(&y[..n], k), pvq_v(n, k));
 }
 
 fn extract_collapse_mask(iy: &[i32], b: usize) -> u32 {
