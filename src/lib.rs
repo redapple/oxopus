@@ -40,6 +40,7 @@ dev_mod!(analysis);
 pub(crate) mod arch;
 dev_mod!(celt);
 pub mod container;
+#[cfg(feature = "flac")]
 pub mod flac;
 #[cfg(feature = "devtools")]
 #[doc(hidden)]

@@ -1,4 +1,4 @@
-//! The vendored FLAC decoder (`oxopus::flac`) against fixtures made by the C `flac` encoder
+//! FLAC input (`oxopus::flac`) against fixtures made by the C `flac` encoder
 //! (libFLAC master, `flac -8`, `-5`, `-0`) from signals generated with integer arithmetic here,
 //! so the expected PCM is exact: no reference decoder is needed.
 

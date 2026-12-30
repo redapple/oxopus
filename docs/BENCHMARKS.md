@@ -430,26 +430,47 @@ total. Peak RSS: 86 MB for `oxenc` (it reads the file and decodes the FLAC into 
 here because libopus 1.5.2 codes slightly different packets from the 1.6.1 that `oxenc` is bit-exact
 with (against an `opusenc` built from libopus 1.6.1, plain C, the packets are identical).
 
-FLAC input matters: the decoder was about 1.8x slower than libFLAC on 16-bit files whose frames take
-libFLAC's wide (`i64`) prediction path. Decoding a 9.5 min track (one pinned core, best of 8) now
-takes 0.30 s, libFLAC `flac -d` 0.39 s, from 0.66 s at the start. What changed, in order:
-
-| step | 9.5 min track |
-|---|---:|
-| start | 0.66 s |
-| AVX2 wide (`i64`) LPC, vectorised across blocks of 4 samples (`flac/lpc.rs`) | 0.40 s |
-| Rice symbols decoded from one loaded 57-bit window | 0.30 s |
-
-Files on libFLAC's 32-bit prediction path (most of them) gain another 30-40% from the same scheme
-with `vpmulld` (e.g. 0.263 -> 0.172 s, 0.248 -> 0.160 s), and the frame CRC-16 by carry-less
-multiplication (`pclmulqdq`, four 128-bit accumulators, the table loop only for the 16-byte result
-and the tail) is another 7-8% on every file (10 files, 0.323 -> 0.298 s on the track above). Every
-step gives the same samples as the scalar code (unit tests against it, equal checksums on 12 files).
-What was tried and dropped is in [HISTORY.md](HISTORY.md#flac-decoder-2026-12-1516).
+The table above was measured with the FLAC decoder oxopus had then; see below for the current one.
 
 Reproduce: interleave the three commands with `taskset -c N`, read `wait4` rusage, take the minimum of
 a few rounds; instructions with `valgrind --tool=callgrind` on short excerpts (`perf` counters need
 `perf_event_paranoid` <= 1).
+
+## FLAC decoding (2026-12-30)
+
+`oxenc` decodes FLAC with [rusty_flac](https://crates.io/crates/rusty_flac) 0.7.1 (before: a decoder
+of our own in `src/flac/`). Decode only, from memory to interleaved `i32`, every decoder giving the same
+samples. i7-1370P (Latitude 7440), one pinned performance core, best of 3 rounds of 7 runs, summed
+milliseconds; "vs old" is the geometric mean of the per-file time ratios to our former decoder.
+
+| decoder | 20 tracks 16-bit/44.1 kHz | vs old | 6 tracks 24-bit/96 kHz | vs old |
+|---|---:|---:|---:|---:|
+| rusty_flac 0.7.1 | 1331 | 0.60 | 780 | 0.58 |
+| former `oxopus::flac` | 2236 | 1.00 | 1337 | 1.00 |
+| libFLAC 1.4.3 (Ubuntu) | 2244 | 1.00 | 1269 | 0.95 |
+| libFLAC 1.5.0 (CMake Release) | 2242 | 1.00 | 1285 | 0.96 |
+| symphonia 0.6.1 | 2788 | 1.24 | 1731 | 1.29 |
+| claxon 0.4.3 | 3535 | 1.58 | 2126 | 1.59 |
+| flac-codec 1.3.3 | 5181 | 2.31 | 3081 | 2.30 |
+| libflac-rs 0.143.1 | 7740 | 3.45 | 4587 | 3.43 |
+
+The 24-bit files are six of the 16-bit ones upsampled. libFLAC and libflac-rs ran without MD5.
+
+Earlier text here said the former decoder took 0.30 s on a track against 0.39 s for `flac -d`, as a
+lead over libFLAC. It was not one: `flac -d` also checks the MD5 and writes a file. On one track here,
+libFLAC from memory takes 144 ms, `flac -t` 176 ms and `flac -d` to WAV 195 ms. Compare decoders with
+`flacbench` and `tools/flac_bench.c`, which do the same work.
+
+`oxenc` at 96 kb/s on the same files, CPU seconds, before and after the change (identical output
+files, same peak RSS):
+
+| input | own decoder | rusty_flac | ratio |
+|---|---:|---:|---:|
+| 20 tracks 16-bit/44.1 kHz | 17.39 | 16.36 | 0.94 |
+| 6 tracks 24-bit/96 kHz | 5.68 | 5.14 | 0.91 |
+
+arm64 has not been timed: rusty_flac's SIMD is x86-64 only, and the former decoder had NEON.
+`flac-arm-bench.yml` measures it.
 
 ## Versus opus1 (2026-12-08)
 

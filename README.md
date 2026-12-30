@@ -1,6 +1,6 @@
 # oxopus
 
-An Opus decoder and encoder in plain Rust with no dependencies, **bit-exact
+An Opus decoder and encoder in plain Rust with no dependencies (the `oxenc` tool's FLAC input aside), **bit-exact
 with libopus**: every decoded sample and every encoded byte is identical to
 what plain-C float libopus 1.6.1 produces. It decodes as fast as FFmpeg's
 native Opus decoder and encodes faster than libopus, on x86-64 (AVX2) and on
@@ -49,7 +49,9 @@ inputs; the full tables, build flags and caveats are in
 
 ## Getting started
 
-You need Rust 1.88 or newer. There are no dependencies.
+You need Rust 1.88 or newer. The one dependency is [rusty_flac](https://crates.io/crates/rusty_flac)
+(Apache-2.0), behind the default `flac` feature, which `oxenc` needs; with `--no-default-features`
+the library has no dependencies.
 
 ```
 git clone https://github.com/redapple/oxopus
@@ -178,7 +180,7 @@ per building block; `docs/LAYOUT.md` has the full map.
 - `celt/`: the CELT decoder and encoder (4.3, 5.3), with the MDCT and its AVX2/NEON kernels.
 - `silk/`: the SILK decoder (4.2) and, in `silk/enc/`, the encoder (5.2).
 - `container/`: Ogg (RFC 3533, RFC 7845), OpusTags, MP4. `opusenc/`: the `opusenc` compatible
-  writer and its resampler. `flac/`: the FLAC reader behind `oxenc`.
+  writer and its resampler. `flac/`: FLAC input for `oxenc` (frames decoded by rusty_flac).
 - `analysis/`: tonality analysis. `arch/`: CPU detection and the stock-libopus kernels.
 - `src/bin/`: `decode`, `oxenc`, `encode`, `bench`, `encbench`, `appbench`
   and debugging dumps. `tools/`: C and shell harnesses for the references,

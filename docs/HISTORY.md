@@ -173,6 +173,12 @@ The NEON trick of #118 (four inner products side by side, same lane order) on x8
 
 ## FLAC decoder (2026-12-15/16)
 
+Removed on 2026-12-30 in favour of `rusty_flac` (about 1.7x its speed, BENCHMARKS.md "FLAC
+decoding"). It was on a par with libFLAC, not ahead of it as compared with `flac -d` then. The notes
+below are about that decoder. What rusty_flac does that was not tried here: 32-bit LPC chosen from
+the sum of the coefficients instead of libFLAC's precision bound, older taps added into later
+predictions ahead of time, AVX2 fixed predictors.
+
 What worked is in `docs/BENCHMARKS.md` (wide `i64` and narrow `i32` LPC vectorised across blocks of
 4 samples, Rice symbols decoded from one loaded 57-bit window). Decode of a 9.5 min 16-bit track,
 one pinned core, best of 8: 0.66 s -> 0.40 s (wide LPC) -> 0.30 s (Rice window); files on the

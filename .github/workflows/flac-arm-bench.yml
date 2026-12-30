@@ -1,0 +1,83 @@
+# aarch64 FLAC decode speed: rusty_flac (this branch) against the decoder oxopus had before it and
+# against libFLAC. Push to ci/flac-arm-bench, or run from the Actions tab.
+# Input: the draft release "bench corpus (CI only)" (30 s SQAM stereo, 60 s LibriSpeech mono).
+name: flac-arm-bench
+on:
+  workflow_dispatch:
+    inputs:
+      a: { description: "ref with the former decoder", default: "8c97cb6" }
+      rounds: { description: "interleaved timing rounds", default: "7" }
+  push:
+    branches: [ci/flac-arm-bench]
+permissions:
+  contents: write # draft release assets are visible only with write access
+jobs:
+  bench:
+    runs-on: ubuntu-24.04-arm
+    env:
+      A: ${{ inputs.a || '8c97cb6' }}
+      ROUNDS: ${{ inputs.rounds || '7' }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - name: Tools
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q zstd flac libflac-dev >/dev/null
+          lscpu | grep -E 'Model name|Vendor|^CPU\(s\)'
+      - name: Corpus
+        run: |
+          mkdir -p /tmp/c && cd /tmp/c
+          for n in music_30s_s.f32.zst speech_60s_m.f32.zst; do
+            id=$(gh api "repos/$GITHUB_REPOSITORY/releases" --jq ".[] | select(.name==\"bench corpus (CI only)\") | .assets[] | select(.name==\"$n\") | .id")
+            gh api -H "Accept: application/octet-stream" "repos/$GITHUB_REPOSITORY/releases/assets/$id" > "$n"
+            zstd -dq --rm "$n"
+          done
+          # 16 and 24 bit FLAC of each (the 24-bit ones keep the float input's low bits)
+          for f in music_30s_s:2 speech_60s_m:1; do
+            n=${f%:*}; ch=${f#*:}
+            python3 -I - "$n" <<'PY'
+          import sys, array
+          x = array.array("f")
+          x.frombytes(open(sys.argv[1] + ".f32", "rb").read())
+          def pcm(bytes_per_sample):
+              top = (1 << (8 * bytes_per_sample - 1)) - 1
+              return b"".join(round(max(-1.0, min(1.0, v)) * top).to_bytes(bytes_per_sample, "little", signed=True) for v in x)
+          for bits in (16, 24):
+              open(f"{sys.argv[1]}.s{bits}", "wb").write(pcm(bits // 8))
+          PY
+            for b in 16 24; do
+              flac -s -f -5 --force-raw-format --endian=little --sign=signed --channels="$ch" --bps="$b" \
+                --sample-rate=48000 -o "${n}_$b.flac" "$n.s$b"
+            done
+          done
+          ls -l *.flac
+      - name: Build
+        run: |
+          mkdir -p /tmp/bin
+          gcc -O2 tools/flac_bench.c -lFLAC -o /tmp/bin/libflac
+          git worktree add -q /tmp/a "$A"
+          (cd /tmp/a && cargo build -q --release --features devtools --bin flacbench) && cp /tmp/a/target/release/flacbench /tmp/bin/old
+          cargo build -q --release --features devtools --bin flacbench && cp target/release/flacbench /tmp/bin/new
+      - name: Time (best of all rounds, ms; the hashes must agree)
+        run: |
+          cd /tmp/c
+          for r in $(seq "$ROUNDS"); do
+            for f in *.flac; do
+              for t in old new libflac; do echo "$f $t $(taskset -c 1 /tmp/bin/$t "$f" 20)"; done
+            done
+          done > runs.txt
+          python3 -I - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          best, hashes = {}, {}
+          for line in open("runs.txt"):
+              p = line.split()
+              k = (p[0], p[1])
+              best[k] = min(best.get(k, 1e18), float(p[2]))
+              hashes.setdefault(p[0], set()).add(p[-1])
+          assert all(len(h) == 1 for h in hashes.values()), hashes
+          print("| file | old | rusty_flac | libFLAC | new/old | new/libFLAC |")
+          print("|---|---:|---:|---:|---:|---:|")
+          for f in sorted(hashes):
+              o, n, l = (best[f, t] for t in ("old", "new", "libflac"))
+              print(f"| {f} | {o} | {n} | {l} | {n / o:.2f} | {n / l:.2f} |")
+          PY
