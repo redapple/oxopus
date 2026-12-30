@@ -600,6 +600,17 @@ mispredicted branches, 72% of them in the pulse decoder. Output identical to lib
 
 The music clip has 9% silent frames, which is where its gain comes from: without them it is 1.000.
 
+arm64 (Neoverse-V3, `arm-bench` of 2026-12-30, `371b567`, 7 rounds, packets identical), branch / main and against opus1:
+
+| | music 128k | 64k | speech 24k | 12k |
+|---|---:|---:|---:|---:|
+| decode | 0.944 | 0.960 | 0.992 | 0.987 |
+| decode vs opus1 | 0.940 | 0.981 | 0.876 | 1.015 |
+| encode | 0.998 | 0.998 | 1.000 | 1.000 |
+
+The decoding gain there is the pulse decoder's; the 1% on speech may be noise. Burg is x86-64 only. Digital silence was not
+measured on arm64: the bench corpus has no such clip.
+
 - `cwrsi_short`: on `DENSE_U` (from `icwrs`) one path serves every (n, k), and pulses of up to three are selected with conditional
   moves; the last three values come from a table (20 KB). A third fewer cycles in the function, a fifth of the mispredictions. The
   branch-free try of early December lost 1 to 3% because it kept the branches on `k >= n` and on the table's diagonal and
