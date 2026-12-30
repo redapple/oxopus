@@ -39,7 +39,7 @@ Core i7-1370P (Latitude 7440), `powersave` governor, a laptop that was not perfe
 10% between runs.
 
 Encode only, `appbench` against `tools/app_bench.c` with plain-C libopus 1.6.1 (`-O3`), one pinned
-performance core, `APPLICATION_AUDIO`, 20 ms, about 57 s of stereo music and 60 s of mono speech; best ms
+performance core, `APPLICATION_AUDIO`, 20 ms, 60 s of stereo music and 60 s of mono speech; best ms
 of 3 rounds of 3, same output size:
 
 | config | oxopus | libopus (plain C) | speed-up |
