@@ -68,6 +68,7 @@ jobs:
             done
           done > runs.txt
           python3 -I - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import sys
           best, hashes = {}, {}
           for line in open("runs.txt"):
               p = line.split()
@@ -75,9 +76,11 @@ jobs:
               best[k] = min(best.get(k, 1e18), float(p[2]))
               hashes.setdefault(p[0], set()).add(p[-1])
           assert all(len(h) == 1 for h in hashes.values()), hashes
-          print("| file | old | rusty_flac | libFLAC | new/old | new/libFLAC |")
-          print("|---|---:|---:|---:|---:|---:|")
+          rows = ["| file | old | rusty_flac | libFLAC | new/old | new/libFLAC |", "|---|---:|---:|---:|---:|---:|"]
           for f in sorted(hashes):
               o, n, l = (best[f, t] for t in ("old", "new", "libflac"))
-              print(f"| {f} | {o} | {n} | {l} | {n / o:.2f} | {n / l:.2f} |")
+              rows.append(f"| {f} | {o} | {n} | {l} | {n / o:.2f} | {n / l:.2f} |")
+          print("\n".join(rows))
+          # also as an annotation: readable without signing in
+          print("::notice title=flac-arm::" + "%0A".join(rows), file=sys.stderr)
           PY
