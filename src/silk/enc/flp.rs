@@ -120,13 +120,23 @@ pub(crate) fn energy(a: &[f32], n: usize) -> f64 {
     r
 }
 
+/// Whether `burg` can run.
+pub(super) fn lanes() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    return crate::arch::cpu::avx2() && !crate::arch::stock_x86::active();
+    #[cfg(target_arch = "aarch64")]
+    return crate::arch::cpu::neon();
+    #[allow(unreachable_code)]
+    false
+}
+
 /// `silk_autocorrelation_FLP`.
 pub(crate) fn autocorrelation(out: &mut [f32], x: &[f32], n: usize, count: usize) {
     let count = count.min(n);
-    #[cfg(target_arch = "aarch64")]
-    if !crate::arch::stock_x86::arm_fma() && crate::arch::cpu::neon() && n <= super::burg_neon::MAX_LEN && count <= 32 {
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    if !crate::arch::stock_x86::arm_fma() && lanes() && n <= super::burg::MAX_LEN && count <= 32 {
         let mut p = [0f64; 32];
-        super::burg_neon::lagged_products(&mut p[..count], x, 0, n);
+        super::burg::lagged_products(&mut p[..count], x, 0, n);
         for (o, &p) in out[..count].iter_mut().zip(&p) {
             *o = p as f32;
         }
