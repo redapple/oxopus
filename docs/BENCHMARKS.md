@@ -480,6 +480,19 @@ SIMD is x86-64 only and the former decoder had NEON. 30 s of stereo music and 60
 | speech, 16-bit | 18.0 | 13.6 | 16.2 | 0.76 | 0.84 |
 | speech, 24-bit | 28.0 | 15.3 | 18.3 | 0.55 | 0.84 |
 
+Windows (`flac-win-bench.yml`, GitHub's `windows-latest` runners, 2026-12-30), the same four files;
+libFLAC 1.5.0 built with MinGW-w64, the Rust decoders with MSVC; best ms of 7 rounds of 20 runs, the
+same samples from all three. Ranges over the four files:
+
+| CPU | rusty_flac / former decoder | rusty_flac / libFLAC | former decoder / libFLAC |
+|---|---:|---:|---:|
+| AMD EPYC 7763 (Zen 3) | 0.55-0.61 | 0.49-0.51 | 0.81-0.93 |
+| AMD EPYC 9V74 (Zen 4) | 0.56-0.61 | 0.53-0.57 | 0.88-0.99 |
+| Intel Xeon Platinum 8573C | 0.57-0.62 | 0.58-0.60 | 0.95-1.05 |
+
+The former decoder's lead over libFLAC depended on the CPU: none on Intel, up to 1.2x on Zen 3, which
+agrees in direction with the 1.3x of the Ryzen 7 7730U (also Zen 3) above.
+
 ## Versus opus1 (2026-12-08)
 
 [opus1](https://github.com/RealEffect/opus1) is a pure-Rust port of libopus 1.6 (a hard fork of opus-rs); the
