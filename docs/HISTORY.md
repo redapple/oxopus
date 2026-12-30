@@ -550,8 +550,20 @@ Encode, cloud Xeon at 2.3 GHz, 25 interleaved rounds, packets identical (an iden
 | both, final version | 0.982 | 0.980 |
 
 - `icwrs` was about 8% of the instructions, a third of them for the min and max of (n, k) in each `pvq_u`. For n <= 24 it now
-  reads a full rectangle of U(n, k), 6 KB. Not timed on arm64, which takes the same path.
+  reads a full rectangle of U(n, k), 6 KB. arm64 takes the same path.
 - `gemm_accum` (tonality network) sums one output at a time, and LLVM may not reorder a float sum. Eight outputs side by side
   add the same terms in the same order. Exact and stock x86 mode; the arm64 loops are unchanged.
 - Tried, no gain: the whole crate for `x86-64-v3` (1.018 / 1.003), no SLP vectorisation (1.006 / 1.009).
 - `pvq_small::search::<3>` spills, but what was checked are constants and the near-tie count, not the state a pulse waits for.
+
+On the CI runners with the bench corpus (music 30 s, speech 60 s), encode, branch / main, 15 rounds, packets identical to libopus:
+
+| | music 128k | music 64k | speech 24k | speech 12k |
+|---|---:|---:|---:|---:|
+| x86-64 (EPYC 9V74) | 0.983 | 0.985 | 0.996 | 0.994 |
+| arm64 (Neoverse-V3), `icwrs` only | 0.980 | 0.989 | 0.998 | 1.000 |
+
+On an i7-1370P, `speech_01_s` at 128k (10 rounds): 0.995. Sweeps there: `full --sample 10000` and `audio --sample 3000`, 0 failures.
+
+- Tried, not kept: `gemm_accum` on NEON (branch `perf/neon-gemm`), 24 outputs side by side, exact and fused, packets identical. On
+  Neoverse-V3 it runs 0.6 to 0.9% fewer instructions but takes 0.4 to 0.6% more time (cycles +0.3 to +0.8%). Not tried on a phone.
