@@ -2,7 +2,7 @@
 
 An Opus decoder and encoder in plain Rust with no dependencies (the `oxenc` tool's FLAC input aside), **bit-exact
 with libopus**: every decoded sample and every encoded byte is identical to
-what plain-C float libopus 1.6.1 produces. It decodes as fast as FFmpeg's
+what plain-C float libopus 1.6.1 produces. It decodes faster than FFmpeg's
 native Opus decoder and encodes faster than libopus, on x86-64 (AVX2) and on
 arm64 (NEON), with a scalar fallback everywhere else.
 
@@ -40,8 +40,10 @@ Against plain-C libopus, same input and settings, bit-identical output:
 input): 20 tracks at 64/96/128 kb/s, one core, it uses 6% less CPU time (12% less with `--stock-x86`) and
 is faster on all 60 track/bitrate cells.
 
-On the phone oxopus also decodes about 3% faster than FFmpeg's native decoder
-and encodes about 5× faster than FFmpeg's (experimental) Opus encoder. Against
+Against FFmpeg's native decoder, the default bit-exact mode decodes 1.25-1.3x faster on CELT music and
+1.6-1.9x faster on hybrid and SILK speech (i7-1370P, x86-64), and about 3% faster on the phone's
+music track. On the phone oxopus also encodes about 5x faster than FFmpeg's (experimental) Opus encoder.
+Against
 libopus builds with their own SIMD (stock x86 dispatch, the AVX2 series in
 `redapple/opus`, libopus NEON) the lead is smaller or reversed on some
 inputs; the full tables, build flags and caveats are in

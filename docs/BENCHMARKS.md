@@ -32,6 +32,31 @@ libopus may time differently.
 Every decoder read the same libopus SIMD packets. FLAC decode of the input
 file: oxopus 345 ms (1071x), libFLAC 461 ms (802x), same samples.
 
+## Decoder against FFmpeg, i7-1370P (x86-64, 2026-12-30)
+
+Core i7-1370P (Latitude 7440), one pinned performance core. oxopus at `7ef73c2`; FFmpeg 6.1.1 native
+decoder from Ubuntu (`tools/bench_ffmpeg.c`); libopus 1.6.1 plain C. Streams made by plain-C libopus,
+20 ms: SQAM tracks (stereo, 483 s) and LibriSpeech (300 s). Best ms of 8 interleaved rounds; the ratio
+is FFmpeg's time over oxopus's (default, bit-exact mode), in that run and in a repeat of 5 rounds.
+
+| stream (modes in the packets) | oxopus | oxopus fast | FFmpeg | libopus C | FFmpeg / oxopus |
+|---|---:|---:|---:|---:|---:|
+| 128k stereo (CELT) | 447 | 434 | 559 | 619 | 1.25, 1.24 |
+| 64k stereo (CELT) | 332 | 326 | 440 | 486 | 1.32, 1.31 |
+| 32k stereo (hybrid) | 192 | 193 | 304 | 403 | 1.58, 1.56 |
+| 24k mono (hybrid) | 154 | 154 | 265 | 319 | 1.71, 1.71 |
+| 12k mono (SILK) | 86 | 87 | 161 | 142 | 1.87, 1.84 |
+
+The laptop was also running other work during both runs, so the milliseconds are rough (the repeat was
+7-11% slower on CELT music); the ratios agreed within 2%.
+
+The two harnesses do not do quite the same work. `bench_ffmpeg.c` allocates and copies each packet
+inside the timing (building the packets beforehand changes its time by 1% or less), and FFmpeg leaves the
+channels planar where oxopus writes interleaved stereo (interleaving costs FFmpeg another 2-3%).
+
+The early-December sections below had the bit-exact mode about 5% behind FFmpeg on CELT music. They used
+other inputs and an older oxopus; which of the two explains the change was not isolated.
+
 ## Fixed-point SILK analysis (arm64 runner, 2026-12-21)
 
 `set_silk_fixed(true)` (docs/ENCODER.md): bit-exact with libopus built
@@ -79,6 +104,8 @@ had shown up at 4% of an arm64 profile). libopus's own NEON build is within
 2% of its plain-C build on this encode.
 
 ## Decoder speed, Xeon (x86-64)
+
+FFmpeg has since been passed: see the i7-1370P section of 2026-12-30 above.
 
 One core, Xeon @ 2.3 GHz, shared machine ±3%.
 
@@ -296,6 +323,8 @@ appbench` (same arguments, same `.pkts` output, so the packets can be
 
 
 ### Second machine, Ubuntu FFmpeg 6.1 (2026-12-02)
+
+Superseded for FFmpeg by the section of 2026-12-30 above.
 
 Core i7-1370P (13th gen), one core. libavcodec 60.31 / FFmpeg 6.1 from the
 distribution (not master), `tools/bench_ffmpeg.c`; libopus is plain C built
