@@ -33,12 +33,13 @@ Against plain-C libopus, same input and settings, bit-identical output:
 
 | | decode | encode |
 |---|---|---|
-| Xeon @ 2.3 GHz (AVX2): 11 tracks at 128 kb/s; 30 s at c0–c9 | 1.2× faster | 1.15–1.2× faster |
+| i7-1370P (x86-64, AVX2): music, 64 and 128 kb/s | 1.4–1.5× faster | 2.1–2.3× faster |
+| i7-1370P: hybrid and SILK speech, 12 to 32 kb/s | 1.65–2.1× faster | about 2.6× faster |
 | Galaxy S10e (arm64, NEON): 355 s at 128 kb/s, c10 | 1.15× faster (442× realtime) | 1.09× faster (98× realtime) |
 
 `oxenc` also beats the `opusenc` installed on a typical machine (libopus 1.5.2 with its own SIMD, FLAC
-input): 20 tracks at 64/96/128 kb/s, one core, it uses 6% less CPU time (12% less with `--stock-x86`) and
-is faster on all 60 track/bitrate cells.
+input): 20 tracks at 64/96/128 kb/s on the i7-1370P, it uses a third less CPU time and is faster on all
+60 track/bitrate cells (`--stock-x86` made no difference there).
 
 Against FFmpeg's native decoder, the default bit-exact mode decodes 1.25-1.3x faster on CELT music and
 1.6-1.9x faster on hybrid and SILK speech (i7-1370P, x86-64), and about 3% faster on the phone's
@@ -65,9 +66,10 @@ cargo test --release           # checks bit-exactness against libopus fixtures
 ### Command line
 
 ```
+# decode to a 24-bit 48 kHz WAV
+target/release/decode --wav24 in.opus out.wav
 # encode a WAV like opusenc (same bytes as opusenc)
-target/release/decode --wav24 in.opus out.wav   # 24-bit 48 kHz WAV
-target/release/oxenc --bitrate 128 --cvbr in.wav out.opus   # in.flac works too (native FLAC, up to 32 bit; add --decode-thread to decode on a second thread, ~10-15% faster, same bytes)
+target/release/oxenc --bitrate 128 --cvbr in.wav out.opus   # in.flac works too (native FLAC, up to 32 bit; add --decode-thread to decode on a second thread, ~7% faster for ~2% more CPU, same bytes)
 # MP4 instead of Ogg: the same packets, gapless (edit list) and seekable
 target/release/oxenc in.flac out.mp4                 # also .m4a or --mp4; sample tables ahead of the audio
 target/release/oxenc --fragment 2 in.flac out.mp4    # fragmented, 2 s fragments indexed by one sidx
@@ -109,8 +111,8 @@ for packet in &opus.packets {
 Mono streams are duplicated to both channels. `decode_packet_into(pkt, &mut
 [f32])` decodes into a reused buffer (at most `2 * 5760` values per packet)
 and is slightly faster. Pre-skip, output gain and end trimming are left to the
-caller. `set_fast(true)` trades bit-exactness for another 5 to 10% on
-AVX2 + FMA machines (about 140 dB SNR against libopus).
+caller. `set_fast(true)` trades bit-exactness for up to about 3% more on
+CELT music (nothing on speech) on AVX2 + FMA machines (about 140 dB SNR against libopus).
 
 Encoding, one packet per call (this is the CELT-only `opus_encode_float`
 equivalent; `oxopus::opusenc::writer::OggOpusWriter` is the whole `opusenc`
