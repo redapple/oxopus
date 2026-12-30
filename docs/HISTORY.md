@@ -175,9 +175,19 @@ The NEON trick of #118 (four inner products side by side, same lane order) on x8
 
 Removed on 2026-12-30 in favour of `rusty_flac` (about 1.7x its speed, BENCHMARKS.md "FLAC
 decoding"). It was on a par with libFLAC, not ahead of it as compared with `flac -d` then. The notes
-below are about that decoder. What rusty_flac does that was not tried here: 32-bit LPC chosen from
-the sum of the coefficients instead of libFLAC's precision bound, older taps added into later
-predictions ahead of time, AVX2 fixed predictors.
+below are about that decoder.
+
+Why it is faster, measured afterwards (perf, one 16-bit and one 24-bit file, x86-64): Rice decoding
+and LPC restore each take about 0.6x the cycles, and each gives about half of the gain.
+
+- Rice (the note below calling our loop "at that floor" was wrong): the bit buffer stays in registers
+  across refills, a fixed number of codes per refill keeps the branches predictable, one shift pair
+  extracts a code, and the zigzag step is a separate vectorised pass.
+- LPC: the older taps go into pending sums (32-bit) or one 128-bit multiply per sample (wide), with no
+  store and reload per block of 4 samples as ours had. Which of these matters was not isolated.
+- Not the cause: choosing 32-bit arithmetic from the coefficient sum instead of libFLAC's precision
+  bound. Patched into our decoder it moved 16-bit subframes from 55% to 80% on the 32-bit loop for
+  about 1% speed, and on the 24-bit files neither rule picks it.
 
 What worked is in `docs/BENCHMARKS.md` (wide `i64` and narrow `i32` LPC vectorised across blocks of
 4 samples, Rice symbols decoded from one loaded 57-bit window). Decode of a 9.5 min 16-bit track,
