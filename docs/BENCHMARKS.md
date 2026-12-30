@@ -469,8 +469,16 @@ files, same peak RSS):
 | 20 tracks 16-bit/44.1 kHz | 17.39 | 16.36 | 0.94 |
 | 6 tracks 24-bit/96 kHz | 5.68 | 5.14 | 0.91 |
 
-arm64 has not been timed: rusty_flac's SIMD is x86-64 only, and the former decoder had NEON.
-`flac-arm-bench.yml` measures it.
+arm64 (`flac-arm-bench.yml`, GitHub's `ubuntu-24.04-arm` runner, 2026-12-30), although rusty_flac's
+SIMD is x86-64 only and the former decoder had NEON. 30 s of stereo music and 60 s of mono speech at
+48 kHz; best ms of 7 rounds of 20 runs, the same samples from all three:
+
+| file | former decoder | rusty_flac | libFLAC (distro) | vs former | vs libFLAC |
+|---|---:|---:|---:|---:|---:|
+| music, 16-bit | 15.3 | 13.0 | 15.3 | 0.85 | 0.85 |
+| music, 24-bit | 24.2 | 15.0 | 17.6 | 0.62 | 0.85 |
+| speech, 16-bit | 18.0 | 13.6 | 16.2 | 0.76 | 0.84 |
+| speech, 24-bit | 28.0 | 15.3 | 18.3 | 0.55 | 0.84 |
 
 ## Versus opus1 (2026-12-08)
 
