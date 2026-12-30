@@ -583,3 +583,44 @@ On an i7-1370P, `speech_01_s` at 128k (10 rounds): 0.995. Sweeps there: `full --
 
 - Tried, not kept: `gemm_accum` on NEON (branch `perf/neon-gemm`), 24 outputs side by side, exact and fused, packets identical. On
   Neoverse-V3 it runs 0.6 to 0.9% fewer instructions but takes 0.4 to 0.6% more time (cycles +0.3 to +0.8%). Not tried on a phone.
+
+## Mispredicted branches, denormals and x86 Burg (2026-12-30, i7-1370P)
+
+First round with hardware counters (`perf stat` topdown, `branch-misses`, `assists.fp`). The data caches are not what limits
+the codec: 0.7 to 2.6% of the L1 loads miss, 3 to 9% of the slots wait for memory. CELT decoding lost 25% of its slots to
+mispredicted branches, 72% of them in the pulse decoder. Output identical to libopus. Branch / main, one performance core:
+
+| decode | 128k | 64k | hybrid 32k | speech 24k | 12k |
+|---|---:|---:|---:|---:|---:|
+| | 0.913 | 0.934 | 0.951 | 0.963 | 0.959 |
+
+| encode | music 128k | 64k | speech 24k | 12k | digital silence |
+|---|---:|---:|---:|---:|---:|
+| | 0.983 | 0.970 | 0.982 | 0.985 | 0.413 |
+
+The music clip has 9% silent frames, which is where its gain comes from: without them it is 1.000.
+
+arm64 (Neoverse-V3, `arm-bench` of 2026-12-30, `371b567`, 7 rounds, packets identical), branch / main and against opus1:
+
+| | music 128k | 64k | speech 24k | 12k |
+|---|---:|---:|---:|---:|
+| decode | 0.944 | 0.960 | 0.992 | 0.987 |
+| decode vs opus1 | 0.940 | 0.981 | 0.876 | 1.015 |
+| encode | 0.998 | 0.998 | 1.000 | 1.000 |
+
+The decoding gain there is the pulse decoder's; the 1% on speech may be noise. Burg is x86-64 only. Digital silence was not
+measured on arm64: the bench corpus has no such clip.
+
+- `cwrsi_short`: on `DENSE_U` (from `icwrs`) one path serves every (n, k), and pulses of up to three are selected with conditional
+  moves; the last three values come from a table (20 KB). A third fewer cycles in the function, a fifth of the mispredictions. The
+  branch-free try of early December lost 1 to 3% because it kept the branches on `k >= n` and on the table's diagonal and
+  put the search in the chain; an AVX2 compare over eight entries is still slower than the conditional moves.
+- Signs of SILK pulses: a loop over the set bits of a mask and no branch on the sign, 3 to 4% of speech decoding.
+- Denormals: encoding digital silence cost as much as dense music, 12 million microcode assists in 150 s. The tone detector squared the
+  1e-30 of `dc_reject`, and an allpass state of the analysis resampler stays at the smallest denormal for good.
+  Both now stop early where the result is known (`all_products_vanish`, `downmix_resample_zeros`). Clips without silence do not show this.
+- Burg and the autocorrelations on x86-64 (`burg_avx2.rs`), as arm64 has had since 2026-12-24: 2% of speech. Plain Rust compiled for
+  AVX2: the sums over `k` had to leave the loop of the serial `tmp1` / `tmp2` sums before LLVM would vectorise them.
+- Tried, not kept: a 64-bit window in the range decoder with renormalising by `lzcnt` instead of the byte loop: music 0.8% faster, 12k
+  speech 3 to 6% slower. Most SILK symbols need no renormalisation, and that branch predicts well.
+- Tried, no gain: the down-mix of the analysis as a vectorised pass of its own on x86-64 (arm64 has it): the time was in the denormals.

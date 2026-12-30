@@ -164,6 +164,18 @@ impl<'a> RangeDecoder<'a> {
         ret
     }
 
+    /// `icdf(&[p, 0], 8) == 1`, for the sign of a pulse: close to even odds, so nothing branches on it.
+    #[inline(always)]
+    pub fn sign(&mut self, p: u8) -> bool {
+        use std::hint::select_unpredictable as select;
+        let s = (self.rng >> 8) * p as u32;
+        let below = self.val < s;
+        self.val -= select(below, 0, s);
+        self.rng = select(below, s, self.rng - s);
+        self.normalize();
+        below
+    }
+
     pub fn uint(&mut self, ft: u32) -> u32 {
         debug_assert!(ft > 1);
         let ft1 = ft - 1;

@@ -8,7 +8,11 @@
 //!   the internal rate: `resampler_private_down_FIR.c`, `_AR2.c`).
 
 #[cfg(target_arch = "aarch64")]
-mod burg_neon;
+#[path = "burg_neon.rs"]
+mod burg;
+#[cfg(target_arch = "x86_64")]
+#[path = "burg_avx2.rs"]
+mod burg;
 pub(crate) mod control;
 pub(crate) mod enc_api;
 pub(crate) mod entropy;

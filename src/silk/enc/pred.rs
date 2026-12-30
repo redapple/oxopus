@@ -23,17 +23,17 @@ pub(crate) fn burg_modified(
     if crate::arch::stock_x86::arm_fma() {
         return burg_modified_arm(a, x, min_inv_gain, subfr_length, nb_subfr, d);
     }
-    #[cfg(target_arch = "aarch64")]
-    if crate::arch::cpu::neon() && (nb_subfr == 2 || nb_subfr == 4) && d <= 16 && subfr_length <= super::burg_neon::MAX_LEN {
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    if super::flp::lanes() && (nb_subfr == 2 || nb_subfr == 4) && d <= 16 && subfr_length <= super::burg::MAX_LEN {
         return burg_modified_loop::<true>(a, x, min_inv_gain, subfr_length, nb_subfr, d);
     }
     burg_modified_loop::<false>(a, x, min_inv_gain, subfr_length, nb_subfr, d)
 }
 
-/// `burg_modified`; with `NEON` the correlations and the update loop by `burg_neon`, bit for bit
+/// `burg_modified`; with `LANES` the correlations and the update loop by `burg`, bit for bit
 /// (2 or 4 subframes, order at most 16).
 #[inline(always)]
-fn burg_modified_loop<const NEON: bool>(
+fn burg_modified_loop<const LANES: bool>(
     a: &mut [f32],
     x: &[f32],
     min_inv_gain: f32,
@@ -45,10 +45,10 @@ fn burg_modified_loop<const NEON: bool>(
     let mut c_first = [0f64; 24];
     for s in 0..nb_subfr {
         let xp = &x[s * subfr_length..];
-        #[cfg(target_arch = "aarch64")]
-        if NEON {
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+        if LANES {
             let mut p = [0f64; 24];
-            super::burg_neon::lagged_products(&mut p[..d], xp, 1, subfr_length);
+            super::burg::lagged_products(&mut p[..d], xp, 1, subfr_length);
             for (c, p) in c_first[..d].iter_mut().zip(&p) {
                 *c += p;
             }
@@ -58,12 +58,12 @@ fn burg_modified_loop<const NEON: bool>(
             c_first[n - 1] += flp::inner_product(xp, &xp[n..], subfr_length - n);
         }
     }
-    #[cfg(target_arch = "aarch64")]
-    let rows = NEON.then(|| {
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    let rows = LANES.then(|| {
         let sub = |s: usize| &x[s * subfr_length..(s + 1) * subfr_length];
         (
-            super::burg_neon::Rows::new(nb_subfr, d, |s, j| sub(s)[j]),
-            super::burg_neon::Rows::new(nb_subfr, d, |s, j| sub(s)[subfr_length - 1 - j]),
+            super::burg::Rows::new(nb_subfr, d, |s, j| sub(s)[j]),
+            super::burg::Rows::new(nb_subfr, d, |s, j| sub(s)[subfr_length - 1 - j]),
         )
     });
     let mut c_last = c_first;
@@ -77,7 +77,7 @@ fn burg_modified_loop<const NEON: bool>(
     let mut reached_max_gain = false;
     let min_inv = min_inv_gain as f64;
     for n in 0..d {
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
         if let Some((fwd, bwd)) = &rows {
             if nb_subfr == 4 {
                 fwd.update::<true>(n, &mut c_first, &af, &mut caf);
@@ -87,7 +87,7 @@ fn burg_modified_loop<const NEON: bool>(
                 bwd.update::<false>(n, &mut c_last, &af, &mut cab);
             }
         }
-        for s in 0..if NEON { 0 } else { nb_subfr } {
+        for s in 0..if LANES { 0 } else { nb_subfr } {
             let xp = &x[s * subfr_length..];
             let l = subfr_length;
             let mut tmp1 = xp[n] as f64;
@@ -616,13 +616,16 @@ pub(crate) fn find_pred_coefs(
     st.prev_nlsfq_q15 = nlsf;
 }
 
-#[cfg(all(test, target_arch = "aarch64"))]
+#[cfg(all(test, any(target_arch = "aarch64", target_arch = "x86_64")))]
 mod burg_tests {
     use super::*;
 
-    /// `burg_neon` against the plain loop: noise, tones that reach the maximum gain, silence, NaN.
+    /// `burg` against the plain loop: noise, tones that reach the maximum gain, silence, NaN.
     #[test]
-    fn burg_neon_matches_scalar() {
+    fn burg_lanes_match_scalar() {
+        if !super::super::flp::lanes() {
+            return;
+        }
         let mut seed = 9u32;
         let mut rnd = move || {
             seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -656,6 +659,9 @@ mod burg_tests {
 
     #[test]
     fn lagged_products_match_inner_product() {
+        if !super::super::flp::lanes() {
+            return;
+        }
         let mut seed = 4u32;
         let x: Vec<f32> = (0..400)
             .map(|_| {
@@ -670,7 +676,7 @@ mod burg_tests {
                         continue;
                     }
                     let mut p = vec![0f64; count];
-                    super::super::burg_neon::lagged_products(&mut p, &x, lag, n);
+                    super::super::burg::lagged_products(&mut p, &x, lag, n);
                     for (j, p) in p.iter().enumerate() {
                         let want = flp::inner_product(&x, &x[lag + j..], n - lag - j);
                         assert_eq!(p.to_bits(), want.to_bits(), "n {n} lag {} of {count}", lag + j);
