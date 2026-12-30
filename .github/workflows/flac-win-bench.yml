@@ -1,0 +1,122 @@
+# Windows FLAC decode speed: rusty_flac (this branch) against the decoder oxopus had before it and
+# against libFLAC 1.5.0 built with MinGW-w64 as the Windows bench app builds it (windows/build.sh on
+# the windows-bench branch). Push to ci/flac-win-bench, or run from the Actions tab.
+# Input: the draft release "bench corpus (CI only)"; it is never put in an artifact.
+name: flac-win-bench
+on:
+  workflow_dispatch:
+  push:
+    branches: [ci/flac-win-bench]
+permissions:
+  contents: write # draft release assets are visible only with write access
+jobs:
+  libflac: # programs only
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update -q && sudo apt-get install -y -q mingw-w64 cmake nasm >/dev/null
+      - name: Cross-build flac.exe and the libFLAC timer
+        run: |
+          H=x86_64-w64-mingw32
+          printf 'set(CMAKE_SYSTEM_NAME Windows)\nset(CMAKE_SYSTEM_PROCESSOR AMD64)\nset(CMAKE_C_COMPILER %s)\nset(CMAKE_RC_COMPILER %s)\nset(CMAKE_CXX_COMPILER %s)\n' $H-gcc $H-windres $H-g++ > /tmp/mingw.cmake
+          SAFE="-Wa,-muse-unaligned-vector-move" # GCC bug 54412
+          git clone -q --depth 1 -b 1.5.0 https://github.com/xiph/flac.git /tmp/flac
+          cmake -S /tmp/flac -B /tmp/b -DCMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE=/tmp/mingw.cmake \
+            -DCMAKE_C_FLAGS="$SAFE" -DCMAKE_EXE_LINKER_FLAGS=-static -DBUILD_SHARED_LIBS=OFF -DWITH_OGG=OFF \
+            -DBUILD_CXXLIBS=OFF -DBUILD_EXAMPLES=OFF -DBUILD_TESTING=OFF -DBUILD_DOCS=OFF \
+            -DINSTALL_MANPAGES=OFF -DWITH_STACK_PROTECTOR=OFF -DWITH_FORTIFY_SOURCE=OFF >/dev/null
+          cmake --build /tmp/b --target FLAC flacapp -j"$(nproc)" >/dev/null
+          mkdir out
+          cp "$(find /tmp/b -name flac.exe)" out/
+          $H-gcc -O2 $SAFE -static -DFLAC__NO_DLL -I/tmp/flac/include tools/flac_bench.c /tmp/b/src/libFLAC/libFLAC.a -lm -lpthread -o out/libflac.exe
+      - uses: actions/upload-artifact@v4
+        with: { name: flac-win-programs, path: out, retention-days: 3 }
+
+  bench:
+    needs: libflac
+    strategy:
+      fail-fast: false
+      matrix: { runner: [1, 2, 3] } # the CPU model varies from runner to runner
+    runs-on: windows-latest
+    env:
+      A: 8c97cb6 # the last commit with our own decoder
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - uses: actions/download-artifact@v4
+        with: { name: flac-win-programs, path: bin }
+      - name: Corpus
+        shell: bash
+        run: |
+          mkdir c && cd c
+          for n in music_30s_s.f32.zst speech_60s_m.f32.zst; do
+            id=$(gh api "repos/$GITHUB_REPOSITORY/releases" --jq ".[] | select(.name==\"bench corpus (CI only)\") | .assets[] | select(.name==\"$n\") | .id")
+            gh api -H "Accept: application/octet-stream" "repos/$GITHUB_REPOSITORY/releases/assets/$id" > "$n"
+            zstd -dq --rm "$n"
+          done
+          # 16 and 24 bit FLAC of each (the 24-bit ones keep the float input's low bits)
+          for f in music_30s_s:2 speech_60s_m:1; do
+            n=${f%:*}; ch=${f#*:}
+            python - "$n" <<'PY'
+          import sys, array
+          x = array.array("f")
+          x.frombytes(open(sys.argv[1] + ".f32", "rb").read())
+          def pcm(bytes_per_sample):
+              top = (1 << (8 * bytes_per_sample - 1)) - 1
+              return b"".join(round(max(-1.0, min(1.0, v)) * top).to_bytes(bytes_per_sample, "little", signed=True) for v in x)
+          for bits in (16, 24):
+              open(f"{sys.argv[1]}.s{bits}", "wb").write(pcm(bits // 8))
+          PY
+            for b in 16 24; do
+              ../bin/flac.exe -s -f -5 --force-raw-format --endian=little --sign=signed --channels="$ch" --bps="$b" \
+                --sample-rate=48000 -o "${n}_$b.flac" "$n.s$b"
+            done
+          done
+          ls -l *.flac
+      - name: Build (MSVC, static runtime, as windows/rust.ps1 does)
+        shell: bash
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: |
+          git worktree add -q ../a "$A"
+          (cd ../a && cargo build -q --release --features devtools --bin flacbench) && cp ../a/target/release/flacbench.exe bin/old.exe
+          cargo build -q --release --features devtools --bin flacbench && cp target/release/flacbench.exe bin/new.exe
+      - name: Time (one core, high priority; best of all rounds, ms; the hashes must agree)
+        shell: bash
+        run: |
+          python - <<'PY'
+          import ctypes, glob, os, platform, subprocess
+          flags = 0
+          if os.name == "nt":
+              k = ctypes.windll.kernel32
+              k.GetCurrentProcess.restype = ctypes.c_void_p
+              k.SetProcessAffinityMask.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+              assert k.SetProcessAffinityMask(k.GetCurrentProcess(), 1 << 2)  # inherited by the children
+              flags = subprocess.HIGH_PRIORITY_CLASS
+              import winreg
+              key = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0")
+              cpu = winreg.QueryValueEx(key, "ProcessorNameString")[0].strip()
+          else:
+              cpu = platform.processor()
+          names = ["old", "new", "libflac"]
+          files = sorted(glob.glob("c/*.flac"))
+          best, hashes = {}, {}
+          for r in range(7):
+              for f in files:
+                  for t in names[r % 3:] + names[:r % 3]:
+                      exe = os.path.abspath(f"bin/{t}.exe")
+                      p = subprocess.run([exe, f, "20"], capture_output=True, text=True, check=True, creationflags=flags).stdout.split()
+                      best[f, t] = min(best.get((f, t), 1e18), float(p[0]))
+                      hashes.setdefault(f, set()).add(p[-1])
+          assert files and all(len(h) == 1 for h in hashes.values()), hashes
+          rows = [cpu, "| file | old | rusty_flac | libFLAC | new/old | new/libFLAC | old/libFLAC |", "|---|---:|---:|---:|---:|---:|---:|"]
+          for f in files:
+              o, n, l = (best[f, t] for t in names)
+              rows.append(f"| {os.path.basename(f)} | {o} | {n} | {l} | {n / o:.2f} | {n / l:.2f} | {o / l:.2f} |")
+          print("\n".join(rows))
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as s:
+              s.write("\n".join(rows) + "\n")
+          # also as an annotation: readable without signing in
+          print("::notice title=flac-win::" + "%0A".join(rows))
+          PY

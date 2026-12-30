@@ -2,7 +2,7 @@
 name = "oxopus"
 version = "0.1.0"
 edition = "2021"
-description = "Opus decoder and encoder (CELT, SILK, hybrid) in plain Rust, bit-exact with libopus, no dependencies"
+description = "Opus decoder and encoder (CELT, SILK, hybrid) in plain Rust, bit-exact with libopus"
 license = "BSD-3-Clause"
 repository = "https://github.com/redapple/oxopus"
 readme = "README.md"
@@ -11,11 +11,24 @@ categories = ["multimedia::audio", "multimedia::encoding"]
 rust-version = "1.88"
 include = ["/src", "/tests", "/docs", "/README.md", "/LICENSE", "/NOTICE", "/Cargo.toml"]
 
+[dependencies]
+# FLAC frame decoding for `oxenc` (the only dependency; off with `--no-default-features`). Pinned:
+# review and re-time it before moving (docs/BENCHMARKS.md).
+rusty_flac = { version = "=0.7.1", optional = true }
+
 [features]
+default = ["flac"]
+# The `flac` module and `oxenc`.
+flac = ["dep:rusty_flac"]
 # Everything for working on the crate itself: the fuzz entry points, the SILK unit dumper and the
 # modules the dev binaries (dump, rawdump, andump, silkunit, fuzzlite, encdbg, encpkts, appbench, encbench) reach into. Off by
 # default: it is not part of the public API and `cargo install` skips those binaries.
 devtools = []
+
+[[bin]]
+name = "oxenc"
+path = "src/bin/oxenc.rs"
+required-features = ["flac"]
 
 # Dev binaries that cannot build without `devtools`.
 [[bin]]
@@ -41,7 +54,7 @@ required-features = ["devtools"]
 [[bin]]
 name = "flacbench"
 path = "src/bin/flacbench.rs"
-required-features = ["devtools"]
+required-features = ["devtools", "flac"]
 
 [[bin]]
 name = "fuzzlite"
@@ -72,6 +85,16 @@ required-features = ["devtools"]
 name = "fuzz_regress"
 path = "tests/fuzz_regress.rs"
 required-features = ["devtools"]
+
+[[test]]
+name = "flac"
+path = "tests/flac.rs"
+required-features = ["flac"]
+
+[[test]]
+name = "oxenc_flac"
+path = "tests/oxenc_flac.rs"
+required-features = ["flac"]
 
 [profile.release]
 lto = "fat"

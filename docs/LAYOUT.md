@@ -33,7 +33,7 @@ src/
   analysis/      tonality analysis and the MLP (libopus src/analysis.c)
   container/     ogg.rs (RFC 3533, RFC 7845), tags.rs (OpusTags), mp4.rs
   opusenc/       writer.rs (a libopusenc port that reproduces opusenc files), resampler.rs (speex)
-  flac/          FLAC decoder for `oxenc`
+  flac/          FLAC input for `oxenc` (metadata and stream end; frames by rusty_flac)
   arch/          cpu.rs (feature detection, OXOPUS_NO_SIMD), bound.rs (decisions from bounded sums), v4.rs (four lanes), mathops.rs (libm as libopus builds
                  it), fast*.rs (decoder fast mode), stock.rs, stock_x86.rs and stock_arm.rs (stock libopus kernels)
   fuzzing.rs     fuzz target bodies (devtools)

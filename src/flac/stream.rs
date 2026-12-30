@@ -1,6 +1,6 @@
 //! FLAC decoding from a reader, for files that should not be held in memory.
 
-use super::{metadata_blocks, BitReader, Decoder, FlacError, Info, Scratch};
+use super::{metadata_blocks, FlacError, Frames, Info};
 use std::io::{ErrorKind, Read};
 
 /// Bytes kept ahead of the read position; typical frames are 5 to 20 KB.
@@ -8,7 +8,7 @@ const WINDOW: usize = 256 << 10;
 /// No frame is longer: 65535 samples of 8 channels at 33 bits, plus headers.
 const MAX_FRAME: usize = 4 << 20;
 
-/// [`Decoder`] over any [`Read`]: the same frames, with a window of the stream in memory.
+/// [`Decoder`](super::Decoder) over any [`Read`]: the same frames, with a window of the stream in memory.
 pub struct StreamDecoder<R> {
     src: R,
     buf: Vec<u8>,
@@ -17,9 +17,7 @@ pub struct StreamDecoder<R> {
     eof: bool,
     /// The bytes before the first frame (`fLaC` marker and metadata blocks).
     header: Vec<u8>,
-    info: Info,
-    scratch: Scratch,
-    left: usize,
+    frames: Frames,
 }
 
 /// Reads until `buf` holds `want` bytes or the source ends; returns whether it ended.
@@ -43,11 +41,10 @@ impl<R: Read> StreamDecoder<R> {
         let mut want = WINDOW;
         loop {
             let eof = fill(&mut src, &mut buf, want)?;
-            match Decoder::new(&buf) {
-                Ok(d) => {
-                    let (pos, info, left) = (d.br.byte_pos(), d.info, d.left);
+            match Frames::new(&buf) {
+                Ok((frames, pos)) => {
                     let header = buf[..pos].to_vec();
-                    return Ok(StreamDecoder { src, buf, pos, eof, header, info, scratch: Scratch::default(), left });
+                    return Ok(StreamDecoder { src, buf, pos, eof, header, frames });
                 }
                 // cut inside the metadata (a large picture): read on
                 Err(FlacError::Corrupt) if !eof => want *= 2,
@@ -57,7 +54,7 @@ impl<R: Read> StreamDecoder<R> {
     }
 
     pub fn info(&self) -> Info {
-        self.info
+        self.frames.info
     }
 
     /// The metadata blocks, as [`metadata_blocks`] gives them.
@@ -65,10 +62,9 @@ impl<R: Read> StreamDecoder<R> {
         metadata_blocks(&self.header)
     }
 
-    /// [`Decoder::next_frame`]. After an error the samples of earlier frames stay valid and
+    /// [`Decoder::next_frame`](super::Decoder::next_frame). After an error the samples of earlier frames stay valid and
     /// nothing is appended to `out`.
     pub fn next_frame(&mut self, out: &mut Vec<i32>) -> Result<bool, FlacError> {
-        let start = out.len();
         let mut want = WINDOW;
         loop {
             if !self.eof && self.buf.len() - self.pos < want {
@@ -76,32 +72,12 @@ impl<R: Read> StreamDecoder<R> {
                 self.pos = 0;
                 self.eof = fill(&mut self.src, &mut self.buf, want + WINDOW)?;
             }
-            let data = &self.buf[self.pos..];
-            let mut d = Decoder {
-                data,
-                br: BitReader::new(data),
-                info: self.info,
-                scratch: std::mem::take(&mut self.scratch),
-                left: self.left,
-            };
-            let r = d.next_frame(out);
-            let (used, left) = (d.br.byte_pos(), d.left);
-            self.scratch = d.scratch;
-            match r {
-                Ok(more) => {
-                    self.pos += used;
-                    self.left = left;
-                    return Ok(more);
-                }
-                Err(e) => {
-                    out.truncate(start);
-                    // Perhaps only cut by the window: every frame is CRC-checked, so a cut one
-                    // never decodes.
-                    if self.eof || want >= MAX_FRAME {
-                        return Err(e);
-                    }
-                    want *= 4;
-                }
+            match self.frames.next(&self.buf, &mut self.pos, out) {
+                Ok(more) => return Ok(more),
+                // Perhaps only cut by the window: every frame is CRC-checked, so a cut one
+                // never decodes.
+                Err(e) if self.eof || want >= MAX_FRAME => return Err(e),
+                Err(_) => want *= 4,
             }
         }
     }
@@ -109,6 +85,7 @@ impl<R: Read> StreamDecoder<R> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::Decoder;
     use super::*;
 
     /// Hands out a few bytes at a time.

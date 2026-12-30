@@ -5,3 +5,12 @@ version = 4
 [[package]]
 name = "oxopus"
 version = "0.1.0"
+dependencies = [
+ "rusty_flac",
+]
+
+[[package]]
+name = "rusty_flac"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d83eb674332b321e109048407b00a207c43006db618974cd2243ff59e0fdfe1d"

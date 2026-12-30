@@ -5,8 +5,9 @@ and status table, `README.md` the overview, `docs/BENCHMARKS.md` the benchmark t
 
 ## State
 
-oxopus is a dependency-free Rust Opus decoder (CELT, SILK, hybrid) and encoder, bit-exact with
-plain-C float libopus 1.6.1 (`-DOPUS_DISABLE_INTRINSICS=ON`). The encoder covers CELT-only,
+oxopus is a Rust Opus decoder (CELT, SILK, hybrid) and encoder, bit-exact with
+plain-C float libopus 1.6.1 (`-DOPUS_DISABLE_INTRINSICS=ON`); its one dependency is `rusty_flac`
+(optional `flac` feature, FLAC input of `oxenc`). The encoder covers CELT-only,
 SILK-only and hybrid with libopus's mode, bandwidth and channel decisions, mode switches with
 redundancy frames and SILK internal-rate switches; `oxenc` writes the same bytes as `opusenc`.
 
