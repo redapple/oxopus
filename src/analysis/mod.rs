@@ -107,10 +107,41 @@ fn gemm_accum_f<const F: bool>(
     col_stride: usize,
     x: &[f32],
 ) {
+    #[cfg(target_arch = "x86_64")]
+    if !F && cols > 0 && crate::arch::cpu::avx2() {
+        // SAFETY: AVX2 was detected; the slices are checked inside.
+        return unsafe { gemm_accum_avx2(out, weights, rows, cols, col_stride, x) };
+    }
     let fma = F;
     for i in 0..rows {
         for j in 0..cols {
             out[i] = crate::arch::mathops::madd(weights[j * col_stride + i] as f32, x[j], out[i], fma);
+        }
+    }
+}
+
+/// `gemm_accum`, eight outputs side by side: each one adds the same products in the same order as the
+/// scalar loop, so the bits are the same.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn gemm_accum_avx2(out: &mut [f32], weights: &[i8], rows: usize, cols: usize, col_stride: usize, x: &[f32]) {
+    use std::arch::x86_64::*;
+    let (out, x) = (&mut out[..rows], &x[..cols]);
+    assert!(cols > 0 && weights.len() >= (cols - 1) * col_stride + rows);
+    let mut i = 0;
+    while i + 8 <= rows {
+        let mut acc = _mm256_loadu_ps(out.as_ptr().add(i));
+        for (j, &xj) in x.iter().enumerate() {
+            let w = _mm_loadl_epi64(weights.as_ptr().add(j * col_stride + i) as *const __m128i);
+            let w = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(w));
+            acc = _mm256_add_ps(acc, _mm256_mul_ps(w, _mm256_set1_ps(xj)));
+        }
+        _mm256_storeu_ps(out.as_mut_ptr().add(i), acc);
+        i += 8;
+    }
+    for i in i..rows {
+        for (j, &xj) in x.iter().enumerate() {
+            out[i] += weights[j * col_stride + i] as f32 * xj;
         }
     }
 }
@@ -1468,6 +1499,31 @@ mod simd_tests {
     fn lcg(seed: &mut u32) -> f32 {
         *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
         (*seed >> 8) as f32 / (1 << 24) as f32 - 0.5
+    }
+
+    /// Eight outputs side by side equal the scalar sums bit for bit, with and without a tail.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn gemm_accum_avx2_matches_scalar() {
+        if !crate::arch::cpu::avx2() {
+            return;
+        }
+        let mut seed = 5u32;
+        for (rows, cols, stride) in [(24, 32, 72), (24, 24, 72), (32, 25, 32), (2, 24, 2), (13, 7, 17), (8, 1, 8)] {
+            for scale in [1.0f32, 1e-20, 1e20] {
+                let w: Vec<i8> = (0..cols * stride).map(|_| (lcg(&mut seed) * 255.0) as i8).collect();
+                let x: Vec<f32> = (0..cols).map(|_| scale * lcg(&mut seed)).collect();
+                let start: Vec<f32> = (0..rows).map(|_| 100.0 * lcg(&mut seed)).collect();
+                let (mut a, mut b) = (start.clone(), start);
+                for i in 0..rows {
+                    for j in 0..cols {
+                        a[i] += w[j * stride + i] as f32 * x[j];
+                    }
+                }
+                unsafe { gemm_accum_avx2(&mut b, &w, rows, cols, stride, &x) };
+                assert!(a.iter().zip(&b).all(|(p, q)| p.to_bits() == q.to_bits()), "{rows} {cols} {scale}");
+            }
+        }
     }
 
     /// The AVX2 per-bin loop (plus the scalar tail) equals the scalar loop bit for bit,

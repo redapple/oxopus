@@ -27,6 +27,71 @@ pub(crate) fn pvq_v(n: usize, k: usize) -> u32 {
     pvq_u(n, k).wrapping_add(pvq_u(n, k + 1))
 }
 
+/// Bounds of `DENSE_U`: it serves `icwrs_short` for n < `DENSE_N` and k + 1 < `DENSE_K`.
+const DENSE_N: usize = 25;
+const DENSE_K: usize = 64;
+
+/// U(n, k) for short vectors as a full rectangle, so that a lookup needs neither the min and max of
+/// (n, k) nor a row offset. Entries too large for a `u32` wrap; no valid codeword reaches them.
+static DENSE_U: [[u32; DENSE_K]; DENSE_N] = {
+    let mut t = [[0u32; DENSE_K]; DENSE_N];
+    t[0][0] = 1;
+    let mut n = 1;
+    while n < DENSE_N {
+        let mut k = 1;
+        while k < DENSE_K {
+            t[n][k] = t[n - 1][k].wrapping_add(t[n][k - 1]).wrapping_add(t[n - 1][k - 1]);
+            k += 1;
+        }
+        n += 1;
+    }
+    t
+};
+
+/// Index of the pulse vector `y` (at least two values, `k` pulses) among those of its size.
+pub(crate) fn icwrs(y: &[i32], k: usize) -> u32 {
+    if y.len() < DENSE_N && k + 1 < DENSE_K {
+        icwrs_short(y)
+    } else {
+        icwrs_any(y)
+    }
+}
+
+/// `icwrs_any` on `DENSE_U`.
+fn icwrs_short(y: &[i32]) -> u32 {
+    let n = y.len();
+    let mut i = (y[n - 1] < 0) as u32;
+    let mut k = y[n - 1].unsigned_abs() as usize;
+    for (row, &v) in DENSE_U[2..=n].iter().zip(y[..n - 1].iter().rev()) {
+        // the mask is there for the bounds check: k + 1 < DENSE_K
+        i = i.wrapping_add(row[k & (DENSE_K - 1)]);
+        k += v.unsigned_abs() as usize;
+        // added under a mask, as in `icwrs_any`
+        i = i.wrapping_add(row[(k + 1) & (DENSE_K - 1)] & (v >> 31) as u32);
+    }
+    i
+}
+
+fn icwrs_any(y: &[i32]) -> u32 {
+    let n = y.len();
+    let mut j = n - 1;
+    let mut i = (y[j] < 0) as u32;
+    let mut k = y[j].unsigned_abs() as usize;
+    loop {
+        j -= 1;
+        i = i.wrapping_add(pvq_u(n - j, k));
+        k += y[j].unsigned_abs() as usize;
+        // added under a mask rather than an `if`: the sign of a pulse is data, the branch
+        // mispredicted about half the time
+        let neg = ((y[j] < 0) as u32).wrapping_neg();
+        i = i.wrapping_add(pvq_u(n - j, k + 1) & neg);
+        if j == 0 {
+            break;
+        }
+    }
+    i
+}
+
 /// Decodes a PVQ codeword index into `y` and returns sum(y^2) as float.
 fn cwrsi(mut n: usize, mut k: usize, mut i: u32, y: &mut [i32]) -> f32 {
     // Integer sum of squares: exact, and equal to libopus's float sum since
@@ -487,6 +552,55 @@ mod neon_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod icwrs_tests {
+    use super::*;
+
+    /// Whether the libopus table stores U(n, k): it only holds the sizes that Opus uses.
+    fn stored(n: usize, k: usize) -> bool {
+        let r = n.min(k);
+        let end = if r + 1 < PVQ_U_ROW.len() { PVQ_U_ROW[r + 1] + r + 1 } else { PVQ_U_DATA.len() };
+        r < PVQ_U_ROW.len() && PVQ_U_ROW[r] + n.max(k) < end
+    }
+
+    /// Whether the codebook of size V(n, k) = U(n, k) + U(n, k + 1) exists: both stored, sum in 32 bits.
+    fn valid(n: usize, k: usize) -> bool {
+        stored(n, k) && stored(n, k + 1) && pvq_u(n, k).checked_add(pvq_u(n, k + 1)).is_some()
+    }
+
+    /// Both index functions agree, and `cwrsi` gives the vector back, for every short size that
+    /// exists.
+    #[test]
+    fn icwrs_short_matches_any() {
+        let mut seed = 9u32;
+        let mut next = |m: usize| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) as usize % m
+        };
+        let mut sizes = 0;
+        for n in 2..DENSE_N {
+            for k in (1..DENSE_K - 1).take_while(|&k| valid(n, k)) {
+                assert_eq!(DENSE_U[n][k], pvq_u(n, k), "{n} {k}");
+                assert_eq!(DENSE_U[n][k + 1], pvq_u(n, k + 1), "{n} {k}");
+                sizes += 1;
+                for _ in 0..50 {
+                    let mut y = vec![0i32; n];
+                    for _ in 0..k {
+                        let p = next(n);
+                        y[p] += if y[p] < 0 || (y[p] == 0 && next(2) == 1) { -1 } else { 1 };
+                    }
+                    let i = icwrs_any(&y);
+                    assert_eq!(icwrs_short(&y), i, "{n} {k}");
+                    let mut back = vec![0i32; n];
+                    cwrsi(n, k, i, &mut back);
+                    assert_eq!(back, y, "{n} {k}");
+                }
+            }
+        }
+        assert!(sizes > 200, "{sizes}");
     }
 }
 
