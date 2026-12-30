@@ -338,16 +338,16 @@ pub(crate) fn decode_pulses(
     // Signs
     let icdf_off = 7 * (quant_offset_type + (signal_type << 1));
     let length = (frame_length + SHELL_CODEC_FRAME_LENGTH / 2) >> 4;
-    let mut icdf = [0u8, 0u8];
-    for i in 0..length {
-        let p = sum_pulses[i];
+    for (blk, &p) in pulses.as_chunks_mut::<16>().0.iter_mut().zip(&sum_pulses[..length]) {
         if p > 0 {
-            icdf[0] = SIGN_ICDF[icdf_off + ((p & 0x1F).min(6)) as usize];
-            for q in &mut pulses[i * 16..i * 16 + 16] {
-                if *q > 0 {
-                    let s = rd.icdf(&icdf, 8) as i16;
-                    *q *= 2 * s - 1;
-                }
+            let odds = SIGN_ICDF[icdf_off + ((p & 0x1F).min(6)) as usize];
+            // where the pulses are is data: one loop over the set bits, not a branch per sample
+            let mut mask = blk.iter().enumerate().fold(0u32, |m, (j, &q)| m | ((q > 0) as u32) << j);
+            while mask != 0 {
+                let q = &mut blk[mask.trailing_zeros() as usize & 15];
+                mask &= mask - 1;
+                let neg = !rd.sign(odds) as i16;
+                *q = (*q ^ -neg) + neg;
             }
         }
     }

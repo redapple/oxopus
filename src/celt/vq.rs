@@ -27,19 +27,22 @@ pub(crate) fn pvq_v(n: usize, k: usize) -> u32 {
     pvq_u(n, k).wrapping_add(pvq_u(n, k + 1))
 }
 
-/// Bounds of `DENSE_U`: it serves `icwrs_short` for n < `DENSE_N` and k + 1 < `DENSE_K`.
+/// Bounds of `DENSE_U`: it serves `icwrs_short` and `cwrsi_short` for n < `DENSE_N` and k + 1 < `DENSE_K`.
 const DENSE_N: usize = 25;
 const DENSE_K: usize = 64;
+/// Zeros in front of each row of `DENSE_U`, so that k - 1 .. k - `DENSE_PAD` can be read for any k.
+const DENSE_PAD: usize = 3;
 
 /// U(n, k) for short vectors as a full rectangle, so that a lookup needs neither the min and max of
 /// (n, k) nor a row offset. Entries too large for a `u32` wrap; no valid codeword reaches them.
-static DENSE_U: [[u32; DENSE_K]; DENSE_N] = {
-    let mut t = [[0u32; DENSE_K]; DENSE_N];
-    t[0][0] = 1;
+/// U(n, k) is at `[n][DENSE_PAD + k]` (`dense`).
+static DENSE_U: [[u32; DENSE_PAD + DENSE_K]; DENSE_N] = {
+    let mut t = [[0u32; DENSE_PAD + DENSE_K]; DENSE_N];
+    t[0][DENSE_PAD] = 1;
     let mut n = 1;
     while n < DENSE_N {
-        let mut k = 1;
-        while k < DENSE_K {
+        let mut k = DENSE_PAD + 1;
+        while k < DENSE_PAD + DENSE_K {
             t[n][k] = t[n - 1][k].wrapping_add(t[n][k - 1]).wrapping_add(t[n - 1][k - 1]);
             k += 1;
         }
@@ -47,6 +50,13 @@ static DENSE_U: [[u32; DENSE_K]; DENSE_N] = {
     }
     t
 };
+
+/// U(n, k - `back`) from row n of `DENSE_U`, `back` <= `DENSE_PAD`. The mask is there for the bounds
+/// check: k < `DENSE_K`.
+#[inline(always)]
+fn dense(row: &[u32; DENSE_PAD + DENSE_K], k: usize, back: usize) -> u32 {
+    row[(k & (DENSE_K - 1)) + DENSE_PAD - back]
+}
 
 /// Index of the pulse vector `y` (at least two values, `k` pulses) among those of its size.
 pub(crate) fn icwrs(y: &[i32], k: usize) -> u32 {
@@ -63,11 +73,10 @@ fn icwrs_short(y: &[i32]) -> u32 {
     let mut i = (y[n - 1] < 0) as u32;
     let mut k = y[n - 1].unsigned_abs() as usize;
     for (row, &v) in DENSE_U[2..=n].iter().zip(y[..n - 1].iter().rev()) {
-        // the mask is there for the bounds check: k + 1 < DENSE_K
-        i = i.wrapping_add(row[k & (DENSE_K - 1)]);
+        i = i.wrapping_add(dense(row, k, 0));
         k += v.unsigned_abs() as usize;
         // added under a mask, as in `icwrs_any`
-        i = i.wrapping_add(row[(k + 1) & (DENSE_K - 1)] & (v >> 31) as u32);
+        i = i.wrapping_add(dense(row, k + 1, 0) & (v >> 31) as u32);
     }
     i
 }
@@ -93,7 +102,108 @@ fn icwrs_any(y: &[i32]) -> u32 {
 }
 
 /// Decodes a PVQ codeword index into `y` and returns sum(y^2) as float.
-fn cwrsi(mut n: usize, mut k: usize, mut i: u32, y: &mut [i32]) -> f32 {
+fn cwrsi(n: usize, k: usize, i: u32, y: &mut [i32]) -> f32 {
+    if (3..DENSE_N).contains(&n) && k + 1 < DENSE_K {
+        cwrsi_short(k, i, &mut y[..n])
+    } else {
+        cwrsi_any(n, k, i, y)
+    }
+}
+
+/// Magnitudes decoded by one pass over `TAIL3`: the last three values, for fewer than `TAIL_K` pulses.
+const TAIL_K: usize = 16;
+/// First entry of `TAIL3` for each k: the sum of V(3, j) = 4 j^2 + 2 over 0 < j < k, plus V(3, 0) = 1.
+static TAIL_START: [u16; TAIL_K] = {
+    let mut t = [0u16; TAIL_K];
+    let (mut k, mut o) = (1, 1);
+    while k < TAIL_K {
+        t[k] = o as u16;
+        o += 4 * k * k + 2;
+        k += 1;
+    }
+    t
+};
+/// Every codeword of three values and k < `TAIL_K` pulses: the values as three `i8`, then sum(y^2).
+static TAIL3: [u32; 4991] = {
+    let mut t = [0u32; 4991];
+    let (mut o, mut k0) = (0, 0);
+    while k0 < TAIL_K {
+        let size = if k0 == 0 { 1 } else { 4 * k0 * k0 + 2 };
+        let mut idx = 0;
+        while idx < size {
+            let (mut i, mut k, mut n, mut e, mut yy) = (idx as u32, k0, 3, 0u32, 0u32);
+            while n > 0 {
+                let row = &DENSE_U[n];
+                let neg = i >= row[DENSE_PAD + k + 1];
+                if neg {
+                    i -= row[DENSE_PAD + k + 1];
+                }
+                let mut kk = k;
+                while row[DENSE_PAD + kk] > i {
+                    kk -= 1;
+                }
+                i -= row[DENSE_PAD + kk];
+                let m = (k - kk) as i32;
+                e |= ((if neg { -m } else { m }) as u8 as u32) << (8 * (3 - n));
+                yy += (m * m) as u32;
+                k = kk;
+                n -= 1;
+            }
+            t[o] = e | yy << 24;
+            o += 1;
+            idx += 1;
+        }
+        k0 += 1;
+    }
+    t
+};
+
+/// `cwrsi_any` on `DENSE_U`, for 3 <= n < `DENSE_N` and k + 1 < `DENSE_K`. The sign and the size of a
+/// pulse are data, and branches on them mispredict (about once a value on music): sizes up to three are
+/// selected without one, from loads that do not wait for `i`.
+fn cwrsi_short(mut k: usize, mut i: u32, y: &mut [i32]) -> f32 {
+    use std::hint::select_unpredictable as select;
+    let mut step = |row: &[u32; DENSE_PAD + DENSE_K], k: &mut usize| {
+        let k0 = *k;
+        let p = dense(row, k0 + 1, 0);
+        let s = -((i >= p) as i32);
+        i -= p & s as u32;
+        let (p0, p1, p2, p3) = (dense(row, k0, 0), dense(row, k0, 1), dense(row, k0, 2), dense(row, k0, 3));
+        // U(n, k) grows with k, so these are true up to the size of the pulse
+        let (a, b, c) = (p0 > i, p1 > i, p2 > i);
+        let mut p = select(c, p3, select(b, p2, select(a, p1, p0)));
+        let mut size = a as usize + b as usize + c as usize;
+        while p > i {
+            size += 1;
+            p = dense(row, k0 - size, 0);
+        }
+        i -= p;
+        *k = k0 - size;
+        (size as i32 + s) ^ s
+    };
+    let (head, tail) = y.split_at_mut(y.len() - 3);
+    let mut yy = 0i32;
+    for (row, out) in DENSE_U[4..].iter().take(head.len()).rev().zip(head) {
+        let v = step(row, &mut k);
+        *out = v;
+        yy += v * v;
+    }
+    if k < TAIL_K {
+        let e = TAIL3[TAIL_START[k] as usize + i as usize];
+        for (j, out) in tail.iter_mut().enumerate() {
+            *out = (e >> (8 * j)) as i8 as i32;
+        }
+        return (yy + (e >> 24) as i32) as f32;
+    }
+    for (row, out) in DENSE_U[1..4].iter().rev().zip(tail) {
+        let v = step(row, &mut k);
+        *out = v;
+        yy += v * v;
+    }
+    yy as f32
+}
+
+fn cwrsi_any(mut n: usize, mut k: usize, mut i: u32, y: &mut [i32]) -> f32 {
     // Integer sum of squares: exact, and equal to libopus's float sum since
     // it stays far below 2^24.
     let mut yy = 0i32;
@@ -583,8 +693,8 @@ mod icwrs_tests {
         let mut sizes = 0;
         for n in 2..DENSE_N {
             for k in (1..DENSE_K - 1).take_while(|&k| valid(n, k)) {
-                assert_eq!(DENSE_U[n][k], pvq_u(n, k), "{n} {k}");
-                assert_eq!(DENSE_U[n][k + 1], pvq_u(n, k + 1), "{n} {k}");
+                assert_eq!(dense(&DENSE_U[n], k, 0), pvq_u(n, k), "{n} {k}");
+                assert_eq!(dense(&DENSE_U[n], k + 1, 0), pvq_u(n, k + 1), "{n} {k}");
                 sizes += 1;
                 for _ in 0..50 {
                     let mut y = vec![0i32; n];
@@ -597,6 +707,9 @@ mod icwrs_tests {
                     let mut back = vec![0i32; n];
                     cwrsi(n, k, i, &mut back);
                     assert_eq!(back, y, "{n} {k}");
+                    let mut any = vec![0i32; n];
+                    let yy = cwrsi_any(n, k, i, &mut any);
+                    assert_eq!((any, yy), (y, cwrsi(n, k, i, &mut back)), "{n} {k}");
                 }
             }
         }
