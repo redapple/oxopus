@@ -10,6 +10,28 @@ holds for every oxopus row that is not marked fast mode.
 For the short version see the [README](../README.md); for how the code got
 there, [HISTORY.md](HISTORY.md).
 
+## Windows laptop, Ryzen 7 7730U (x86-64, 2026-12-27)
+
+AMD Ryzen 7 7730U, Windows, pinned to logical CPU 2 at high priority, with the
+Windows bench app (`windows/` on the `windows-bench` branch, release `win-3`,
+commit `663f051`). One music track of 369.6 s, 48 kHz stereo, 128 kb/s CBR,
+`APPLICATION_AUDIO` (CELT in every packet), complexity 10, 20 ms. Best of 5
+interleaved rounds, one run. oxopus and opus1 (`8ff38d5`) are built with MSVC;
+libopus 1.6.1, libFLAC 1.5.0 and FFmpeg 7.1 with MinGW-w64 GCC, so an MSVC
+libopus may time differently.
+
+| | encode | decode | packets |
+|---|---:|---:|---|
+| oxopus | **3336 ms (111x)** | 1026 ms (360x) | = libopus plain C |
+| oxopus fast | 3403 ms (109x) | **1007 ms (367x)** | = libopus SIMD |
+| opus1 | 4074 ms (91x) | 1097 ms (337x) | differ from both |
+| libopus SIMD | 5660 ms (65x) | 1407 ms (263x) | |
+| libopus plain C | 7390 ms (50x) | 1452 ms (254x) | reference |
+| FFmpeg native | 27790 ms (13x, experimental encoder, 1 run) | 1256 ms (294x) | |
+
+Every decoder read the same libopus SIMD packets. FLAC decode of the input
+file: oxopus 345 ms (1071x), libFLAC 461 ms (802x), same samples.
+
 ## Fixed-point SILK analysis (arm64 runner, 2026-12-21)
 
 `set_silk_fixed(true)` (docs/ENCODER.md): bit-exact with libopus built
