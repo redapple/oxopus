@@ -186,6 +186,11 @@ gh workflow run arm-bench.yml --ref BRANCH -f b=BRANCH -f what=dec -f profile=de
 default `none`) adds the slow perf profiles. `what` does not limit the profiles. The packet
 identity checks always run.
 
+Besides music (128k, 64k) and speech (24k, 12k), the packet checks, `perf stat` and the timing cover three 15 s
+clips that `tools/bench_clips.py` cuts from the music: `silence`, `fade` (a fade-out) and `quiet` (60 dB
+down), at 128k. Dense clips hid that digital silence cost as much to encode as music (HISTORY.md, 2026-12-30).
+The profiles keep to the first four.
+
 ## arm64 gate
 
 `.github/workflows/arm-gate.yml` runs the release sweeps on arm64 hardware: Actions -> `arm-gate` -> "Run workflow", or a push
