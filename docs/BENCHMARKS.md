@@ -32,6 +32,38 @@ libopus may time differently.
 Every decoder read the same libopus SIMD packets. FLAC decode of the input
 file: oxopus 345 ms (1071x), libFLAC 461 ms (802x), same samples.
 
+## Encoder and `oxenc`, i7-1370P (x86-64, 2026-12-30)
+
+Core i7-1370P (Latitude 7440), `powersave` governor, a laptop that was not perfectly quiet; oxopus at
+`a1ade1d`. The commands were interleaved, so compare within a row: absolute CPU times moved by about
+10% between runs.
+
+Encode only, `appbench` against `tools/app_bench.c` with plain-C libopus 1.6.1 (`-O3`), one pinned
+performance core, `APPLICATION_AUDIO`, 20 ms, 60 s of stereo music and 60 s of mono speech; best ms
+of 3 rounds of 3, same output size:
+
+| config | oxopus | libopus (plain C) | speed-up |
+|---|---:|---:|---:|
+| music 128k CVBR, complexity 0 | 81.8 | 171.6 | 2.10x |
+| music 128k CVBR, complexity 5 | 127.9 | 296.8 | 2.32x |
+| music 128k CVBR, complexity 10 | 207.3 | 439.7 | 2.12x |
+| music 64k VBR, complexity 10 | 154.5 | 344.0 | 2.23x |
+| speech 24k VBR (hybrid), complexity 10 | 228.1 | 593.8 | 2.60x |
+| speech 12k VBR (SILK), complexity 10 | 202.1 | 535.9 | 2.65x |
+
+FLAC to `.opus` against the installed `opusenc` (opus-tools 0.2, libopus 1.5.2 with its SIMD): 20
+tracks, 44.1 kHz stereo 16-bit, pinned to two performance cores, CPU seconds (user + sys), the lower of
+2 rounds per track, summed:
+
+| kb/s | oxenc | oxenc `--stock-x86` | opusenc | oxenc / opusenc |
+|---:|---:|---:|---:|---:|
+| 64 | 11.92 | 12.00 | 18.22 | 0.65 |
+| 96 | 13.95 | 14.06 | 20.83 | 0.67 |
+| 128 | 15.46 | 15.56 | 22.75 | 0.68 |
+
+`oxenc` was faster on all 60 track/bitrate cells. `--decode-thread` cut wall time by 6-8% and cost about
+2% more CPU.
+
 ## Decoder against FFmpeg, i7-1370P (x86-64, 2026-12-30)
 
 Core i7-1370P (Latitude 7440), one pinned performance core. oxopus at `7ef73c2`; FFmpeg 6.1.1 native
@@ -397,6 +429,8 @@ hardware (callgrind's branch model overstates those mispredicts).
 
 ## Encoder
 
+Superseded on x86-64 by the i7-1370P section of 2026-12-30 above.
+
 Encode-only speed against plain-C libopus at the same settings (30 s of
 music, 20 ms, best of 10, ms, lower is better):
 
@@ -423,6 +457,8 @@ default settings (96 kb/s VBR, complexity 10), best of 5, ms (Xeon @ 2.1 GHz):
 | total | 226 | 2668 | 2480 | 1.08x |
 
 ### `oxenc` vs `opusenc` from FLAC, 20 tracks at 3 bitrates (2026-12-15)
+
+The times are superseded by the i7-1370P section of 2026-12-30 above.
 
 The command-line comparison the way it is used: FLAC in, `.opus` out, against the `opusenc`
 installed on the machine (opus-tools 0.2, **libopus 1.5.2 with its own SIMD**, reads FLAC with libFLAC).
