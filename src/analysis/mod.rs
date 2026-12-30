@@ -601,6 +601,10 @@ fn downmix_float(x: &[f32], y: &mut [f32], subframe: usize, offset: usize, c1: u
 /// the same bits. `src` holds `C` interleaved channels; returns the raw high-pass energy.
 #[inline]
 fn downmix_resample_f<const C: usize, const F: bool>(src: &[f32], out: &mut [f32], s: &mut [f32; 3]) -> f32 {
+    // stops at the first sample that is not zero
+    if src.iter().all(|v| v.to_bits() == 0) {
+        return downmix_resample_zeros::<F>(src.len() / C, out, s);
+    }
     #[cfg(target_arch = "aarch64")]
     if crate::arch::cpu::neon() {
         return downmix_resample_neon::<C, F>(src, out, s);
@@ -713,8 +717,43 @@ fn dm_one<const C: usize>(v: &[f32]) -> f32 {
     }
 }
 
+/// [`downmix_resample_scalar`] of `n` zero samples. The filter states decay until rounding stops them at
+/// the smallest denormal with alternating sign, where x86 takes a microcode assist, over 100 cycles, for
+/// about every operation. Two outputs that leave the states and the energy as they were repeat
+/// for good.
+fn downmix_resample_zeros<const F: bool>(n: usize, out: &mut [f32], s: &mut [f32; 3]) -> f32 {
+    let bits = |s: &[f32; 3], e: f32| (s.map(f32::to_bits), e.to_bits());
+    let len = (n / 2).min(out.len());
+    let out = &mut out[..len];
+    let mut hp_ener = 0.0f32;
+    let mut done = 0;
+    while done < out.len() {
+        let before = bits(s, hp_ener);
+        let end = (done + 2).min(out.len());
+        hp_ener = resample_step::<1, F>(&[0.0; 4], &mut out[done..end], s, hp_ener);
+        done = end;
+        if bits(s, hp_ener) == before {
+            for i in done..out.len() {
+                out[i] = out[i - 2];
+            }
+            // an odd rest ends on the first state of the cycle
+            if (out.len() - done) % 2 == 1 {
+                resample_step::<1, F>(&[0.0; 2], &mut [0.0], s, hp_ener);
+            }
+            break;
+        }
+    }
+    hp_ener
+}
+
 #[inline]
 fn downmix_resample_scalar<const C: usize, const F: bool>(src: &[f32], out: &mut [f32], s: &mut [f32; 3]) -> f32 {
+    resample_step::<C, F>(src, out, s, 0.0)
+}
+
+/// [`downmix_resample_scalar`] adding to an energy.
+#[inline(always)]
+fn resample_step<const C: usize, const F: bool>(src: &[f32], out: &mut [f32], s: &mut [f32; 3], mut hp_ener: f32) -> f32 {
     #[inline(always)]
     fn dm<const C: usize>(v: &[f32]) -> f32 {
         let mut y = v[0] * 32768.0f32;
@@ -737,7 +776,6 @@ fn downmix_resample_scalar<const C: usize, const F: bool>(src: &[f32], out: &mut
         }
     }
     let [mut s0, mut s1, mut s2] = *s;
-    let mut hp_ener = 0.0f32;
     for (o, q) in out.iter_mut().zip(src.chunks_exact(2 * C)) {
         let in32 = dm::<C>(&q[..C]);
         let y = in32 - s0;
@@ -1728,6 +1766,31 @@ mod silence_neon_tests {
                 }
                 for lsb in [8, 16, 24] {
                     assert_eq!(is_digital_silence32(&v, lsb), reference(&v, lsb), "len {len} case {case} lsb {lsb}");
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod silence_tests {
+    use super::*;
+
+    /// Zero input takes the short way; it has to give what the plain loop gives, from loud, denormal
+    /// and settled states, for any length.
+    #[test]
+    fn zeros_match_the_plain_loop() {
+        let tiny = f32::from_bits(1);
+        for start in [[0.0f32; 3], [-0.0; 3], [3e4, -2e4, 1e4], [1e-37, -1e-38, 1e-39], [tiny, -tiny, tiny], [f32::NAN, 0.0, 1.0]] {
+            for n in [1usize, 2, 3, 7, 120, 239, 240, 480] {
+                let (mut a, mut b) = (start, start);
+                for round in 0..5 {
+                    let src = vec![0.0f32; 4 * n];
+                    let (mut x, mut y) = (vec![9.0f32; n], vec![9.0f32; n]);
+                    let ea = downmix_resample_f::<2, false>(&src, &mut x, &mut a);
+                    let eb = downmix_resample_scalar::<2, false>(&src, &mut y, &mut b);
+                    let bits = |v: &[f32]| v.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+                    assert_eq!((bits(&x), bits(&a), ea.to_bits()), (bits(&y), bits(&b), eb.to_bits()), "{start:?} {n} {round}");
                 }
             }
         }

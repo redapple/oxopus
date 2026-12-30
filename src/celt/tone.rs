@@ -196,10 +196,23 @@ fn simd() -> bool {
     return crate::arch::cpu::neon();
 }
 
+/// Whether every product of two samples rounds to zero (it is below 2^-150, half the smallest
+/// denormal). So it is a few seconds into digital silence: the 1e-30 that `dc_reject` adds settles at
+/// 2.5e-23 here for stereo, just under the limit of 2.65e-23. x86 takes a microcode assist, over 100
+/// cycles, for each such product. Stops at the first louder sample.
+fn all_products_vanish(x: &[f32]) -> bool {
+    const LIMIT: f32 = f32::from_bits((127 - 75) << 23); // 2^-75
+    x.iter().all(|v| v.abs() < LIMIT)
+}
+
 /// `tone_detect` (float build, mono). Returns (freq, toneishness).
 pub(crate) fn tone_detect(inb: &[f32]) -> (f32, f32) {
     if crate::arch::stock_x86::arm_fma() {
         return tone_detect_fma(inb);
+    }
+    if inb.len() > 66 && all_products_vanish(inb) {
+        // all sums are zero: `tone_lpc_finish` clamps 0 / 0 to these, and the first delay is taken
+        return tone_freq(Some([1.999999f32, 1.0f32]), 1);
     }
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     if inb.len() > 66 && inb.len() <= 2048 && simd() {
@@ -494,5 +507,34 @@ mod tone_tests_avx2 {
                 assert_eq!(got, want, "len {len} delay {d}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod silence_tests {
+    use super::*;
+
+    /// The shortcut for vanishing products against the sums, on both sides of its limit.
+    #[test]
+    fn vanishing_products_match_the_sums() {
+        let mut taken = 0;
+        for e in [-149, -120, -100, -85, -76, -75, -74, -70, -60] {
+            for shape in 0..4usize {
+                let amp = (e as f32).exp2();
+                let x: Vec<f32> = (0..960usize)
+                    .map(|i| amp * 0.99 * [1.0, [1.0, -1.0][i % 2], (i as f32 * 0.3).sin(), (i % 7 == 0) as u8 as f32][shape])
+                    .collect();
+                let mut delay = 1;
+                let mut r = tone_lpc(&x, delay);
+                while delay <= 16 && r.is_none_or(|l| l[0] > 1.0 && l[1] < 0.0) {
+                    delay *= 2;
+                    r = tone_lpc(&x, delay);
+                }
+                taken += all_products_vanish(&x) as usize;
+                assert_eq!(tone_detect(&x), tone_freq(r, delay), "2^{e} shape {shape}");
+            }
+        }
+        // all of 2^-149 .. 2^-75; above, nothing
+        assert_eq!(taken, 6 * 4);
     }
 }
