@@ -608,8 +608,20 @@ arm64 (Neoverse-V3, `arm-bench` of 2026-12-30, `371b567`, 7 rounds, packets iden
 | decode vs opus1 | 0.940 | 0.981 | 0.876 | 1.015 |
 | encode | 0.998 | 0.998 | 1.000 | 1.000 |
 
-The decoding gain there is the pulse decoder's; the 1% on speech may be noise. Burg is x86-64 only. Digital silence was not
-measured on arm64: the bench corpus has no such clip.
+The decoding gain there is the pulse decoder's. Burg is x86-64 only.
+
+The same with the clips of `tools/bench_clips.py` (Neoverse-N2, `arm-bench` of 2026-12-31, `7cb90c7` -> `91b6853`, 7 rounds,
+packets identical), branch / main and against opus1:
+
+| | music 128k | 64k | speech 24k | 12k | silence | fade | quiet |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| decode | 0.952 | 0.966 | 0.986 | 0.985 | 0.999 | 0.957 | 0.947 |
+| decode vs opus1 | 0.934 | 0.976 | 0.870 | 0.974 | 1.121 | 0.941 | 0.917 |
+| encode | 0.999 | 1.003 | 1.003 | 0.998 | 0.943 | 0.996 | 1.000 |
+| encode vs opus1 | 0.970 | 1.005 | 0.989 | 0.970 | 1.106 | 0.991 | 0.977 |
+
+arm64 never had the denormal problem: silence gains 6% there (5% fewer instructions), against more than 2x on x86-64. Silence is
+the one clip where opus1 is clearly ahead, by 11% encoding and 12% decoding; not looked into.
 
 - `cwrsi_short`: on `DENSE_U` (from `icwrs`) one path serves every (n, k), and pulses of up to three are selected with conditional
   moves; the last three values come from a table (20 KB). A third fewer cycles in the function, a fifth of the mispredictions. The
