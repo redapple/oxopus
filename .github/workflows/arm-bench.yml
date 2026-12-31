@@ -1,7 +1,8 @@
 # aarch64 speed: two oxopus refs against opus1 and plain-C libopus on GitHub's arm64 runner
 # (PLAN.md Phase 9, round 7). Run from the Actions tab or:
 #   gh workflow run arm-bench.yml -f b=plan/my-branch [-f a=main] [-f rounds=9] [-f sweep=true]
-# Input: the draft release "bench corpus (CI only)" (30 s SQAM stereo, 60 s LibriSpeech mono).
+# Input: the draft release "bench corpus (CI only)" (30 s SQAM stereo, 60 s LibriSpeech mono),
+# and silence, a fade-out and a quiet passage cut from it (tools/bench_clips.py).
 name: arm-bench
 on:
   workflow_dispatch:
@@ -43,7 +44,13 @@ jobs:
             gh api -H "Accept: application/octet-stream" "repos/$GITHUB_REPOSITORY/releases/assets/$id" > "$n"
             zstd -dq --rm "$n"
           done
+          python3 -I "$GITHUB_WORKSPACE/tools/bench_clips.py" music_30s_s.f32
           ls -l
+          # the profile steps take these four; packets, perf stat and timing also the clips of bench_clips.py
+          printf '%s\n' "music_128k music_30s_s.f32 2 128000 10 cvbr" "music_64k music_30s_s.f32 2 64000 10 vbr" \
+            "speech_24k speech_60s_m.f32 1 24000 10 vbr" "speech_12k speech_60s_m.f32 1 12000 10 vbr" > configs.txt
+          { cat configs.txt; printf '%s\n' "silence silence_s.f32 2 128000 10 cvbr" "fade fade_s.f32 2 128000 10 cvbr" \
+            "quiet quiet_s.f32 2 128000 10 cvbr"; } > configs_all.txt
       - name: libopus plain C (the bit-exact reference)
         run: |
           git clone -q --depth 1 --branch "$OPUS_REV" https://github.com/xiph/opus.git /tmp/opus
@@ -95,8 +102,7 @@ jobs:
             /tmp/bin/libopus_stock_enc "$in" "$ch" "$br" "$cx" audio "$mode" 1 "stock_$tag.pkts" >/dev/null
             OXOPUS_STOCK=1 /tmp/bin/B_enc "$in" "$ch" "$br" "$cx" audio "$mode" 1 B_stock.pkts >/dev/null 2>&1
             if cmp -s "stock_$tag.pkts" B_stock.pkts; then echo "same: B_stock $tag (vs clang libopus)"; else echo "DIFFERENT: B_stock $tag (vs clang libopus)"; fi
-          done < <(printf '%s\n' "music_128k music_30s_s.f32 2 128000 10 cvbr" "music_64k music_30s_s.f32 2 64000 10 vbr" \
-                     "speech_24k speech_60s_m.f32 1 24000 10 vbr" "speech_12k speech_60s_m.f32 1 12000 10 vbr" | tee /tmp/c/configs.txt)
+          done < configs_all.txt
           exit $bad
       - name: Fast mode error (B exact vs B fast - packet sizes, identical packets, SNR of the decoded audio)
         continue-on-error: true
@@ -150,7 +156,7 @@ jobs:
             printf '%-12s %-8s ' "$tag" opus1
             $PERF stat -x, -e instructions,cycles,branch-misses /tmp/bin/opus1 enc opus1 "$in" "$ch" "$br" "$cx" "$mode" 3 2>&1 >/dev/null \
               | awk -F, '/instructions|cycles|branch-misses/ {printf "%s %.3fG  ", $3, $1/1e9} END {print ""}'
-          done < configs.txt
+          done < configs_all.txt
       - name: Timing (interleaved rounds, best of 3 reps per run)
         run: |
           cd /tmp/c; : > t.log
@@ -176,7 +182,7 @@ jobs:
                 d B_fast "$(OXOPUS_FAST=1 /tmp/bin/B_dec "ref_$tag.pkts" 5)"
                 d opus1 "$(/tmp/bin/opus1 dec opus1 "ref_$tag.pkts" 5)"
               fi
-            done < configs.txt
+            done < configs_all.txt
           done
           cat /tmp/bin/refs.txt
           python3 - <<'PY'
